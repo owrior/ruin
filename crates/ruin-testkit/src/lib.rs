@@ -448,6 +448,199 @@ pub fn recipe_tighten(db: &mut dyn Database) -> String {
     format!("=== expand\n{}\n=== contract\n{}", expand.logical.explain(), contract.logical.explain())
 }
 
+/// Position of the first node matching `pred` in a plan.
+fn position(plan: &Plan, pred: impl Fn(&LogicalOp) -> bool) -> usize {
+    plan.logical
+        .ops()
+        .position(pred)
+        .unwrap_or_else(|| panic!("operation not in plan:\n{}", plan.logical.explain()))
+}
+
+/// A view recreated by expand is back before the backfill starts: backfills may run outside the
+/// transaction, batch by batch, and the view must not be missing for that long.
+pub fn views_are_back_before_backfills(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "email_address" {
+    type = varchar(255)
+    null = false
+    replaces {
+      column = column.email
+      via    = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "v_new" {
+  sql = "SELECT id, email_address FROM users"
+}
+view "v_ids" {
+  sql = "SELECT id FROM users"
+}
+"#;
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x')").unwrap();
+    let (plan, _) = apply_stage(db, schema, "f", Stage::Expand).unwrap();
+    let create = position(&plan, |op| matches!(op, LogicalOp::CreateView { .. }));
+    let backfill = position(&plan, |op| matches!(op, LogicalOp::Backfill { .. }));
+    assert!(create < backfill, "view recreated after the backfill:\n{}", plan.logical.explain());
+    assert_eq!(db.query_scalar("SELECT email_address FROM v_new").unwrap().as_deref(), Some("a@x"));
+
+    // Contract drops the old column; a view that does not read it is left alone (unless the
+    // whole table is rebuilt).
+    apply_stage(db, schema, "f", Stage::Migrate).unwrap();
+    let (plan, _) = apply_stage(db, schema, "f", Stage::Contract).unwrap();
+    let rebuilt = plan.logical.ops().any(|op| matches!(op, LogicalOp::RebuildTable { .. }));
+    let touched = plan.logical.ops().any(|op| match op {
+        LogicalOp::DropView { view } | LogicalOp::CreateView { view } => view.name == "v_ids",
+        _ => false,
+    });
+    assert!(rebuilt || !touched, "v_ids recreated:\n{}", plan.logical.explain());
+}
+
+/// A `using` transform written with table-qualified columns works inside the sync trigger, and
+/// is tried on every row before the trigger is installed.
+pub fn qualified_transforms_sync(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "p" {
+  column "id" { type = int }
+  column "price" { type = decimal(10, 2) }
+  column "cents" {
+    type = bigint
+    replaces {
+      column  = column.price
+      via     = f
+      using   = sql("ROUND(p.price * 100)")
+      reverse = sql("p.cents / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO p (id, price) VALUES (1, 1.5)").unwrap();
+    let (plan, _) = apply_stage(db, schema, "f", Stage::Expand).unwrap();
+    let verify = position(&plan, |op| matches!(op, LogicalOp::VerifyEvaluates { .. }));
+    let sync = position(&plan, |op| matches!(op, LogicalOp::CreateSync { .. }));
+    assert!(verify < sync, "{}", plan.logical.explain());
+    assert!(plan.hazards().iter().any(|h| h.to_string().contains("old-app writes fail")));
+
+    // Old and new app writes both go through the triggers.
+    db.execute_script("INSERT INTO p (id, price) VALUES (2, 2.25)").unwrap();
+    db.execute_script("UPDATE p SET price = 4 WHERE id = 1").unwrap();
+    db.execute_script("INSERT INTO p (id, cents) VALUES (3, 550)").unwrap();
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    assert_eq!(value(db, "SELECT cents FROM p WHERE id = 1"), "400");
+    assert_eq!(value(db, "SELECT cents FROM p WHERE id = 2"), "225");
+    assert_eq!(value(db, "SELECT count(*) FROM p WHERE id = 3 AND price = 5.5"), "1");
+}
+
+/// A foreign key pointing at a column that `replaces` another keeps pointing at the old column
+/// until contract (the new one is not backfilled before that), then moves to the new one.
+pub fn foreign_keys_follow_replaced_columns(db: &mut dyn Database) {
+    let before = r#"
+table "orgs" {
+  column "id" { type = int }
+  column "code" {
+    type = varchar(20)
+    null = false
+  }
+  primary_key { columns = [column.id] }
+  unique "orgs_code_key" { columns = [column.code] }
+}
+table "users" {
+  column "id" { type = int }
+  column "org_code" { type = varchar(20) }
+  primary_key { columns = [column.id] }
+  foreign_key "users_org_fk" {
+    columns    = [column.org_code]
+    references = [table.orgs.column.code]
+    on_update  = cascade
+  }
+}
+"#;
+    let after = r#"
+feature "f" { lifecycle = true }
+table "orgs" {
+  column "id" { type = int }
+  column "slug" {
+    type = varchar(20)
+    null = false
+    replaces {
+      column = column.code
+      via    = f
+    }
+  }
+  primary_key { columns = [column.id] }
+  unique "orgs_code_key" { columns = [column.code] }
+  unique "orgs_slug_key" { columns = [column.slug] }
+}
+table "users" {
+  column "id" { type = int }
+  column "org_code" { type = varchar(20) }
+  primary_key { columns = [column.id] }
+  foreign_key "users_org_fk" {
+    columns    = [column.org_code]
+    references = [table.orgs.column.slug]
+    on_update  = cascade
+  }
+}
+"#;
+    apply_converged(db, &load_str(before), &PlanOptions::default());
+    db.execute_script("INSERT INTO orgs (id, code) VALUES (1, 'acme')").unwrap();
+    db.execute_script("INSERT INTO users (id, org_code) VALUES (1, 'acme')").unwrap();
+
+    let fk_changes = |plan: &Plan| {
+        plan.logical
+            .ops()
+            .filter(|op| match op {
+                LogicalOp::AddForeignKey { .. } | LogicalOp::DropForeignKey { .. } => true,
+                LogicalOp::RebuildTable { from, to } => from.foreign_keys != to.foreign_keys,
+                _ => false,
+            })
+            .count()
+    };
+    for stage in [Stage::Off, Stage::Expand, Stage::Migrate] {
+        let (plan, _) = apply_stage(db, after, "f", stage).unwrap();
+        assert_eq!(fk_changes(&plan), 0, "{stage}: foreign key changed early:\n{}", plan.logical.explain());
+    }
+    let (plan, _) = apply_stage(db, after, "f", Stage::Contract).unwrap();
+    assert!(fk_changes(&plan) > 0, "{}", plan.logical.explain());
+    assert!(
+        db.execute_script("INSERT INTO users (id, org_code) VALUES (2, 'nope')").is_err(),
+        "foreign key not enforced after contract"
+    );
+    db.execute_script("INSERT INTO users (id, org_code) VALUES (2, 'acme')").unwrap();
+}
+
+/// Rolling back expand -> off makes the old columns NOT NULL again; it checks for NULLs first and
+/// refuses before changing anything.
+pub fn rollback_verifies_old_columns(db: &mut dyn Database) {
+    let stage = |db: &mut dyn Database, s| apply_stage(db, RECIPE_RENAME, "email_rename", s);
+    stage(db, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@example.com')").unwrap();
+    stage(db, Stage::Expand).unwrap();
+    // Written with neither column: nothing for the triggers to copy.
+    db.execute_script("INSERT INTO users (id) VALUES (2)").unwrap();
+
+    let err = stage(db, Stage::Off).unwrap_err().to_string();
+    assert!(err.contains("users.email still has rows with NULL"), "{err}");
+    assert_eq!(read_feature_stages(db).unwrap().get("email_rename"), Some(&Stage::Expand));
+    // Nothing was dropped: the view and the new column are still there.
+    assert_eq!(db.query_scalar("SELECT count(*) FROM user_emails").unwrap().as_deref(), Some("2"));
+    assert!(db.query_scalar("SELECT count(email_address) FROM users").is_ok());
+
+    db.execute_script("UPDATE users SET email = 'b@example.com' WHERE id = 2").unwrap();
+    stage(db, Stage::Off).unwrap();
+}
+
+fn load_str(src: &str) -> Schema {
+    ruin_hcl::parse_str(src).unwrap()
+}
+
 /// Enum columns reject values outside the enum: natively where the engine has enum types,
 /// through a generated check elsewhere.
 pub fn enum_values_are_enforced(db: &mut dyn Database) {
@@ -591,6 +784,34 @@ macro_rules! fixture_tests {
         fn recipe_tighten() {
             let mut db = $db;
             ::insta::assert_snapshot!("recipe_tighten", $crate::recipe_tighten(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn views_are_back_before_backfills() {
+            let mut db = $db;
+            $crate::views_are_back_before_backfills(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn qualified_transforms_sync() {
+            let mut db = $db;
+            $crate::qualified_transforms_sync(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn foreign_keys_follow_replaced_columns() {
+            let mut db = $db;
+            $crate::foreign_keys_follow_replaced_columns(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn rollback_verifies_old_columns() {
+            let mut db = $db;
+            $crate::rollback_verifies_old_columns(&mut *db);
         }
 
         #[test]

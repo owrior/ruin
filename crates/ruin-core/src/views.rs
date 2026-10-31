@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Expr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, TableFactor, VisitMut, VisitorMut,
-    visit_expressions, visit_expressions_mut, visit_relations,
+    Expr, Ident, ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    TableFactor, Visit, VisitMut, Visitor, VisitorMut, visit_expressions, visit_expressions_mut,
+    visit_relations,
 };
 use sqlparser::dialect::{
     Dialect as ParserDialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
@@ -88,6 +89,199 @@ pub fn qualify_columns(expr: &str, qualifier: &str, columns: &[String]) -> Optio
     None
 }
 
+/// Strips `table.` from column references qualified with `table` (`p.price` → `price`), so an
+/// expression over one row can be used where the table name is not in scope (trigger bodies).
+/// Expressions without such references come back unchanged. `None` if unparseable.
+pub fn unqualify_table(expr: &str, table: &str) -> Option<String> {
+    let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
+    let mut parsed = dialects
+        .iter()
+        .find_map(|d| Parser::new(*d).try_with_sql(expr).and_then(|mut p| p.parse_expr()).ok())?;
+    let mut changed = false;
+    let _ = visit_expressions_mut(&mut parsed, |e: &mut Expr| {
+        if let Expr::CompoundIdentifier(parts) = e
+            && parts.len() == 2
+            && parts[0].value.eq_ignore_ascii_case(table)
+        {
+            *e = Expr::Identifier(parts[1].clone());
+            changed = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Some(if changed { parsed.to_string() } else { expr.to_string() })
+}
+
+/// What a view's query reads, for checking it against a schema.
+#[derive(Debug, Default)]
+struct ViewRefs {
+    /// Every relation named, lowercased.
+    relations: BTreeSet<String>,
+    /// Alias (or table name) → tables it stands for, across every SELECT, lowercased.
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    /// Names the query itself defines: output aliases, CTE and derived-table names and columns.
+    defined: BTreeSet<String>,
+    /// Reads something other than plain tables (a derived table or table function), so
+    /// unqualified names cannot be checked.
+    opaque: bool,
+    qualified: Vec<(String, String)>,
+    unqualified: Vec<String>,
+    /// Double-quoted unqualified names (not checked, but they may be columns).
+    quoted: Vec<String>,
+    /// Tables read with `*` or `t.*`, lowercased.
+    wildcards: BTreeSet<String>,
+}
+
+impl Visitor for ViewRefs {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                self.defined.insert(cte.alias.name.value.to_lowercase());
+                self.defined.extend(cte.alias.columns.iter().map(|c| c.name.value.to_lowercase()));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        let scope = scope(select);
+        for (alias, table) in &scope {
+            self.aliases.entry(alias.clone()).or_default().insert(table.to_lowercase());
+        }
+        for item in &select.projection {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } => {
+                    self.defined.insert(alias.value.to_lowercase());
+                }
+                SelectItem::Wildcard(_) => self.wildcards.extend(scope.values().map(|t| t.to_lowercase())),
+                SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+                    if let Some(table) = name
+                        .0
+                        .last()
+                        .and_then(|p| p.as_ident())
+                        .and_then(|q| scope.get(&q.value.to_lowercase()))
+                    {
+                        self.wildcards.insert(table.to_lowercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table { alias, args: None, .. } => {
+                if let Some(alias) = alias {
+                    self.defined.extend(alias.columns.iter().map(|c| c.name.value.to_lowercase()));
+                }
+            }
+            _ => self.opaque = true,
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+        if let Some(ident) = relation.0.last().and_then(|part| part.as_ident()) {
+            self.relations.insert(ident.value.to_lowercase());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            // A double-quoted name SQLite may take as a string literal: not checked.
+            Expr::Identifier(id) if id.quote_style == Some('"') => self.quoted.push(id.value.clone()),
+            Expr::Identifier(id) => self.unqualified.push(id.value.clone()),
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => self
+                .qualified
+                .push((parts[parts.len() - 2].value.to_lowercase(), parts[parts.len() - 1].value.clone())),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn view_refs(sql: &str) -> Option<ViewRefs> {
+    let dialects: [&dyn ParserDialect; 4] =
+        [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}, &MySqlDialect {}];
+    let statements = dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok())?;
+    let mut refs = ViewRefs::default();
+    let _ = Visit::visit(&statements, &mut refs);
+    Some(refs)
+}
+
+/// Tables a view reads with `*` or `t.*` (lowercased), whose output columns follow the table's.
+pub fn wildcard_tables(sql: &str) -> BTreeSet<String> {
+    view_refs(sql).map(|r| r.wildcards).unwrap_or_default()
+}
+
+/// Whether a view may read `column` (of any table): it names it, selects `*`, or cannot be
+/// parsed. False only when it certainly does not.
+pub fn may_read_column(sql: &str, column: &str) -> bool {
+    let Some(refs) = view_refs(sql) else { return true };
+    !refs.wildcards.is_empty()
+        || refs.unqualified.iter().chain(&refs.quoted).any(|c| c.eq_ignore_ascii_case(column))
+        || refs.qualified.iter().any(|(_, c)| c.eq_ignore_ascii_case(column))
+}
+
+/// Column references in a view that no table it reads has, as `table.column` (or the bare name
+/// when unqualified). Conservative: only references that certainly resolve to tables of
+/// `schema` are checked, so views over other views, derived tables or functions are checked
+/// only where qualified. Unparseable SQL yields none.
+pub fn unknown_columns(sql: &str, schema: &Schema) -> Vec<String> {
+    let Some(refs) = view_refs(sql) else { return Vec::new() };
+    let table = |name: &str| schema.tables.values().find(|t| t.name.eq_ignore_ascii_case(name));
+    let has = |t: &crate::schema::Table, c: &str| t.columns.keys().any(|k| k.eq_ignore_ascii_case(c));
+    let mut unknown = BTreeSet::new();
+    for (qualifier, column) in &refs.qualified {
+        let Some(tables) = refs.aliases.get(qualifier) else { continue };
+        let resolved: Option<Vec<_>> = tables.iter().map(|t| table(t)).collect();
+        if let Some(resolved) = resolved
+            && !resolved.is_empty()
+            && !resolved.iter().any(|t| has(t, column))
+        {
+            unknown.insert(format!("{}.{column}", resolved[0].name));
+        }
+    }
+    let plain: Option<Vec<_>> = refs.relations.iter().map(|r| table(r)).collect();
+    if let Some(plain) = plain
+        && !plain.is_empty()
+        && !refs.opaque
+    {
+        const BUILTINS: &[&str] = &[
+            "current_date",
+            "current_time",
+            "current_timestamp",
+            "localtime",
+            "localtimestamp",
+            "current_user",
+            "session_user",
+            "user",
+            "true",
+            "false",
+            "null",
+        ];
+        for column in &refs.unqualified {
+            let lower = column.to_lowercase();
+            if refs.defined.contains(&lower)
+                || refs.aliases.contains_key(&lower)
+                || BUILTINS.contains(&lower.as_str())
+                || plain.iter().any(|t| has(t, column))
+            {
+                continue;
+            }
+            unknown.insert(match plain.as_slice() {
+                [only] => format!("{}.{column}", only.name),
+                _ => column.clone(),
+            });
+        }
+    }
+    unknown.into_iter().collect()
+}
+
 /// A column a view may reference that is absent at the current stage, and what to read instead
 /// (`None`: nothing can stand in for it).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,11 +303,13 @@ pub fn swap_columns(
 ) -> Option<Swapped> {
     let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
     let mut statements = dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok())?;
-    let mut swapper = Swapper { swaps, columns, unresolved: Vec::new(), used: BTreeSet::new() };
-    let _ = statements.visit(&mut swapper);
+    let mut swapper =
+        Swapper { swaps, columns, unresolved: Vec::new(), used: BTreeSet::new(), ambiguous: BTreeSet::new() };
+    let _ = VisitMut::visit(&mut statements, &mut swapper);
     let mut unresolved = swapper.unresolved;
     unresolved.sort();
     unresolved.dedup();
+    let ambiguous = swapper.ambiguous.into_iter().collect();
     let used: Vec<ColumnSwap> = swapper.used.into_iter().collect();
     // Untouched views keep their original text (re-rendering would reformat them).
     let sql = if used.is_empty() {
@@ -121,7 +317,7 @@ pub fn swap_columns(
     } else {
         statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
     };
-    Some(Swapped { sql, unresolved, used })
+    Some(Swapped { sql, unresolved, used, ambiguous })
 }
 
 /// The outcome of [`swap_columns`].
@@ -132,6 +328,9 @@ pub struct Swapped {
     pub unresolved: Vec<String>,
     /// Swaps that were applied.
     pub used: Vec<ColumnSwap>,
+    /// Unqualified references to a swapped column that another table in scope also has: left
+    /// alone, they would silently read that other table's column.
+    pub ambiguous: Vec<ColumnSwap>,
 }
 
 struct Swapper<'a> {
@@ -139,6 +338,7 @@ struct Swapper<'a> {
     columns: &'a BTreeMap<String, Vec<String>>,
     unresolved: Vec<String>,
     used: BTreeSet<ColumnSwap>,
+    ambiguous: BTreeSet<ColumnSwap>,
 }
 
 /// Tables a select reads, by the name it refers to them with (alias, or table name).
@@ -204,7 +404,25 @@ impl Swapper<'_> {
         }
     }
 
+    /// An unqualified reference to a swapped column that is ambiguous in `scope`.
+    fn ambiguous_swap(&self, expr: &Expr, scope: &BTreeMap<String, String>) -> Option<ColumnSwap> {
+        let Expr::Identifier(column) = expr else { return None };
+        if self.resolve(expr, scope).is_some() {
+            return None;
+        }
+        scope
+            .values()
+            .find_map(|t| {
+                self.swaps.iter().find(|s| s.table == *t && s.old.eq_ignore_ascii_case(&column.value))
+            })
+            .cloned()
+    }
+
     fn rewrite(&mut self, expr: &mut Expr, scope: &BTreeMap<String, String>) {
+        if let Some(swap) = self.ambiguous_swap(expr, scope) {
+            self.ambiguous.insert(swap);
+            return;
+        }
         let Some(swap) = self.resolve(expr, scope).cloned() else { return };
         match swap.new.clone() {
             Some(new) => match expr {
@@ -407,9 +625,66 @@ mod tests {
     fn ambiguous_unqualified_names_are_left_alone() {
         let swaps = [swap("users", "email", Some("email_address"))];
         let sql = "SELECT u.email, email FROM users u JOIN contacts c ON c.id = u.id";
-        let out = swap_columns(sql, &swaps, &columns()).unwrap().sql;
-        // contacts also has `email`, so only the qualified reference is switched.
-        assert_eq!(out, "SELECT u.email_address AS email, email FROM users u JOIN contacts c ON c.id = u.id");
+        let out = swap_columns(sql, &swaps, &columns()).unwrap();
+        // contacts also has `email`, so only the qualified reference is switched, and the
+        // unqualified one is reported: it would now read contacts.email.
+        assert_eq!(
+            out.sql,
+            "SELECT u.email_address AS email, email FROM users u JOIN contacts c ON c.id = u.id"
+        );
+        assert_eq!(out.ambiguous, swaps);
+    }
+
+    fn schema() -> Schema {
+        let mut schema = Schema::default();
+        for (name, cols) in columns() {
+            let mut table = crate::schema::Table::new(&name);
+            for c in cols {
+                table.columns.insert(
+                    c.clone(),
+                    crate::schema::Column::new(c, crate::types::LogicalType::Int { bits: 32 }),
+                );
+            }
+            schema.tables.insert(name, table);
+        }
+        schema
+    }
+
+    #[test]
+    fn finds_columns_no_table_has() {
+        let s = schema();
+        assert_eq!(unknown_columns("SELECT id, email FROM users", &s), ["users.email"]);
+        assert_eq!(
+            unknown_columns("SELECT u.id, u.nope FROM users u JOIN contacts c ON c.id = u.id", &s),
+            ["users.nope"]
+        );
+        // Aliases, qualified names and anything not certainly a table column are fine.
+        assert!(unknown_columns("SELECT id AS n FROM users ORDER BY n", &s).is_empty());
+        assert!(unknown_columns("SELECT c.email FROM users u JOIN contacts c ON c.id = u.id", &s).is_empty());
+        assert!(unknown_columns("WITH x AS (SELECT id FROM users) SELECT whatever FROM x", &s).is_empty());
+        assert!(unknown_columns("SELECT CURRENT_TIMESTAMP AS now, id FROM users", &s).is_empty());
+    }
+
+    #[test]
+    fn finds_wildcard_tables() {
+        assert_eq!(wildcard_tables("SELECT * FROM users").into_iter().collect::<Vec<_>>(), ["users"]);
+        assert_eq!(
+            wildcard_tables("SELECT c.*, u.id FROM users u JOIN contacts c ON c.id = u.id")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["contacts"]
+        );
+        assert!(wildcard_tables("SELECT id FROM users").is_empty());
+    }
+
+    #[test]
+    fn strips_own_table_qualifiers() {
+        let cols = vec!["price".to_string(), "cents".to_string()];
+        assert_eq!(
+            qualify_columns(&unqualify_table("ROUND(p.price * 100)", "p").unwrap(), "NEW", &cols).unwrap(),
+            "ROUND(NEW.price * 100)"
+        );
+        assert_eq!(unqualify_table("lower(email)", "p").unwrap(), "lower(email)");
     }
 
     #[test]

@@ -119,6 +119,13 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
             removed_columns.push(label);
         }
     }
+    // An undeclared old column (derived by `replaces`) has no block to remove, but its
+    // constraints are still declared and must go.
+    for old in replaced {
+        if !removed_columns.contains(&old) {
+            removed_columns.push(old);
+        }
+    }
     remove.sort_unstable();
     // Constraints follow their columns: those on a removed column go too.
     if !removed_columns.is_empty() {
