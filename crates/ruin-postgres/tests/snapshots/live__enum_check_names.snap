@@ -1,0 +1,12 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (enum_check_names))"
+---
+#0 + add value "c" to enum st
+      after "b"
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+-- (runs outside transaction)
+ALTER TYPE "st" ADD VALUE 'c' AFTER 'b';

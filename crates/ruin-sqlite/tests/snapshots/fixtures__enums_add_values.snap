@@ -4,10 +4,10 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enums_add_values))"
 ---
 #0 ± rebuild table posts
       + visibility enum.visibility not null default 'public'
-      + check posts_status_enum: "status" IN ('idea', 'draft', 'review', 'published')
-      + check posts_visibility_enum: "visibility" IN ('public', 'private')
+      + check posts_status_enum_9963cdfb: "status" IN ('idea', 'draft', 'review', 'published')
+      + check posts_visibility_enum_c0f9befc: "visibility" IN ('public', 'private')
       ! table rewrite: posts is recreated and its rows copied
-      ! may fail: posts: fails if existing rows violate check posts_visibility_enum
+      ! may fail: posts: fails if existing rows violate check posts_visibility_enum_c0f9befc
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 
@@ -17,8 +17,8 @@ CREATE TABLE "_ruin_new_posts" (
   "status" TEXT NOT NULL DEFAULT 'draft',
   "visibility" TEXT NOT NULL DEFAULT 'public',
   PRIMARY KEY ("id"),
-  CONSTRAINT "posts_status_enum" CHECK ("status" IN ('idea', 'draft', 'review', 'published')),
-  CONSTRAINT "posts_visibility_enum" CHECK ("visibility" IN ('public', 'private'))
+  CONSTRAINT "posts_status_enum_9963cdfb" CHECK ("status" IN ('idea', 'draft', 'review', 'published')),
+  CONSTRAINT "posts_visibility_enum_c0f9befc" CHECK ("visibility" IN ('public', 'private'))
 );
 INSERT INTO "_ruin_new_posts" ("id", "status") SELECT "id", "status" FROM "posts";
 DROP TABLE "posts";

@@ -2,15 +2,15 @@
 source: crates/ruin-mysql/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_removed))"
 ---
-#0 - drop check posts_status_enum on posts
-#1 + add check posts_status_enum on posts  (after #0)
+#0 - drop check posts_status_enum_9963cdfb on posts
+#1 + add check posts_status_enum_9963cdfb on posts  (after #0)
       `status` IN ('draft', 'published')
-      ! may fail: posts: fails if existing rows violate check posts_status_enum
+      ! may fail: posts: fails if existing rows violate check posts_status_enum_9963cdfb
 
 Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.
 
 -- #0
-ALTER TABLE `posts` DROP CHECK `posts_status_enum`;
+ALTER TABLE `posts` DROP CHECK `posts_status_enum_9963cdfb`;
 
 -- #1
-ALTER TABLE `posts` ADD CONSTRAINT `posts_status_enum` CHECK (`status` IN ('draft', 'published'));
+ALTER TABLE `posts` ADD CONSTRAINT `posts_status_enum_9963cdfb` CHECK (`status` IN ('draft', 'published'));

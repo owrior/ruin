@@ -1,0 +1,21 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (literal_defaults))"
+---
+#0 + add column t.path
+      path varchar(50) default 'O''Brien \ C:\temp\new'
+#1 + add column t.amount
+      amount decimal(10, 2) not null default 0
+#2 + add column t.delta
+      delta decimal(8, 3) default -12.5
+
+Plan: 3 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "t" ADD COLUMN "path" VARCHAR(50) DEFAULT 'O''Brien \ C:\temp\new';
+
+-- #1
+ALTER TABLE "t" ADD COLUMN "amount" DECIMAL(10, 2) NOT NULL DEFAULT 0;
+
+-- #2
+ALTER TABLE "t" ADD COLUMN "delta" DECIMAL(8, 3) DEFAULT -12.5;

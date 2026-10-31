@@ -15,12 +15,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dialect::Database;
+use crate::dialect::{Database, Dialect};
 use crate::error::{Error, Result};
 use crate::lifecycle::Stages;
 use crate::physical::ExecReport;
 use crate::planner::Plan;
 use crate::schema::Schema;
+use crate::types::LogicalType;
 
 pub const META_TABLE: &str = "_ruin_meta";
 
@@ -42,6 +43,10 @@ pub struct ExpressionSources {
     /// Keyed by view name.
     #[serde(default)]
     pub views: BTreeMap<String, String>,
+    /// Enum type of each enum column, keyed `table.column`: on engines without enum types the
+    /// column is text plus a check, and this is how `dump` names the enum again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enum_columns: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +64,9 @@ pub struct ExpressionMeta {
     pub checks: BTreeMap<String, Recorded>,
     #[serde(default)]
     pub views: BTreeMap<String, Recorded>,
+    /// As in [`ExpressionSources`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enum_columns: BTreeMap<String, String>,
 }
 
 fn key(table: &str, item: &str) -> String {
@@ -72,6 +80,9 @@ pub fn expression_sources(schema: &Schema) -> ExpressionSources {
         for c in t.columns.values() {
             if let Some(d) = &c.default {
                 sources.defaults.insert(key(&t.name, &c.name), d.clone());
+            }
+            if let LogicalType::Enum { name } = &c.ty {
+                sources.enum_columns.insert(key(&t.name, &c.name), name.clone());
             }
         }
         for check in t.checks.values() {
@@ -96,7 +107,16 @@ pub fn reconcile(schema: &mut Schema, meta: &ExpressionMeta) {
     for table in schema.tables.values_mut() {
         for col in table.columns.values_mut() {
             if let Some(default) = &mut col.default {
-                restore(meta.defaults.get(&key(&table.name, &col.name)), default);
+                let recorded = meta.defaults.get(&key(&table.name, &col.name));
+                // Engines do not rewrite a plain string literal into a different plain string
+                // literal: if they disagree, the stored value is not the one written (as with
+                // backslashes MySQL once read as escapes), and that must show.
+                let corrupted = recorded.is_some_and(|rec| {
+                    plain_string(&rec.source) && plain_string(&rec.rendered) && rec.source != rec.rendered
+                });
+                if !corrupted {
+                    restore(recorded, default);
+                }
             }
         }
         for check in table.checks.values_mut() {
@@ -108,6 +128,13 @@ pub fn reconcile(schema: &mut Schema, meta: &ExpressionMeta) {
     }
 }
 
+/// `'...'` with quotes doubled inside, and nothing else.
+fn plain_string(expr: &str) -> bool {
+    expr.strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .is_some_and(|inner| !inner.replace("''", "").contains('\''))
+}
+
 /// Pairs each source with how the engine rendered it in `introspected` (the raw, unreconciled
 /// schema read right after applying).
 pub fn record(sources: &ExpressionSources, introspected: &Schema) -> ExpressionMeta {
@@ -117,6 +144,9 @@ pub fn record(sources: &ExpressionSources, introspected: &Schema) -> ExpressionM
     for table in introspected.tables.values() {
         for col in table.columns.values() {
             let k = key(&table.name, &col.name);
+            if let Some(name) = sources.enum_columns.get(&k) {
+                meta.enum_columns.insert(k.clone(), name.clone());
+            }
             if let (Some(source), Some(rendered)) = (sources.defaults.get(&k), &col.default) {
                 meta.defaults.insert(k, pair(source, rendered));
             }
@@ -156,9 +186,114 @@ pub fn read_feature_stages(db: &mut dyn Database) -> Result<Stages> {
 /// The live schema as ruin compares it: introspected, then reconciled with recorded expressions.
 pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     let mut schema = db.introspect()?;
-    let meta = read_expression_meta(db)?;
+    let mut meta = read_expression_meta(db)?;
+    for rec in meta.views.values_mut() {
+        rec.rendered = db.normalize_recorded_view(&rec.rendered)?;
+    }
     reconcile(&mut schema, &meta);
     Ok(schema)
+}
+
+/// The live schema as `ruin dump` writes it: [`current_state`], with enums put back together
+/// on engines that store them as text plus a generated check, so the dump is portable.
+pub fn dump_state(db: &mut dyn Database) -> Result<Schema> {
+    let mut schema = current_state(db)?;
+    let meta = read_expression_meta(db)?;
+    restore_enums(&mut schema, &meta, db.dialect());
+    Ok(schema)
+}
+
+/// Turns each column enforced by a generated enum check (see `planner::enum_check_name`) back
+/// into an enum column, and drops the check, which planning generates again. The enum is named
+/// as recorded in `_ruin_meta`, else `<table>_<column>`. A check that is not exactly what ruin
+/// would generate, or columns of one enum that disagree on its values, are left as they are.
+pub fn restore_enums(schema: &mut Schema, meta: &ExpressionMeta, dialect: &dyn Dialect) {
+    use crate::planner::{enum_check_expr, enum_check_name, legacy_enum_check_name};
+
+    if dialect.capabilities().native_enums {
+        return;
+    }
+    // (table, column, check name, enum name, values)
+    let mut found: Vec<(String, String, String, String, Vec<String>)> = Vec::new();
+    for table in schema.tables.values() {
+        for col in table.columns.values() {
+            let names =
+                [enum_check_name(&table.name, &col.name), legacy_enum_check_name(&table.name, &col.name)];
+            let Some(check) = names.iter().find_map(|n| table.checks.get(n)) else { continue };
+            let backslash_escapes = dialect.quote_literal("\\").len() > 3;
+            let Some(values) = enum_values(&check.expr, backslash_escapes) else { continue };
+            let generated = enum_check_expr(dialect, &col.name, &values);
+            if values.is_empty()
+                || dialect.normalize_check(&generated) != dialect.normalize_check(&check.expr)
+            {
+                continue;
+            }
+            let k = key(&table.name, &col.name);
+            let name =
+                meta.enum_columns.get(&k).cloned().unwrap_or_else(|| format!("{}_{}", table.name, col.name));
+            let ty = LogicalType::Enum { name: name.clone() };
+            if !dialect.types_equivalent(&col.ty, &ty) {
+                continue;
+            }
+            found.push((table.name.clone(), col.name.clone(), check.name.clone(), name, values));
+        }
+    }
+    let mut enums: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+    for (_, _, _, name, values) in &found {
+        let entry = enums.entry(name.clone()).or_insert_with(|| Some(values.clone()));
+        if entry.as_ref() != Some(values) {
+            *entry = None;
+        }
+    }
+    for (table, column, check, name, _) in found {
+        let Some(Some(values)) = enums.get(&name) else { continue };
+        if schema.tables.contains_key(&name) || schema.views.contains_key(&name) {
+            continue;
+        }
+        let t = schema.tables.get_mut(&table).expect("found above");
+        t.checks.remove(&check);
+        t.columns.get_mut(&column).expect("found above").ty = LogicalType::Enum { name: name.clone() };
+        schema.enums.insert(name.clone(), crate::schema::Enum { name, values: values.clone() });
+    }
+}
+
+/// The values of `column IN ('a', 'b')` (any wrapping parentheses), or `None` for anything else.
+fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<String>> {
+    let s = crate::sql::strip_wrapping_parens(expr.trim());
+    let lower = s.to_ascii_lowercase();
+    let at = lower.find(" in ")?;
+    let list = s[at + 4..].trim().strip_prefix('(')?.strip_suffix(')')?;
+    let mut values = Vec::new();
+    let mut chars = list.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.next()? != '\'' {
+            return None;
+        }
+        let mut value = String::new();
+        loop {
+            match chars.next()? {
+                '\'' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    value.push('\'');
+                }
+                '\'' => break,
+                '\\' if backslash_escapes => value.push(chars.next()?),
+                c => value.push(c),
+            }
+        }
+        values.push(value);
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        match chars.next() {
+            None => return Some(values),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
 }
 
 /// Executes a plan, then records how the engine rendered the plan's expressions and the
@@ -199,6 +334,16 @@ mod tests {
         let mut live = introspected.clone();
         reconcile(&mut live, &meta);
         assert_eq!(live, desired);
+    }
+
+    #[test]
+    fn a_literal_stored_differently_is_not_papered_over() {
+        let desired = schema_with_default(r"'C:\temp'");
+        let meta = record(&expression_sources(&desired), &schema_with_default("'C:\temp'"));
+
+        let mut live = schema_with_default("'C:\temp'");
+        reconcile(&mut live, &meta);
+        assert_eq!(live.tables["t"].columns["code"].default.as_deref(), Some("'C:\temp'"));
     }
 
     #[test]

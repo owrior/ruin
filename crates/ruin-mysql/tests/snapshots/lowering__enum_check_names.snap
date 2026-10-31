@@ -1,0 +1,24 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + add check a_b_c_enum_662f0bbb on a
+      `b_c` IN ('a', 'b', 'c')
+      ! may fail: a: fails if existing rows violate check a_b_c_enum_662f0bbb
+#1 + add check a_b_c_enum_0c1d18f5 on a_b
+      `c` IN ('a', 'b', 'c')
+      ! may fail: a_b: fails if existing rows violate check a_b_c_enum_0c1d18f5
+#2 + add check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20 on tttttttttttttttttttttttttttttttttttttttt
+      `ccccccccccccccccccccccccc` IN ('a', 'b', 'c')
+      ! may fail: tttttttttttttttttttttttttttttttttttttttt: fails if existing rows violate check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20
+
+Plan: 3 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `a` ADD CONSTRAINT `a_b_c_enum_662f0bbb` CHECK (`b_c` IN ('a', 'b', 'c'));
+
+-- #1
+ALTER TABLE `a_b` ADD CONSTRAINT `a_b_c_enum_0c1d18f5` CHECK (`c` IN ('a', 'b', 'c'));
+
+-- #2
+ALTER TABLE `tttttttttttttttttttttttttttttttttttttttt` ADD CONSTRAINT `tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20` CHECK (`ccccccccccccccccccccccccc` IN ('a', 'b', 'c'));

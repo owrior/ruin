@@ -89,6 +89,11 @@ Deferred:
 - Schemas other than `current_schema()` (Postgres), and databases (MySQL).
 - Per-dialect options and the `dialect "postgres" {}` HCL block.
 - MariaDB, which is refused rather than half-supported.
+- MySQL column comments, per-column collations, invisible columns, and fulltext, spatial,
+  prefix, descending and invisible indexes: refused at introspection for now. Table options
+  (engine, default collation) and user triggers are not read at all.
+- MySQL `AUTO_INCREMENT` on a column that only a secondary index keys: `CREATE TABLE` fails,
+  because indexes are created after the table.
 
 ## Known limitations
 

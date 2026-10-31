@@ -4,12 +4,12 @@ expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sq
 ---
 #0 + add column posts.visibility
       visibility enum.visibility not null default 'public'
-#1 + add check posts_status_enum on posts  (after #0)
+#1 + add check posts_status_enum_9963cdfb on posts  (after #0)
       `status` IN ('idea', 'draft', 'review', 'published')
-      ! may fail: posts: fails if existing rows violate check posts_status_enum
-#2 + add check posts_visibility_enum on posts  (after #0)
+      ! may fail: posts: fails if existing rows violate check posts_status_enum_9963cdfb
+#2 + add check posts_visibility_enum_c0f9befc on posts  (after #0)
       `visibility` IN ('public', 'private')
-      ! may fail: posts: fails if existing rows violate check posts_visibility_enum
+      ! may fail: posts: fails if existing rows violate check posts_visibility_enum_c0f9befc
 
 Plan: 3 to add, 0 to change, 0 to destroy.
 
@@ -17,7 +17,7 @@ Plan: 3 to add, 0 to change, 0 to destroy.
 ALTER TABLE `posts` ADD COLUMN `visibility` VARCHAR(255) NOT NULL DEFAULT 'public';
 
 -- #1
-ALTER TABLE `posts` ADD CONSTRAINT `posts_status_enum` CHECK (`status` IN ('idea', 'draft', 'review', 'published'));
+ALTER TABLE `posts` ADD CONSTRAINT `posts_status_enum_9963cdfb` CHECK (`status` IN ('idea', 'draft', 'review', 'published'));
 
 -- #2
-ALTER TABLE `posts` ADD CONSTRAINT `posts_visibility_enum` CHECK (`visibility` IN ('public', 'private'));
+ALTER TABLE `posts` ADD CONSTRAINT `posts_visibility_enum_c0f9befc` CHECK (`visibility` IN ('public', 'private'));

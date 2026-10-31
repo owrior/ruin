@@ -1,0 +1,39 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_foreign_keys))"
+---
+#0 - drop foreign key r(a) -> t
+#1 ~ set primary key on t  (after #0)
+      (a) -> (a, b)
+#2 ~ alter column tags.id
+      type int -> bigint
+      ! may fail: tags.id: existing values must convert from int to bigint
+      ! table rewrite: tags.id: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
+#3 ~ alter column user_tags.tag_id
+      type int -> bigint
+      ! may fail: user_tags.tag_id: existing values must convert from int to bigint
+      ! table rewrite: user_tags.tag_id: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
+#4 + add unique t_a_key on t (a)
+      ! may fail: t: fails if existing rows have duplicate (a)
+#5 + add foreign key r(a) -> t(a)  (after #1, #4)
+
+Plan: 1 to add, 3 to change, 1 to replace, 0 to destroy.
+
+-- #0
+ALTER TABLE "r" DROP CONSTRAINT "r_t_fk";
+
+-- #1
+ALTER TABLE "t" DROP CONSTRAINT "t_pkey";
+ALTER TABLE "t" ADD PRIMARY KEY ("a", "b");
+
+-- #2
+ALTER TABLE "tags" ALTER COLUMN "id" TYPE bigint USING "id"::bigint;
+
+-- #3
+ALTER TABLE "user_tags" ALTER COLUMN "tag_id" TYPE bigint USING "tag_id"::bigint;
+
+-- #4
+ALTER TABLE "t" ADD CONSTRAINT "t_a_key" UNIQUE ("a");
+
+-- #5
+ALTER TABLE "r" ADD CONSTRAINT "r_t_fk" FOREIGN KEY ("a") REFERENCES "t" ("a");

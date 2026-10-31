@@ -3,9 +3,9 @@ source: crates/ruin-sqlite/tests/fixtures.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (long_enum_name_value_removed))"
 ---
 #0 ± rebuild table t
-      + check t_v_enum: "v" IN ('a', 'b')
+      + check t_v_enum_8a3ce405: "v" IN ('a', 'b')
       ! table rewrite: t is recreated and its rows copied
-      ! may fail: t: fails if existing rows violate check t_v_enum
+      ! may fail: t: fails if existing rows violate check t_v_enum_8a3ce405
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 
@@ -14,7 +14,7 @@ CREATE TABLE "_ruin_new_t" (
   "id" INTEGER NOT NULL,
   "v" TEXT,
   PRIMARY KEY ("id"),
-  CONSTRAINT "t_v_enum" CHECK ("v" IN ('a', 'b'))
+  CONSTRAINT "t_v_enum_8a3ce405" CHECK ("v" IN ('a', 'b'))
 );
 INSERT INTO "_ruin_new_t" ("id", "v") SELECT "id", "v" FROM "t";
 DROP TABLE "t";
