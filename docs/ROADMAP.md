@@ -26,6 +26,13 @@ they are picked up with related work rather than forgotten.
   `sslrootcert`), via rustls. The live suite runs over TLS.
 - Unique constraints, as distinct from unique indexes.
 - Drop-and-recreate pairs count as "replace" in plan summaries.
+- Validation before planning: literal defaults checked against column types and enum values,
+  type parameters, reserved `_ruin_` names, and each engine's naming rules through
+  `Dialect::rules()` (index and constraint namespaces, case folding, identifier length).
+  `ruin validate` takes the engine from the URL without connecting.
+- References accept index syntax (`table["Order Items"].column["ID"]`), which `ruin dump`
+  writes for names that are not HCL identifiers.
+- Saved plans re-derive hazards and SQL from their operations, so edits to the file are refused.
 
 ## E1–E5, expand/migrate/contract
 
