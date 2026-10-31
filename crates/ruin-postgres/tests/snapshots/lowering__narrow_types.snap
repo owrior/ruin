@@ -1,0 +1,39 @@
+---
+source: crates/ruin-postgres/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 ~ alter column t.name
+      type varchar(20) -> varchar(5)
+      ! DATA LOSS: t.name: changing varchar(20) to varchar(5): longer values are truncated
+      ! table rewrite: t.name: changing varchar(20) to varchar(5) rewrites the table under an ACCESS EXCLUSIVE lock
+#1 ~ alter column t.price
+      type decimal(10, 4) -> decimal(10, 2)
+      ! DATA LOSS: t.price: changing decimal(10, 4) to decimal(10, 2): values are rounded to the new scale
+      ! table rewrite: t.price: changing decimal(10, 4) to decimal(10, 2) rewrites the table under an ACCESS EXCLUSIVE lock
+#2 ~ alter column t.n
+      type bigint -> int
+      ! may fail: t.n: changing bigint to int: fails if a value is out of range
+      ! table rewrite: t.n: changing bigint to int rewrites the table under an ACCESS EXCLUSIVE lock
+#3 ~ alter column t.code
+      type text -> int
+      ! may fail: t.code: changing text to int: fails if an existing value does not convert
+      ! table rewrite: t.code: changing text to int rewrites the table under an ACCESS EXCLUSIVE lock
+#4 ~ alter column t.wide
+      type varchar(5) -> varchar(20)
+
+Plan: 0 to add, 5 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "t" ALTER COLUMN "name" TYPE varchar(5) USING "name"::varchar(5);
+
+-- #1
+ALTER TABLE "t" ALTER COLUMN "price" TYPE numeric(10, 2) USING "price"::numeric(10, 2);
+
+-- #2
+ALTER TABLE "t" ALTER COLUMN "n" TYPE integer USING "n"::integer;
+
+-- #3
+ALTER TABLE "t" ALTER COLUMN "code" TYPE integer USING "code"::integer;
+
+-- #4
+ALTER TABLE "t" ALTER COLUMN "wide" TYPE varchar(20) USING "wide"::varchar(20);

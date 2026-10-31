@@ -1,0 +1,26 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (type_and_default_change))"
+---
+#0 ~ alter column t.flag
+      type bool -> int
+      default TRUE -> 1
+      ! may fail: t.flag: changing bool to int: fails if an existing value does not convert
+      ! table rewrite: t.flag: changing bool to int rewrites the table under an ACCESS EXCLUSIVE lock
+#1 ~ alter column t.n
+      type int -> varchar(10)
+      default 7 -> '7'
+      ! DATA LOSS: t.n: changing int to varchar(10): longer values are truncated
+      ! table rewrite: t.n: changing int to varchar(10) rewrites the table under an ACCESS EXCLUSIVE lock
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "t" ALTER COLUMN "flag" DROP DEFAULT;
+ALTER TABLE "t" ALTER COLUMN "flag" TYPE integer USING "flag"::integer;
+ALTER TABLE "t" ALTER COLUMN "flag" SET DEFAULT 1;
+
+-- #1
+ALTER TABLE "t" ALTER COLUMN "n" DROP DEFAULT;
+ALTER TABLE "t" ALTER COLUMN "n" TYPE varchar(10) USING "n"::varchar(10);
+ALTER TABLE "t" ALTER COLUMN "n" SET DEFAULT '7';

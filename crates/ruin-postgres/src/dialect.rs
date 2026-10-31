@@ -123,9 +123,10 @@ impl PostgresDialect {
             if update.is_empty() { "NULL;".to_string() } else { update.join("\n    ") }
         );
         let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
+        let tag = dollar_tag(&body);
         Ok(vec![
             format!(
-                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS $ruin$\n{body}\n$ruin$"
+                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS {tag}\n{body}\n{tag}"
             ),
             format!(
                 "CREATE TRIGGER {f} BEFORE INSERT OR UPDATE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
@@ -147,6 +148,55 @@ impl PostgresDialect {
 
     fn supports(&self, feature: Feature) -> bool {
         FEATURES.supports(feature, self.version)
+    }
+
+    /// Every change to one column, ordered so each statement can succeed:
+    ///
+    /// - Removing identity also drops the default: a `serial` column reads as identity, and its
+    ///   `nextval()` default is what makes it one.
+    /// - A default typed for the old type blocks `ALTER TYPE` (`default for column cannot be cast
+    ///   automatically`), so it is dropped first and the new one set afterwards.
+    /// - Enums convert through text: there is no cast between two enum types.
+    /// - A new identity starts after the largest existing value, not at 1.
+    fn alter_column_all(&self, table: &str, from: &Column, to: &Column) -> Vec<String> {
+        let col = &to.name;
+        let q = self.quote_ident(col);
+        let mut out = Vec::new();
+        let retype = !self.types_equivalent(&from.ty, &to.ty);
+        let mut default_cleared = false;
+        if from.identity && !to.identity {
+            out.push(format!("{} DROP IDENTITY IF EXISTS", self.alter_column(table, col)));
+            out.push(self.set_column_default(table, col, None));
+            default_cleared = true;
+        }
+        if retype {
+            if from.default.is_some() && !default_cleared {
+                out.push(self.set_column_default(table, col, None));
+                default_cleared = true;
+            }
+            let ty = self.render_type(&to.ty);
+            let via_text = matches!(from.ty, LogicalType::Enum { .. }) && !matches!(to.ty, LogicalType::Text);
+            let value = if via_text { format!("{q}::text") } else { q.clone() };
+            out.push(format!("{} TYPE {ty} USING {value}::{ty}", self.alter_column(table, col)));
+        }
+        let set_default = if default_cleared { to.default.is_some() } else { from.default != to.default };
+        if set_default {
+            out.push(self.set_column_default(table, col, to.default.as_deref()));
+        }
+        if from.nullable != to.nullable {
+            out.push(self.set_column_nullable(table, col, to.nullable));
+        }
+        if !from.identity && to.identity {
+            out.push(format!("{} ADD {}", self.alter_column(table, col), self.identity_clause()));
+            // `setval(seq, max + 1, false)`: the next value handed out is one past the largest.
+            out.push(format!(
+                "SELECT setval(pg_get_serial_sequence({}, {}), coalesce(max({q}), 0) + 1, false) FROM {}",
+                self.quote_literal(&self.quote_ident(table)),
+                self.quote_literal(col),
+                self.quote_ident(table)
+            ));
+        }
+        out
     }
 }
 
@@ -230,19 +280,44 @@ impl Dialect for PostgresDialect {
         }
     }
 
+    /// Only an exact `name` or `name(args)` maps to a neutral type, and only with the arguments
+    /// that type carries. Anything else (arrays, `timestamp(3)`, `time with time zone`, ...) stays
+    /// `native(...)` verbatim, so nothing is silently dropped.
     fn parse_native_type(&self, native: &str) -> LogicalType {
-        let (base, args) = split_type_name(native);
-        match lookup_alias(ALIASES, &base) {
-            Some(family) => family.with_args(&args),
-            None => LogicalType::Native(native.trim().to_string()),
-        }
+        let native = native.trim();
+        let neutral = || {
+            let (base, args) = split_type_name(native);
+            let open = native.find('(');
+            // Nothing may follow the closing parenthesis (`[]`, `with time zone`, ...).
+            if open.is_some_and(|_| !native.ends_with(')')) || base.contains(['[', ')']) {
+                return None;
+            }
+            let written = open.map_or(0, |o| native[o + 1..native.len() - 1].split(',').count());
+            if args.len() != written {
+                return None;
+            }
+            let family = lookup_alias(ALIASES, &base)?;
+            let max_args = match family {
+                Family::Decimal => 2,
+                Family::Varchar | Family::Char => 1,
+                _ => 0,
+            };
+            (args.len() <= max_args).then(|| family.with_args(&args))
+        };
+        neutral().unwrap_or_else(|| LogicalType::Native(native.to_string()))
     }
 
+    /// Native types are compared in `format_type`'s spelling, so `native("timestamptz(0)")` or
+    /// `native("int[]")` in a schema file matches what the catalog reports.
     fn types_equivalent(&self, a: &LogicalType, b: &LogicalType) -> bool {
-        match (a, b) {
-            (LogicalType::Native(x), LogicalType::Native(y)) => x.eq_ignore_ascii_case(y),
-            _ => a == b,
-        }
+        let canonical = |t: &LogicalType| match t {
+            LogicalType::Native(s) => match self.parse_native_type(&canonical_native(s)) {
+                LogicalType::Native(s) => LogicalType::Native(s.to_ascii_lowercase()),
+                neutral => neutral,
+            },
+            other => other.clone(),
+        };
+        canonical(a) == canonical(b)
     }
 
     /// `pg_get_expr` reports defaults with casts and lower-case keywords (`'draft'::text`,
@@ -273,6 +348,29 @@ impl Dialect for PostgresDialect {
 
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
         match op {
+            LogicalOp::AlterColumn { table, from, to } => {
+                Ok(self.alter_column_all(table, from, to).into_iter().map(Statement::from).collect())
+            }
+            // The primary key keeps the name it was created with (renamed tables, adopted
+            // databases, names Postgres truncated), so look it up rather than assume
+            // `<table>_pkey`.
+            LogicalOp::SetPrimaryKey { table, from, to } => {
+                let mut out = Vec::new();
+                if from.is_some() {
+                    let body = format!(
+                        "BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', {}, conname) \
+                         FROM pg_constraint WHERE conrelid = {}::regclass AND contype = 'p'); END",
+                        self.quote_literal(table),
+                        self.quote_literal(&self.quote_ident(table))
+                    );
+                    let tag = dollar_tag(&body);
+                    out.push(format!("DO {tag} {body} {tag}"));
+                }
+                if let Some(pk) = to {
+                    out.push(self.add_primary_key(table, &pk.columns));
+                }
+                Ok(out.into_iter().map(Statement::from).collect())
+            }
             // ADD VALUE cannot be used by later statements in the same transaction (and before 12
             // could not run in one at all), so it runs on its own.
             LogicalOp::AddEnumValue { name, value, after, before } => {
@@ -289,7 +387,7 @@ impl Dialect for PostgresDialect {
                 Ok(vec![Statement::non_transactional(sql)])
             }
             LogicalOp::RecreateEnum { from, to, columns } => {
-                let old = format!("{}__ruin_old", to.name);
+                let old = fit_identifier(&to.name, "__ruin_old");
                 let mut sql = vec![
                     format!(
                         "ALTER TYPE {} RENAME TO {}",
@@ -366,6 +464,78 @@ impl Dialect for PostgresDialect {
     }
 }
 
+/// Postgres silently truncates identifiers to this many bytes.
+const MAX_IDENTIFIER: usize = 63;
+
+/// `base` + `suffix` as an identifier Postgres keeps whole: when too long, `base` is shortened
+/// and a hash of it keeps the result distinct (truncation could otherwise give back `base`).
+fn fit_identifier(base: &str, suffix: &str) -> String {
+    if base.len() + suffix.len() <= MAX_IDENTIFIER {
+        return format!("{base}{suffix}");
+    }
+    // FNV-1a: stable across builds and platforms.
+    let hash =
+        base.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    let hash = format!("_{:08x}", hash as u32);
+    let mut keep = MAX_IDENTIFIER - suffix.len() - hash.len();
+    while !base.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{hash}{suffix}", &base[..keep])
+}
+
+/// A dollar-quote tag (`$ruin$`, `$ruin1$`, ...) that does not occur in `body`.
+fn dollar_tag(body: &str) -> String {
+    (0..)
+        .map(|i| if i == 0 { "$ruin$".to_string() } else { format!("$ruin{i}$") })
+        .find(|tag| !body.contains(tag.as_str()))
+        .expect("some tag is free")
+}
+
+/// A native type in `format_type`'s spelling: `timestamptz(0)` → `timestamp(0) with time zone`,
+/// `time(3)` → `time(3) without time zone`, `varchar(20)[]` → `character varying(20)[]`.
+fn canonical_native(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let mut elem = s.as_str();
+    let mut dims = 0;
+    while let Some(rest) = elem.strip_suffix("[]") {
+        elem = rest.trim_end();
+        dims += 1;
+    }
+    let (base, precision) = match elem.find('(') {
+        Some(open) if elem.ends_with(')') => (&elem[..open], &elem[open..]),
+        _ => (elem, ""),
+    };
+    let elem = match base.trim() {
+        "timestamptz" => format!("timestamp{precision} with time zone"),
+        "timetz" => format!("time{precision} with time zone"),
+        "timestamp" | "time" if !precision.is_empty() => {
+            format!("{}{precision} without time zone", base.trim())
+        }
+        _ => match PostgresDialect::default().parse_native_type(elem) {
+            LogicalType::Native(_) => elem.to_string(),
+            neutral => catalog_spelling(&neutral),
+        },
+    };
+    // Postgres does not enforce array dimensions; `format_type` always says `[]`.
+    format!("{elem}{}", if dims > 0 { "[]" } else { "" })
+}
+
+/// How `format_type` spells a neutral type (used for array elements).
+fn catalog_spelling(ty: &LogicalType) -> String {
+    match ty {
+        LogicalType::Varchar { len: Some(n) } => format!("character varying({n})"),
+        LogicalType::Varchar { len: None } => "character varying".into(),
+        LogicalType::Char { len } => format!("character({})", len.unwrap_or(1)),
+        LogicalType::Decimal { precision: Some(p), scale } => format!("numeric({p},{})", scale.unwrap_or(0)),
+        LogicalType::Timestamp { tz: false } => "timestamp without time zone".into(),
+        LogicalType::Timestamp { tz: true } => "timestamp with time zone".into(),
+        LogicalType::Time => "time without time zone".into(),
+        LogicalType::Float { bits: 64 } => "double precision".into(),
+        other => PostgresDialect::default().render_type(other),
+    }
+}
+
 /// The leading `'...'` string literal of `s` (with `''` escapes), if it starts with one.
 fn quoted_literal_prefix(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
@@ -408,6 +578,71 @@ mod tests {
         assert_eq!(d.parse_native_type("int8"), LogicalType::Int { bits: 64 });
         assert_eq!(d.parse_native_type("timestamp with time zone"), LogicalType::Timestamp { tz: true });
         assert_eq!(d.parse_native_type("citext"), LogicalType::Native("citext".into()));
+        assert_eq!(
+            d.parse_native_type("numeric(10,2)"),
+            LogicalType::Decimal { precision: Some(10), scale: Some(2) }
+        );
+    }
+
+    /// Anything the neutral types can't hold exactly stays native, verbatim.
+    #[test]
+    fn keeps_unmodelled_type_details() {
+        let d = PostgresDialect::default();
+        for ty in [
+            "timestamp(0) with time zone",
+            "timestamp(3) without time zone",
+            "time(3) with time zone",
+            "time with time zone",
+            "character varying(20)[]",
+            "numeric(10,2)[]",
+            "integer[]",
+            "text[]",
+            "bit(1)",
+            "interval",
+        ] {
+            assert_eq!(d.parse_native_type(ty), LogicalType::Native(ty.into()), "{ty}");
+        }
+    }
+
+    #[test]
+    fn generated_names_fit_the_identifier_limit() {
+        assert_eq!(fit_identifier("role", "__ruin_old"), "role__ruin_old");
+        let long = "e".repeat(63);
+        let fitted = fit_identifier(&long, "__ruin_old");
+        assert_eq!(fitted.len(), 63);
+        assert!(fitted.ends_with("__ruin_old") && fitted != long, "{fitted}");
+        assert_ne!(fitted, fit_identifier(&"e".repeat(62), "__ruin_old"));
+        // Multi-byte characters are never split.
+        assert!(fit_identifier(&"é".repeat(40), "__ruin_old").len() <= 63);
+    }
+
+    #[test]
+    fn dollar_tag_avoids_the_body() {
+        assert_eq!(dollar_tag("x || 'a'"), "$ruin$");
+        assert_eq!(dollar_tag("x || '$ruin$'"), "$ruin1$");
+        assert_eq!(dollar_tag("'$ruin$' || '$ruin1$'"), "$ruin2$");
+    }
+
+    /// Hand-written native spellings match the catalog's, so they converge.
+    #[test]
+    fn native_spellings_compare_as_the_catalog_reports_them() {
+        let d = PostgresDialect::default();
+        let n = |s: &str| LogicalType::Native(s.into());
+        for (written, catalog) in [
+            ("timestamptz(0)", "timestamp(0) with time zone"),
+            ("TIMESTAMP(3)", "timestamp(3) without time zone"),
+            ("timetz", "time with time zone"),
+            ("varchar(20)[]", "character varying(20)[]"),
+            ("numeric(10, 2)[]", "numeric(10,2)[]"),
+            ("int[]", "integer[]"),
+            ("text[][]", "text[]"),
+        ] {
+            // Postgres doesn't track array dimensions: `text[][]` is `text[]`.
+            assert!(d.types_equivalent(&n(written), &n(catalog)), "{written} vs {catalog}");
+        }
+        assert!(d.types_equivalent(&n("integer"), &LogicalType::Int { bits: 32 }));
+        assert!(!d.types_equivalent(&n("timestamptz(0)"), &n("timestamp(0) without time zone")));
+        assert!(!d.types_equivalent(&n("varchar(20)[]"), &LogicalType::Varchar { len: Some(20) }));
     }
 
     #[test]

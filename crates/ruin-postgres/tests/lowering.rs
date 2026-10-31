@@ -90,3 +90,56 @@ fn rename_table_with_rebuild() {
 fn rename_column_with_rebuild() {
     run("rename_column_with_rebuild");
 }
+
+#[test]
+fn narrow_types() {
+    run("narrow_types");
+}
+
+#[test]
+fn enum_to_other_enum() {
+    run("enum_to_other_enum");
+}
+
+#[test]
+fn identity_on_existing_rows() {
+    run("identity_on_existing_rows");
+}
+
+#[test]
+fn type_and_default_change() {
+    run("type_and_default_change");
+}
+
+#[test]
+fn long_enum_name_value_removed() {
+    run("long_enum_name_value_removed");
+}
+
+/// `--apply-non-destructive` holds back a type change that would truncate or round values in
+/// place, keeping the old type (and its default), and still makes the safe changes.
+#[test]
+fn non_destructive_defers_lossy_type_changes() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/narrow_types");
+    let from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
+    let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
+    let plan = plan(&from, &to, &PostgresDialect::default(), &PlanOptions::non_destructive()).unwrap();
+    assert!(!plan.is_destructive(), "{}", plan.logical.explain());
+    let deferred: Vec<String> = plan.deferred.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        deferred,
+        [
+            "change t.name from varchar(20) to varchar(5)",
+            "change t.price from decimal(10, 4) to decimal(10, 2)"
+        ]
+    );
+    let changed: Vec<String> = plan
+        .logical
+        .ops()
+        .filter_map(|op| match op {
+            ruin_core::LogicalOp::AlterColumn { to, .. } => Some(to.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changed, ["n", "code", "wide"]);
+}

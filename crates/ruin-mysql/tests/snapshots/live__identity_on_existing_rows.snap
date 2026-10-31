@@ -1,0 +1,13 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (identity_on_existing_rows))"
+---
+#0 ~ alter column t.id
+      type int -> bigint
+      identity false -> true
+      ! table rewrite: t.id: changing int to bigint copies the table
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `t` MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT;

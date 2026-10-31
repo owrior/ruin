@@ -1,0 +1,22 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (type_and_default_change))"
+---
+#0 ~ alter column t.flag
+      type bool -> int
+      default TRUE -> 1
+      ! may fail: t.flag: changing bool to int: fails if an existing value does not convert
+      ! table rewrite: t.flag: changing bool to int copies the table
+#1 ~ alter column t.n
+      type int -> varchar(10)
+      default 7 -> '7'
+      ! DATA LOSS: t.n: changing int to varchar(10): longer values are truncated
+      ! table rewrite: t.n: changing int to varchar(10) copies the table
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `t` MODIFY COLUMN `flag` INT DEFAULT 1;
+
+-- #1
+ALTER TABLE `t` MODIFY COLUMN `n` VARCHAR(10) DEFAULT '7';
