@@ -2,15 +2,15 @@
 source: crates/ruin-mysql/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (long_enum_name_value_removed))"
 ---
-#0 - drop check t_v_enum on t
-#1 + add check t_v_enum on t  (after #0)
+#0 - drop check t_v_enum_8a3ce405 on t
+#1 + add check t_v_enum_8a3ce405 on t  (after #0)
       `v` IN ('a', 'b')
-      ! may fail: t: fails if existing rows violate check t_v_enum
+      ! may fail: t: fails if existing rows violate check t_v_enum_8a3ce405
 
 Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.
 
 -- #0
-ALTER TABLE `t` DROP CHECK `t_v_enum`;
+ALTER TABLE `t` DROP CHECK `t_v_enum_8a3ce405`;
 
 -- #1
-ALTER TABLE `t` ADD CONSTRAINT `t_v_enum` CHECK (`v` IN ('a', 'b'));
+ALTER TABLE `t` ADD CONSTRAINT `t_v_enum_8a3ce405` CHECK (`v` IN ('a', 'b'));
