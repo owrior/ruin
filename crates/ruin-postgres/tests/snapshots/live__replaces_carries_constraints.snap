@@ -14,7 +14,7 @@ expression: "$crate :: replaces_carries_constraints(& mut * db)"
 #4 + add check email_address_has_at on users  (after #0, #1)  [er]
       email_address LIKE '%@%'
       ! may fail: users: fails if existing rows violate check email_address_has_at
-#5 + add foreign key users(email_address) -> allowed(addr)  (after #0, #1)  [er]
+#5 + add foreign key users_email_address_fk on users(email_address) -> allowed(addr)  (after #0, #1)  [er]
 #6 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1)  [er]
       writes to email fill email_address
       writes to email_address fill email
@@ -25,9 +25,9 @@ Plan: 6 to add, 2 to change, 0 to destroy.
 === contract
 #0 ? verify users.email_address has no NULL rows  [er]
       required before it is tightened
-#1 - drop foreign key invites(user_email) -> users  [er]
+#1 - drop foreign key invites_user_fk on invites(user_email) -> users  [er]
 #2 - drop check email_has_at on users  (after #0)  [er]
-#3 - drop foreign key users(email) -> allowed  (after #0)  [er]
+#3 - drop foreign key users_email_fk on users(email) -> allowed  (after #0)  [er]
 #4 - drop index users_team_email_idx on users  (after #1, #3, #0)  [er]
 #5 - drop unique users_email_key on users  (after #1, #3, #0)  [er]
 #6 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [er]
@@ -36,6 +36,6 @@ Plan: 6 to add, 2 to change, 0 to destroy.
       ! may fail: users.email_address: fails if any row is NULL
 #8 - drop column users.email  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       ! DATA LOSS: drops column users.email
-#9 + add foreign key invites(user_email) -> users(email_address)  (after #7)  [er]
+#9 + add foreign key invites_user_fk on invites(user_email) -> users(email_address)  (after #7)  [er]
 
 Plan: 0 to add, 1 to change, 1 to replace, 6 to destroy.
