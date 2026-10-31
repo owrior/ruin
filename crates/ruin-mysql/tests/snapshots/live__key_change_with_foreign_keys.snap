@@ -8,11 +8,9 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_forei
       (a) -> (a, b)
 #3 ~ alter column tags.id  (after #1)
       type int -> bigint
-      ! may fail: tags.id: existing values must convert from int to bigint
       ! table rewrite: tags.id: changing int to bigint copies the table
 #4 ~ alter column user_tags.tag_id  (after #1)
       type int -> bigint
-      ! may fail: user_tags.tag_id: existing values must convert from int to bigint
       ! table rewrite: user_tags.tag_id: changing int to bigint copies the table
 #5 + add unique t_a_key on t (a)
       ! may fail: t: fails if existing rows have duplicate (a)

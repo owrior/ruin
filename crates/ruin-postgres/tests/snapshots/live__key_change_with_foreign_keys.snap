@@ -7,11 +7,9 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_forei
       (a) -> (a, b)
 #2 ~ alter column tags.id
       type int -> bigint
-      ! may fail: tags.id: existing values must convert from int to bigint
       ! table rewrite: tags.id: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
 #3 ~ alter column user_tags.tag_id
       type int -> bigint
-      ! may fail: user_tags.tag_id: existing values must convert from int to bigint
       ! table rewrite: user_tags.tag_id: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
 #4 + add unique t_a_key on t (a)
       ! may fail: t: fails if existing rows have duplicate (a)
@@ -23,7 +21,7 @@ Plan: 1 to add, 3 to change, 1 to replace, 0 to destroy.
 ALTER TABLE "r" DROP CONSTRAINT "r_t_fk";
 
 -- #1
-ALTER TABLE "t" DROP CONSTRAINT "t_pkey";
+DO $ruin$ BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', 't', conname) FROM pg_constraint WHERE conrelid = '"t"'::regclass AND contype = 'p'); END $ruin$;
 ALTER TABLE "t" ADD PRIMARY KEY ("a", "b");
 
 -- #2
