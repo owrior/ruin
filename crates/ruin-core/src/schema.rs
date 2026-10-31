@@ -56,6 +56,8 @@ pub struct Table {
     pub renamed_from: Vec<String>,
     #[serde(default)]
     pub checks: BTreeMap<String, Check>,
+    #[serde(default)]
+    pub uniques: BTreeMap<String, Unique>,
 }
 
 impl Table {
@@ -68,6 +70,7 @@ impl Table {
             foreign_keys: Vec::new(),
             renamed_from: Vec::new(),
             checks: BTreeMap::new(),
+            uniques: BTreeMap::new(),
         }
     }
 }
@@ -111,6 +114,14 @@ pub struct Index {
     pub name: String,
     pub columns: Vec<String>,
     pub unique: bool,
+}
+
+/// A named `UNIQUE` constraint. Distinct from a unique index: it is a constraint (and can back
+/// a foreign key on every engine), and engines name and report it separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unique {
+    pub name: String,
+    pub columns: Vec<String>,
 }
 
 /// A named `CHECK` constraint. `expr` is SQL text, compared after normalization and
@@ -221,6 +232,11 @@ impl Schema {
             if let Some(pk) = &table.primary_key {
                 for c in pk.columns.iter().filter(|c| !has(c)) {
                     problems.push(format!("{}: primary key references unknown column {c}", table.name));
+                }
+            }
+            for unique in table.uniques.values() {
+                for c in unique.columns.iter().filter(|c| !has(c)) {
+                    problems.push(format!("{}.{}: unknown column {c}", table.name, unique.name));
                 }
             }
             for index in table.indexes.values() {

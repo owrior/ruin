@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use ruin_core::schema::{
-    Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
+    Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
 };
 use ruin_core::{Dialect, Error, Result, Version};
 use rusqlite::{Connection, OptionalExtension};
@@ -117,6 +117,7 @@ fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql:
         indexes: introspect_indexes(conn, name)?,
         foreign_keys: introspect_foreign_keys(conn, name)?,
         checks: parse_checks(name, sql)?,
+        uniques: parse_uniques(name, sql)?,
         ..Table::new(name)
     })
 }
@@ -198,11 +199,7 @@ fn introspect_foreign_keys(conn: &Connection, table: &str) -> Result<Vec<Foreign
 /// checks get `<table>_check<n>`. Expressions come back in sqlparser's canonical rendering, which
 /// `_ruin_meta` maps to the source written in HCL.
 fn parse_checks(table: &str, sql: &str) -> Result<BTreeMap<String, Check>> {
-    let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
-        .map_err(|e| Error::Database(format!("{table}: cannot parse stored definition: {e}")))?;
-    let Some(Statement::CreateTable(create)) = statements.into_iter().next() else {
-        return Err(Error::Database(format!("{table}: stored definition is not CREATE TABLE")));
-    };
+    let create = parse_create_table(table, sql)?;
 
     let column_checks = create.columns.iter().flat_map(|col| {
         col.options.iter().filter_map(|opt| match &opt.option {
@@ -238,4 +235,49 @@ fn parse_view_query(view: &str, sql: &str) -> Result<String> {
         Some(Statement::CreateView(create)) => Ok(create.query.to_string()),
         _ => Err(Error::Database(format!("view {view}: stored definition is not CREATE VIEW"))),
     }
+}
+
+fn parse_create_table(table: &str, sql: &str) -> Result<sqlparser::ast::CreateTable> {
+    let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
+        .map_err(|e| Error::Database(format!("{table}: cannot parse stored definition: {e}")))?;
+    match statements.into_iter().next() {
+        Some(Statement::CreateTable(create)) => Ok(create),
+        _ => Err(Error::Database(format!("{table}: stored definition is not CREATE TABLE"))),
+    }
+}
+
+/// Unique constraints, column- and table-level, from the stored `CREATE TABLE` text. Unnamed ones
+/// get Postgres' convention, `<table>_<columns>_key`.
+fn parse_uniques(table: &str, sql: &str) -> Result<BTreeMap<String, Unique>> {
+    let create = parse_create_table(table, sql)?;
+    let column_level = create.columns.iter().flat_map(|col| {
+        col.options.iter().filter_map(move |opt| match &opt.option {
+            ColumnOption::Unique(u) => Some((
+                opt.name.as_ref().or(u.name.as_ref()).map(|i| i.value.clone()),
+                vec![col.name.value.clone()],
+            )),
+            _ => None,
+        })
+    });
+    let table_level = create.constraints.iter().filter_map(|c| match c {
+        TableConstraint::Unique(u) => {
+            let columns = u
+                .columns
+                .iter()
+                .map(|ic| match &ic.column.expr {
+                    sqlparser::ast::Expr::Identifier(ident) => ident.value.clone(),
+                    other => other.to_string(),
+                })
+                .collect();
+            Some((u.name.as_ref().map(|i| i.value.clone()), columns))
+        }
+        _ => None,
+    });
+
+    let mut uniques = BTreeMap::new();
+    for (name, columns) in column_level.chain(table_level).collect::<Vec<_>>() {
+        let name = name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_")));
+        uniques.insert(name.clone(), Unique { name, columns });
+    }
+    Ok(uniques)
 }

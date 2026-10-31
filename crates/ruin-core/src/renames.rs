@@ -109,6 +109,9 @@ fn rename_column(schema: &mut Schema, table_name: &str, old: &str, new: &str) {
         for index in table.indexes.values_mut() {
             swap(&mut index.columns);
         }
+        for unique in table.uniques.values_mut() {
+            swap(&mut unique.columns);
+        }
         for fk in &mut table.foreign_keys {
             swap(&mut fk.columns);
         }

@@ -1,0 +1,22 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (unique_constraints))"
+---
+#0 + add unique users_email_key on users (email)
+      ! may fail: users: fails if existing rows have duplicate (email)
+#1 + create table invites  (after #0)
+      id int not null
+      inviter_email text
+
+Plan: 2 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE ("email");
+
+-- #1
+CREATE TABLE "invites" (
+  "id" integer NOT NULL,
+  "inviter_email" text,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "invites_inviter_fk" FOREIGN KEY ("inviter_email") REFERENCES "users" ("email")
+);

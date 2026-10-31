@@ -147,6 +147,22 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
         }
     }
 
+    for unique in want.uniques.values() {
+        match have.uniques.get(&unique.name) {
+            None => ops.push(LogicalOp::AddUnique { table: table.clone(), unique: unique.clone() }),
+            Some(old) if old.columns != unique.columns => {
+                ops.push(LogicalOp::DropUnique { table: table.clone(), unique: old.clone() });
+                ops.push(LogicalOp::AddUnique { table: table.clone(), unique: unique.clone() });
+            }
+            Some(_) => {}
+        }
+    }
+    for unique in have.uniques.values() {
+        if !want.uniques.contains_key(&unique.name) {
+            ops.push(LogicalOp::DropUnique { table: table.clone(), unique: unique.clone() });
+        }
+    }
+
     for check in want.checks.values() {
         match have.checks.get(&check.name) {
             None => ops.push(LogicalOp::AddCheck { table: table.clone(), check: check.clone() }),

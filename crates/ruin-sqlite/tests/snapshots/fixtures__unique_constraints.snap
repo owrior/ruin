@@ -1,0 +1,33 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (unique_constraints))"
+---
+#0 ± rebuild table users
+      + unique users_email_key (email)
+      ! table rewrite: users is recreated and its rows copied
+#1 + create table invites  (after #0)
+      id int not null
+      inviter_email text
+
+Plan: 1 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_users" (
+  "id" INTEGER NOT NULL,
+  "email" TEXT,
+  "handle" TEXT,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_email_key" UNIQUE ("email"),
+  CONSTRAINT "users_handle_key" UNIQUE ("handle")
+);
+INSERT INTO "_ruin_new_users" ("id", "email", "handle") SELECT "id", "email", "handle" FROM "users";
+DROP TABLE "users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+
+-- #1
+CREATE TABLE "invites" (
+  "id" INTEGER NOT NULL,
+  "inviter_email" TEXT,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "invites_inviter_fk" FOREIGN KEY ("inviter_email") REFERENCES "users" ("email")
+);

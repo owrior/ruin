@@ -190,6 +190,9 @@ impl SqlWriter for SqliteDialect {
         if let (Some(pk), None) = (&table.primary_key, rowid) {
             lines.push(format!("PRIMARY KEY ({})", self.quote_list(&pk.columns)));
         }
+        for unique in table.uniques.values() {
+            lines.push(self.unique_clause(unique));
+        }
         for fk in &table.foreign_keys {
             lines.push(self.foreign_key_clause(&table.name, fk));
         }
@@ -263,7 +266,9 @@ impl Dialect for SqliteDialect {
             | LogicalOp::AddForeignKey { .. }
             | LogicalOp::DropForeignKey { .. }
             | LogicalOp::AddCheck { .. }
-            | LogicalOp::DropCheck { .. } => false,
+            | LogicalOp::DropCheck { .. }
+            | LogicalOp::AddUnique { .. }
+            | LogicalOp::DropUnique { .. } => false,
         }
     }
 

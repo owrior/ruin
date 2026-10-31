@@ -2,7 +2,7 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{Check, Column, Enum, ForeignKey, Index, PrimaryKey, Table, View};
+use crate::schema::{Check, Column, Enum, ForeignKey, Index, PrimaryKey, Table, Unique, View};
 use crate::types::LogicalType;
 
 pub type NodeId = usize;
@@ -67,6 +67,14 @@ pub enum LogicalOp {
     DropForeignKey {
         table: String,
         fk: ForeignKey,
+    },
+    AddUnique {
+        table: String,
+        unique: Unique,
+    },
+    DropUnique {
+        table: String,
+        unique: Unique,
     },
     AddCheck {
         table: String,
@@ -187,6 +195,10 @@ impl LogicalOp {
             LogicalOp::CreateView { view } => Some((true, format!("view {}", view.name))),
             LogicalOp::DropView { view } => Some((false, format!("view {}", view.name))),
             LogicalOp::AddCheck { table, check } => Some((true, format!("check {table}.{}", check.name))),
+            LogicalOp::AddUnique { table, unique } => Some((true, format!("unique {table}.{}", unique.name))),
+            LogicalOp::DropUnique { table, unique } => {
+                Some((false, format!("unique {table}.{}", unique.name)))
+            }
             LogicalOp::DropCheck { table, check } => Some((false, format!("check {table}.{}", check.name))),
             LogicalOp::CreateIndex { table, index } => Some((true, format!("index {table}.{}", index.name))),
             LogicalOp::DropIndex { table, index } => Some((false, format!("index {table}.{}", index.name))),
@@ -236,6 +248,8 @@ impl LogicalOp {
             | LogicalOp::DropIndex { table, .. }
             | LogicalOp::AddForeignKey { table, .. }
             | LogicalOp::DropForeignKey { table, .. }
+            | LogicalOp::AddUnique { table, .. }
+            | LogicalOp::DropUnique { table, .. }
             | LogicalOp::AddCheck { table, .. }
             | LogicalOp::DropCheck { table, .. } => table,
         }
@@ -272,6 +286,10 @@ impl LogicalOp {
             LogicalOp::AddCheck { table, check } => {
                 vec![Hazard::MayFail(format!("{table}: fails if existing rows violate check {}", check.name))]
             }
+            LogicalOp::AddUnique { table, unique } => vec![Hazard::MayFail(format!(
+                "{table}: fails if existing rows have duplicate ({})",
+                unique.columns.join(", ")
+            ))],
             LogicalOp::RecreateEnum { from, to, columns } => {
                 let removed: Vec<&String> = from.values.iter().filter(|v| !to.values.contains(v)).collect();
                 let mut hazards = Vec::new();
@@ -327,6 +345,7 @@ impl LogicalOp {
             | LogicalOp::CreateIndex { .. }
             | LogicalOp::AddForeignKey { .. }
             | LogicalOp::AddCheck { .. }
+            | LogicalOp::AddUnique { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::CreateEnum { .. }
             | LogicalOp::AddEnumValue { .. } => '+',
@@ -335,6 +354,7 @@ impl LogicalOp {
             | LogicalOp::DropIndex { .. }
             | LogicalOp::DropForeignKey { .. }
             | LogicalOp::DropCheck { .. }
+            | LogicalOp::DropUnique { .. }
             | LogicalOp::DropView { .. }
             | LogicalOp::DropEnum { .. } => '-',
             LogicalOp::AlterColumn { .. }
@@ -377,6 +397,12 @@ impl LogicalOp {
             }
             LogicalOp::AddCheck { table, check } => {
                 (format!("add check {} on {table}", check.name), vec![check.expr.clone()])
+            }
+            LogicalOp::AddUnique { table, unique } => {
+                (format!("add unique {} on {table} ({})", unique.name, unique.columns.join(", ")), Vec::new())
+            }
+            LogicalOp::DropUnique { table, unique } => {
+                (format!("drop unique {} on {table}", unique.name), Vec::new())
             }
             LogicalOp::DropCheck { table, check } => {
                 (format!("drop check {} on {table}", check.name), Vec::new())
@@ -453,6 +479,12 @@ impl LogicalOp {
                             fk.ref_columns.join(", ")
                         ));
                     }
+                }
+                for u in to.uniques.values().filter(|u| from.uniques.get(&u.name) != Some(*u)) {
+                    lines.push(format!("+ unique {} ({})", u.name, u.columns.join(", ")));
+                }
+                for u in from.uniques.values().filter(|u| !to.uniques.contains_key(&u.name)) {
+                    lines.push(format!("- unique {}", u.name));
                 }
                 for check in to.checks.values().filter(|c| from.checks.get(&c.name) != Some(*c)) {
                     lines.push(format!("+ check {}: {}", check.name, check.expr));

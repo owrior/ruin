@@ -75,3 +75,8 @@ fn enums_add_values() {
 fn enum_value_removed() {
     run("enum_value_removed");
 }
+
+#[test]
+fn unique_constraints() {
+    run("unique_constraints");
+}

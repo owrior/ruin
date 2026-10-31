@@ -229,7 +229,10 @@ impl OptimizerRule for DependencyOrder {
 fn phase(op: &LogicalOp) -> u8 {
     match op {
         LogicalOp::RenameTable { .. } | LogicalOp::RenameColumn { .. } | LogicalOp::DropView { .. } => 0,
-        LogicalOp::DropForeignKey { .. } | LogicalOp::DropIndex { .. } | LogicalOp::DropCheck { .. } => 0,
+        LogicalOp::DropForeignKey { .. }
+        | LogicalOp::DropIndex { .. }
+        | LogicalOp::DropCheck { .. }
+        | LogicalOp::DropUnique { .. } => 0,
         LogicalOp::CreateTable { .. }
         | LogicalOp::CreateEnum { .. }
         | LogicalOp::AddEnumValue { .. }
@@ -237,7 +240,10 @@ fn phase(op: &LogicalOp) -> u8 {
         LogicalOp::RebuildTable { .. } => 2,
         LogicalOp::AddColumn { .. } | LogicalOp::AlterColumn { .. } | LogicalOp::SetPrimaryKey { .. } => 3,
         LogicalOp::DropColumn { .. } => 4,
-        LogicalOp::CreateIndex { .. } | LogicalOp::AddForeignKey { .. } | LogicalOp::AddCheck { .. } => 5,
+        LogicalOp::CreateIndex { .. }
+        | LogicalOp::AddForeignKey { .. }
+        | LogicalOp::AddCheck { .. }
+        | LogicalOp::AddUnique { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
         LogicalOp::CreateView { .. } => 7,
         LogicalOp::DropEnum { .. } => 8,
@@ -334,6 +340,7 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
             | AddColumn { .. }
             | SetPrimaryKey { .. }
             | CreateIndex { .. }
+            | AddUnique { .. }
     );
     if a_shapes_table && referenced_tables(b).contains(&a.table_name()) {
         return true;
@@ -348,7 +355,14 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
 
     // Constraint and key changes on a referenced table wait for referencing FKs to be dropped.
     if let DropForeignKey { fk, .. } = a
-        && matches!(b, SetPrimaryKey { .. } | DropColumn { .. } | DropIndex { .. } | AlterColumn { .. })
+        && matches!(
+            b,
+            SetPrimaryKey { .. }
+                | DropColumn { .. }
+                | DropIndex { .. }
+                | AlterColumn { .. }
+                | DropUnique { .. }
+        )
         && fk.ref_table == b.table_name()
     {
         return true;
@@ -368,9 +382,12 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (CreateTable { .. } | RebuildTable { .. }, _) | (_, DropTable { .. }) => true,
         // Free up columns before changing or removing them.
         (
-            DropIndex { .. } | DropForeignKey { .. } | DropCheck { .. },
+            DropIndex { .. } | DropForeignKey { .. } | DropCheck { .. } | DropUnique { .. },
             DropColumn { .. } | AlterColumn { .. } | SetPrimaryKey { .. },
         ) => true,
+        // Replacing a unique constraint with the same name.
+        (DropUnique { unique: old, .. }, AddUnique { unique: new, .. }) => old.name == new.name,
+        (AddColumn { .. } | AlterColumn { .. }, AddUnique { .. }) => true,
         // Replacing a check with the same name.
         (DropCheck { check: old, .. }, AddCheck { check: new, .. }) => old.name == new.name,
         // New checks need their columns in final shape.

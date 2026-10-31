@@ -27,7 +27,7 @@ pub use features::{FeatureDecl, FeatureValues, parse_flag};
 use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
 use ruin_core::schema::{
-    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
+    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
 };
 use ruin_core::types::{LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
 
@@ -187,6 +187,16 @@ impl Parser<'_> {
                     table.indexes.insert(index_name, index);
                 }
                 "foreign_key" => table.foreign_keys.push(parse_foreign_key(child, &ctx)?),
+                "unique" => {
+                    let unique_name = label(child)?;
+                    let uctx = format!("{ctx}, unique {unique_name}");
+                    check_attrs(&child.body, &uctx, &["columns", "enabled"])?;
+                    let unique =
+                        Unique { name: unique_name.clone(), columns: column_list(&child.body, &uctx)? };
+                    if table.uniques.insert(unique_name, unique).is_some() {
+                        return Err(invalid(format!("{ctx}: duplicate unique")));
+                    }
+                }
                 "check" => {
                     let check = parse_check(child, &ctx)?;
                     if table.checks.insert(check.name.clone(), check).is_some() {
@@ -274,6 +284,11 @@ impl Parser<'_> {
             let pk_cols = table.primary_key.iter().flat_map(|pk| &pk.columns);
             for col in pk_cols {
                 check(&format!("table {t}, primary_key"), "column", format!("{t}.{col}"));
+            }
+            for unique in table.uniques.values() {
+                for col in &unique.columns {
+                    check(&format!("table {t}, unique {}", unique.name), "column", format!("{t}.{col}"));
+                }
             }
             for index in table.indexes.values() {
                 for col in &index.columns {
@@ -596,6 +611,15 @@ pub fn to_hcl(schema: &Schema) -> String {
             }
             out.push_str("  }\n");
         }
+        for unique in table.uniques.values() {
+            writeln!(
+                out,
+                "\n  unique {:?} {{\n    columns = {}\n  }}",
+                unique.name,
+                column_refs(&unique.columns)
+            )
+            .unwrap();
+        }
         for check in table.checks.values() {
             writeln!(out, "\n  check {:?} {{\n    expr = sql({:?})\n  }}", check.name, check.expr).unwrap();
         }
@@ -725,6 +749,10 @@ table "posts" {
   check "posts_id_positive" {
     expr = sql("id > 0")
   }
+
+  unique "posts_user_meta_key" {
+    columns = [column.user_id, column.meta]
+  }
 }
 
 enum "post_status" {
@@ -760,6 +788,7 @@ view "user_posts" {
         assert_eq!(fk.ref_columns, vec!["id"]);
         assert_eq!(fk.on_delete, ReferentialAction::Cascade);
         assert_eq!(posts.checks["posts_id_positive"].expr, "id > 0");
+        assert_eq!(posts.uniques["posts_user_meta_key"].columns, ["user_id", "meta"]);
         assert_eq!(posts.columns["status"].ty, LogicalType::Enum { name: "post_status".into() });
         assert_eq!(schema.enums["post_status"].values, ["draft", "published"]);
         let view = &schema.views["user_posts"];

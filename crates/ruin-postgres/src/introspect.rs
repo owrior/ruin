@@ -1,7 +1,6 @@
 //! Reads the connection's `current_schema()` from `pg_catalog`.
 //!
-//! Not modelled yet, and therefore ignored: unique constraints (as opposed to unique indexes),
-//! exclusion constraints, and tables in other schemas. Generated columns are rejected: their
+//! Not modelled yet, and therefore ignored: exclusion constraints and tables in other schemas. Generated columns are rejected: their
 //! expression would otherwise read as a default. Expression and partial
 //! indexes are rejected rather than mis-read.
 
@@ -10,7 +9,7 @@ use std::collections::BTreeMap;
 use indexmap::IndexMap;
 use postgres::Client;
 use ruin_core::schema::{
-    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
+    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
 };
 use ruin_core::{Dialect, Error, LogicalType, Result, Version};
 
@@ -103,6 +102,18 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = current_schema() AND c.relkind = 'v'
 ORDER BY c.relname";
+
+const UNIQUES: &str = r"
+SELECT c.conname::text,
+       array(
+         SELECT a.attname::text
+         FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+         ORDER BY k.ord
+       )
+FROM pg_constraint c
+WHERE c.conrelid = $1 AND c.contype = 'u'
+ORDER BY c.conname";
 
 const CHECKS: &str = r"
 SELECT c.conname::text, pg_get_constraintdef(c.oid)
@@ -217,5 +228,11 @@ fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, na
         checks.insert(check_name.clone(), Check { name: check_name, expr: check_expr(&def) });
     }
 
-    Ok(Table { columns, primary_key, indexes, foreign_keys, checks, ..Table::new(name) })
+    let mut uniques = BTreeMap::new();
+    for row in client.query(UNIQUES, &[&oid]).map_err(pg_err)? {
+        let unique_name: String = row.get(0);
+        uniques.insert(unique_name.clone(), Unique { name: unique_name, columns: row.get(1) });
+    }
+
+    Ok(Table { columns, primary_key, indexes, foreign_keys, checks, uniques, ..Table::new(name) })
 }

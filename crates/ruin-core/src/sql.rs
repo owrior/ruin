@@ -9,7 +9,7 @@ use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::logical::LogicalOp;
 use crate::physical::Statement;
-use crate::schema::{Check, Column, Enum, ForeignKey, Index, ReferentialAction, Table, View};
+use crate::schema::{Check, Column, Enum, ForeignKey, Index, ReferentialAction, Table, Unique, View};
 use crate::types::LogicalType;
 
 pub trait SqlWriter {
@@ -64,6 +64,10 @@ pub trait SqlWriter {
         s
     }
 
+    fn unique_clause(&self, unique: &Unique) -> String {
+        format!("CONSTRAINT {} UNIQUE ({})", self.quote_ident(&unique.name), self.quote_list(&unique.columns))
+    }
+
     fn check_clause(&self, check: &Check) -> String {
         format!("CONSTRAINT {} CHECK ({})", self.quote_ident(&check.name), check.expr)
     }
@@ -74,6 +78,9 @@ pub trait SqlWriter {
         let mut lines: Vec<String> = table.columns.values().map(|c| self.column_def(c)).collect();
         if let Some(pk) = &table.primary_key {
             lines.push(format!("PRIMARY KEY ({})", self.quote_list(&pk.columns)));
+        }
+        for unique in table.uniques.values() {
+            lines.push(self.unique_clause(unique));
         }
         for fk in &table.foreign_keys {
             lines.push(self.foreign_key_clause(&table.name, fk));
@@ -189,6 +196,14 @@ pub trait SqlWriter {
         format!("DROP VIEW {}", self.quote_ident(&view.name))
     }
 
+    fn add_unique(&self, table: &str, unique: &Unique) -> String {
+        format!("ALTER TABLE {} ADD {}", self.quote_ident(table), self.unique_clause(unique))
+    }
+
+    fn drop_unique(&self, table: &str, unique: &Unique) -> String {
+        format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote_ident(table), self.quote_ident(&unique.name))
+    }
+
     fn add_check(&self, table: &str, check: &Check) -> String {
         format!("ALTER TABLE {} ADD {}", self.quote_ident(table), self.check_clause(check))
     }
@@ -247,6 +262,8 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::DropIndex { table, index } => vec![d.drop_index(table, index)],
         LogicalOp::AddForeignKey { table, fk } => vec![d.add_foreign_key(table, fk)],
         LogicalOp::DropForeignKey { table, fk } => vec![d.drop_foreign_key(table, fk)],
+        LogicalOp::AddUnique { table, unique } => vec![d.add_unique(table, unique)],
+        LogicalOp::DropUnique { table, unique } => vec![d.drop_unique(table, unique)],
         LogicalOp::AddCheck { table, check } => vec![d.add_check(table, check)],
         LogicalOp::CreateView { view } => vec![d.create_view(view)],
         LogicalOp::CreateEnum { r#enum } => vec![d.create_enum(r#enum)],
