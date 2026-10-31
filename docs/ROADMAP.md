@@ -33,6 +33,9 @@ they are picked up with related work rather than forgotten.
 - References accept index syntax (`table["Order Items"].column["ID"]`), which `ruin dump`
   writes for names that are not HCL identifiers.
 - Saved plans re-derive hazards and SQL from their operations, so edits to the file are refused.
+- Type changes are classified by what they do to existing values (`ruin-core` `casts`):
+  widenings carry no hazard, conversions that can only fail are "may fail", and in-place
+  truncation or rounding is DATA LOSS (deferred by `--apply-non-destructive`).
 
 ## E1–E5, expand/migrate/contract
 
@@ -99,5 +102,6 @@ Deferred:
 - Postgres `serial` columns are read as `identity = true`; `GENERATED ALWAYS AS IDENTITY` is
   read as `identity = true` too, and ruin creates identity columns `BY DEFAULT`.
 - Foreign-key cycles between two tables created in the same plan are rejected.
-- Widening a type is flagged "may fail", which is too cautious. It should come from a
-  per-dialect table of safe casts.
+- The cast classification is dialect-neutral and cautious: MySQL in strict mode refuses some
+  conversions it lists as lossy (string truncation), and `bool -> int` is "may fail" although
+  it never fails. A per-dialect refinement can go behind a `Dialect` hook.
