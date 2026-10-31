@@ -185,6 +185,47 @@ fn default_schema_dir() -> PathBuf {
     PathBuf::from("schema")
 }
 
+impl EnvConfig {
+    /// The database URL with `${VAR}` references replaced from the environment, so passwords
+    /// can stay out of `ruin.toml`. Resolved only when a connection is made.
+    fn resolved_url(&self, env_name: &str) -> Result<String> {
+        expand_env_vars(&self.url, &|name| std::env::var(name).ok())
+            .with_context(|| format!("[env.{env_name}] url"))
+    }
+}
+
+/// Replaces each `${NAME}` with the variable's value. `$${` writes a literal `${`. Values are
+/// inserted as they are: a password placed inside a URL must already be percent-encoded, so
+/// prefer putting the whole URL in one variable.
+fn expand_env_vars(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if let Some(after) = rest.strip_prefix("$${") {
+            out.push_str("${");
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("${") {
+            let Some(end) = after.find('}') else { bail!("unterminated `${{` (missing `}}`)") };
+            let name = &after[..end];
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                bail!("`${{{name}}}` is not a valid environment variable name");
+            }
+            match lookup(name) {
+                Some(value) => out.push_str(&value),
+                None => bail!("uses ${{{name}}}, but the environment variable {name} is not set"),
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('$');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 impl Cli {
     fn config(&self) -> Result<Config> {
         if !self.config.exists() {
@@ -233,7 +274,10 @@ impl Cli {
         if let Some(url) = &self.url {
             return Ok(url.clone());
         }
-        self.env_config()?.map(|env| env.url).ok_or_else(|| self.no_env("--url", "<database url>"))
+        match self.env_config()? {
+            Some(env) => env.resolved_url(self.env_name()),
+            None => Err(self.no_env("--url", "<database url>")),
+        }
     }
 
     fn schema_path(&self) -> Result<PathBuf> {
@@ -594,11 +638,22 @@ fn main() -> Result<()> {
             let desired = cli.desired()?;
             // The engine's rules (name clashes, identifier lengths) need to know the engine, which
             // the URL says; no connection is made.
+            // A `${VAR}` that isn't set here (no secrets on this machine) only costs the engine
+            // rules when the scheme itself comes from the variable.
             let url = match &cli.url {
                 Some(url) => Some(url.clone()),
-                None => cli.env_config()?.map(|e| e.url),
+                None => cli
+                    .env_config()?
+                    .map(|e| e.resolved_url(cli.env_name()).unwrap_or_else(|_| e.url.clone())),
             };
-            let dialect = url.as_deref().map(registry::dialect_for_url).transpose()?;
+            let dialect = match url.as_deref() {
+                Some(url) if url.starts_with("${") => {
+                    println!("Note: the url comes from an unset environment variable; engine rules skipped.");
+                    None
+                }
+                Some(url) => Some(registry::dialect_for_url(url)?),
+                None => None,
+            };
             match &dialect {
                 Some(dialect) => ruin_core::validate::validate_for(&desired.schema, dialect.as_ref())?,
                 None => desired.schema.validate().map_err(anyhow::Error::msg)?,
@@ -898,8 +953,10 @@ impl FeatureTable {
                 row.1.push(*value);
             }
             if let Some(recorded) = &mut recorded {
-                let stages =
-                    connect(&env.url).and_then(|mut db| Ok(state::read_feature_stages(db.as_mut())?));
+                let stages = env
+                    .resolved_url(env_name)
+                    .and_then(|url| connect(&url))
+                    .and_then(|mut db| Ok(state::read_feature_stages(db.as_mut())?));
                 recorded.push(stages.ok());
             }
         }
@@ -1248,6 +1305,26 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_urls_expand_environment_variables() {
+        let vars = |name: &str| match name {
+            "DB_URL" => Some("postgres://u:p%40ss@h/d".to_string()),
+            "PW" => Some("s3cret".to_string()),
+            _ => None,
+        };
+        assert_eq!(expand_env_vars("${DB_URL}", &vars).unwrap(), "postgres://u:p%40ss@h/d");
+        assert_eq!(
+            expand_env_vars("postgres://u:${PW}@h:5432/d", &vars).unwrap(),
+            "postgres://u:s3cret@h:5432/d"
+        );
+        assert_eq!(expand_env_vars("sqlite://a$b.db", &vars).unwrap(), "sqlite://a$b.db");
+        assert_eq!(expand_env_vars("x$${PW}", &vars).unwrap(), "x${PW}");
+        let err = expand_env_vars("postgres://u:${MISSING}@h/d", &vars).unwrap_err().to_string();
+        assert!(err.contains("MISSING is not set"), "{err}");
+        assert!(expand_env_vars("${PW", &vars).is_err());
+        assert!(expand_env_vars("${not-a-name}", &vars).is_err());
+    }
 
     fn cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("ruin").chain(args.iter().copied())).unwrap()

@@ -476,3 +476,44 @@ fn dump_check_plans_the_dump_against_its_database() {
     std::fs::write(dir.join("schema/s.hcl"), stdout.as_bytes()).unwrap();
     assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
 }
+
+#[test]
+fn config_urls_read_environment_variables() {
+    let dir = project(
+        "url-env",
+        "[env.dev]\nurl = \"sqlite://${RUIN_TEST_DB}\"\nschema = \"schema\"\n",
+        "table \"t\" {\n  column \"id\" { type = int }\n  primary_key { columns = [column.id] }\n}\n",
+    );
+    let with_var = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ruin"))
+            .args(args)
+            .current_dir(&dir)
+            .env("RUIN_TEST_DB", "from-env.db")
+            .output()
+            .unwrap()
+    };
+    let out = with_var(&["apply", "--auto-approve"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(dir.join("from-env.db").exists());
+    let out = with_var(&["features", "--live"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Unset: the error names the env and the variable.
+    let out = Command::new(env!("CARGO_BIN_EXE_ruin"))
+        .args(["plan"])
+        .current_dir(&dir)
+        .env_remove("RUIN_TEST_DB")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("[env.dev] url") && err.contains("RUIN_TEST_DB is not set"), "{err}");
+    // validate needs no secrets: the scheme is literal here.
+    let out = Command::new(env!("CARGO_BIN_EXE_ruin"))
+        .args(["validate"])
+        .current_dir(&dir)
+        .env_remove("RUIN_TEST_DB")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}

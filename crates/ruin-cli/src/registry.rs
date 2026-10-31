@@ -21,7 +21,12 @@ fn names() -> String {
 fn driver_for(url: &str) -> Result<&'static dyn Driver> {
     match drivers().into_iter().find(|d| d.handles_url(url)) {
         Some(driver) => Ok(driver),
-        None => bail!("no driver for `{url}` (compiled in: {})", names()),
+        // Only the scheme: the rest of a URL may hold a password.
+        None => bail!(
+            "no driver for `{}` URLs (compiled in: {})",
+            url.split_once("://").map_or(url, |(scheme, _)| scheme),
+            names()
+        ),
     }
 }
 

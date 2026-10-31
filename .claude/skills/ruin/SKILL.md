@@ -32,6 +32,12 @@ url    = "postgres://..."
 schema = "schema"
 ```
 
+Keep passwords out of `ruin.toml` with `${VAR}` in `url`, read from the environment when ruin
+connects: `url = "${PROD_DATABASE_URL}"` or `url = "postgres://app:${PG_PASSWORD}@db/app"` (a
+value inside a URL must be percent-encoded, so prefer the whole URL in one variable). `$${`
+writes a literal `${`. `validate` doesn't need the variables unless the scheme itself comes
+from one.
+
 Select an environment with `-e prod` (default `dev`), or bypass the config with
 `--url ... --schema ...`.
 
