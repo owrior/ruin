@@ -7,7 +7,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enums_add_values))"
       + check posts_status_enum_9963cdfb: "status" IN ('idea', 'draft', 'review', 'published')
       + check posts_visibility_enum_c0f9befc: "visibility" IN ('public', 'private')
       ! table rewrite: posts is recreated and its rows copied
-      ! may fail: posts: fails if existing rows violate check posts_visibility_enum
+      ! may fail: posts: fails if existing rows violate check posts_visibility_enum_c0f9befc
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

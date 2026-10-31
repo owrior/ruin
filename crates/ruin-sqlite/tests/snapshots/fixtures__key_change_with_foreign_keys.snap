@@ -6,6 +6,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_forei
       ~ primary key: (a) -> (a, b)
       + unique t_a_key (a)
       ! table rewrite: t is recreated and its rows copied
+      ! may fail: t: fails if existing rows have duplicate (a, b)
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 
