@@ -1,0 +1,38 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + create table users
+      id bigint not null identity
+      email varchar(255) not null
+      created_at timestamp default CURRENT_TIMESTAMP
+#1 + create table posts  (after #0)
+      id bigint not null identity
+      user_id bigint not null
+      title text not null
+      body text
+#2 + create index posts_user_idx on posts (user_id)  (after #1)
+
+Plan: 3 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE `users` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `email` VARCHAR(255) NOT NULL,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `users_email_uq` UNIQUE (`email`)
+);
+
+-- #1
+CREATE TABLE `posts` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT NOT NULL,
+  `title` TEXT NOT NULL,
+  `body` TEXT,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `posts_user_fk` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+);
+
+-- #2
+CREATE INDEX `posts_user_idx` ON `posts` (`user_id`);

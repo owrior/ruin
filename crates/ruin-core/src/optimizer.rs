@@ -24,6 +24,7 @@ pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
         Box::new(RestoreTriggersAfterRebuild),
         Box::new(RecreateDependentViews),
         Box::new(ConcurrentIndexes),
+        Box::new(RecreateChecksAroundRenames),
         Box::new(DependencyOrder),
     ]
 }
@@ -116,6 +117,52 @@ impl OptimizerRule for ConcurrentIndexes {
                 && !reshaped.contains(table.as_str())
             {
                 *concurrently = true;
+            }
+        }
+        Ok(LogicalPlan::from_ops(ops))
+    }
+}
+
+/// Where `RENAME COLUMN` does not rewrite check constraints (MySQL refuses the rename), drops
+/// the checks that mention a renamed column before the rename and recreates them after.
+pub struct RecreateChecksAroundRenames;
+
+impl OptimizerRule for RecreateChecksAroundRenames {
+    fn name(&self) -> &'static str {
+        "recreate_checks_around_renames"
+    }
+
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        if ctx.dialect.capabilities().rename_rewrites_checks {
+            return Ok(plan);
+        }
+        let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        let renames: Vec<(String, String)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                LogicalOp::RenameColumn { table, to, .. } => Some((table.clone(), to.clone())),
+                _ => None,
+            })
+            .collect();
+        for (table, column) in renames {
+            // `ctx.current` already has renames applied, checks included.
+            let Some(have) = ctx.current.tables.get(&table) else { continue };
+            for check in have.checks.values() {
+                let mentions = crate::views::referenced_columns(&check.expr)
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&column));
+                let handled = ops.iter().any(|op| {
+                    matches!(op, LogicalOp::DropCheck { table: t, check: c } if *t == table && c.name == check.name)
+                });
+                if !mentions || handled {
+                    continue;
+                }
+                ops.push(LogicalOp::DropCheck { table: table.clone(), check: check.clone() });
+                if let Some(want) = ctx.desired.tables.get(&table).and_then(|t| t.checks.get(&check.name))
+                    && !ops.iter().any(|op| matches!(op, LogicalOp::AddCheck { table: t, check: c } if *t == table && c.name == want.name))
+                {
+                    ops.push(LogicalOp::AddCheck { table: table.clone(), check: want.clone() });
+                }
             }
         }
         Ok(LogicalPlan::from_ops(ops))
@@ -489,6 +536,9 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (AddColumn { .. } | RebuildTable { .. } | CreateTable { .. }, Backfill { .. }) => true,
         (Backfill { column, .. }, AlterColumn { to, .. }) => *column == to.name,
         (Backfill { .. }, DropColumn { .. }) => true,
+        // A check that blocks a rename is dropped first (see RecreateChecksAroundRenames).
+        (DropCheck { .. }, RenameColumn { .. }) => true,
+        (RenameColumn { .. }, DropCheck { .. }) => false,
         // Renames come first: everything else already uses the new names. A table rename
         // precedes column renames on it; column renames are independent of each other.
         (RenameTable { .. }, _) => true,

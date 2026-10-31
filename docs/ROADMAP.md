@@ -52,17 +52,33 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
     sync triggers.
 - **E5** (optional, Postgres only): versioned view schemas.
 
-## Then: M4, MySQL and Postgres extras
+## M4: MySQL and Postgres extras
 
-- MySQL dialect: alias table, `SqlWriter` overrides, feature table, a hazard for DDL that can't
-  roll back, introspection, and a CI matrix.
-- Postgres extras: functions, triggers, row-level security, `CREATE INDEX CONCURRENTLY`.
-- *Deferred here:*
-  - Enforce enums on SQLite with a generated `CHECK`. Do it alongside MySQL's inline `ENUM`,
-    which touches the same code.
-  - Standalone sequences.
-  - Schemas other than `current_schema()` (Postgres), and databases (MySQL).
-  - Per-dialect options and the `dialect "postgres" {}` HCL block.
+Done:
+
+- **MySQL 8.0.19+ dialect and driver** (`ruin-mysql`, the `mysql` Cargo feature):
+  - Covers introspection, `MODIFY COLUMN` alters, batched backfills via `UPDATE ... LIMIT`,
+    sync triggers (`BEFORE` triggers with `<=>`), and the `_ruin_meta` table.
+  - Engine differences handled: unique constraints are the same object as unique indexes, the
+    indexes MySQL creates for foreign keys are skipped, and expressions MySQL decorates
+    (charset prefixes, backticks) are normalized.
+  - MySQL refuses to rename a column a check uses, so ruin drops and recreates the check around
+    the rename.
+  - Indexing `TEXT`/`BLOB`/`JSON` is rejected with a clear message.
+  - Plans warn that MySQL DDL isn't transactional.
+  - The shared suite runs on MySQL 8.0 and 8.4 (`scripts/test-mysql.sh`, CI).
+- **Enums enforced without native enum types:** SQLite and MySQL get a generated
+  `CHECK (col IN (...))` per enum column.
+- **Postgres `CREATE INDEX CONCURRENTLY`** (and `DROP INDEX CONCURRENTLY`) for indexes on
+  existing tables, clearing any INVALID leftover from a failed build.
+
+Deferred:
+
+- Postgres functions, triggers (other than ruin's own) and row-level security.
+- Standalone sequences.
+- Schemas other than `current_schema()` (Postgres), and databases (MySQL).
+- Per-dialect options and the `dialect "postgres" {}` HCL block.
+- MariaDB, which is refused rather than half-supported.
 
 ## Known limitations
 

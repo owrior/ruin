@@ -9,6 +9,8 @@ pub fn drivers() -> Vec<&'static dyn Driver> {
         &ruin_sqlite::SqliteDriver,
         #[cfg(feature = "postgres")]
         &ruin_postgres::PostgresDriver,
+        #[cfg(feature = "mysql")]
+        &ruin_mysql::MysqlDriver,
     ]
 }
 

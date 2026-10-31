@@ -1,7 +1,7 @@
 table "users" {
   column "id" { type = int }
   column "email" { type = text }
-  column "nickname" { type = text }
+  column "nickname" { type = varchar(255) }
   column "karma" {
     type    = int
     null    = false

@@ -11,7 +11,7 @@ table "posts" {
     null = false
   }
   column "title" {
-    type    = text
+    type    = varchar(255)
     null    = false
     default = "untitled"
   }

@@ -1,0 +1,12 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + add check posts_status_enum on posts
+      `status` IN ('draft', 'published')
+      ! may fail: posts: fails if existing rows violate check posts_status_enum
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `posts` ADD CONSTRAINT `posts_status_enum` CHECK (`status` IN ('draft', 'published'));

@@ -1,0 +1,16 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (expression_default))"
+---
+#0 + add column labels.code
+      code text default 'a' || 'b'
+#1 + add column labels.slug
+      slug text default lower('ABC')
+
+Plan: 2 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `labels` ADD COLUMN `code` TEXT DEFAULT ('a' || 'b');
+
+-- #1
+ALTER TABLE `labels` ADD COLUMN `slug` TEXT DEFAULT (lower('ABC'));

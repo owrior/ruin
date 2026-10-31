@@ -5,14 +5,14 @@ expression: "$crate :: lifecycle_rename(& mut * db)"
 === off
 #0 + create table users
       id int not null
-      email text not null
+      email varchar(255) not null
 
 Plan: 1 to add, 0 to change, 0 to destroy.
 
 -- #0
 CREATE TABLE "users" (
   "id" integer NOT NULL,
-  "email" text NOT NULL,
+  "email" varchar(255) NOT NULL,
   PRIMARY KEY ("id"),
   CONSTRAINT "users_email_key" UNIQUE ("email")
 );
@@ -21,7 +21,7 @@ CREATE TABLE "users" (
 #0 ~ alter column users.email  [email_rename]
       drop not null
 #1 + add column users.email_address  [email_rename]
-      email_address text
+      email_address varchar(255)
 #2 + add unique users_email_address_key on users (email_address)  (after #0, #1)  [email_rename]
       ! may fail: users: fails if existing rows have duplicate (email_address)
 #3 ~ backfill users.email_address  (after #1)  [email_rename]
@@ -33,7 +33,7 @@ Plan: 2 to add, 2 to change, 0 to destroy.
 ALTER TABLE "users" ALTER COLUMN "email" DROP NOT NULL;
 
 -- #1
-ALTER TABLE "users" ADD COLUMN "email_address" text;
+ALTER TABLE "users" ADD COLUMN "email_address" varchar(255);
 
 -- #2
 ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE ("email_address");

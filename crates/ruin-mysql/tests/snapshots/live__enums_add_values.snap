@@ -1,0 +1,27 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (enums_add_values))"
+---
+#0 - drop check posts_status_enum on posts
+#1 + add column posts.visibility
+      visibility enum.visibility not null default 'public'
+#2 + add check posts_status_enum on posts  (after #1, #0)
+      `status` IN ('idea', 'draft', 'review', 'published')
+      ! may fail: posts: fails if existing rows violate check posts_status_enum
+#3 + add check posts_visibility_enum on posts  (after #1)
+      `visibility` IN ('public', 'private')
+      ! may fail: posts: fails if existing rows violate check posts_visibility_enum
+
+Plan: 2 to add, 0 to change, 1 to replace, 0 to destroy.
+
+-- #0
+ALTER TABLE `posts` DROP CHECK `posts_status_enum`;
+
+-- #1
+ALTER TABLE `posts` ADD COLUMN `visibility` VARCHAR(255) NOT NULL DEFAULT 'public';
+
+-- #2
+ALTER TABLE `posts` ADD CONSTRAINT `posts_status_enum` CHECK (`status` IN ('idea', 'draft', 'review', 'published'));
+
+-- #3
+ALTER TABLE `posts` ADD CONSTRAINT `posts_visibility_enum` CHECK (`visibility` IN ('public', 'private'));

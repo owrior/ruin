@@ -1,0 +1,22 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + add unique users_email_key on users (email)
+      ! may fail: users: fails if existing rows have duplicate (email)
+#1 + create table invites  (after #0)
+      id int not null
+      inviter_email varchar(255)
+
+Plan: 2 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `users` ADD CONSTRAINT `users_email_key` UNIQUE (`email`);
+
+-- #1
+CREATE TABLE `invites` (
+  `id` INT NOT NULL,
+  `inviter_email` VARCHAR(255),
+  PRIMARY KEY (`id`),
+  CONSTRAINT `invites_inviter_fk` FOREIGN KEY (`inviter_email`) REFERENCES `users` (`email`)
+);

@@ -1,6 +1,6 @@
 ---
 source: crates/ruin-sqlite/tests/fixtures.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "$crate :: non_destructive_defers_drops(& mut * db)"
 ---
 #0 ± rebuild table posts
       ~ user_id: set not null
@@ -17,7 +17,7 @@ Plan: 0 to add, 1 to change, 0 to destroy.
 CREATE TABLE "_ruin_new_posts" (
   "id" INTEGER NOT NULL,
   "user_id" INTEGER NOT NULL,
-  "title" TEXT NOT NULL DEFAULT 'untitled',
+  "title" VARCHAR(255) NOT NULL DEFAULT 'untitled',
   "legacy" TEXT,
   PRIMARY KEY ("id"),
   CONSTRAINT "posts_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id")

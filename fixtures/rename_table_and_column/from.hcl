@@ -1,6 +1,6 @@
 table "users" {
   column "id" { type = int }
-  column "email" { type = text }
+  column "email" { type = varchar(255) }
 
   primary_key { columns = [column.id] }
 

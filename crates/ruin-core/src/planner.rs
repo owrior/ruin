@@ -106,6 +106,9 @@ pub fn plan(
     current_n.normalize();
     let mut desired_n = desired.clone();
     desired_n.normalize();
+    dialect.normalize_schema(&mut current_n);
+    dialect.normalize_schema(&mut desired_n);
+    dialect.validate_schema(&desired_n)?;
     if !dialect.capabilities().native_enums {
         add_enum_checks(&mut desired_n, dialect);
     }

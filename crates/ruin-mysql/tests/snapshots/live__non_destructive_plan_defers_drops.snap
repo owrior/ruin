@@ -1,0 +1,23 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: non_destructive_defers_drops(& mut * db)"
+---
+#0 ~ alter column posts.user_id
+      set not null
+      ! may fail: posts.user_id: fails if any row is NULL
+#1 ~ alter column posts.title
+      set not null
+      default none -> 'untitled'
+      ! may fail: posts.title: fails if any row is NULL
+#2 + add foreign key posts(user_id) -> users(id)  (after #0, #1)
+
+Plan: 1 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `posts` MODIFY COLUMN `user_id` INT NOT NULL;
+
+-- #1
+ALTER TABLE `posts` MODIFY COLUMN `title` VARCHAR(255) NOT NULL DEFAULT 'untitled';
+
+-- #2
+ALTER TABLE `posts` ADD CONSTRAINT `posts_user_fk` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`);

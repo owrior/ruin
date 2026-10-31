@@ -220,7 +220,12 @@ impl Dialect for SqliteDialect {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities { transactional_ddl: true, concurrent_index: false, native_enums: false }
+        Capabilities {
+            transactional_ddl: true,
+            concurrent_index: false,
+            native_enums: false,
+            rename_rewrites_checks: true,
+        }
     }
 
     fn parse_native_type(&self, native: &str) -> LogicalType {

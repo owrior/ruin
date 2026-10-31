@@ -149,12 +149,12 @@ feature "email_rename" { lifecycle = true }
 table "users" {
   column "id" { type = int }
   column "email" {
-    type  = text
+    type  = varchar(255)
     null  = false
     until = email_rename
   }
   column "email_address" {
-    type = text
+    type = varchar(255)
     null = false
     from {
       feature  = email_rename.expand
@@ -274,7 +274,7 @@ pub fn backfill_runs_in_batches(db: &mut dyn Database) {
     db.execute_script(
         "INSERT INTO users (id, email) \
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250) \
-         SELECT i, 'user' || i || '@example.com' FROM n",
+         SELECT i, concat('user', i, '@example.com') FROM n",
     )
     .unwrap();
 

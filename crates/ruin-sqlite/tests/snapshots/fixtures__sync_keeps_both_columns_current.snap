@@ -6,7 +6,7 @@ expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
 #0 - drop view user_emails
 #1 ± rebuild table users  (after #0)  [email_rename]
       ~ email: drop not null
-      + email_address text
+      + email_address varchar(255)
       + unique users_email_address_key (email_address)
       ! table rewrite: users is recreated and its rows copied
 #2 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1, #0)  [email_rename]
@@ -25,8 +25,8 @@ DROP VIEW "user_emails";
 -- #1
 CREATE TABLE "_ruin_new_users" (
   "id" INTEGER NOT NULL,
-  "email" TEXT,
-  "email_address" TEXT,
+  "email" VARCHAR(255),
+  "email_address" VARCHAR(255),
   PRIMARY KEY ("id"),
   CONSTRAINT "users_email_address_key" UNIQUE ("email_address"),
   CONSTRAINT "users_email_key" UNIQUE ("email")
@@ -79,7 +79,7 @@ DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_321cb93e_rev";
 -- #3
 CREATE TABLE "_ruin_new_users" (
   "id" INTEGER NOT NULL,
-  "email_address" TEXT NOT NULL,
+  "email_address" VARCHAR(255) NOT NULL,
   PRIMARY KEY ("id"),
   CONSTRAINT "users_email_address_key" UNIQUE ("email_address"),
   CONSTRAINT "id_positive" CHECK (id > 0)

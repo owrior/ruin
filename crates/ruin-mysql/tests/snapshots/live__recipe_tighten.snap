@@ -1,0 +1,17 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: recipe_tighten(& mut * db)"
+---
+=== expand
+#0 ~ backfill posts.status  [status_required]
+      = 'draft', where status is null, 1000 rows at a time
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+=== contract
+#0 ? verify posts.status has no NULL rows  [status_required]
+      required before it is tightened
+#1 ~ alter column posts.status  (after #0)  [status_required]
+      set not null
+      ! may fail: posts.status: fails if any row is NULL
+
+Plan: 0 to add, 1 to change, 0 to destroy.

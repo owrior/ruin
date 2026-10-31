@@ -269,6 +269,17 @@ fn plan_options(
     })
 }
 
+/// Engines without transactional DDL (MySQL) can't roll a failed plan back.
+fn print_atomicity(dialect: &dyn Dialect, plan: &Plan) {
+    if !dialect.capabilities().transactional_ddl && !plan.is_empty() {
+        println!(
+            "\nNote: {} commits each DDL statement on its own, so if a step fails the earlier ones stay \
+             applied. Fix the cause and run `ruin apply` again: it plans from where the database is.",
+            dialect.name()
+        );
+    }
+}
+
 fn print_plan(plan: &Plan) {
     if plan.is_empty() {
         if plan.deferred.is_empty() {
@@ -329,6 +340,7 @@ fn main() -> Result<()> {
             print_features(&desired.features);
             print_migrations(&plan);
             print_plan(&plan);
+            print_atomicity(db.dialect(), &plan);
             let failures = failed_checks(db.as_mut(), &plan)?;
             if !failures.is_empty() {
                 println!(
@@ -382,6 +394,7 @@ fn main() -> Result<()> {
             };
             print_migrations(&plan);
             print_plan(&plan);
+            print_atomicity(db.dialect(), &plan);
 
             let failures = failed_checks(db.as_mut(), &plan)?;
             if !failures.is_empty() {

@@ -4,7 +4,7 @@ table "people" {
 
   column "id" { type = int }
   column "email_address" {
-    type         = text
+    type         = varchar(255)
     renamed_from = "email"
   }
 

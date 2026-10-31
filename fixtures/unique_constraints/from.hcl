@@ -1,7 +1,7 @@
 table "users" {
   column "id" { type = int }
-  column "email" { type = text }
-  column "handle" { type = text }
+  column "email" { type = varchar(255) }
+  column "handle" { type = varchar(255) }
 
   primary_key { columns = [column.id] }
 

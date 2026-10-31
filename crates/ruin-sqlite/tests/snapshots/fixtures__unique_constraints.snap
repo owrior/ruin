@@ -7,15 +7,15 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (unique_constraints))"
       ! table rewrite: users is recreated and its rows copied
 #1 + create table invites  (after #0)
       id int not null
-      inviter_email text
+      inviter_email varchar(255)
 
 Plan: 1 to add, 1 to change, 0 to destroy.
 
 -- #0
 CREATE TABLE "_ruin_new_users" (
   "id" INTEGER NOT NULL,
-  "email" TEXT,
-  "handle" TEXT,
+  "email" VARCHAR(255),
+  "handle" VARCHAR(255),
   PRIMARY KEY ("id"),
   CONSTRAINT "users_email_key" UNIQUE ("email"),
   CONSTRAINT "users_handle_key" UNIQUE ("handle")
@@ -27,7 +27,7 @@ ALTER TABLE "_ruin_new_users" RENAME TO "users";
 -- #1
 CREATE TABLE "invites" (
   "id" INTEGER NOT NULL,
-  "inviter_email" TEXT,
+  "inviter_email" VARCHAR(255),
   PRIMARY KEY ("id"),
   CONSTRAINT "invites_inviter_fk" FOREIGN KEY ("inviter_email") REFERENCES "users" ("email")
 );

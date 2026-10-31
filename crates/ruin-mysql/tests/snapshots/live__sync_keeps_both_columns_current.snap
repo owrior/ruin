@@ -1,0 +1,75 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
+---
+=== expand
+#0 ~ alter column users.email  [email_rename]
+      drop not null
+#1 + add column users.email_address  [email_rename]
+      email_address varchar(255)
+#2 + add unique users_email_address_key on users (email_address)  (after #0, #1)  [email_rename]
+      ! may fail: users: fails if existing rows have duplicate (email_address)
+#3 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1)  [email_rename]
+      writes to email fill email_address
+      writes to email_address fill email
+#4 ~ backfill users.email_address  (after #1, #3)  [email_rename]
+      from email, where email_address is null, 1000 rows at a time
+
+Plan: 3 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `users` MODIFY COLUMN `email` VARCHAR(255);
+
+-- #1
+ALTER TABLE `users` ADD COLUMN `email_address` VARCHAR(255);
+
+-- #2
+ALTER TABLE `users` ADD CONSTRAINT `users_email_address_key` UNIQUE (`email_address`);
+
+-- #3
+CREATE TRIGGER `_ruin_sync_users_email_address_321cb93e_ins` BEFORE INSERT ON `users` FOR EACH ROW BEGIN IF NEW.`email_address` IS NULL THEN SET NEW.`email_address` = NEW.`email`; END IF; IF NEW.`email` IS NULL THEN SET NEW.`email` = NEW.`email_address`; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_email_address_321cb93e_upd` BEFORE UPDATE ON `users` FOR EACH ROW BEGIN IF (NOT (NEW.`email` <=> OLD.`email`)) AND NEW.`email_address` <=> OLD.`email_address` THEN SET NEW.`email_address` = NEW.`email`; ELSEIF NOT (NEW.`email_address` <=> OLD.`email_address`) AND NEW.`email` <=> OLD.`email` AND NOT (NEW.`email_address` <=> NEW.`email`) THEN SET NEW.`email` = NEW.`email_address`; END IF; END;
+
+-- #4
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL LIMIT 1000;
+
+=== contract
+#0 - drop view user_emails  [email_rename]
+#1 ? verify users.email_address has no NULL rows  (after #0)  [email_rename]
+      required before it is tightened
+#2 - drop unique users_email_key on users  (after #0, #1)  [email_rename]
+#3 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0, #1)  [email_rename]
+#4 ~ alter column users.email_address  (after #2, #3, #0, #1)  [email_rename]
+      set not null
+      ! may fail: users.email_address: fails if any row is NULL
+#5 - drop column users.email  (after #2, #3, #0, #1)  [email_rename]
+      ! DATA LOSS: drops column users.email
+#6 + create view user_emails  (after #4, #5, #2, #3, #0, #1)  [email_rename]
+      SELECT id, email_address AS email FROM users
+
+Plan: 0 to add, 1 to change, 1 to replace, 3 to destroy.
+
+-- #0
+DROP VIEW `user_emails`;
+
+-- #1
+-- (check: must return 0)
+SELECT count(*) FROM `users` WHERE `email_address` IS NULL;
+
+-- #2
+ALTER TABLE `users` DROP INDEX `users_email_key`;
+
+-- #3
+DROP TRIGGER IF EXISTS `_ruin_sync_users_email_address_321cb93e_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_email_address_321cb93e_upd`;
+
+-- #4
+ALTER TABLE `users` MODIFY COLUMN `email_address` VARCHAR(255) NOT NULL;
+
+-- #5
+ALTER TABLE `users` DROP COLUMN `email`;
+
+-- #6
+CREATE VIEW `user_emails` AS SELECT id, email_address AS email FROM users;

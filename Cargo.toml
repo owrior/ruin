@@ -12,6 +12,7 @@ ruin-core = { path = "crates/ruin-core" }
 ruin-hcl = { path = "crates/ruin-hcl" }
 ruin-sqlite = { path = "crates/ruin-sqlite" }
 ruin-postgres = { path = "crates/ruin-postgres" }
+ruin-mysql = { path = "crates/ruin-mysql" }
 ruin-testkit = { path = "crates/ruin-testkit" }
 
 anyhow = "1"
@@ -20,6 +21,7 @@ hcl-edit = "0.10"
 hcl-rs = "0.20"
 indexmap = { version = "2", features = ["serde"] }
 insta = "1.49"
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 postgres = "0.19"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"

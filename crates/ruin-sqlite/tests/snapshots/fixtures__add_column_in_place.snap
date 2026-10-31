@@ -1,9 +1,9 @@
 ---
 source: crates/ruin-sqlite/tests/fixtures.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "$crate :: run_fixture(& mut * db, stringify! (add_column_in_place))"
 ---
 #0 + add column users.nickname
-      nickname text
+      nickname varchar(255)
 #1 + add column users.karma
       karma int not null default 0
 #2 + create index users_nickname_idx on users (nickname)  (after #0, #1)
@@ -11,7 +11,7 @@ expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sq
 Plan: 3 to add, 0 to change, 0 to destroy.
 
 -- #0
-ALTER TABLE "users" ADD COLUMN "nickname" TEXT;
+ALTER TABLE "users" ADD COLUMN "nickname" VARCHAR(255);
 
 -- #1
 ALTER TABLE "users" ADD COLUMN "karma" INTEGER NOT NULL DEFAULT 0;

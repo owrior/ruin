@@ -16,6 +16,9 @@ pub struct Capabilities {
     /// Named enum types (`CREATE TYPE ... AS ENUM`). Without them, enum columns are stored as text
     /// and no enum operations are planned.
     pub native_enums: bool,
+    /// `RENAME COLUMN` rewrites check constraints that mention the column. Where it doesn't
+    /// (MySQL refuses the rename), such checks are dropped before and recreated after.
+    pub rename_rewrites_checks: bool,
 }
 
 /// Pure translation layer for one SQL engine *at one version*. No I/O happens here, so
@@ -53,6 +56,17 @@ pub trait Dialect: SqlWriter {
     /// Canonical form of a view query: whitespace collapsed, trailing `;` removed.
     fn normalize_view(&self, sql: &str) -> String {
         sql.trim().trim_end_matches(';').split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Rewrites a schema into the one form this engine can represent, applied to both sides of a
+    /// diff, so that things the engine cannot tell apart compare equal (e.g. MySQL has no unique
+    /// constraint separate from a unique index).
+    fn normalize_schema(&self, _schema: &mut Schema) {}
+
+    /// Rejects a desired schema this engine cannot represent, with a clear message, before any
+    /// SQL runs (e.g. MySQL cannot index TEXT columns).
+    fn validate_schema(&self, _schema: &Schema) -> Result<()> {
+        Ok(())
     }
 
     /// Whether the engine can perform this operation in place, given the schema it runs against.

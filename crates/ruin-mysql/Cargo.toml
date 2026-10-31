@@ -1,0 +1,14 @@
+[package]
+name = "ruin-mysql"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ruin-core.workspace = true
+indexmap.workspace = true
+mysql.workspace = true
+
+[dev-dependencies]
+ruin-hcl.workspace = true
+ruin-testkit.workspace = true
+insta.workspace = true

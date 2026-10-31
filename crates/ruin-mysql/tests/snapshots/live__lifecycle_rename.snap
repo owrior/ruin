@@ -1,0 +1,80 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: lifecycle_rename(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      email varchar(255) not null
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE `users` (
+  `id` INT NOT NULL,
+  `email` VARCHAR(255) NOT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `users_email_key` UNIQUE (`email`)
+);
+
+=== expand
+#0 ~ alter column users.email  [email_rename]
+      drop not null
+#1 + add column users.email_address  [email_rename]
+      email_address varchar(255)
+#2 + add unique users_email_address_key on users (email_address)  (after #0, #1)  [email_rename]
+      ! may fail: users: fails if existing rows have duplicate (email_address)
+#3 ~ backfill users.email_address  (after #1)  [email_rename]
+      from email, where email_address is null, 1000 rows at a time
+
+Plan: 2 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `users` MODIFY COLUMN `email` VARCHAR(255);
+
+-- #1
+ALTER TABLE `users` ADD COLUMN `email_address` VARCHAR(255);
+
+-- #2
+ALTER TABLE `users` ADD CONSTRAINT `users_email_address_key` UNIQUE (`email_address`);
+
+-- #3
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL LIMIT 1000;
+
+=== migrate
+#0 ~ backfill users.email_address  [email_rename]
+      from email, where email_address is null, 1000 rows at a time
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL LIMIT 1000;
+
+=== contract
+#0 ? verify users.email_address has no NULL rows  [email_rename]
+      required before it is tightened
+#1 - drop unique users_email_key on users  (after #0)  [email_rename]
+#2 ~ alter column users.email_address  (after #1, #0)  [email_rename]
+      set not null
+      ! may fail: users.email_address: fails if any row is NULL
+#3 - drop column users.email  (after #1, #0)  [email_rename]
+      ! DATA LOSS: drops column users.email
+
+Plan: 0 to add, 1 to change, 2 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count(*) FROM `users` WHERE `email_address` IS NULL;
+
+-- #1
+ALTER TABLE `users` DROP INDEX `users_email_key`;
+
+-- #2
+ALTER TABLE `users` MODIFY COLUMN `email_address` VARCHAR(255) NOT NULL;
+
+-- #3
+ALTER TABLE `users` DROP COLUMN `email`;

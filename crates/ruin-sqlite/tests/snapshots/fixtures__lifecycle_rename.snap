@@ -5,14 +5,14 @@ expression: "$crate :: lifecycle_rename(& mut * db)"
 === off
 #0 + create table users
       id int not null
-      email text not null
+      email varchar(255) not null
 
 Plan: 1 to add, 0 to change, 0 to destroy.
 
 -- #0
 CREATE TABLE "users" (
   "id" INTEGER NOT NULL,
-  "email" TEXT NOT NULL,
+  "email" VARCHAR(255) NOT NULL,
   PRIMARY KEY ("id"),
   CONSTRAINT "users_email_key" UNIQUE ("email")
 );
@@ -20,7 +20,7 @@ CREATE TABLE "users" (
 === expand
 #0 ± rebuild table users  [email_rename]
       ~ email: drop not null
-      + email_address text
+      + email_address varchar(255)
       + unique users_email_address_key (email_address)
       ! table rewrite: users is recreated and its rows copied
 #1 ~ backfill users.email_address  (after #0)  [email_rename]
@@ -31,8 +31,8 @@ Plan: 0 to add, 2 to change, 0 to destroy.
 -- #0
 CREATE TABLE "_ruin_new_users" (
   "id" INTEGER NOT NULL,
-  "email" TEXT,
-  "email_address" TEXT,
+  "email" VARCHAR(255),
+  "email_address" VARCHAR(255),
   PRIMARY KEY ("id"),
   CONSTRAINT "users_email_address_key" UNIQUE ("email_address"),
   CONSTRAINT "users_email_key" UNIQUE ("email")
@@ -75,7 +75,7 @@ SELECT count(*) FROM "users" WHERE "email_address" IS NULL;
 -- #1
 CREATE TABLE "_ruin_new_users" (
   "id" INTEGER NOT NULL,
-  "email_address" TEXT NOT NULL,
+  "email_address" VARCHAR(255) NOT NULL,
   PRIMARY KEY ("id"),
   CONSTRAINT "users_email_address_key" UNIQUE ("email_address")
 );

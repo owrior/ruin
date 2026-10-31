@@ -12,6 +12,7 @@ ruin-core.workspace = true
 ruin-hcl.workspace = true
 ruin-sqlite = { workspace = true, optional = true }
 ruin-postgres = { workspace = true, optional = true }
+ruin-mysql = { workspace = true, optional = true }
 anyhow.workspace = true
 indexmap.workspace = true
 clap.workspace = true
@@ -22,6 +23,7 @@ toml_edit.workspace = true
 similar.workspace = true
 
 [features]
-default = ["sqlite", "postgres"]
+default = ["sqlite", "postgres", "mysql"]
 sqlite = ["dep:ruin-sqlite"]
 postgres = ["dep:ruin-postgres"]
+mysql = ["dep:ruin-mysql"]

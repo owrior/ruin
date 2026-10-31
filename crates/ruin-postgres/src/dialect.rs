@@ -211,7 +211,12 @@ impl Dialect for PostgresDialect {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities { transactional_ddl: true, concurrent_index: true, native_enums: true }
+        Capabilities {
+            transactional_ddl: true,
+            concurrent_index: true,
+            native_enums: true,
+            rename_rewrites_checks: true,
+        }
     }
 
     fn parse_native_type(&self, native: &str) -> LogicalType {

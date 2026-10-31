@@ -1,8 +1,8 @@
 # The new foreign key references users.email, so its unique constraint must exist first.
 table "users" {
   column "id" { type = int }
-  column "email" { type = text }
-  column "handle" { type = text }
+  column "email" { type = varchar(255) }
+  column "handle" { type = varchar(255) }
 
   primary_key { columns = [column.id] }
 
@@ -16,7 +16,7 @@ table "users" {
 
 table "invites" {
   column "id" { type = int }
-  column "inviter_email" { type = text }
+  column "inviter_email" { type = varchar(255) }
 
   primary_key { columns = [column.id] }
 
