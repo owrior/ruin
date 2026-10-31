@@ -263,7 +263,7 @@ fn main() -> Result<()> {
             }
             state::apply(db.as_mut(), &plan)?;
             let s = plan.logical.summary();
-            println!("\nApply complete! {} added, {} changed, {} destroyed.", s.create, s.change, s.destroy);
+            println!("\nApply complete! {}.", s.describe("added", "changed", "replaced", "destroyed"));
             if !plan.deferred.is_empty() {
                 println!("{} destructive change(s) deferred.", plan.deferred.len());
             }

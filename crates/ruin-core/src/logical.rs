@@ -161,10 +161,39 @@ impl fmt::Display for Hazard {
 pub struct Summary {
     pub create: usize,
     pub change: usize,
+    /// Objects dropped and recreated in the same plan (a view, check or index whose definition
+    /// changed, or a view recreated around a table change).
+    pub replace: usize,
     pub destroy: usize,
 }
 
+impl Summary {
+    /// `"1 to add, 0 to change, 2 to destroy"`, with `", N to replace"` only when non-zero.
+    pub fn describe(&self, add: &str, change: &str, replace: &str, destroy: &str) -> String {
+        let mut parts = vec![format!("{} {add}", self.create), format!("{} {change}", self.change)];
+        if self.replace > 0 {
+            parts.push(format!("{} {replace}", self.replace));
+        }
+        parts.push(format!("{} {destroy}", self.destroy));
+        parts.join(", ")
+    }
+}
+
 impl LogicalOp {
+    /// Identity of the object a drop or create acts on, for pairing them into replacements.
+    /// `Some((true, key))` for creates, `Some((false, key))` for drops.
+    fn replacement_key(&self) -> Option<(bool, String)> {
+        match self {
+            LogicalOp::CreateView { view } => Some((true, format!("view {}", view.name))),
+            LogicalOp::DropView { view } => Some((false, format!("view {}", view.name))),
+            LogicalOp::AddCheck { table, check } => Some((true, format!("check {table}.{}", check.name))),
+            LogicalOp::DropCheck { table, check } => Some((false, format!("check {table}.{}", check.name))),
+            LogicalOp::CreateIndex { table, index } => Some((true, format!("index {table}.{}", index.name))),
+            LogicalOp::DropIndex { table, index } => Some((false, format!("index {table}.{}", index.name))),
+            _ => None,
+        }
+    }
+
     /// Enum types this operation needs to exist.
     pub fn enums_used(&self) -> Vec<&str> {
         let cols: Vec<&Column> = match self {
@@ -511,8 +540,21 @@ impl LogicalPlan {
     }
 
     pub fn summary(&self) -> Summary {
-        let mut s = Summary::default();
+        let keys = |create: bool| -> std::collections::BTreeSet<String> {
+            self.ops()
+                .filter_map(LogicalOp::replacement_key)
+                .filter(|(c, _)| *c == create)
+                .map(|(_, k)| k)
+                .collect()
+        };
+        let replaced: std::collections::BTreeSet<String> =
+            keys(true).intersection(&keys(false)).cloned().collect();
+
+        let mut s = Summary { replace: replaced.len(), ..Summary::default() };
         for op in self.ops() {
+            if op.replacement_key().is_some_and(|(_, k)| replaced.contains(&k)) {
+                continue;
+            }
             match op.symbol() {
                 '+' => s.create += 1,
                 '-' => s.destroy += 1,
@@ -542,8 +584,7 @@ impl LogicalPlan {
             }
         }
         let s = self.summary();
-        write!(out, "\nPlan: {} to add, {} to change, {} to destroy.", s.create, s.change, s.destroy)
-            .unwrap();
+        write!(out, "\nPlan: {}.", s.describe("to add", "to change", "to replace", "to destroy")).unwrap();
         out
     }
 }

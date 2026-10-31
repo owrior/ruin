@@ -18,7 +18,7 @@ expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sq
 #5 + create view user_emails  (after #4, #0)
       SELECT email FROM active_users
 
-Plan: 3 to add, 1 to change, 2 to destroy.
+Plan: 1 to add, 1 to change, 2 to replace, 0 to destroy.
 
 -- #0
 DROP VIEW "user_emails";
