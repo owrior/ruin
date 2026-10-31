@@ -210,6 +210,17 @@ impl Dialect for PostgresDialect {
         self.version
     }
 
+    /// Index names, unique constraints included (they are indexes), share the schema-wide
+    /// namespace of tables and views (`pg_class`); identifiers past 63 bytes are truncated.
+    fn rules(&self) -> ruin_core::validate::Rules {
+        ruin_core::validate::Rules {
+            max_identifier_bytes: Some(63),
+            index_names_schema_wide: true,
+            unique_names_schema_wide: true,
+            ..Default::default()
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactional_ddl: true,

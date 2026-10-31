@@ -26,6 +26,7 @@ pub mod schema;
 pub mod sql;
 pub mod state;
 pub mod types;
+pub mod validate;
 pub mod version;
 pub mod views;
 

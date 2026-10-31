@@ -37,7 +37,7 @@ use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stages};
 use ruin_core::schema::{
     Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
 };
-use ruin_core::types::{LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
+use ruin_core::types::{Family, LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -821,9 +821,14 @@ fn backfill_source(expr: &Expression, ctx: &str) -> Result<BackfillSource> {
 /// `"varchar(255)"`.
 fn parse_type(expr: &Expression) -> Result<LogicalType, String> {
     let neutral = |name: &str, args: &[u32]| {
-        lookup_alias(NEUTRAL_ALIASES, name)
-            .map(|family| family.with_args(args))
-            .ok_or_else(|| format!("unknown type `{name}` (use native(\"...\") for engine-specific types)"))
+        let family = lookup_alias(NEUTRAL_ALIASES, name).ok_or_else(|| {
+            format!("unknown type `{name}` (use native(\"...\") for engine-specific types)")
+        })?;
+        // Decimal precision and scale are stored as u8.
+        if family == Family::Decimal && args.iter().any(|a| *a > u8::MAX as u32) {
+            return Err(format!("`{name}` precision and scale must be at most {}", u8::MAX));
+        }
+        Ok(family.with_args(args))
     };
     match expr {
         Expression::Variable(v) => neutral(v.as_str(), &[]),

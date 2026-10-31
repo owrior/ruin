@@ -4,6 +4,7 @@ use crate::physical::{ExecReport, PhysicalPlan, Statement, Step};
 use crate::schema::Schema;
 use crate::sql::{SqlWriter, lower_standard};
 use crate::types::LogicalType;
+pub use crate::validate::Rules;
 use crate::version::Version;
 
 /// Coarse feature flags, derived from the dialect and its version.
@@ -67,6 +68,12 @@ pub trait Dialect: SqlWriter {
     /// SQL runs (e.g. MySQL cannot index TEXT columns).
     fn validate_schema(&self, _schema: &Schema) -> Result<()> {
         Ok(())
+    }
+
+    /// The engine's naming and size rules (which names share a namespace, identifier length),
+    /// checked against desired schemas by [`crate::validate::rule_problems`].
+    fn rules(&self) -> Rules {
+        Rules::default()
     }
 
     /// Whether the engine can perform this operation in place, given the schema it runs against.

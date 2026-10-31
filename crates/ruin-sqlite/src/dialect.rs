@@ -219,6 +219,17 @@ impl Dialect for SqliteDialect {
         self.version
     }
 
+    /// Indexes share the schema-wide namespace of tables and views; names are case-insensitive;
+    /// no length limit.
+    fn rules(&self) -> ruin_core::validate::Rules {
+        ruin_core::validate::Rules {
+            index_names_schema_wide: true,
+            case_insensitive_names: true,
+            empty_tables: false,
+            ..Default::default()
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactional_ddl: true,

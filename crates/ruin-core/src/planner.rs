@@ -101,6 +101,7 @@ pub fn plan(
     options: &PlanOptions,
 ) -> Result<Plan> {
     desired.validate().map_err(Error::Schema)?;
+    crate::validate::check_rules(desired, dialect)?;
 
     let mut current_n = current.clone();
     current_n.normalize();

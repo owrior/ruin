@@ -363,6 +363,7 @@ impl Schema {
                 problems.push(format!("view {}: depends on unknown table or view {dep}", view.name));
             }
         }
+        problems.extend(crate::validate::neutral_problems(self));
         if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
     }
 }

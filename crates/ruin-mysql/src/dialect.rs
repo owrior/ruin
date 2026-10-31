@@ -233,6 +233,22 @@ impl Dialect for MysqlDialect {
     }
 
     /// MySQL commits DDL implicitly: a plan cannot roll back as a whole.
+    /// Indexes are named per table, but check and foreign key names per database. Column and
+    /// index names ignore case, and table names do on case-insensitive file systems
+    /// (`lower_case_table_names`), so case-only differences are refused for portability. There is
+    /// no unbounded varchar: a bare `varchar` would need a length chosen for it, so it is refused.
+    fn rules(&self) -> ruin_core::validate::Rules {
+        ruin_core::validate::Rules {
+            max_identifier_chars: Some(64),
+            constraint_names_schema_wide: true,
+            case_insensitive_names: true,
+            empty_tables: false,
+            varchar_needs_length: true,
+            max_decimal: Some((65, 30)),
+            ..Default::default()
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactional_ddl: false,
