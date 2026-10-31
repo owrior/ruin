@@ -1,0 +1,61 @@
+# Roadmap
+
+Status of ruin's milestones. Deferred items are filed under the milestone where they fit, so
+they are picked up with related work rather than forgotten.
+
+## Done
+
+- **M0**: workspace, CLI (`plan`, `apply`, `dump`, `validate`, `diff`), config with
+  environments.
+- **Feature flags**: `feature` blocks and `enabled = ...`. Plain `apply` refuses to delete data;
+  `--apply-non-destructive` defers destructive changes, `--allow-destructive` applies everything.
+- **Dialect refactor**: version-aware dialects, driver registry behind Cargo features, shared
+  `SqlWriter`, a `Dialect::hazards` hook, and the server version recorded in plan files.
+- **M1**: SQLite and Postgres introspection, plan/apply, SQLite table rebuilds, and a shared
+  fixture test kit run against Postgres 14–18.
+- **M2**: hazards, fingerprinted saved plans, `ruin drift`, and the `_ruin_meta` record of
+  expressions as written vs. as stored.
+- **M3**: renames (`renamed_from`), check constraints, views with dependency-aware recreation,
+  enums.
+
+## Next: hardening
+
+- [ ] Detect generated columns. Postgres reports a generated column's expression in the same
+  place as a default, so today ruin would read it as one. At minimum, refuse clearly.
+- [ ] Postgres TLS (`sslmode=require`) for hosted Postgres.
+- [ ] Unique constraints, as distinct from unique indexes.
+- [ ] Count drop-and-recreate operations as "replace" in plan summaries.
+
+## Then: E1–E5, expand/migrate/contract
+
+Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
+
+- **E1**: lifecycle flags, `from`/`until`, per-environment stages, automatic relaxing of
+  constraints until contract.
+- **E2**: `_ruin_state`, batched backfill and verification, `ruin status`.
+- **E3**: dual-write triggers (SQLite, Postgres).
+- **E4**: recipes (rename, change type, add `NOT NULL`, split table).
+  - *Deferred here:* renaming a column used in a check expression can cause a harmless drop
+    and re-add of the check on Postgres. Rewrite expression identifiers as part of the rename
+    recipe.
+- **E5** (optional, Postgres only): versioned view schemas.
+
+## Then: M4, MySQL and Postgres extras
+
+- MySQL dialect: alias table, `SqlWriter` overrides, feature table, a hazard for DDL that can't
+  roll back, introspection, and a CI matrix.
+- Postgres extras: functions, triggers, row-level security, `CREATE INDEX CONCURRENTLY`.
+- *Deferred here:*
+  - Enforce enums on SQLite with a generated `CHECK`. Do it alongside MySQL's inline `ENUM`,
+    which touches the same code.
+  - Standalone sequences.
+  - Schemas other than `current_schema()` (Postgres), and databases (MySQL).
+  - Per-dialect options and the `dialect "postgres" {}` HCL block.
+
+## Known limitations
+
+- Introspection ignores what ruin does not model yet: exclusion constraints, and partial or
+  expression indexes (the latter are refused rather than misread).
+- Foreign-key cycles between two tables created in the same plan are rejected.
+- Widening a type is flagged "may fail", which is too cautious. It should come from a
+  per-dialect table of safe casts.
