@@ -144,8 +144,8 @@ column "email_address" {
   type = varchar(255)
   null = false
   replaces {
-    column = column.email
-    via    = email_rename
+    column  = column.email
+    feature = email_rename
     # using = sql("lower(email)")   transform; then declare the old column yourself
   }
 }
@@ -155,8 +155,8 @@ column "status" {
   type = text
   null = false
   tighten {
-    via  = status_required
-    fill = "draft"
+    feature = status_required
+    fill    = "draft"
   }
 }
 ```

@@ -68,8 +68,8 @@ table "users" {
   column "email_address" {
     type = varchar(255)
     replaces {
-      column = column.email
-      via    = f
+      column  = column.email
+      feature = f
     }
   }
   primary_key { columns = [column.id] }
@@ -99,8 +99,8 @@ table "t" {
     type = text
     null = false
     tighten {
-      via  = f
-      fill = "x"
+      feature = f
+      fill    = "x"
     }
   }
   primary_key { columns = [column.id] }
@@ -137,8 +137,8 @@ table "t" {
   column "b" {
     type = int
     replaces {
-      column = column.a
-      via    = f
+      column  = column.a
+      feature = f
     }
   }
   primary_key { columns = [column.id] }

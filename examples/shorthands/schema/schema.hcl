@@ -20,8 +20,8 @@ table "users" {
     type = text
     null = false
     replaces {
-      column = column.email
-      via    = email_rename
+      column  = column.email
+      feature = email_rename
     }
   }
 
@@ -36,8 +36,8 @@ table "posts" {
     type = text
     null = false
     tighten {
-      via  = status_required
-      fill = "draft"
+      feature = status_required
+      fill    = "draft"
     }
   }
 

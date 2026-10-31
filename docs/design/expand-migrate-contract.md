@@ -69,9 +69,14 @@ table "users" {
 email_rename = "expand"
 ```
 
-- `from` / `until` take a reference (`email_rename`, `email_rename.migrate`, or the long form
-  `feature.email_rename.expand`), either as an attribute or as a block. The block form is where
-  `backfill` lives, since it says where the new column's data comes from.
+- The feature is always named by one keyword, `feature`: `from { feature = email_rename }` and
+  the shorthands' `replaces { feature = ... }` / `tighten { feature = ... }`. `until =
+  email_rename` is the one exception, an attribute, since it never says more than the feature.
+- Each has exactly one form. `from` is always a block, because it is where `backfill`, `sync`
+  and `batch_size` live (where the new column's data comes from); a second, attribute form for
+  the cases without them would be two spellings of the same thing. `until` is always an
+  attribute. A reference is `email_rename` or `email_rename.migrate` (the stage defaults to
+  expand for `from` and contract for `until`).
 - They work on tables, columns, indexes, unique constraints, checks, foreign keys, views and enums.
 - Mixing the two kinds is an error: `enabled` on a lifecycle feature, `from`/`until` on an
   on/off one, or an on/off value (`on`) for a lifecycle feature.
@@ -235,8 +240,8 @@ column "email_address" {
   type = text
   null = false
   replaces {
-    column = column.email
-    via    = email_rename
+    column  = column.email
+    feature = email_rename
   }
 }
 ```
@@ -259,8 +264,8 @@ column "status" {
   type = text
   null = false
   tighten {
-    via  = status_required
-    fill = "draft"   # or sql("..."), or column.other
+    feature = status_required
+    fill    = "draft"   # or sql("..."), or column.other
   }
 }
 ```

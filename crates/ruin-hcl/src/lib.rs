@@ -283,7 +283,7 @@ impl Parser<'_> {
             };
             let new = label(column)?;
             let rctx = format!("{ctx}, column {new}, replaces");
-            let feature = self.features.via(&rep.body, &rctx)?;
+            let feature = self.features.shorthand_feature(&rep.body, &rctx)?;
             if let Some(old) = attr(&rep.body, "column").and_then(|e| single_ref(e, "column")) {
                 if old == new {
                     return Err(invalid(format!(
@@ -1708,6 +1708,21 @@ table "users" {
         assert!(parse_str(&bad_stage).is_err());
     }
 
+    #[test]
+    fn from_is_a_block_and_until_an_attribute() {
+        let from_attr = LIFECYCLE.replace("until = email_rename", "from = email_rename.migrate");
+        let err = parse_str(&from_attr).unwrap_err().to_string();
+        assert!(err.contains("`from` is a block: from { feature = email_rename.migrate }"), "{err}");
+
+        let until_block = LIFECYCLE.replace("until = email_rename", "until { feature = email_rename }");
+        let err = parse_str(&until_block).unwrap_err().to_string();
+        assert!(err.contains("`until` is an attribute"), "{err}");
+
+        let via = REPLACES.replace("feature = email_rename", "via = email_rename");
+        let err = parse_str(&via).unwrap_err().to_string();
+        assert!(err.contains("unknown attribute `via`"), "{err}");
+    }
+
     fn synced(extra: &str) -> String {
         LIFECYCLE.replace("backfill = column.email", &format!("backfill = column.email\n      {extra}"))
     }
@@ -1809,8 +1824,8 @@ table "users" {
     type = text
     null = false
     replaces {
-      column = column.email
-      via    = email_rename
+      column  = column.email
+      feature = email_rename
     }
   }
 
@@ -1846,8 +1861,10 @@ table "users" {
 
     #[test]
     fn replaces_with_a_transform_needs_the_old_column_declared() {
-        let using = REPLACES
-            .replace("via    = email_rename", "via    = email_rename\n      using  = sql(\"lower(email)\")");
+        let using = REPLACES.replace(
+            "feature = email_rename",
+            "feature = email_rename\n      using   = sql(\"lower(email)\")",
+        );
         let err = parse_str_with(&using, &flags(&[("email_rename", "expand")])).unwrap_err().to_string();
         assert!(err.contains("declare column `email`"), "{err}");
 
@@ -1875,8 +1892,8 @@ table "posts" {
     type = text
     null = false
     tighten {
-      via  = status_required
-      fill = "draft"
+      feature = status_required
+      fill    = "draft"
     }
   }
 
@@ -2038,8 +2055,8 @@ table "users" {
   column "email_address" {
     type = text
     replaces {
-      column = column.email
-      via    = f
+      column  = column.email
+      feature = f
     }
   }
   primary_key { columns = [column.id] }
@@ -2048,13 +2065,13 @@ table "users" {
 
     #[test]
     fn replaces_targets_must_make_sense() {
-        let own = REPLACED.replace("column = column.email", "column = column.email_address");
+        let own = REPLACED.replace("column  = column.email", "column  = column.email_address");
         let err = parse_str(&own).unwrap_err().to_string();
         assert!(err.contains("cannot replace itself"), "{err}");
 
         let twice = REPLACED.replace(
             "  primary_key",
-            "  column \"mail\" {\n    type = text\n    replaces {\n      column = column.email\n      via    = f\n    }\n  }\n  primary_key",
+            "  column \"mail\" {\n    type = text\n    replaces {\n      column  = column.email\n      feature = f\n    }\n  }\n  primary_key",
         );
         let err = parse_str(&twice).unwrap_err().to_string();
         assert!(err.contains("replaced by more than one column"), "{err}");
@@ -2114,8 +2131,8 @@ table "orgs" {
   column "slug" {
     type = text
     replaces {
-      column = column.code
-      via    = f
+      column  = column.code
+      feature = f
     }
   }
   primary_key { columns = [column.id] }

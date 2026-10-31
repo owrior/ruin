@@ -83,7 +83,7 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
         body.remove_blocks("from");
         report.made_permanent.push(path.to_string());
     }
-    if via(body, "tighten", feature) {
+    if shorthand_binds(body, "tighten", feature) {
         body.remove_blocks("tighten");
         report.made_permanent.push(path.to_string());
     }
@@ -96,7 +96,7 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
         let Some(child) = structure.as_block_mut() else { continue };
         let Some(label) = child.labels.first().map(|l| l.as_str().to_string()) else { continue };
         let child_path = format!("{path}, {} {label}", child.ident.as_str());
-        if via(&child.body, "replaces", feature) {
+        if shorthand_binds(&child.body, "replaces", feature) {
             if let Some(old) = replaced_column(&child.body) {
                 replaced.push(old);
             }
@@ -198,11 +198,11 @@ fn remove_keeping_headers(body: &mut Body, indices: Vec<usize>) {
     }
 }
 
-/// Whether a `replaces` / `tighten` block in `body` has `via = <feature>`.
-fn via(body: &Body, block: &str, feature: &str) -> bool {
+/// Whether a `replaces` / `tighten` block in `body` has `feature = <feature>`.
+fn shorthand_binds(body: &Body, block: &str, feature: &str) -> bool {
     body.blocks()
         .filter(|b| b.ident.as_str() == block)
-        .any(|b| b.body.get_attribute("via").is_some_and(|a| refers_to(&a.value.to_string(), feature)))
+        .any(|b| b.body.get_attribute("feature").is_some_and(|a| refers_to(&a.value.to_string(), feature)))
 }
 
 /// The old column a `replaces` block names (`column = column.<name>`).
@@ -264,7 +264,7 @@ table "users" {
 
   column "nickname" {
     type = text
-    from = feature.email_rename
+    from { feature = email_rename }
   }
 
   unique "users_email_key" {
@@ -357,8 +357,8 @@ table "users" {
     type = text
     null = false
     replaces {
-      column = column.email
-      via    = email_rename
+      column  = column.email
+      feature = email_rename
     }
   }
 
@@ -366,8 +366,8 @@ table "users" {
     type = text
     null = false
     tighten {
-      via  = status_required
-      fill = "draft"
+      feature = status_required
+      fill    = "draft"
     }
   }
 
@@ -395,8 +395,8 @@ table "t" {
   column "new name" {
     type = text
     replaces {
-      column = column["old name"]
-      via    = r
+      column  = column["old name"]
+      feature = r
     }
   }
   index "by old" { columns = [column["old name"]] }

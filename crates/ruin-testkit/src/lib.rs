@@ -383,8 +383,8 @@ table "users" {
     type = text
     null = false
     replaces {
-      column = column.email
-      via    = email_rename
+      column  = column.email
+      feature = email_rename
     }
   }
 
@@ -422,8 +422,8 @@ table "posts" {
     type = text
     null = false
     tighten {
-      via  = status_required
-      fill = "draft"
+      feature = status_required
+      fill    = "draft"
     }
   }
 
@@ -471,8 +471,8 @@ table "users" {
     type = varchar(255)
     null = false
     replaces {
-      column = column.email
-      via    = f
+      column  = column.email
+      feature = f
     }
   }
   primary_key { columns = [column.id] }
@@ -516,7 +516,7 @@ table "p" {
     type = bigint
     replaces {
       column  = column.price
-      via     = f
+      feature = f
       using   = sql("ROUND(p.price * 100)")
       reverse = sql("p.cents / 100.0")
     }
@@ -574,8 +574,8 @@ table "orgs" {
     type = varchar(20)
     null = false
     replaces {
-      column = column.code
-      via    = f
+      column  = column.code
+      feature = f
     }
   }
   primary_key { columns = [column.id] }
