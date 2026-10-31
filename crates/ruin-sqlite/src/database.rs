@@ -69,6 +69,11 @@ impl SqliteDatabase {
         }
     }
 
+    /// The file a URL names, when it does not exist.
+    pub fn missing_file(url: &str) -> Option<&Path> {
+        Self::url_path(url).map(Path::new).filter(|p| !p.exists())
+    }
+
     /// The file a URL names, or `None` for an in-memory database.
     fn url_path(url: &str) -> Option<&str> {
         match url {

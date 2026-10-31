@@ -43,10 +43,9 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 
 | Command | Does |
 |---|---|
-| `ruin plan [-o plan.json] [--non-destructive] [--allow-skip]` | Show changes (and SQL); optionally save the plan. |
+| `ruin plan [-o plan.json] [--non-destructive] [--allow-skip] [--detailed-exitcode]` | Show changes (and SQL); optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes, 1 error (CI drift checks). |
 | `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--allow-skip]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. |
-| `ruin drift` | Exit 0 in sync, 2 drift, 1 error. |
-| `ruin dump` | Print the live schema as HCL (to adopt an existing database). |
+| `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
 | `ruin validate` | Check the schema files, including that every lifecycle feature can reach contract. |
 | `ruin diff FROM TO --dialect postgres@14` | Plan between two schema files offline (`sqlite`, `postgres`, `mysql`, optional `@version`). |
 | `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage. |
@@ -55,6 +54,14 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 | `ruin feature finish NAME [--yes] [--force] [--check-db]` | Clean up a lifecycle feature once it is at contract everywhere. |
 
 `-F name=value` overrides a feature for one run (`-F comments=off`, `-F email_rename=migrate`).
+
+- `plan` and `apply` refuse schema files that describe no tables, views or enums when the
+  database has some (usually a wrong schema path or environment); `--allow-empty-schema`
+  overrides.
+- On a new SQLite project, `plan` plans from empty without creating the file (a note says
+  `apply` will create it). `dump` and other read-only commands error on a missing file.
+- `plan --detailed-exitcode` doesn't relax planning: a lifecycle stage skip is still an error
+  (exit 1), since apply would refuse it too. Add `--allow-skip` to only report.
 
 ## Schema syntax
 
@@ -137,7 +144,8 @@ table rewrite, may fail).
 ## Adopting an existing database
 
 `ruin dump > schema/schema.hcl` writes the live schema as HCL; `ruin plan` should then say "No
-changes".
+changes". `ruin dump --check` is that acceptance test in one go (exit 0 clean, 2 with the residual
+plan). Both list on stderr what the dump left unmanaged.
 
 Objects ruin does not model yet (partial, expression or non-btree indexes, partitioned tables,
 per-column collations, deferrable or `MATCH FULL` keys, triggers on views, ...) are all reported

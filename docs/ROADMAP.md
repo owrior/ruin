@@ -13,8 +13,8 @@ they are picked up with related work rather than forgotten.
   `SqlWriter`, a `Dialect::hazards` hook, and the server version recorded in plan files.
 - **M1**: SQLite and Postgres introspection, plan/apply, SQLite table rebuilds, and a shared
   fixture test kit run against Postgres 14–18.
-- **M2**: hazards, fingerprinted saved plans, `ruin drift`, and the `_ruin_meta` record of
-  expressions as written vs. as stored.
+- **M2**: hazards, fingerprinted saved plans, drift checks (now `ruin plan --detailed-exitcode`),
+  and the `_ruin_meta` record of expressions as written vs. as stored.
 - **M3**: renames (`renamed_from`), check constraints, views with dependency-aware recreation,
   enums.
 
@@ -45,6 +45,15 @@ they are picked up with related work rather than forgotten.
   would cover them. `ruin dump` writes that block, commented. Plans that would drop an ignored
   object as a side effect (its table dropped or rebuilt, a column it uses dropped, what an ignored
   view reads dropped or renamed) are refused.
+- `ruin dump --check` plans the dump against its own database (exit 0 clean, 2 with the
+  residual plan), the adoption acceptance test; `dump` lists what it left unmanaged on stderr.
+- `ruin drift` is replaced by `ruin plan --detailed-exitcode` (Terraform's: 0 no changes, 2
+  changes, 1 error). Unlike `drift` it does not tolerate lifecycle stage skips: exit 2 means
+  "`apply` would do this", and apply refuses a skip too.
+- `plan` and `apply` refuse schema files that describe nothing against a database with managed
+  objects, unless `--allow-empty-schema`.
+- `ruin plan` on a new SQLite project plans from empty without creating the file; a plan saved
+  that way applies and creates it.
 
 ## E1–E5, expand/migrate/contract
 

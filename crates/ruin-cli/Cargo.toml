@@ -27,3 +27,6 @@ default = ["sqlite", "postgres", "mysql"]
 sqlite = ["dep:ruin-sqlite"]
 postgres = ["dep:ruin-postgres"]
 mysql = ["dep:ruin-mysql"]
+
+[dev-dependencies]
+rusqlite.workspace = true

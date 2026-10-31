@@ -366,3 +366,113 @@ fn allow_destructive_can_be_scoped_to_a_feature() {
     ok(&dir, &["apply", "--auto-approve", "--allow-destructive"]);
     assert!(ok(&dir, &["plan"]).contains("No changes"));
 }
+
+const PLAIN_TOML: &str = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n";
+
+const ONE_TABLE: &str = r#"table "t" {
+  column "id" {
+    type = int
+  }
+  primary_key {
+    columns = [column.id]
+  }
+}
+"#;
+
+#[test]
+fn plan_on_a_new_project_plans_from_empty_without_creating_the_file() {
+    let dir = project("new-project", PLAIN_TOML, ONE_TABLE);
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("database file dev.db does not exist yet; `ruin apply` will create it"), "{out}");
+    assert!(out.contains("create table t"), "{out}");
+    assert!(!dir.join("dev.db").exists(), "plan created the database file");
+
+    // Commands that read the database still refuse a missing file.
+    let out = ruin(&dir, &["dump"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("database file not found"));
+
+    // A plan saved from nothing applies, creating the file.
+    ok(&dir, &["plan", "--out", "plan.json"]);
+    assert!(!dir.join("dev.db").exists());
+    ok(&dir, &["apply", "plan.json"]);
+    assert!(dir.join("dev.db").exists());
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes") && !out.contains("does not exist yet"), "{out}");
+}
+
+#[test]
+fn detailed_exitcode_reports_changes() {
+    let dir = project("exitcode", PLAIN_TOML, ONE_TABLE);
+    let code = |args: &[&str]| ruin(&dir, args).status.code();
+    assert_eq!(code(&["plan", "--detailed-exitcode"]), Some(2));
+    ok(&dir, &["apply", "--auto-approve"]);
+    assert_eq!(code(&["plan", "--detailed-exitcode"]), Some(0));
+    std::fs::write(
+        dir.join("schema/s.hcl"),
+        ONE_TABLE.replace("type = int", "type = int\n  }\n  column \"x\" {\n    type = text"),
+    )
+    .unwrap();
+    let out = ruin(&dir, &["plan", "--detailed-exitcode"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("add column t.x"));
+    std::fs::write(dir.join("schema/s.hcl"), "table {").unwrap();
+    assert_eq!(code(&["plan", "--detailed-exitcode"]), Some(1));
+    // `drift` is gone: `plan --detailed-exitcode` replaces it.
+    assert_eq!(code(&["drift"]), Some(2), "clap's usage error");
+}
+
+#[test]
+fn an_empty_schema_does_not_drop_everything() {
+    let dir = project("empty-schema", PLAIN_TOML, ONE_TABLE);
+    ok(&dir, &["apply", "--auto-approve"]);
+    std::fs::write(dir.join("schema/s.hcl"), "# nothing here yet\n").unwrap();
+    for cmd in [&["plan"][..], &["apply", "--auto-approve", "--allow-destructive"]] {
+        let out = ruin(&dir, cmd);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{cmd:?}");
+        assert!(err.contains("describe no tables, views or enums, but the database (dev) has t"), "{err}");
+        assert!(err.contains("--allow-empty-schema"), "{err}");
+    }
+    let out = ok(&dir, &["plan", "--allow-empty-schema"]);
+    assert!(out.contains("drop table t"), "{out}");
+    // Ignored tables don't count.
+    std::fs::write(dir.join("schema/s.hcl"), "ignore {\n  tables = [\"t\"]\n}\n").unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}");
+}
+
+#[test]
+fn dump_check_plans_the_dump_against_its_database() {
+    let dir = project("dump-check", PLAIN_TOML, ONE_TABLE);
+    ok(&dir, &["apply", "--auto-approve"]);
+    let db = rusqlite::Connection::open(dir.join("dev.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE kv (k TEXT PRIMARY KEY) WITHOUT ROWID;
+         CREATE TABLE u (id INTEGER PRIMARY KEY, w TEXT);
+         CREATE INDEX u_live ON u (w) WHERE w IS NOT NULL;",
+    )
+    .unwrap();
+    drop(db);
+
+    let out = ruin(&dir, &["plan"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("table kv is a WITHOUT ROWID table") && err.contains("index u.u_live has a WHERE"),
+        "{err}"
+    );
+
+    let out = ruin(&dir, &["dump", "--check"]);
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("No changes. The dump plans clean"), "{stdout}");
+    assert!(stderr.contains("2 object(s) ruin can't represent are left unmanaged"), "{stderr}");
+    assert!(stderr.contains("table kv is a WITHOUT ROWID table"), "{stderr}");
+
+    // The plain dump goes to stdout, the summary to stderr.
+    let out = ruin(&dir, &["dump"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ignore {") && !stdout.contains("left unmanaged, in the"), "{stdout}");
+    std::fs::write(dir.join("schema/s.hcl"), stdout.as_bytes()).unwrap();
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
+}

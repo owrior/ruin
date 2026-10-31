@@ -22,6 +22,13 @@ pub trait Driver: Sync {
         self.connect(url)
     }
 
+    /// When `url` names a database that does not exist yet but [`Driver::connect_or_create`]
+    /// would create (a SQLite file), an empty stand-in to plan against and a note saying so, so
+    /// `ruin plan` works on a brand-new project. Creates nothing. `None` otherwise.
+    fn stand_in_if_missing(&self, _url: &str) -> Result<Option<(Box<dyn Database>, String)>> {
+        Ok(None)
+    }
+
     /// A dialect for offline planning. `None` targets the newest version the driver knows.
     fn dialect(&self, version: Option<Version>) -> Result<Box<dyn Dialect>>;
 }

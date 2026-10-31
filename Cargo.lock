@@ -1337,6 +1337,7 @@ dependencies = [
  "ruin-mysql",
  "ruin-postgres",
  "ruin-sqlite",
+ "rusqlite",
  "serde",
  "serde_json",
  "similar 3.2.1",

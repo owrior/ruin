@@ -53,6 +53,12 @@ enum Command {
         /// Allow lifecycle features to move more than one stage at once.
         #[arg(long)]
         allow_skip: bool,
+        /// Exit 0 when there are no changes, 2 when there are, 1 on error (for CI drift checks).
+        #[arg(long)]
+        detailed_exitcode: bool,
+        /// Plan even though the schema files describe nothing and the database has tables.
+        #[arg(long)]
+        allow_empty_schema: bool,
     },
     /// Apply a saved plan, or plan and apply in one go.
     ///
@@ -65,11 +71,14 @@ enum Command {
         flags: ApplyFlags,
     },
     /// Print the live database schema as HCL.
-    Dump,
-    /// Check whether the database matches the schema files.
     ///
-    /// Exit status: 0 in sync, 2 drift detected, 1 error.
-    Drift,
+    /// Objects ruin can't represent go into an `ignore` block; they are also listed on stderr.
+    Dump {
+        /// Instead of printing the dump, plan it against the same database: exit 0 when that
+        /// shows no changes, 2 (printing the plan) when it does.
+        #[arg(long)]
+        check: bool,
+    },
     /// Check schema files for errors without touching a database.
     Validate,
     /// Show every feature's value in every environment, and migrations in progress.
@@ -116,6 +125,9 @@ struct ApplyFlags {
     /// Allow lifecycle features to move more than one stage at once.
     #[arg(long)]
     allow_skip: bool,
+    /// Apply even though the schema files describe nothing and the database has tables.
+    #[arg(long)]
+    allow_empty_schema: bool,
 }
 
 #[derive(Subcommand)]
@@ -385,6 +397,68 @@ fn moves_stages(plan: &Plan) -> bool {
         .any(|(feature, stage)| plan.recorded_stages.get(feature).copied().unwrap_or(Stage::Off) != *stage)
 }
 
+/// Whether `ruin apply` would do anything: run DDL, record a stage, or (with deferral) leave
+/// changes behind. Exit status 2 under `plan --detailed-exitcode`.
+fn has_changes(plan: &Plan) -> bool {
+    !plan.is_empty() || moves_stages(plan) || !plan.deferred.is_empty()
+}
+
+/// Refuses to plan schema files that describe nothing against a database that has tables, views
+/// or enums ruin manages: that is almost always a wrong schema path or environment, and the plan
+/// would drop everything.
+fn guard_empty_schema(cli: &Cli, desired: &Schema, current: &Schema, allow: bool) -> Result<()> {
+    use ruin_core::ObjectKind;
+    if allow || !desired.tables.is_empty() || !desired.views.is_empty() || !desired.enums.is_empty() {
+        return Ok(());
+    }
+    let ignored = |kind, name: &String| desired.ignore.matches(kind, name);
+    let managed: Vec<&String> = current
+        .tables
+        .keys()
+        .filter(|t| !ignored(ObjectKind::Table, t))
+        .chain(current.views.keys().filter(|v| !ignored(ObjectKind::View, v)))
+        .chain(current.enums.keys())
+        .collect();
+    if managed.is_empty() {
+        return Ok(());
+    }
+    let mut names: Vec<String> = managed.iter().take(5).map(|n| n.to_string()).collect();
+    if managed.len() > 5 {
+        names.push(format!("and {} more", managed.len() - 5));
+    }
+    bail!(
+        "the schema files ({}) describe no tables, views or enums, but the database ({}) has {}: \
+         planning would drop them all. This is usually the wrong schema path or environment. Pass \
+         --allow-empty-schema if you really mean to empty the database.",
+        cli.schema_path()?.display(),
+        cli.env_name(),
+        names.join(", ")
+    )
+}
+
+/// What `ruin dump` left out of the schema and put in its `ignore` block, on stderr.
+fn print_unmanaged(schema: &Schema) {
+    let refused: Vec<String> =
+        schema.unmanaged.iter().filter(|u| u.refused).map(|u| format!("  - {u}")).collect();
+    if refused.is_empty() {
+        return;
+    }
+    eprintln!(
+        "ruin dump: {} object(s) ruin can't represent are left unmanaged, in the dump's `ignore` block:\n{}",
+        refused.len(),
+        refused.join("\n")
+    );
+    let implied: Vec<String> = schema
+        .unmanaged
+        .iter()
+        .filter(|u| !u.refused && u.reason.is_some())
+        .map(|u| format!("  - {u}"))
+        .collect();
+    if !implied.is_empty() {
+        eprintln!("and, as a consequence:\n{}", implied.join("\n"));
+    }
+}
+
 /// Engines without transactional DDL (MySQL) can't roll a failed plan back.
 fn print_atomicity(dialect: &dyn Dialect, plan: &Plan) {
     if !dialect.capabilities().transactional_ddl && !plan.is_empty() {
@@ -444,12 +518,16 @@ fn confirm() -> Result<bool> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
-        Command::Plan { out, non_destructive, allow_skip } => {
+        Command::Plan { out, non_destructive, allow_skip, detailed_exitcode, allow_empty_schema } => {
             let desired = cli.desired()?;
-            let mut db = connect(&cli.url()?)?;
+            let (mut db, missing) = registry::connect_for_plan(&cli.url()?)?;
             let current = state::current_state(db.as_mut())?;
+            guard_empty_schema(&cli, &desired.schema, &current, *allow_empty_schema)?;
             let options = plan_options(db.as_mut(), &current, &desired, *non_destructive, *allow_skip)?;
             let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
+            if let Some(note) = missing {
+                println!("Note: {note}\n");
+            }
             print_features(&desired.features);
             print_warnings(&desired);
             print_migrations(&plan, &cli.env_flag());
@@ -480,30 +558,35 @@ fn main() -> Result<()> {
                 std::fs::write(out, serde_json::to_string_pretty(&plan)?)?;
                 println!("\nSaved plan to {}. Apply it with: ruin apply {}", out.display(), out.display());
             }
+            if *detailed_exitcode && has_changes(&plan) {
+                std::process::exit(2);
+            }
         }
 
         Command::Apply { plan: plan_file, flags } => {
             run_apply(&cli, plan_file.as_deref(), flags, "ruin apply")?;
         }
 
-        Command::Dump => {
+        Command::Dump { check } => {
             let mut db = connect(&cli.url()?)?;
-            print!("{}", ruin_hcl::to_hcl(&state::dump_state(db.as_mut())?));
-        }
-
-        Command::Drift => {
-            let desired = cli.desired()?;
-            let mut db = connect(&cli.url()?)?;
-            let current = state::current_state(db.as_mut())?;
-            let options = plan_options(db.as_mut(), &current, &desired, false, true)?;
-            let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
-            print_features(&desired.features);
-            if plan.is_empty() {
-                println!("No drift. The database matches the schema.");
+            let schema = state::dump_state(db.as_mut())?;
+            print_unmanaged(&schema);
+            let hcl = ruin_hcl::to_hcl(&schema);
+            if !check {
+                print!("{hcl}");
                 return Ok(());
             }
-            println!("Drift detected. Changes needed to match the schema:\n");
-            println!("{}", plan.logical.explain());
+            // The adoption check: the dump, planned against the database it came from.
+            let desired =
+                ruin_hcl::parse_str(&hcl).context("the dump does not parse back (a bug in ruin dump)")?;
+            let current = state::current_state(db.as_mut())?;
+            let plan = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default())?;
+            if plan.is_empty() {
+                println!("No changes. The dump plans clean against the database it came from.");
+                return Ok(());
+            }
+            println!("The dump does not plan clean against the database it came from:\n");
+            print_plan(&plan);
             std::process::exit(2);
         }
 
@@ -602,9 +685,14 @@ enum Applied {
 /// destructive-change gate, confirms, and applies. `rerun` is the command to suggest in
 /// messages (`ruin apply`, `ruin feature advance f -e prod`).
 fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &str) -> Result<Applied> {
-    // A saved plan was made against an existing database; only a fresh apply creates one.
+    // A saved plan was made against an existing database, unless it was planned from nothing
+    // (a SQLite file that didn't exist yet); only those and a fresh apply create one.
     let url = cli.url()?;
-    let mut db = if plan_file.is_some() { connect(&url)? } else { connect_or_create(&url)? };
+    let creates = match plan_file {
+        None => true,
+        Some(path) => registry::is_missing(&url)? && planned_from_nothing(path)?,
+    };
+    let mut db = if creates { connect_or_create(&url)? } else { connect(&url)? };
     let current = state::current_state(db.as_mut())?;
     let plan = match plan_file {
         Some(path) => {
@@ -621,6 +709,7 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         }
         None => {
             let desired = cli.desired()?;
+            guard_empty_schema(cli, &desired.schema, &current, flags.allow_empty_schema)?;
             print_features(&desired.features);
             print_warnings(&desired);
             let options =
@@ -739,6 +828,13 @@ fn check_destructive(plan: &Plan, approved: Option<&[String]>, rerun: &str) -> R
             )
         }
     }
+}
+
+/// Whether a saved plan was made against a database with nothing in it.
+fn planned_from_nothing(path: &Path) -> Result<bool> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let plan: Plan = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(plan.fingerprint == ruin_core::planner::fingerprint(&Schema::default()))
 }
 
 fn load_plan(path: &Path, dialect: &dyn Dialect) -> Result<Plan> {

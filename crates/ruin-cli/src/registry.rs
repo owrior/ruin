@@ -30,6 +30,21 @@ pub fn connect(url: &str) -> Result<Box<dyn Database>> {
     Ok(driver_for(url)?.connect(url)?)
 }
 
+/// Connects for planning. A database that doesn't exist yet but that `apply` would create (a
+/// SQLite file) is planned against as empty, with a note saying so; nothing is created.
+pub fn connect_for_plan(url: &str) -> Result<(Box<dyn Database>, Option<String>)> {
+    let driver = driver_for(url)?;
+    match driver.stand_in_if_missing(url)? {
+        Some((db, note)) => Ok((db, Some(note))),
+        None => Ok((driver.connect(url)?, None)),
+    }
+}
+
+/// Whether `url` names a database that doesn't exist yet but that `apply` would create.
+pub fn is_missing(url: &str) -> Result<bool> {
+    Ok(driver_for(url)?.stand_in_if_missing(url)?.is_some())
+}
+
 /// Connects, creating the database first where the engine can (a SQLite file). For `apply`.
 pub fn connect_or_create(url: &str) -> Result<Box<dyn Database>> {
     Ok(driver_for(url)?.connect_or_create(url)?)
