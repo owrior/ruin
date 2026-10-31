@@ -1,0 +1,18 @@
+---
+source: crates/ruin-postgres/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 ~ alter column t.n
+      type int -> bigint
+      ! may fail: t.n: existing values must convert from int to bigint
+#1 ~ alter column t.s
+      type varchar(10) -> text
+      ! may fail: t.s: existing values must convert from varchar(10) to text
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "t" ALTER COLUMN "n" TYPE bigint USING "n"::bigint;
+
+-- #1
+ALTER TABLE "t" ALTER COLUMN "s" TYPE text USING "s"::text;

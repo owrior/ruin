@@ -1,0 +1,21 @@
+use thiserror::Error;
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("schema error: {0}")]
+    Schema(String),
+
+    #[error("dependency cycle in plan involving: {0}")]
+    Cycle(String),
+
+    #[error("{dialect} cannot lower operation: {op}")]
+    Unsupported { dialect: &'static str, op: String },
+
+    #[error("plan is stale: database changed since the plan was made (expected {expected}, found {found})")]
+    StalePlan { expected: String, found: String },
+
+    #[error("database error: {0}")]
+    Database(String),
+}

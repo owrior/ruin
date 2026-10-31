@@ -1,0 +1,31 @@
+//! Dialect-neutral core of ruin.
+//!
+//! Pipeline, modelled on query-engine planning:
+//!
+//! ```text
+//! desired Schema ─┐
+//!                 ├─ diff ─▶ LogicalPlan ─ optimize ─▶ LogicalPlan ─ Dialect::lower ─▶ PhysicalPlan
+//! current Schema ─┘
+//! ```
+//!
+//! The logical plan speaks in schema operations (`AddColumn`, `CreateIndex`, ...) and knows
+//! nothing about SQL. Optimizer rules rewrite it using the target dialect's capabilities, and the
+//! dialect finally lowers each operation to concrete statements.
+
+pub mod dialect;
+pub mod diff;
+pub mod error;
+pub mod logical;
+pub mod optimizer;
+pub mod physical;
+pub mod planner;
+pub mod schema;
+pub mod types;
+
+pub use dialect::{Capabilities, Database, Dialect};
+pub use error::{Error, Result};
+pub use logical::{Hazard, LogicalOp, LogicalPlan, NodeId};
+pub use physical::{PhysicalPlan, Step};
+pub use planner::{Deferred, Plan, PlanOptions, plan};
+pub use schema::{Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+pub use types::LogicalType;

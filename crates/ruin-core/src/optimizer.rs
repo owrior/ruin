@@ -1,0 +1,241 @@
+//! Rule-based rewrites of the logical plan, followed by dependency ordering.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::dialect::Dialect;
+use crate::error::{Error, Result};
+use crate::logical::{LogicalOp, LogicalPlan, Node};
+use crate::schema::Schema;
+
+pub struct OptContext<'a> {
+    pub current: &'a Schema,
+    pub desired: &'a Schema,
+    pub dialect: &'a dyn Dialect,
+}
+
+pub trait OptimizerRule {
+    fn name(&self) -> &'static str;
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan>;
+}
+
+pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
+    vec![Box::new(FoldIntoRebuild), Box::new(DependencyOrder)]
+}
+
+pub fn optimize(mut plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+    for rule in default_rules() {
+        plan = rule.apply(plan, ctx)?;
+    }
+    Ok(plan)
+}
+
+/// Replaces every operation on a table with a single `RebuildTable` when the dialect cannot
+/// perform at least one of them in place (e.g. SQLite cannot change a column type).
+pub struct FoldIntoRebuild;
+
+impl OptimizerRule for FoldIntoRebuild {
+    fn name(&self) -> &'static str {
+        "fold_into_rebuild"
+    }
+
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        let needs_rebuild: BTreeSet<String> = plan
+            .ops()
+            .filter(|op| !matches!(op, LogicalOp::CreateTable { .. } | LogicalOp::DropTable { .. }))
+            .filter(|op| !ctx.dialect.supports_in_place(op))
+            .map(|op| op.table_name().to_string())
+            .collect();
+        if needs_rebuild.is_empty() {
+            return Ok(plan);
+        }
+
+        let mut ops = Vec::new();
+        let mut emitted = BTreeSet::new();
+        for op in plan.nodes.into_iter().map(|n| n.op) {
+            let table = op.table_name().to_string();
+            let is_table_level = matches!(op, LogicalOp::CreateTable { .. } | LogicalOp::DropTable { .. });
+            if is_table_level || !needs_rebuild.contains(&table) {
+                ops.push(op);
+            } else if emitted.insert(table.clone()) {
+                let (Some(from), Some(to)) = (ctx.current.tables.get(&table), ctx.desired.tables.get(&table))
+                else {
+                    return Err(Error::Schema(format!("rebuild of unknown table {table}")));
+                };
+                // Keep declared types the dialect considers equivalent, so a rebuild only
+                // changes what actually needs changing.
+                let mut to = to.clone();
+                for col in to.columns.values_mut() {
+                    if let Some(old) = from.columns.get(&col.name)
+                        && ctx.dialect.types_equivalent(&old.ty, &col.ty)
+                    {
+                        col.ty = old.ty.clone();
+                    }
+                }
+                ops.push(LogicalOp::RebuildTable { from: from.clone(), to });
+            }
+        }
+        Ok(LogicalPlan::from_ops(ops))
+    }
+}
+
+/// Orders the plan so every operation runs after the ones it depends on.
+///
+/// Ties are broken by phase (drops of constraints first, table drops last), then by the order the
+/// differ produced, so output is deterministic and reads naturally.
+pub struct DependencyOrder;
+
+impl OptimizerRule for DependencyOrder {
+    fn name(&self) -> &'static str {
+        "dependency_order"
+    }
+
+    fn apply(&self, plan: LogicalPlan, _ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        let ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        let n = ops.len();
+
+        // edges[b] = set of a such that a must run before b.
+        let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        for (b, op_b) in ops.iter().enumerate() {
+            for (a, op_a) in ops.iter().enumerate() {
+                if a != b && must_precede(op_a, op_b) {
+                    before[b].insert(a);
+                }
+            }
+        }
+
+        // Kahn's algorithm with a (phase, original index) priority queue.
+        let mut remaining: Vec<usize> = before.iter().map(BTreeSet::len).collect();
+        let mut ready: BTreeSet<(u8, usize)> =
+            (0..n).filter(|&i| remaining[i] == 0).map(|i| (phase(&ops[i]), i)).collect();
+        let mut order = Vec::with_capacity(n);
+        while let Some((_, i)) = ready.pop_first() {
+            order.push(i);
+            for b in 0..n {
+                if before[b].contains(&i) {
+                    remaining[b] -= 1;
+                    if remaining[b] == 0 {
+                        ready.insert((phase(&ops[b]), b));
+                    }
+                }
+            }
+        }
+        if order.len() != n {
+            let stuck: Vec<_> = (0..n)
+                .filter(|i| !order.contains(i))
+                .map(|i| ops[i].table_name().to_string())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            return Err(Error::Cycle(stuck.join(", ")));
+        }
+
+        let position: BTreeMap<usize, usize> = order.iter().enumerate().map(|(pos, &i)| (i, pos)).collect();
+        let mut slots: Vec<Option<LogicalOp>> = ops.into_iter().map(Some).collect();
+        let nodes = order
+            .iter()
+            .map(|&i| Node {
+                op: slots[i].take().expect("each op placed once"),
+                deps: before[i].iter().map(|a| position[a]).collect(),
+            })
+            .collect();
+        Ok(LogicalPlan { nodes })
+    }
+}
+
+fn phase(op: &LogicalOp) -> u8 {
+    match op {
+        LogicalOp::DropForeignKey { .. } | LogicalOp::DropIndex { .. } => 0,
+        LogicalOp::CreateTable { .. } => 1,
+        LogicalOp::RebuildTable { .. } => 2,
+        LogicalOp::AddColumn { .. } | LogicalOp::AlterColumn { .. } | LogicalOp::SetPrimaryKey { .. } => 3,
+        LogicalOp::DropColumn { .. } => 4,
+        LogicalOp::CreateIndex { .. } | LogicalOp::AddForeignKey { .. } => 5,
+        LogicalOp::DropTable { .. } => 6,
+    }
+}
+
+/// Tables an operation needs to exist (other than its own).
+fn referenced_tables(op: &LogicalOp) -> Vec<&str> {
+    match op {
+        LogicalOp::CreateTable { table } => table.foreign_keys.iter().map(|f| f.ref_table.as_str()).collect(),
+        LogicalOp::RebuildTable { to, .. } => to.foreign_keys.iter().map(|f| f.ref_table.as_str()).collect(),
+        LogicalOp::AddForeignKey { fk, .. } => vec![fk.ref_table.as_str()],
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .filter(|t| *t != op.table_name())
+    .collect()
+}
+
+/// Tables whose references an operation removes.
+fn released_references(op: &LogicalOp) -> Vec<&str> {
+    match op {
+        LogicalOp::DropTable { table } => table.foreign_keys.iter().map(|f| f.ref_table.as_str()).collect(),
+        LogicalOp::DropForeignKey { fk, .. } => vec![fk.ref_table.as_str()],
+        LogicalOp::RebuildTable { from, to } => from
+            .foreign_keys
+            .iter()
+            .filter(|f| !to.foreign_keys.iter().any(|t| t.same_shape(f)))
+            .map(|f| f.ref_table.as_str())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `a` must run before `b`.
+fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
+    use LogicalOp::*;
+
+    let same_table = a.table_name() == b.table_name();
+
+    // Anything that references a table runs after that table is created or reshaped.
+    let a_shapes_table = matches!(
+        a,
+        CreateTable { .. }
+            | RebuildTable { .. }
+            | AddColumn { .. }
+            | SetPrimaryKey { .. }
+            | CreateIndex { .. }
+    );
+    if a_shapes_table && referenced_tables(b).contains(&a.table_name()) {
+        return true;
+    }
+
+    // A table is dropped only after everything referencing it lets go.
+    if let DropTable { table } = b
+        && released_references(a).contains(&table.name.as_str())
+    {
+        return true;
+    }
+
+    // Constraint and key changes on a referenced table wait for referencing FKs to be dropped.
+    if let DropForeignKey { fk, .. } = a
+        && matches!(b, SetPrimaryKey { .. } | DropColumn { .. } | DropIndex { .. } | AlterColumn { .. })
+        && fk.ref_table == b.table_name()
+    {
+        return true;
+    }
+
+    if !same_table {
+        return false;
+    }
+
+    match (a, b) {
+        // A table exists before anything else touches it, and is dropped after.
+        (CreateTable { .. } | RebuildTable { .. }, _) | (_, DropTable { .. }) => true,
+        // Free up columns before changing or removing them.
+        (
+            DropIndex { .. } | DropForeignKey { .. },
+            DropColumn { .. } | AlterColumn { .. } | SetPrimaryKey { .. },
+        ) => true,
+        // Replacing an index with the same name.
+        (DropIndex { index: old, .. }, CreateIndex { index: new, .. }) => old.name == new.name,
+        // New indexes and keys need their columns in final shape.
+        (
+            AddColumn { .. } | AlterColumn { .. },
+            CreateIndex { .. } | AddForeignKey { .. } | SetPrimaryKey { .. },
+        ) => true,
+        (SetPrimaryKey { .. }, AddForeignKey { .. } | DropColumn { .. }) => true,
+        _ => false,
+    }
+}

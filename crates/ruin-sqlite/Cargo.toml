@@ -1,0 +1,13 @@
+[package]
+name = "ruin-sqlite"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ruin-core.workspace = true
+indexmap.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+ruin-hcl.workspace = true
+insta.workspace = true

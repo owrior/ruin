@@ -1,0 +1,708 @@
+//! HCL front end: parses Terraform-style schema files into a [`ruin_core::Schema`], and dumps a
+//! schema back to HCL.
+//!
+//! ```hcl
+//! table "users" {
+//!   column "id"    { type = bigint }
+//!   column "email" {
+//!     type = varchar(255)
+//!     null = false
+//!   }
+//!   primary_key { columns = [column.id] }
+//!   index "users_email_uq" {
+//!     columns = [column.email]
+//!     unique  = true
+//!   }
+//! }
+//! ```
+
+mod features;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::Path;
+
+use features::Features;
+pub use features::{FeatureDecl, FeatureValues, parse_flag};
+use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
+use ruin_core::schema::{Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+use ruin_core::types::{LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{file}: {source}")]
+    Parse { file: String, source: hcl::Error },
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{path}: {source}")]
+    Io { path: String, source: std::io::Error },
+}
+
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::Invalid(msg.into())
+}
+
+/// The result of loading schema files: the resolved schema plus the flags that shaped it.
+#[derive(Debug)]
+pub struct Loaded {
+    pub schema: Schema,
+    /// Effective value of every declared feature.
+    pub features: FeatureValues,
+    pub feature_decls: BTreeMap<String, FeatureDecl>,
+}
+
+/// Loads a schema path (a directory of `.hcl` files, or one file) with feature overrides.
+pub fn load(path: &Path, overrides: &FeatureValues) -> Result<Loaded> {
+    let files = if path.is_dir() {
+        let io = |source| Error::Io { path: path.display().to_string(), source };
+        let mut files: Vec<_> = std::fs::read_dir(path)
+            .map_err(io)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "hcl"))
+            .collect();
+        files.sort();
+        files
+    } else {
+        vec![path.to_path_buf()]
+    };
+
+    let mut sources = Vec::new();
+    for file in files {
+        let src = std::fs::read_to_string(&file)
+            .map_err(|source| Error::Io { path: file.display().to_string(), source })?;
+        sources.push((file.display().to_string(), src));
+    }
+    load_sources(&sources, overrides)
+}
+
+/// Parses a schema path with every feature at its default.
+pub fn parse_path(path: &Path) -> Result<Schema> {
+    Ok(load(path, &FeatureValues::new())?.schema)
+}
+
+pub fn parse_str(src: &str) -> Result<Schema> {
+    Ok(parse_str_with(src, &FeatureValues::new())?.schema)
+}
+
+pub fn parse_str_with(src: &str, overrides: &FeatureValues) -> Result<Loaded> {
+    load_sources(&[("<input>".to_string(), src.to_string())], overrides)
+}
+
+fn load_sources(sources: &[(String, String)], overrides: &FeatureValues) -> Result<Loaded> {
+    let mut bodies = Vec::new();
+    for (file, src) in sources {
+        let body = hcl::parse(src).map_err(|source| Error::Parse { file: file.clone(), source })?;
+        if let Some(attr) = body.attributes().next() {
+            return Err(invalid(format!("{file}: unexpected top-level attribute `{}`", attr.key.as_str())));
+        }
+        bodies.push((file.as_str(), body));
+    }
+
+    // Pass 1: flags, from all files, so any file can use any flag.
+    let features = Features::collect(bodies.iter().map(|(f, b)| (*f, b)), overrides)?;
+
+    // Pass 2: tables, with disabled elements left out.
+    let mut parser = Parser { features: &features, schema: Schema::default(), disabled: BTreeMap::new() };
+    for (file, body) in &bodies {
+        for block in body.blocks() {
+            match block.identifier.as_str() {
+                "feature" => {}
+                "table" => parser.table(block, file)?,
+                other => return Err(invalid(format!("{file}: unknown block `{other}`"))),
+            }
+        }
+    }
+    parser.check_disabled_references()?;
+
+    Ok(Loaded {
+        schema: parser.schema,
+        features: features.values.clone(),
+        feature_decls: features.decls.clone(),
+    })
+}
+
+struct Parser<'a> {
+    features: &'a Features,
+    schema: Schema,
+    /// Elements switched off by flags (`table` or `table.column`), with the reason. Used to explain
+    /// references to them, which would otherwise surface as baffling "unknown column" errors.
+    disabled: BTreeMap<String, String>,
+}
+
+impl Parser<'_> {
+    fn table(&mut self, block: &Block, file: &str) -> Result<()> {
+        let name = label(block)?;
+        let ctx = format!("table {name}");
+        check_attrs(&block.body, &ctx, &["enabled"])?;
+        if !self.features.enabled(&block.body, &ctx)? {
+            self.disabled.insert(name, self.features.reason(&block.body));
+            return Ok(());
+        }
+        if self.schema.tables.contains_key(&name) {
+            return Err(invalid(format!("{file}: table `{name}` defined twice")));
+        }
+
+        let mut table = Table {
+            name: name.clone(),
+            columns: Default::default(),
+            primary_key: None,
+            indexes: Default::default(),
+            foreign_keys: Vec::new(),
+        };
+
+        for child in block.body.blocks() {
+            let kind = child.identifier.as_str();
+            if kind != "primary_key" && !self.features.enabled(&child.body, &ctx)? {
+                if kind == "column" {
+                    let col = label(child)?;
+                    self.disabled.insert(format!("{name}.{col}"), self.features.reason(&child.body));
+                }
+                continue;
+            }
+            match kind {
+                "column" => {
+                    let col = parse_column(child, &ctx)?;
+                    if table.columns.insert(col.name.clone(), col).is_some() {
+                        return Err(invalid(format!("{ctx}: duplicate column")));
+                    }
+                }
+                "primary_key" => {
+                    if table.primary_key.is_some() {
+                        return Err(invalid(format!("{ctx}: more than one primary_key")));
+                    }
+                    check_attrs(&child.body, &ctx, &["columns"])?;
+                    table.primary_key = Some(PrimaryKey { columns: column_list(&child.body, &ctx)? });
+                }
+                "index" => {
+                    let index_name = label(child)?;
+                    let ictx = format!("{ctx}, index {index_name}");
+                    check_attrs(&child.body, &ictx, &["columns", "unique", "enabled"])?;
+                    let index = Index {
+                        name: index_name.clone(),
+                        columns: column_list(&child.body, &ictx)?,
+                        unique: bool_attr(&child.body, "unique", false, &ictx)?,
+                    };
+                    table.indexes.insert(index_name, index);
+                }
+                "foreign_key" => table.foreign_keys.push(parse_foreign_key(child, &ctx)?),
+                "dialect" => return Err(invalid(format!("{ctx}: `dialect` blocks are not supported yet"))),
+                other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
+            }
+        }
+        self.schema.tables.insert(name, table);
+        Ok(())
+    }
+
+    fn check_disabled_references(&self) -> Result<()> {
+        let mut problems = BTreeSet::new();
+        let mut check = |owner: &str, what: &str, key: String| {
+            if let Some(reason) = self.disabled.get(&key) {
+                problems.insert(format!("{owner}: {what} `{key}` is disabled ({reason})"));
+            }
+        };
+        for table in self.schema.tables.values() {
+            let t = &table.name;
+            let pk_cols = table.primary_key.iter().flat_map(|pk| &pk.columns);
+            for col in pk_cols {
+                check(&format!("table {t}, primary_key"), "column", format!("{t}.{col}"));
+            }
+            for index in table.indexes.values() {
+                for col in &index.columns {
+                    check(&format!("table {t}, index {}", index.name), "column", format!("{t}.{col}"));
+                }
+            }
+            for fk in &table.foreign_keys {
+                let owner = format!("table {t}, foreign_key {}", fk.display_name(t));
+                for col in &fk.columns {
+                    check(&owner, "column", format!("{t}.{col}"));
+                }
+                check(&owner, "referenced table", fk.ref_table.clone());
+                for col in &fk.ref_columns {
+                    check(&owner, "referenced column", format!("{}.{col}", fk.ref_table));
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid(problems.into_iter().collect::<Vec<_>>().join("\n")))
+        }
+    }
+}
+
+fn label(block: &Block) -> Result<String> {
+    match block.labels.as_slice() {
+        [l] => Ok(match l {
+            BlockLabel::String(s) => s.clone(),
+            BlockLabel::Identifier(i) => i.as_str().to_string(),
+        }),
+        _ => Err(invalid(format!("`{}` block needs exactly one label", block.identifier.as_str()))),
+    }
+}
+
+/// Rejects attributes outside `allowed`, so typos fail loudly.
+fn check_attrs(body: &Body, ctx: &str, allowed: &[&str]) -> Result<()> {
+    for attr in body.attributes() {
+        if !allowed.contains(&attr.key.as_str()) {
+            return Err(invalid(format!("{ctx}: unknown attribute `{}`", attr.key.as_str())));
+        }
+    }
+    Ok(())
+}
+
+fn attr<'a>(body: &'a Body, key: &str) -> Option<&'a Expression> {
+    body.attributes().find(|a| a.key.as_str() == key).map(|a| &a.expr)
+}
+
+fn bool_attr(body: &Body, key: &str, default: bool, ctx: &str) -> Result<bool> {
+    match attr(body, key) {
+        None => Ok(default),
+        Some(Expression::Bool(b)) => Ok(*b),
+        Some(_) => Err(invalid(format!("{ctx}: `{key}` must be true or false"))),
+    }
+}
+
+fn parse_column(block: &Block, table_ctx: &str) -> Result<Column> {
+    let name = label(block)?;
+    let ctx = format!("{table_ctx}, column {name}");
+    check_attrs(&block.body, &ctx, &["type", "null", "default", "identity", "enabled"])?;
+
+    let ty = match attr(&block.body, "type") {
+        Some(expr) => parse_type(expr).map_err(|e| invalid(format!("{ctx}: {e}")))?,
+        None => return Err(invalid(format!("{ctx}: missing `type`"))),
+    };
+    let default = match attr(&block.body, "default") {
+        None | Some(Expression::Null) => None,
+        Some(expr) => Some(parse_default(expr).map_err(|e| invalid(format!("{ctx}: {e}")))?),
+    };
+
+    Ok(Column {
+        name,
+        ty,
+        nullable: bool_attr(&block.body, "null", true, &ctx)?,
+        default,
+        identity: bool_attr(&block.body, "identity", false, &ctx)?,
+    })
+}
+
+/// Accepts `bigint`, `varchar(255)`, `decimal(10, 2)`, `native("citext")`, or a quoted
+/// `"varchar(255)"`.
+fn parse_type(expr: &Expression) -> Result<LogicalType, String> {
+    let neutral = |name: &str, args: &[u32]| {
+        lookup_alias(NEUTRAL_ALIASES, name)
+            .map(|family| family.with_args(args))
+            .ok_or_else(|| format!("unknown type `{name}` (use native(\"...\") for engine-specific types)"))
+    };
+    match expr {
+        Expression::Variable(v) => neutral(v.as_str(), &[]),
+        Expression::String(s) => {
+            let (base, args) = split_type_name(s);
+            neutral(&base, &args)
+        }
+        Expression::FuncCall(call) => {
+            let fname = call.name.name.as_str();
+            if fname == "native" {
+                return match call.args.as_slice() {
+                    [Expression::String(s)] => Ok(LogicalType::Native(s.clone())),
+                    _ => Err("native() takes one string argument".into()),
+                };
+            }
+            let args = call
+                .args
+                .iter()
+                .map(|a| match a {
+                    Expression::Number(n) => n.as_u64().map(|v| v as u32).ok_or(()),
+                    _ => Err(()),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| format!("arguments to `{fname}` must be whole numbers"))?;
+            neutral(fname, &args)
+        }
+        _ => Err("`type` must be a type name such as bigint or varchar(255)".into()),
+    }
+}
+
+/// Literals become SQL literals; `sql("...")` passes an expression through verbatim.
+fn parse_default(expr: &Expression) -> Result<String, String> {
+    match expr {
+        Expression::Number(n) => Ok(n.to_string()),
+        Expression::Bool(true) => Ok("TRUE".into()),
+        Expression::Bool(false) => Ok("FALSE".into()),
+        Expression::String(s) => Ok(format!("'{}'", s.replace('\'', "''"))),
+        Expression::FuncCall(call) if call.name.name.as_str() == "sql" => match call.args.as_slice() {
+            [Expression::String(s)] => Ok(s.clone()),
+            _ => Err("sql() takes one string argument".into()),
+        },
+        _ => Err("`default` must be a number, string, bool, or sql(\"...\")".into()),
+    }
+}
+
+/// `columns = [column.a, column.b]` or `columns = ["a", "b"]`.
+fn column_list(body: &Body, ctx: &str) -> Result<Vec<String>> {
+    let Some(Expression::Array(items)) = attr(body, "columns") else {
+        return Err(invalid(format!("{ctx}: `columns` must be a list")));
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Expression::String(s) => Ok(s.clone()),
+            Expression::Traversal(t) => match (&t.expr, t.operators.as_slice()) {
+                (Expression::Variable(v), [TraversalOperator::GetAttr(col)]) if v.as_str() == "column" => {
+                    Ok(col.as_str().to_string())
+                }
+                _ => Err(invalid(format!("{ctx}: expected column.<name>"))),
+            },
+            _ => Err(invalid(format!("{ctx}: expected column.<name>"))),
+        })
+        .collect()
+}
+
+/// `references = [table.users.column.id]` or `references = ["users.id"]`.
+fn reference_list(body: &Body, ctx: &str) -> Result<(String, Vec<String>)> {
+    let Some(Expression::Array(items)) = attr(body, "references") else {
+        return Err(invalid(format!("{ctx}: `references` must be a list")));
+    };
+    let mut table: Option<String> = None;
+    let mut columns = Vec::new();
+    for item in items {
+        let (t, c) = match item {
+            Expression::String(s) => s
+                .split_once('.')
+                .map(|(t, c)| (t.to_string(), c.to_string()))
+                .ok_or_else(|| invalid(format!("{ctx}: expected \"table.column\"")))?,
+            Expression::Traversal(tr) => match (&tr.expr, tr.operators.as_slice()) {
+                (
+                    Expression::Variable(v),
+                    [
+                        TraversalOperator::GetAttr(t),
+                        TraversalOperator::GetAttr(kw),
+                        TraversalOperator::GetAttr(c),
+                    ],
+                ) if v.as_str() == "table" && kw.as_str() == "column" => {
+                    (t.as_str().to_string(), c.as_str().to_string())
+                }
+                _ => return Err(invalid(format!("{ctx}: expected table.<table>.column.<column>"))),
+            },
+            _ => return Err(invalid(format!("{ctx}: expected table.<table>.column.<column>"))),
+        };
+        match &table {
+            Some(existing) if *existing != t => {
+                return Err(invalid(format!("{ctx}: all references must point at one table")));
+            }
+            _ => table = Some(t),
+        }
+        columns.push(c);
+    }
+    let table = table.ok_or_else(|| invalid(format!("{ctx}: `references` is empty")))?;
+    Ok((table, columns))
+}
+
+fn parse_action(body: &Body, key: &str, ctx: &str) -> Result<ReferentialAction> {
+    let word = match attr(body, key) {
+        None => return Ok(ReferentialAction::NoAction),
+        Some(Expression::Variable(v)) => v.as_str().to_string(),
+        Some(Expression::String(s)) => s.clone(),
+        Some(_) => return Err(invalid(format!("{ctx}: `{key}` must be an action name"))),
+    };
+    match word.as_str() {
+        "no_action" => Ok(ReferentialAction::NoAction),
+        "restrict" => Ok(ReferentialAction::Restrict),
+        "cascade" => Ok(ReferentialAction::Cascade),
+        "set_null" => Ok(ReferentialAction::SetNull),
+        "set_default" => Ok(ReferentialAction::SetDefault),
+        other => Err(invalid(format!(
+            "{ctx}: unknown action `{other}` (no_action, restrict, cascade, set_null, set_default)"
+        ))),
+    }
+}
+
+fn parse_foreign_key(block: &Block, table_ctx: &str) -> Result<ForeignKey> {
+    let name = label(block)?;
+    let ctx = format!("{table_ctx}, foreign_key {name}");
+    check_attrs(&block.body, &ctx, &["columns", "references", "on_delete", "on_update", "enabled"])?;
+    let (ref_table, ref_columns) = reference_list(&block.body, &ctx)?;
+    Ok(ForeignKey {
+        name: Some(name),
+        columns: column_list(&block.body, &ctx)?,
+        ref_table,
+        ref_columns,
+        on_delete: parse_action(&block.body, "on_delete", &ctx)?,
+        on_update: parse_action(&block.body, "on_update", &ctx)?,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dump
+// ---------------------------------------------------------------------------------------------
+
+/// Renders a schema as HCL that [`parse_str`] reads back to the same schema.
+pub fn to_hcl(schema: &Schema) -> String {
+    let mut out = String::new();
+    for (i, table) in schema.tables.values().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        writeln!(out, "table {:?} {{", table.name).unwrap();
+        for col in table.columns.values() {
+            writeln!(out, "  column {:?} {{", col.name).unwrap();
+            writeln!(out, "    type = {}", col.ty).unwrap();
+            if !col.nullable {
+                out.push_str("    null = false\n");
+            }
+            if let Some(d) = &col.default {
+                writeln!(out, "    default = {}", default_to_hcl(d)).unwrap();
+            }
+            if col.identity {
+                out.push_str("    identity = true\n");
+            }
+            out.push_str("  }\n");
+        }
+        if let Some(pk) = &table.primary_key {
+            writeln!(out, "\n  primary_key {{\n    columns = {}\n  }}", column_refs(&pk.columns)).unwrap();
+        }
+        for index in table.indexes.values() {
+            writeln!(out, "\n  index {:?} {{", index.name).unwrap();
+            writeln!(out, "    columns = {}", column_refs(&index.columns)).unwrap();
+            if index.unique {
+                out.push_str("    unique  = true\n");
+            }
+            out.push_str("  }\n");
+        }
+        for fk in &table.foreign_keys {
+            writeln!(out, "\n  foreign_key {:?} {{", fk.display_name(&table.name)).unwrap();
+            writeln!(out, "    columns    = {}", column_refs(&fk.columns)).unwrap();
+            let refs: Vec<_> =
+                fk.ref_columns.iter().map(|c| format!("table.{}.column.{c}", fk.ref_table)).collect();
+            writeln!(out, "    references = [{}]", refs.join(", ")).unwrap();
+            for (key, action) in [("on_delete", fk.on_delete), ("on_update", fk.on_update)] {
+                if action != ReferentialAction::NoAction {
+                    writeln!(out, "    {key:<10} = {}", action_word(action)).unwrap();
+                }
+            }
+            out.push_str("  }\n");
+        }
+        out.push_str("}\n");
+    }
+    out
+}
+
+fn column_refs(cols: &[String]) -> String {
+    let refs: Vec<_> = cols.iter().map(|c| format!("column.{c}")).collect();
+    format!("[{}]", refs.join(", "))
+}
+
+fn action_word(action: ReferentialAction) -> &'static str {
+    match action {
+        ReferentialAction::NoAction => "no_action",
+        ReferentialAction::Restrict => "restrict",
+        ReferentialAction::Cascade => "cascade",
+        ReferentialAction::SetNull => "set_null",
+        ReferentialAction::SetDefault => "set_default",
+    }
+}
+
+fn default_to_hcl(sql: &str) -> String {
+    let s = sql.trim();
+    if s.parse::<f64>().is_ok() {
+        return s.to_string();
+    }
+    match s.to_ascii_uppercase().as_str() {
+        "TRUE" => return "true".into(),
+        "FALSE" => return "false".into(),
+        _ => {}
+    }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\''))
+        && !inner.replace("''", "").contains('\'')
+    {
+        return format!("{:?}", inner.replace("''", "'"));
+    }
+    format!("sql({s:?})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLOG: &str = r#"
+table "users" {
+  column "id" {
+    type     = bigint
+    identity = true
+  }
+  column "email" {
+    type = varchar(255)
+    null = false
+  }
+  column "status" {
+    type    = text
+    default = "active"
+  }
+  column "balance" {
+    type    = decimal(10, 2)
+    default = 0
+  }
+  column "created_at" {
+    type    = timestamp
+    default = sql("CURRENT_TIMESTAMP")
+  }
+
+  primary_key { columns = [column.id] }
+
+  index "users_email_uq" {
+    columns = [column.email]
+    unique  = true
+  }
+}
+
+table "posts" {
+  column "id"      { type = bigint }
+  column "user_id" { type = bigint }
+  column "meta"    { type = native("citext") }
+
+  primary_key { columns = [column.id] }
+
+  foreign_key "posts_user_fk" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+
+    #[test]
+    fn parses_blog_schema() {
+        let schema = parse_str(BLOG).unwrap();
+        let users = &schema.tables["users"];
+        assert_eq!(users.columns["id"].ty, LogicalType::Int { bits: 64 });
+        assert!(users.columns["id"].identity);
+        assert_eq!(users.columns["email"].ty, LogicalType::Varchar { len: Some(255) });
+        assert!(!users.columns["email"].nullable);
+        assert_eq!(users.columns["status"].default.as_deref(), Some("'active'"));
+        assert_eq!(users.columns["created_at"].default.as_deref(), Some("CURRENT_TIMESTAMP"));
+        assert!(users.indexes["users_email_uq"].unique);
+
+        let posts = &schema.tables["posts"];
+        assert_eq!(posts.columns["meta"].ty, LogicalType::Native("citext".into()));
+        let fk = &posts.foreign_keys[0];
+        assert_eq!(fk.ref_table, "users");
+        assert_eq!(fk.ref_columns, vec!["id"]);
+        assert_eq!(fk.on_delete, ReferentialAction::Cascade);
+        schema.validate().unwrap();
+    }
+
+    #[test]
+    fn dump_round_trips() {
+        let schema = parse_str(BLOG).unwrap();
+        let dumped = to_hcl(&schema);
+        let reparsed = parse_str(&dumped).unwrap_or_else(|e| panic!("{e}\n---\n{dumped}"));
+        assert_eq!(schema, reparsed, "\n{dumped}");
+    }
+
+    #[test]
+    fn rejects_typos() {
+        let err = parse_str("table \"t\" {\n  column \"a\" { tpye = int }\n}").unwrap_err();
+        assert!(err.to_string().contains("unknown attribute `tpye`"), "{err}");
+        let err = parse_str("table \"t\" {\n  column \"a\" { type = intt }\n}").unwrap_err();
+        assert!(err.to_string().contains("unknown type `intt`"), "{err}");
+    }
+
+    const FLAGGED: &str = r#"
+feature "billing_v2" { default = false }
+feature "audit" { default = true }
+
+table "users" {
+  column "id" { type = bigint }
+  column "plan_tier" {
+    type    = text
+    enabled = feature.billing_v2
+  }
+  column "legacy_plan" {
+    type    = text
+    enabled = !feature.billing_v2
+  }
+  column "audited_at" {
+    type    = timestamp
+    enabled = feature.audit && feature.billing_v2
+  }
+
+  index "users_tier_idx" {
+    columns = [column.plan_tier]
+    enabled = feature.billing_v2
+  }
+}
+
+table "invoices" {
+  enabled = feature.billing_v2
+  column "id" { type = bigint }
+}
+"#;
+
+    fn flags(pairs: &[(&str, bool)]) -> FeatureValues {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    #[test]
+    fn flags_default_off() {
+        let loaded = parse_str_with(FLAGGED, &FeatureValues::new()).unwrap();
+        let users = &loaded.schema.tables["users"];
+        assert!(!loaded.schema.tables.contains_key("invoices"));
+        assert!(users.columns.contains_key("legacy_plan"));
+        assert!(!users.columns.contains_key("plan_tier"));
+        assert!(!users.columns.contains_key("audited_at"));
+        assert!(users.indexes.is_empty());
+        assert_eq!(loaded.features, flags(&[("audit", true), ("billing_v2", false)]));
+    }
+
+    #[test]
+    fn flags_override_on() {
+        let loaded = parse_str_with(FLAGGED, &flags(&[("billing_v2", true)])).unwrap();
+        let users = &loaded.schema.tables["users"];
+        assert!(loaded.schema.tables.contains_key("invoices"));
+        assert!(users.columns.contains_key("plan_tier"));
+        assert!(users.columns.contains_key("audited_at"));
+        assert!(!users.columns.contains_key("legacy_plan"));
+        assert!(users.indexes.contains_key("users_tier_idx"));
+    }
+
+    #[test]
+    fn unknown_flags_are_errors() {
+        let err = parse_str_with(FLAGGED, &flags(&[("nope", true)])).unwrap_err();
+        assert!(err.to_string().contains("unknown feature `nope`"), "{err}");
+
+        let src = "table \"t\" {\n  enabled = feature.missing\n  column \"a\" { type = int }\n}";
+        let err = parse_str(src).unwrap_err();
+        assert!(err.to_string().contains("unknown feature `missing`"), "{err}");
+    }
+
+    #[test]
+    fn references_to_disabled_elements_explain_why() {
+        let src = r#"
+feature "billing_v2" {}
+
+table "invoices" {
+  enabled = feature.billing_v2
+  column "id" { type = bigint }
+}
+
+table "payments" {
+  column "invoice_id" { type = bigint }
+  foreign_key "payments_invoice_fk" {
+    columns    = [column.invoice_id]
+    references = [table.invoices.column.id]
+  }
+}
+"#;
+        let err = parse_str(src).unwrap_err().to_string();
+        assert!(err.contains("referenced table `invoices` is disabled (billing_v2=off)"), "{err}");
+    }
+
+    #[test]
+    fn parses_cli_flags() {
+        assert_eq!(parse_flag("billing_v2=on").unwrap(), ("billing_v2".into(), true));
+        assert_eq!(parse_flag("x=false").unwrap(), ("x".into(), false));
+        assert!(parse_flag("x").is_err());
+        assert!(parse_flag("x=maybe").is_err());
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "ruin-postgres"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ruin-core.workspace = true
+
+[dev-dependencies]
+ruin-hcl.workspace = true
+insta.workspace = true

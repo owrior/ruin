@@ -1,0 +1,6 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+
+Plan: 0 to add, 0 to change, 0 to destroy.

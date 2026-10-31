@@ -1,0 +1,9 @@
+[package]
+name = "ruin-hcl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ruin-core.workspace = true
+hcl-rs.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,29 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 ± rebuild table posts
+      ~ user_id: set not null
+      ~ title: set not null
+      ~ title: default none -> 'untitled'
+      - legacy
+      + foreign key (user_id) -> users(id)
+      ! table rewrite: posts is recreated and its rows copied
+      ! DATA LOSS: drops column posts.legacy
+      ! may fail: posts.user_id: fails if any row is NULL
+      ! may fail: posts.title: fails if any row is NULL
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_posts" (
+  "id" INTEGER NOT NULL,
+  "user_id" INTEGER NOT NULL,
+  "title" TEXT NOT NULL DEFAULT 'untitled',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "posts_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+);
+INSERT INTO "_ruin_new_posts" ("id", "user_id", "title") SELECT "id", "user_id", "title" FROM "posts";
+DROP TABLE "posts";
+ALTER TABLE "_ruin_new_posts" RENAME TO "posts";
+CREATE INDEX "posts_title_idx" ON "posts" ("title");

@@ -1,0 +1,20 @@
+---
+source: crates/ruin-postgres/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + add column users.nickname
+      nickname text
+#1 + add column users.karma
+      karma int not null default 0
+#2 + create index users_nickname_idx on users (nickname)  (after #0, #1)
+
+Plan: 3 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "users" ADD COLUMN "nickname" text;
+
+-- #1
+ALTER TABLE "users" ADD COLUMN "karma" integer NOT NULL DEFAULT 0;
+
+-- #2
+CREATE INDEX "users_nickname_idx" ON "users" ("nickname");

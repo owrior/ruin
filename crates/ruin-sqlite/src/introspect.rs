@@ -1,0 +1,164 @@
+use std::collections::BTreeMap;
+
+use indexmap::IndexMap;
+use ruin_core::schema::{Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+use ruin_core::{Dialect, Error, Result};
+use rusqlite::Connection;
+
+use crate::dialect::SqliteDialect;
+
+fn db_err(e: rusqlite::Error) -> Error {
+    Error::Database(e.to_string())
+}
+
+pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, sql FROM sqlite_schema
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_ruin_%'
+             ORDER BY name",
+        )
+        .map_err(db_err)?;
+    let tables: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))
+        .map_err(db_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_err)?;
+
+    let mut schema = Schema::default();
+    for (name, sql) in tables {
+        let table = introspect_table(conn, dialect, &name, &sql)?;
+        schema.tables.insert(name, table);
+    }
+    Ok(schema)
+}
+
+fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql: &str) -> Result<Table> {
+    let mut columns: IndexMap<String, Column> = IndexMap::new();
+    let mut pk_cols: Vec<(i64, String)> = Vec::new();
+
+    let mut stmt = conn
+        .prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([name], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(db_err)?;
+    for row in rows {
+        let (col, ty, notnull, default, pk) = row.map_err(db_err)?;
+        if pk > 0 {
+            pk_cols.push((pk, col.clone()));
+        }
+        columns.insert(
+            col.clone(),
+            Column {
+                name: col,
+                ty: dialect.parse_native_type(&ty),
+                nullable: !notnull,
+                default,
+                identity: false,
+            },
+        );
+    }
+
+    pk_cols.sort();
+    let primary_key =
+        (!pk_cols.is_empty()).then(|| PrimaryKey { columns: pk_cols.into_iter().map(|(_, c)| c).collect() });
+
+    // AUTOINCREMENT is only legal on the rowid alias, i.e. a single INTEGER PRIMARY KEY.
+    if sql.to_ascii_uppercase().contains("AUTOINCREMENT")
+        && let Some(pk) = &primary_key
+        && let [only] = pk.columns.as_slice()
+        && let Some(col) = columns.get_mut(only)
+    {
+        col.identity = true;
+    }
+
+    Ok(Table {
+        name: name.to_string(),
+        columns,
+        primary_key,
+        indexes: introspect_indexes(conn, name)?,
+        foreign_keys: introspect_foreign_keys(conn, name)?,
+    })
+}
+
+fn introspect_indexes(conn: &Connection, table: &str) -> Result<BTreeMap<String, Index>> {
+    // origin 'c' = CREATE INDEX; 'pk' and 'u' are implied by table constraints.
+    let mut stmt = conn
+        .prepare("SELECT name, \"unique\" FROM pragma_index_list(?1) WHERE origin = 'c' ORDER BY name")
+        .map_err(db_err)?;
+    let list: Vec<(String, bool)> = stmt
+        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_err)?;
+
+    let mut cols_stmt =
+        conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno").map_err(db_err)?;
+    let mut indexes = BTreeMap::new();
+    for (name, unique) in list {
+        let columns: Vec<String> = cols_stmt
+            .query_map([&name], |r| r.get(0))
+            .map_err(db_err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db_err)?;
+        indexes.insert(name.clone(), Index { name, columns, unique });
+    }
+    Ok(indexes)
+}
+
+fn introspect_foreign_keys(conn: &Connection, table: &str) -> Result<Vec<ForeignKey>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete
+             FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([table], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(db_err)?;
+
+    let mut fks: Vec<(i64, ForeignKey)> = Vec::new();
+    for row in rows {
+        let (id, ref_table, from, to, on_update, on_delete) = row.map_err(db_err)?;
+        if fks.last().is_none_or(|(last, _)| *last != id) {
+            let action = |s: &str| {
+                ReferentialAction::from_sql(s)
+                    .ok_or_else(|| Error::Database(format!("unknown referential action {s}")))
+            };
+            fks.push((
+                id,
+                ForeignKey {
+                    name: None,
+                    columns: Vec::new(),
+                    ref_table,
+                    ref_columns: Vec::new(),
+                    on_delete: action(&on_delete)?,
+                    on_update: action(&on_update)?,
+                },
+            ));
+        }
+        let fk = &mut fks.last_mut().expect("pushed above").1;
+        fk.columns.push(from);
+        // `to` is NULL when the FK implicitly targets the parent's primary key.
+        fk.ref_columns.push(to.unwrap_or_default());
+    }
+    Ok(fks.into_iter().map(|(_, fk)| fk).collect())
+}

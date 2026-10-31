@@ -1,0 +1,10 @@
+[env.dev]
+url    = "sqlite://dev.db"
+schema = "schema"
+
+[env.dev.features]
+comments = true
+
+[env.prod]
+url    = "sqlite://prod.db"
+schema = "schema"

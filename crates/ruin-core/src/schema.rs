@@ -1,0 +1,170 @@
+use std::collections::BTreeMap;
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+use crate::types::LogicalType;
+
+// TODO: named schemas / namespaces (Postgres `schema`, MySQL databases). SQLite has none, so
+// tables are keyed by bare name for now.
+
+/// A complete, dialect-neutral description of a database schema.
+///
+/// Both sides of a diff use this shape: the desired state parsed from HCL and the current state
+/// introspected from a live database.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Schema {
+    pub tables: BTreeMap<String, Table>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Table {
+    pub name: String,
+    /// Column order is significant: it is the order used when creating the table.
+    pub columns: IndexMap<String, Column>,
+    pub primary_key: Option<PrimaryKey>,
+    pub indexes: BTreeMap<String, Index>,
+    /// Foreign keys are matched structurally, not by name, because some engines (SQLite) do not
+    /// report constraint names back.
+    pub foreign_keys: Vec<ForeignKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Column {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: LogicalType,
+    pub nullable: bool,
+    /// Default expression as SQL text, e.g. `0`, `'draft'`, `CURRENT_TIMESTAMP`.
+    pub default: Option<String>,
+    /// Auto-generated integer key (`AUTOINCREMENT`, `GENERATED ... AS IDENTITY`, ...).
+    pub identity: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimaryKey {
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Index {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKey {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    pub on_delete: ReferentialAction,
+    pub on_update: ReferentialAction,
+}
+
+impl ForeignKey {
+    /// Structural identity, ignoring the (possibly unreported) constraint name.
+    pub fn same_shape(&self, other: &ForeignKey) -> bool {
+        self.columns == other.columns
+            && self.ref_table == other.ref_table
+            && self.ref_columns == other.ref_columns
+            && self.on_delete == other.on_delete
+            && self.on_update == other.on_update
+    }
+
+    pub fn display_name(&self, table: &str) -> String {
+        self.name.clone().unwrap_or_else(|| format!("{table}_{}_fkey", self.columns.join("_")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferentialAction {
+    #[default]
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl ReferentialAction {
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            ReferentialAction::NoAction => "NO ACTION",
+            ReferentialAction::Restrict => "RESTRICT",
+            ReferentialAction::Cascade => "CASCADE",
+            ReferentialAction::SetNull => "SET NULL",
+            ReferentialAction::SetDefault => "SET DEFAULT",
+        }
+    }
+
+    pub fn from_sql(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "NO ACTION" | "" => Some(ReferentialAction::NoAction),
+            "RESTRICT" => Some(ReferentialAction::Restrict),
+            "CASCADE" => Some(ReferentialAction::Cascade),
+            "SET NULL" => Some(ReferentialAction::SetNull),
+            "SET DEFAULT" => Some(ReferentialAction::SetDefault),
+            _ => None,
+        }
+    }
+}
+
+impl Schema {
+    /// Applies invariants every engine enforces, so both diff sides agree on them.
+    pub fn normalize(&mut self) {
+        for table in self.tables.values_mut() {
+            if let Some(pk) = &table.primary_key {
+                for name in &pk.columns {
+                    if let Some(col) = table.columns.get_mut(name) {
+                        col.nullable = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Checks references inside the schema (columns named by keys and indexes exist, foreign keys
+    /// point at real tables and columns).
+    pub fn validate(&self) -> Result<(), String> {
+        let mut problems = Vec::new();
+        for table in self.tables.values() {
+            let has = |c: &String| table.columns.contains_key(c);
+            if let Some(pk) = &table.primary_key {
+                for c in pk.columns.iter().filter(|c| !has(c)) {
+                    problems.push(format!("{}: primary key references unknown column {c}", table.name));
+                }
+            }
+            for index in table.indexes.values() {
+                for c in index.columns.iter().filter(|c| !has(c)) {
+                    problems.push(format!("{}.{}: unknown column {c}", table.name, index.name));
+                }
+            }
+            for fk in &table.foreign_keys {
+                for c in fk.columns.iter().filter(|c| !has(c)) {
+                    problems.push(format!("{}: foreign key uses unknown column {c}", table.name));
+                }
+                match self.tables.get(&fk.ref_table) {
+                    None => problems.push(format!(
+                        "{}: foreign key references unknown table {}",
+                        table.name, fk.ref_table
+                    )),
+                    Some(target) => {
+                        for c in fk.ref_columns.iter().filter(|c| !target.columns.contains_key(*c)) {
+                            problems.push(format!(
+                                "{}: foreign key references unknown column {}.{c}",
+                                table.name, fk.ref_table
+                            ));
+                        }
+                    }
+                }
+                if fk.columns.len() != fk.ref_columns.len() {
+                    problems.push(format!("{}: foreign key column count mismatch", table.name));
+                }
+            }
+        }
+        if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
+    }
+}

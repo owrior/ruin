@@ -1,0 +1,382 @@
+use std::fmt::{self, Write as _};
+
+use serde::{Deserialize, Serialize};
+
+use crate::schema::{Column, ForeignKey, Index, PrimaryKey, Table};
+
+pub type NodeId = usize;
+
+/// Dialect-neutral description of the schema changes to make.
+///
+/// Produced by the differ, rewritten by optimizer rules, then ordered so that every node appears
+/// after the nodes it depends on. `deps` holds indices into `nodes`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LogicalPlan {
+    pub nodes: Vec<Node>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub op: LogicalOp,
+    pub deps: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LogicalOp {
+    CreateTable {
+        table: Table,
+    },
+    DropTable {
+        table: Table,
+    },
+    AddColumn {
+        table: String,
+        column: Column,
+    },
+    DropColumn {
+        table: String,
+        column: Column,
+    },
+    AlterColumn {
+        table: String,
+        from: Column,
+        to: Column,
+    },
+    SetPrimaryKey {
+        table: String,
+        from: Option<PrimaryKey>,
+        to: Option<PrimaryKey>,
+    },
+    CreateIndex {
+        table: String,
+        index: Index,
+    },
+    DropIndex {
+        table: String,
+        index: Index,
+    },
+    AddForeignKey {
+        table: String,
+        fk: ForeignKey,
+    },
+    DropForeignKey {
+        table: String,
+        fk: ForeignKey,
+    },
+    /// Recreate a table wholesale and copy rows across. Never produced by the differ; introduced
+    /// by the optimizer when a dialect cannot perform some change in place.
+    RebuildTable {
+        from: Table,
+        to: Table,
+    },
+}
+
+/// Risk attached to an operation, shown in the plan and gated at apply time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum Hazard {
+    /// Rows or values are irrecoverably deleted.
+    DataLoss(String),
+    /// The whole table is rewritten; slow and lock-heavy on large tables.
+    TableRewrite(String),
+    /// May fail depending on existing data (narrowing a type, adding NOT NULL, ...).
+    MayFail(String),
+}
+
+impl Hazard {
+    pub fn is_destructive(&self) -> bool {
+        matches!(self, Hazard::DataLoss(_))
+    }
+}
+
+impl fmt::Display for Hazard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Hazard::DataLoss(d) => write!(f, "DATA LOSS: {d}"),
+            Hazard::TableRewrite(d) => write!(f, "table rewrite: {d}"),
+            Hazard::MayFail(d) => write!(f, "may fail: {d}"),
+        }
+    }
+}
+
+/// Plan summary counts, in Terraform's create / change / destroy vocabulary.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    pub create: usize,
+    pub change: usize,
+    pub destroy: usize,
+}
+
+impl LogicalOp {
+    pub fn table_name(&self) -> &str {
+        match self {
+            LogicalOp::CreateTable { table } | LogicalOp::DropTable { table } => &table.name,
+            LogicalOp::RebuildTable { to, .. } => &to.name,
+            LogicalOp::AddColumn { table, .. }
+            | LogicalOp::DropColumn { table, .. }
+            | LogicalOp::AlterColumn { table, .. }
+            | LogicalOp::SetPrimaryKey { table, .. }
+            | LogicalOp::CreateIndex { table, .. }
+            | LogicalOp::DropIndex { table, .. }
+            | LogicalOp::AddForeignKey { table, .. }
+            | LogicalOp::DropForeignKey { table, .. } => table,
+        }
+    }
+
+    pub fn hazards(&self) -> Vec<Hazard> {
+        match self {
+            LogicalOp::DropTable { table } => {
+                vec![Hazard::DataLoss(format!("drops table {} and all its rows", table.name))]
+            }
+            LogicalOp::DropColumn { table, column } => {
+                vec![Hazard::DataLoss(format!("drops column {table}.{}", column.name))]
+            }
+            LogicalOp::AddColumn { table, column } if !column.nullable && column.default.is_none() => {
+                vec![Hazard::MayFail(format!(
+                    "{table}.{} is NOT NULL without a default; fails if the table has rows",
+                    column.name
+                ))]
+            }
+            LogicalOp::AlterColumn { table, from, to } => {
+                let mut hazards = Vec::new();
+                if from.ty != to.ty {
+                    hazards.push(Hazard::MayFail(format!(
+                        "{table}.{}: existing values must convert from {} to {}",
+                        to.name, from.ty, to.ty
+                    )));
+                }
+                if from.nullable && !to.nullable {
+                    hazards.push(Hazard::MayFail(format!("{table}.{}: fails if any row is NULL", to.name)));
+                }
+                hazards
+            }
+            LogicalOp::RebuildTable { from, to } => {
+                let mut hazards =
+                    vec![Hazard::TableRewrite(format!("{} is recreated and its rows copied", to.name))];
+                for col in from.columns.values().filter(|c| !to.columns.contains_key(&c.name)) {
+                    hazards.push(Hazard::DataLoss(format!("drops column {}.{}", to.name, col.name)));
+                }
+                for col in to.columns.values() {
+                    match from.columns.get(&col.name) {
+                        None if !col.nullable && col.default.is_none() => {
+                            hazards.push(Hazard::MayFail(format!(
+                                "{}.{} is NOT NULL without a default; fails if the table has rows",
+                                to.name, col.name
+                            )));
+                        }
+                        Some(old) if old.nullable && !col.nullable => {
+                            hazards.push(Hazard::MayFail(format!(
+                                "{}.{}: fails if any row is NULL",
+                                to.name, col.name
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                hazards
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Terraform-style marker: `+` create, `-` destroy, `~` change in place, `±` replace.
+    pub fn symbol(&self) -> char {
+        match self {
+            LogicalOp::CreateTable { .. }
+            | LogicalOp::AddColumn { .. }
+            | LogicalOp::CreateIndex { .. }
+            | LogicalOp::AddForeignKey { .. } => '+',
+            LogicalOp::DropTable { .. }
+            | LogicalOp::DropColumn { .. }
+            | LogicalOp::DropIndex { .. }
+            | LogicalOp::DropForeignKey { .. } => '-',
+            LogicalOp::AlterColumn { .. } | LogicalOp::SetPrimaryKey { .. } => '~',
+            LogicalOp::RebuildTable { .. } => '±',
+        }
+    }
+
+    /// One-line description, plus indented detail lines.
+    fn describe(&self) -> (String, Vec<String>) {
+        match self {
+            LogicalOp::CreateTable { table } => {
+                (format!("create table {}", table.name), table.columns.values().map(column_line).collect())
+            }
+            LogicalOp::DropTable { table } => (format!("drop table {}", table.name), Vec::new()),
+            LogicalOp::AddColumn { table, column } => {
+                (format!("add column {table}.{}", column.name), vec![column_line(column)])
+            }
+            LogicalOp::DropColumn { table, column } => {
+                (format!("drop column {table}.{}", column.name), Vec::new())
+            }
+            LogicalOp::AlterColumn { table, from, to } => {
+                (format!("alter column {table}.{}", to.name), column_changes(from, to))
+            }
+            LogicalOp::SetPrimaryKey { table, from, to } => {
+                (format!("set primary key on {table}"), vec![format!("{} -> {}", pk_text(from), pk_text(to))])
+            }
+            LogicalOp::CreateIndex { table, index } => (
+                format!(
+                    "create {}index {} on {table} ({})",
+                    if index.unique { "unique " } else { "" },
+                    index.name,
+                    index.columns.join(", ")
+                ),
+                Vec::new(),
+            ),
+            LogicalOp::DropIndex { table, index } => {
+                (format!("drop index {} on {table}", index.name), Vec::new())
+            }
+            LogicalOp::AddForeignKey { table, fk } => (
+                format!(
+                    "add foreign key {table}({}) -> {}({})",
+                    fk.columns.join(", "),
+                    fk.ref_table,
+                    fk.ref_columns.join(", ")
+                ),
+                Vec::new(),
+            ),
+            LogicalOp::DropForeignKey { table, fk } => (
+                format!("drop foreign key {table}({}) -> {}", fk.columns.join(", "), fk.ref_table),
+                Vec::new(),
+            ),
+            LogicalOp::RebuildTable { from, to } => {
+                let mut lines = Vec::new();
+                for col in to.columns.values() {
+                    match from.columns.get(&col.name) {
+                        None => lines.push(format!("+ {}", column_line(col))),
+                        Some(old) if old != col => {
+                            for change in column_changes(old, col) {
+                                lines.push(format!("~ {}: {change}", col.name));
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                for col in from.columns.values().filter(|c| !to.columns.contains_key(&c.name)) {
+                    lines.push(format!("- {}", col.name));
+                }
+                if from.primary_key != to.primary_key {
+                    lines.push(format!(
+                        "~ primary key: {} -> {}",
+                        pk_text(&from.primary_key),
+                        pk_text(&to.primary_key)
+                    ));
+                }
+                for fk in &to.foreign_keys {
+                    if !from.foreign_keys.iter().any(|f| f.same_shape(fk)) {
+                        lines.push(format!(
+                            "+ foreign key ({}) -> {}({})",
+                            fk.columns.join(", "),
+                            fk.ref_table,
+                            fk.ref_columns.join(", ")
+                        ));
+                    }
+                }
+                for fk in &from.foreign_keys {
+                    if !to.foreign_keys.iter().any(|f| f.same_shape(fk)) {
+                        lines.push(format!("- foreign key ({}) -> {}", fk.columns.join(", "), fk.ref_table));
+                    }
+                }
+                (format!("rebuild table {}", to.name), lines)
+            }
+        }
+    }
+}
+
+fn column_line(c: &Column) -> String {
+    let mut s = format!("{} {}", c.name, c.ty);
+    if !c.nullable {
+        s.push_str(" not null");
+    }
+    if let Some(d) = &c.default {
+        write!(s, " default {d}").unwrap();
+    }
+    if c.identity {
+        s.push_str(" identity");
+    }
+    s
+}
+
+fn column_changes(from: &Column, to: &Column) -> Vec<String> {
+    let mut out = Vec::new();
+    if from.ty != to.ty {
+        out.push(format!("type {} -> {}", from.ty, to.ty));
+    }
+    if from.nullable != to.nullable {
+        out.push(if to.nullable { "drop not null".into() } else { "set not null".into() });
+    }
+    if from.default != to.default {
+        out.push(format!(
+            "default {} -> {}",
+            from.default.as_deref().unwrap_or("none"),
+            to.default.as_deref().unwrap_or("none")
+        ));
+    }
+    if from.identity != to.identity {
+        out.push(format!("identity {} -> {}", from.identity, to.identity));
+    }
+    out
+}
+
+fn pk_text(pk: &Option<PrimaryKey>) -> String {
+    match pk {
+        Some(pk) => format!("({})", pk.columns.join(", ")),
+        None => "none".into(),
+    }
+}
+
+impl LogicalPlan {
+    pub fn from_ops(ops: impl IntoIterator<Item = LogicalOp>) -> Self {
+        LogicalPlan { nodes: ops.into_iter().map(|op| Node { op, deps: Vec::new() }).collect() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn ops(&self) -> impl Iterator<Item = &LogicalOp> {
+        self.nodes.iter().map(|n| &n.op)
+    }
+
+    pub fn hazards(&self) -> Vec<Hazard> {
+        self.ops().flat_map(LogicalOp::hazards).collect()
+    }
+
+    pub fn summary(&self) -> Summary {
+        let mut s = Summary::default();
+        for op in self.ops() {
+            match op.symbol() {
+                '+' => s.create += 1,
+                '-' => s.destroy += 1,
+                _ => s.change += 1,
+            }
+        }
+        s
+    }
+
+    /// Human-readable plan, in the spirit of `terraform plan` and Polars' `explain()`.
+    pub fn explain(&self) -> String {
+        let mut out = String::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            let (head, details) = node.op.describe();
+            let deps = if node.deps.is_empty() {
+                String::new()
+            } else {
+                let ids: Vec<_> = node.deps.iter().map(|d| format!("#{d}")).collect();
+                format!("  (after {})", ids.join(", "))
+            };
+            writeln!(out, "#{i} {} {head}{deps}", node.op.symbol()).unwrap();
+            for line in details {
+                writeln!(out, "      {line}").unwrap();
+            }
+            for hazard in node.op.hazards() {
+                writeln!(out, "      ! {hazard}").unwrap();
+            }
+        }
+        let s = self.summary();
+        write!(out, "\nPlan: {} to add, {} to change, {} to destroy.", s.create, s.change, s.destroy)
+            .unwrap();
+        out
+    }
+}

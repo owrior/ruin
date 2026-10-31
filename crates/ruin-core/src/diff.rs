@@ -1,0 +1,95 @@
+use crate::dialect::Dialect;
+use crate::logical::{LogicalOp, LogicalPlan};
+use crate::schema::{Column, Schema, Table};
+
+/// Computes the logical operations that turn `current` into `desired`.
+///
+/// The output is unordered and unoptimized: it states *what* changes, one fine-grained operation
+/// at a time. Ordering and dialect-driven rewrites happen in the optimizer.
+pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> LogicalPlan {
+    let mut ops = Vec::new();
+
+    for (name, want) in &desired.tables {
+        match current.tables.get(name) {
+            None => {
+                let mut table = want.clone();
+                let indexes = std::mem::take(&mut table.indexes);
+                ops.push(LogicalOp::CreateTable { table });
+                for index in indexes.into_values() {
+                    ops.push(LogicalOp::CreateIndex { table: name.clone(), index });
+                }
+            }
+            Some(have) => diff_table(have, want, dialect, &mut ops),
+        }
+    }
+
+    for (name, have) in &current.tables {
+        if !desired.tables.contains_key(name) {
+            ops.push(LogicalOp::DropTable { table: have.clone() });
+        }
+    }
+
+    LogicalPlan::from_ops(ops)
+}
+
+fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<LogicalOp>) {
+    let table = &want.name;
+
+    for col in want.columns.values() {
+        match have.columns.get(&col.name) {
+            None => ops.push(LogicalOp::AddColumn { table: table.clone(), column: col.clone() }),
+            Some(old) if !columns_equivalent(old, col, dialect) => {
+                ops.push(LogicalOp::AlterColumn { table: table.clone(), from: old.clone(), to: col.clone() })
+            }
+            Some(_) => {}
+        }
+    }
+    for col in have.columns.values() {
+        if !want.columns.contains_key(&col.name) {
+            ops.push(LogicalOp::DropColumn { table: table.clone(), column: col.clone() });
+        }
+    }
+
+    if have.primary_key != want.primary_key {
+        ops.push(LogicalOp::SetPrimaryKey {
+            table: table.clone(),
+            from: have.primary_key.clone(),
+            to: want.primary_key.clone(),
+        });
+    }
+
+    for index in want.indexes.values() {
+        match have.indexes.get(&index.name) {
+            None => ops.push(LogicalOp::CreateIndex { table: table.clone(), index: index.clone() }),
+            Some(old) if old != index => {
+                ops.push(LogicalOp::DropIndex { table: table.clone(), index: old.clone() });
+                ops.push(LogicalOp::CreateIndex { table: table.clone(), index: index.clone() });
+            }
+            Some(_) => {}
+        }
+    }
+    for index in have.indexes.values() {
+        if !want.indexes.contains_key(&index.name) {
+            ops.push(LogicalOp::DropIndex { table: table.clone(), index: index.clone() });
+        }
+    }
+
+    for fk in &want.foreign_keys {
+        if !have.foreign_keys.iter().any(|f| f.same_shape(fk)) {
+            ops.push(LogicalOp::AddForeignKey { table: table.clone(), fk: fk.clone() });
+        }
+    }
+    for fk in &have.foreign_keys {
+        if !want.foreign_keys.iter().any(|f| f.same_shape(fk)) {
+            ops.push(LogicalOp::DropForeignKey { table: table.clone(), fk: fk.clone() });
+        }
+    }
+}
+
+fn columns_equivalent(a: &Column, b: &Column, dialect: &dyn Dialect) -> bool {
+    let default = |c: &Column| c.default.as_deref().map(|d| dialect.normalize_default(d));
+    dialect.types_equivalent(&a.ty, &b.ty)
+        && a.nullable == b.nullable
+        && a.identity == b.identity
+        && default(a) == default(b)
+}
