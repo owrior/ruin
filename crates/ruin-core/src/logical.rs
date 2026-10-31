@@ -27,6 +27,8 @@ pub struct Node {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+// Plans hold a handful of operations; boxing the tables in RebuildTable would buy nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum LogicalOp {
     CreateTable {
         table: Table,
