@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::logical::{Hazard, LogicalPlan};
 use crate::optimizer::{OptContext, optimize};
 use crate::physical::PhysicalPlan;
+use crate::renames::resolve_renames;
 use crate::schema::Schema;
 use crate::state::{DefaultSources, default_sources};
 use crate::version::Version;
@@ -85,11 +86,14 @@ pub fn plan(
     current_n.normalize();
     let mut desired_n = desired.clone();
     desired_n.normalize();
+    // From here on, "current" means current with renames applied.
+    let (current_n, renames) = resolve_renames(&current_n, &desired_n)?;
 
     let deferred =
         if options.defer_destructive { retain_destructive(&current_n, &mut desired_n) } else { Vec::new() };
 
-    let logical = diff(&current_n, &desired_n, dialect);
+    let mut logical = diff(&current_n, &desired_n, dialect);
+    logical.nodes.splice(0..0, LogicalPlan::from_ops(renames).nodes);
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
     for node in &mut logical.nodes {

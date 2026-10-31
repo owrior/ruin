@@ -67,6 +67,15 @@ pub enum LogicalOp {
         table: String,
         fk: ForeignKey,
     },
+    RenameTable {
+        from: String,
+        to: String,
+    },
+    RenameColumn {
+        table: String,
+        from: String,
+        to: String,
+    },
     /// Recreate a table wholesale and copy rows across. Never produced by the differ; introduced
     /// by the optimizer when a dialect cannot perform some change in place.
     RebuildTable {
@@ -116,7 +125,9 @@ impl LogicalOp {
         match self {
             LogicalOp::CreateTable { table } | LogicalOp::DropTable { table } => &table.name,
             LogicalOp::RebuildTable { to, .. } => &to.name,
-            LogicalOp::AddColumn { table, .. }
+            LogicalOp::RenameTable { to, .. } => to,
+            LogicalOp::RenameColumn { table, .. }
+            | LogicalOp::AddColumn { table, .. }
             | LogicalOp::DropColumn { table, .. }
             | LogicalOp::AlterColumn { table, .. }
             | LogicalOp::SetPrimaryKey { table, .. }
@@ -195,7 +206,10 @@ impl LogicalOp {
             | LogicalOp::DropColumn { .. }
             | LogicalOp::DropIndex { .. }
             | LogicalOp::DropForeignKey { .. } => '-',
-            LogicalOp::AlterColumn { .. } | LogicalOp::SetPrimaryKey { .. } => '~',
+            LogicalOp::AlterColumn { .. }
+            | LogicalOp::SetPrimaryKey { .. }
+            | LogicalOp::RenameTable { .. }
+            | LogicalOp::RenameColumn { .. } => '~',
             LogicalOp::RebuildTable { .. } => '±',
         }
     }
@@ -207,6 +221,10 @@ impl LogicalOp {
                 (format!("create table {}", table.name), table.columns.values().map(column_line).collect())
             }
             LogicalOp::DropTable { table } => (format!("drop table {}", table.name), Vec::new()),
+            LogicalOp::RenameTable { from, to } => (format!("rename table {from} -> {to}"), Vec::new()),
+            LogicalOp::RenameColumn { table, from, to } => {
+                (format!("rename column {table}.{from} -> {to}"), Vec::new())
+            }
             LogicalOp::AddColumn { table, column } => {
                 (format!("add column {table}.{}", column.name), vec![column_line(column)])
             }

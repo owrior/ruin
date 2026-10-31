@@ -27,6 +27,23 @@ pub struct Table {
     /// Foreign keys are matched structurally, not by name, because some engines (SQLite) do not
     /// report constraint names back.
     pub foreign_keys: Vec<ForeignKey>,
+    /// Previous names, newest last. Desired-state only: tells the planner to rename instead of
+    /// drop-and-create.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed_from: Vec<String>,
+}
+
+impl Table {
+    pub fn new(name: impl Into<String>) -> Self {
+        Table {
+            name: name.into(),
+            columns: IndexMap::new(),
+            primary_key: None,
+            indexes: BTreeMap::new(),
+            foreign_keys: Vec::new(),
+            renamed_from: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,6 +56,23 @@ pub struct Column {
     pub default: Option<String>,
     /// Auto-generated integer key (`AUTOINCREMENT`, `GENERATED ... AS IDENTITY`, ...).
     pub identity: bool,
+    /// Previous names, newest last (desired-state only, like `Table::renamed_from`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed_from: Vec<String>,
+}
+
+impl Column {
+    /// A nullable column with no default.
+    pub fn new(name: impl Into<String>, ty: LogicalType) -> Self {
+        Column {
+            name: name.into(),
+            ty,
+            nullable: true,
+            default: None,
+            identity: false,
+            renamed_from: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +169,20 @@ impl Schema {
     pub fn validate(&self) -> Result<(), String> {
         let mut problems = Vec::new();
         for table in self.tables.values() {
+            for old in table.renamed_from.iter().filter(|old| self.tables.contains_key(*old)) {
+                problems.push(format!(
+                    "{}: renamed_from `{old}`, but table `{old}` is still defined",
+                    table.name
+                ));
+            }
+            for col in table.columns.values() {
+                for old in col.renamed_from.iter().filter(|old| table.columns.contains_key(*old)) {
+                    problems.push(format!(
+                        "{}.{}: renamed_from `{old}`, but column `{old}` is still defined",
+                        table.name, col.name
+                    ));
+                }
+            }
             let has = |c: &String| table.columns.contains_key(c);
             if let Some(pk) = &table.primary_key {
                 for c in pk.columns.iter().filter(|c| !has(c)) {

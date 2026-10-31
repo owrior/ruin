@@ -113,27 +113,14 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use indexmap::IndexMap;
-
     use super::*;
     use crate::schema::{Column, Table};
     use crate::types::LogicalType;
 
     fn schema_with_default(default: &str) -> Schema {
-        let col = Column {
-            name: "code".into(),
-            ty: LogicalType::Text,
-            nullable: true,
-            default: Some(default.into()),
-            identity: false,
-        };
-        let table = Table {
-            name: "t".into(),
-            columns: IndexMap::from([("code".to_string(), col)]),
-            primary_key: None,
-            indexes: Default::default(),
-            foreign_keys: Vec::new(),
-        };
+        let col = Column { default: Some(default.into()), ..Column::new("code", LogicalType::Text) };
+        let mut table = Table::new("t");
+        table.columns.insert("code".to_string(), col);
         Schema { tables: BTreeMap::from([("t".to_string(), table)]) }
     }
 

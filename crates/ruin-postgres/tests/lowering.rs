@@ -50,3 +50,8 @@ fn index_on_dependent_table() {
 fn expression_default() {
     run("expression_default");
 }
+
+#[test]
+fn rename_table_and_column() {
+    run("rename_table_and_column");
+}

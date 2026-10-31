@@ -104,11 +104,10 @@ fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, na
         columns.insert(
             col.clone(),
             Column {
-                name: col,
-                ty: dialect.parse_native_type(&ty),
                 nullable: !not_null,
                 default: row.get(3),
                 identity: row.get(4),
+                ..Column::new(col, dialect.parse_native_type(&ty))
             },
         );
     }
@@ -149,5 +148,5 @@ fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, na
         });
     }
 
-    Ok(Table { name: name.to_string(), columns, primary_key, indexes, foreign_keys })
+    Ok(Table { columns, primary_key, indexes, foreign_keys, ..Table::new(name) })
 }

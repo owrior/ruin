@@ -25,6 +25,7 @@ pub const FIXTURES: &[&str] = &[
     "expression_default",
     "index_on_dependent_table",
     "rebuild_preserves_rows",
+    "rename_table_and_column",
     "widen_types",
 ];
 
@@ -162,6 +163,7 @@ macro_rules! fixture_tests {
             expression_default,
             index_on_dependent_table,
             rebuild_preserves_rows,
+            rename_table_and_column,
             widen_types,
         );
 

@@ -81,6 +81,19 @@ pub trait SqlWriter {
         format!("DROP TABLE {}", self.quote_ident(table))
     }
 
+    fn rename_table(&self, from: &str, to: &str) -> String {
+        format!("ALTER TABLE {} RENAME TO {}", self.quote_ident(from), self.quote_ident(to))
+    }
+
+    fn rename_column(&self, table: &str, from: &str, to: &str) -> String {
+        format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {}",
+            self.quote_ident(table),
+            self.quote_ident(from),
+            self.quote_ident(to)
+        )
+    }
+
     fn add_column(&self, table: &str, col: &Column) -> String {
         format!("ALTER TABLE {} ADD COLUMN {}", self.quote_ident(table), self.column_def(col))
     }
@@ -163,6 +176,8 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
     let sql = match op {
         LogicalOp::CreateTable { table } => vec![d.create_table(table, &table.name)?],
         LogicalOp::DropTable { table } => vec![d.drop_table(&table.name)],
+        LogicalOp::RenameTable { from, to } => vec![d.rename_table(from, to)],
+        LogicalOp::RenameColumn { table, from, to } => vec![d.rename_column(table, from, to)],
         LogicalOp::AddColumn { table, column } => vec![d.add_column(table, column)],
         LogicalOp::DropColumn { table, column } => vec![d.drop_column(table, &column.name)],
         LogicalOp::AlterColumn { table, from, to } => {

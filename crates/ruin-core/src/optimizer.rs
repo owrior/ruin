@@ -41,7 +41,7 @@ impl OptimizerRule for FoldIntoRebuild {
     fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
         let needs_rebuild: BTreeSet<String> = plan
             .ops()
-            .filter(|op| !matches!(op, LogicalOp::CreateTable { .. } | LogicalOp::DropTable { .. }))
+            .filter(|op| !is_kept_by_rebuild_fold(op))
             .filter(|op| !ctx.dialect.supports_in_place(op, ctx.current))
             .map(|op| op.table_name().to_string())
             .collect();
@@ -53,8 +53,7 @@ impl OptimizerRule for FoldIntoRebuild {
         let mut emitted = BTreeSet::new();
         for op in plan.nodes.into_iter().map(|n| n.op) {
             let table = op.table_name().to_string();
-            let is_table_level = matches!(op, LogicalOp::CreateTable { .. } | LogicalOp::DropTable { .. });
-            if is_table_level || !needs_rebuild.contains(&table) {
+            if is_kept_by_rebuild_fold(&op) || !needs_rebuild.contains(&table) {
                 ops.push(op);
             } else if emitted.insert(table.clone()) {
                 let (Some(from), Some(to)) = (ctx.current.tables.get(&table), ctx.desired.tables.get(&table))
@@ -76,6 +75,18 @@ impl OptimizerRule for FoldIntoRebuild {
         }
         Ok(LogicalPlan::from_ops(ops))
     }
+}
+
+/// Operations a rebuild does not absorb: table creation and removal, and renames, which run
+/// before the rebuild (its `from` side already uses the new names).
+fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
+    matches!(
+        op,
+        LogicalOp::CreateTable { .. }
+            | LogicalOp::DropTable { .. }
+            | LogicalOp::RenameTable { .. }
+            | LogicalOp::RenameColumn { .. }
+    )
 }
 
 /// Orders the plan so every operation runs after the ones it depends on.
@@ -145,6 +156,7 @@ impl OptimizerRule for DependencyOrder {
 
 fn phase(op: &LogicalOp) -> u8 {
     match op {
+        LogicalOp::RenameTable { .. } | LogicalOp::RenameColumn { .. } => 0,
         LogicalOp::DropForeignKey { .. } | LogicalOp::DropIndex { .. } => 0,
         LogicalOp::CreateTable { .. } => 1,
         LogicalOp::RebuildTable { .. } => 2,
@@ -194,6 +206,8 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         a,
         CreateTable { .. }
             | RebuildTable { .. }
+            | RenameTable { .. }
+            | RenameColumn { .. }
             | AddColumn { .. }
             | SetPrimaryKey { .. }
             | CreateIndex { .. }
@@ -222,6 +236,11 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     }
 
     match (a, b) {
+        // Renames come first: everything else already uses the new names. A table rename
+        // precedes column renames on it; column renames are independent of each other.
+        (RenameTable { .. }, _) => true,
+        (RenameColumn { .. }, RenameTable { .. } | RenameColumn { .. }) => false,
+        (RenameColumn { .. }, _) => true,
         // A table exists before anything else touches it, and is dropped after.
         (CreateTable { .. } | RebuildTable { .. }, _) | (_, DropTable { .. }) => true,
         // Free up columns before changing or removing them.

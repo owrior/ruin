@@ -1,0 +1,20 @@
+table "users" {
+  column "id" { type = int }
+  column "email" { type = text }
+
+  primary_key { columns = [column.id] }
+
+  index "users_email_idx" { columns = [column.email] }
+}
+
+table "posts" {
+  column "id" { type = int }
+  column "user_id" { type = int }
+
+  primary_key { columns = [column.id] }
+
+  foreign_key "posts_user_fk" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+  }
+}

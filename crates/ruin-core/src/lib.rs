@@ -20,6 +20,7 @@ pub mod logical;
 pub mod optimizer;
 pub mod physical;
 pub mod planner;
+pub mod renames;
 pub mod schema;
 pub mod sql;
 pub mod state;

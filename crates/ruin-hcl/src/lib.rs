@@ -135,7 +135,7 @@ impl Parser<'_> {
     fn table(&mut self, block: &Block, file: &str) -> Result<()> {
         let name = label(block)?;
         let ctx = format!("table {name}");
-        check_attrs(&block.body, &ctx, &["enabled"])?;
+        check_attrs(&block.body, &ctx, &["enabled", "renamed_from"])?;
         if !self.features.enabled(&block.body, &ctx)? {
             self.disabled.insert(name, self.features.reason(&block.body));
             return Ok(());
@@ -144,13 +144,8 @@ impl Parser<'_> {
             return Err(invalid(format!("{file}: table `{name}` defined twice")));
         }
 
-        let mut table = Table {
-            name: name.clone(),
-            columns: Default::default(),
-            primary_key: None,
-            indexes: Default::default(),
-            foreign_keys: Vec::new(),
-        };
+        let mut table =
+            Table { renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?, ..Table::new(&name) };
 
         for child in block.body.blocks() {
             let kind = child.identifier.as_str();
@@ -256,6 +251,23 @@ fn attr<'a>(body: &'a Body, key: &str) -> Option<&'a Expression> {
     body.attributes().find(|a| a.key.as_str() == key).map(|a| &a.expr)
 }
 
+/// `key = "a"` or `key = ["a", "b"]`; absent means empty.
+fn string_list_attr(body: &Body, key: &str, ctx: &str) -> Result<Vec<String>> {
+    let err = || invalid(format!("{ctx}: `{key}` must be a string or a list of strings"));
+    match attr(body, key) {
+        None => Ok(Vec::new()),
+        Some(Expression::String(s)) => Ok(vec![s.clone()]),
+        Some(Expression::Array(items)) => items
+            .iter()
+            .map(|i| match i {
+                Expression::String(s) => Ok(s.clone()),
+                _ => Err(err()),
+            })
+            .collect(),
+        Some(_) => Err(err()),
+    }
+}
+
 fn bool_attr(body: &Body, key: &str, default: bool, ctx: &str) -> Result<bool> {
     match attr(body, key) {
         None => Ok(default),
@@ -267,7 +279,7 @@ fn bool_attr(body: &Body, key: &str, default: bool, ctx: &str) -> Result<bool> {
 fn parse_column(block: &Block, table_ctx: &str) -> Result<Column> {
     let name = label(block)?;
     let ctx = format!("{table_ctx}, column {name}");
-    check_attrs(&block.body, &ctx, &["type", "null", "default", "identity", "enabled"])?;
+    check_attrs(&block.body, &ctx, &["type", "null", "default", "identity", "enabled", "renamed_from"])?;
 
     let ty = match attr(&block.body, "type") {
         Some(expr) => parse_type(expr).map_err(|e| invalid(format!("{ctx}: {e}")))?,
@@ -279,11 +291,11 @@ fn parse_column(block: &Block, table_ctx: &str) -> Result<Column> {
     };
 
     Ok(Column {
-        name,
-        ty,
         nullable: bool_attr(&block.body, "null", true, &ctx)?,
         default,
         identity: bool_attr(&block.body, "identity", false, &ctx)?,
+        renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?,
+        ..Column::new(name, ty)
     })
 }
 

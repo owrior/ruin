@@ -58,13 +58,7 @@ fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql:
         }
         columns.insert(
             col.clone(),
-            Column {
-                name: col,
-                ty: dialect.parse_native_type(&ty),
-                nullable: !notnull,
-                default,
-                identity: false,
-            },
+            Column { nullable: !notnull, default, ..Column::new(col, dialect.parse_native_type(&ty)) },
         );
     }
 
@@ -82,11 +76,11 @@ fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql:
     }
 
     Ok(Table {
-        name: name.to_string(),
         columns,
         primary_key,
         indexes: introspect_indexes(conn, name)?,
         foreign_keys: introspect_foreign_keys(conn, name)?,
+        ..Table::new(name)
     })
 }
 
