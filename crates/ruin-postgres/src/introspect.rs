@@ -1,14 +1,14 @@
 //! Reads the connection's `current_schema()` from `pg_catalog`.
 //!
-//! Not modelled yet, and therefore ignored: check constraints, unique constraints (as opposed to
-//! unique indexes), generated columns, and tables in other schemas. Expression and partial
+//! Not modelled yet, and therefore ignored: unique constraints (as opposed to unique indexes),
+//! exclusion constraints, generated columns, and tables in other schemas. Expression and partial
 //! indexes are rejected rather than mis-read.
 
 use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use postgres::Client;
-use ruin_core::schema::{Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+use ruin_core::schema::{Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
 use ruin_core::{Dialect, Error, Result};
 
 use crate::database::pg_err;
@@ -83,6 +83,20 @@ JOIN pg_class rt ON rt.oid = c.confrelid
 WHERE c.conrelid = $1 AND c.contype = 'f'
 ORDER BY c.conname";
 
+const CHECKS: &str = r"
+SELECT c.conname::text, pg_get_constraintdef(c.oid)
+FROM pg_constraint c
+WHERE c.conrelid = $1 AND c.contype = 'c'
+ORDER BY c.conname";
+
+/// `CHECK ((x > 0)) NOT VALID` → `(x > 0)`. Whether the constraint is validated is not modelled.
+fn check_expr(def: &str) -> String {
+    let def = def.strip_prefix("CHECK ").unwrap_or(def);
+    let def = def.strip_suffix(" NOT VALID").unwrap_or(def);
+    let def = def.strip_suffix(" NO INHERIT").unwrap_or(def);
+    def.trim().to_string()
+}
+
 pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Schema> {
     let tables: Vec<(u32, String)> =
         client.query(TABLES, &[]).map_err(pg_err)?.iter().map(|r| (r.get(0), r.get(1))).collect();
@@ -148,5 +162,12 @@ fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, na
         });
     }
 
-    Ok(Table { columns, primary_key, indexes, foreign_keys, ..Table::new(name) })
+    let mut checks = BTreeMap::new();
+    for row in client.query(CHECKS, &[&oid]).map_err(pg_err)? {
+        let check_name: String = row.get(0);
+        let def: String = row.get(1);
+        checks.insert(check_name.clone(), Check { name: check_name, expr: check_expr(&def) });
+    }
+
+    Ok(Table { columns, primary_key, indexes, foreign_keys, checks, ..Table::new(name) })
 }

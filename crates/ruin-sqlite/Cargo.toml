@@ -7,6 +7,7 @@ edition.workspace = true
 ruin-core.workspace = true
 indexmap.workspace = true
 rusqlite.workspace = true
+sqlparser.workspace = true
 
 [dev-dependencies]
 ruin-hcl.workspace = true

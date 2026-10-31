@@ -55,3 +55,8 @@ fn expression_default() {
 fn rename_table_and_column() {
     run("rename_table_and_column");
 }
+
+#[test]
+fn check_constraints() {
+    run("check_constraints");
+}

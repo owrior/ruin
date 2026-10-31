@@ -31,6 +31,8 @@ pub struct Table {
     /// drop-and-create.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renamed_from: Vec<String>,
+    #[serde(default)]
+    pub checks: BTreeMap<String, Check>,
 }
 
 impl Table {
@@ -42,6 +44,7 @@ impl Table {
             indexes: BTreeMap::new(),
             foreign_keys: Vec::new(),
             renamed_from: Vec::new(),
+            checks: BTreeMap::new(),
         }
     }
 }
@@ -85,6 +88,14 @@ pub struct Index {
     pub name: String,
     pub columns: Vec<String>,
     pub unique: bool,
+}
+
+/// A named `CHECK` constraint. `expr` is SQL text, compared after normalization and
+/// `_ruin_meta` reconciliation (engines rewrite check expressions heavily).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    pub expr: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

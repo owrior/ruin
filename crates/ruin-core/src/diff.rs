@@ -74,6 +74,22 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
         }
     }
 
+    for check in want.checks.values() {
+        match have.checks.get(&check.name) {
+            None => ops.push(LogicalOp::AddCheck { table: table.clone(), check: check.clone() }),
+            Some(old) if dialect.normalize_check(&old.expr) != dialect.normalize_check(&check.expr) => {
+                ops.push(LogicalOp::DropCheck { table: table.clone(), check: old.clone() });
+                ops.push(LogicalOp::AddCheck { table: table.clone(), check: check.clone() });
+            }
+            Some(_) => {}
+        }
+    }
+    for check in have.checks.values() {
+        if !want.checks.contains_key(&check.name) {
+            ops.push(LogicalOp::DropCheck { table: table.clone(), check: check.clone() });
+        }
+    }
+
     for fk in &want.foreign_keys {
         if !have.foreign_keys.iter().any(|f| f.same_shape(fk)) {
             ops.push(LogicalOp::AddForeignKey { table: table.clone(), fk: fk.clone() });

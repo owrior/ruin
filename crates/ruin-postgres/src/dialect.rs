@@ -1,6 +1,6 @@
 use ruin_core::logical::{Hazard, LogicalOp};
 use ruin_core::schema::{Column, Schema};
-use ruin_core::sql::SqlWriter;
+use ruin_core::sql::{SqlWriter, strip_wrapping_parens};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
 use ruin_core::version::{FeatureTable, Version};
 use ruin_core::{Capabilities, Dialect, Error, Result};
@@ -195,26 +195,6 @@ impl Dialect for PostgresDialect {
         }
         hazards
     }
-}
-
-/// Removes parentheses that wrap the whole expression: `((-1))` → `-1`, but `(a) + (b)` stays.
-fn strip_wrapping_parens(mut s: &str) -> &str {
-    while s.starts_with('(') && s.ends_with(')') {
-        let mut depth = 0;
-        let wraps = s.char_indices().all(|(i, c)| {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                _ => {}
-            }
-            depth > 0 || i == s.len() - 1
-        });
-        if !wraps {
-            break;
-        }
-        s = s[1..s.len() - 1].trim();
-    }
-    s
 }
 
 /// The leading `'...'` string literal of `s` (with `''` escapes), if it starts with one.

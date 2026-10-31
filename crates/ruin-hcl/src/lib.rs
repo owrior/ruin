@@ -25,7 +25,7 @@ use std::path::Path;
 use features::Features;
 pub use features::{FeatureDecl, FeatureValues, parse_flag};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
-use ruin_core::schema::{Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+use ruin_core::schema::{Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
 use ruin_core::types::{LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
 
 #[derive(Debug, thiserror::Error)]
@@ -182,6 +182,12 @@ impl Parser<'_> {
                     table.indexes.insert(index_name, index);
                 }
                 "foreign_key" => table.foreign_keys.push(parse_foreign_key(child, &ctx)?),
+                "check" => {
+                    let check = parse_check(child, &ctx)?;
+                    if table.checks.insert(check.name.clone(), check).is_some() {
+                        return Err(invalid(format!("{ctx}: duplicate check")));
+                    }
+                }
                 "dialect" => return Err(invalid(format!("{ctx}: `dialect` blocks are not supported yet"))),
                 other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
             }
@@ -430,6 +436,23 @@ fn parse_action(body: &Body, key: &str, ctx: &str) -> Result<ReferentialAction> 
     }
 }
 
+/// `check "name" { expr = sql("balance >= 0") }`; a plain string works too.
+fn parse_check(block: &Block, table_ctx: &str) -> Result<Check> {
+    let name = label(block)?;
+    let ctx = format!("{table_ctx}, check {name}");
+    check_attrs(&block.body, &ctx, &["expr", "enabled"])?;
+    let expr = match attr(&block.body, "expr") {
+        Some(Expression::String(s)) => s.clone(),
+        Some(Expression::FuncCall(call)) if call.name.name.as_str() == "sql" => match call.args.as_slice() {
+            [Expression::String(s)] => s.clone(),
+            _ => return Err(invalid(format!("{ctx}: sql() takes one string argument"))),
+        },
+        Some(_) => return Err(invalid(format!("{ctx}: `expr` must be sql(\"...\") or a string"))),
+        None => return Err(invalid(format!("{ctx}: missing `expr`"))),
+    };
+    Ok(Check { name, expr })
+}
+
 fn parse_foreign_key(block: &Block, table_ctx: &str) -> Result<ForeignKey> {
     let name = label(block)?;
     let ctx = format!("{table_ctx}, foreign_key {name}");
@@ -483,6 +506,9 @@ pub fn to_hcl(schema: &Schema) -> String {
                 out.push_str("    unique  = true\n");
             }
             out.push_str("  }\n");
+        }
+        for check in table.checks.values() {
+            writeln!(out, "\n  check {:?} {{\n    expr = sql({:?})\n  }}", check.name, check.expr).unwrap();
         }
         for fk in &table.foreign_keys {
             writeln!(out, "\n  foreign_key {:?} {{", fk.display_name(&table.name)).unwrap();
@@ -582,6 +608,10 @@ table "posts" {
     references = [table.users.column.id]
     on_delete  = cascade
   }
+
+  check "posts_id_positive" {
+    expr = sql("id > 0")
+  }
 }
 "#;
 
@@ -603,6 +633,7 @@ table "posts" {
         assert_eq!(fk.ref_table, "users");
         assert_eq!(fk.ref_columns, vec!["id"]);
         assert_eq!(fk.on_delete, ReferentialAction::Cascade);
+        assert_eq!(posts.checks["posts_id_positive"].expr, "id > 0");
         schema.validate().unwrap();
     }
 

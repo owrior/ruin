@@ -41,6 +41,11 @@ pub trait Dialect: SqlWriter {
         expr.trim().to_string()
     }
 
+    /// Canonical form of a check expression, so `((x > 0))` and `x > 0` compare equal.
+    fn normalize_check(&self, expr: &str) -> String {
+        crate::sql::strip_wrapping_parens(expr.trim()).to_string()
+    }
+
     /// Whether the engine can perform this operation in place, given the schema it runs against.
     /// Anything unsupported on a table is folded into a full table rebuild by the optimizer.
     fn supports_in_place(&self, op: &LogicalOp, current: &Schema) -> bool;

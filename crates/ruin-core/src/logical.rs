@@ -2,7 +2,7 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{Column, ForeignKey, Index, PrimaryKey, Table};
+use crate::schema::{Check, Column, ForeignKey, Index, PrimaryKey, Table};
 
 pub type NodeId = usize;
 
@@ -66,6 +66,14 @@ pub enum LogicalOp {
     DropForeignKey {
         table: String,
         fk: ForeignKey,
+    },
+    AddCheck {
+        table: String,
+        check: Check,
+    },
+    DropCheck {
+        table: String,
+        check: Check,
     },
     RenameTable {
         from: String,
@@ -134,7 +142,9 @@ impl LogicalOp {
             | LogicalOp::CreateIndex { table, .. }
             | LogicalOp::DropIndex { table, .. }
             | LogicalOp::AddForeignKey { table, .. }
-            | LogicalOp::DropForeignKey { table, .. } => table,
+            | LogicalOp::DropForeignKey { table, .. }
+            | LogicalOp::AddCheck { table, .. }
+            | LogicalOp::DropCheck { table, .. } => table,
         }
     }
 
@@ -165,6 +175,9 @@ impl LogicalOp {
                     hazards.push(Hazard::MayFail(format!("{table}.{}: fails if any row is NULL", to.name)));
                 }
                 hazards
+            }
+            LogicalOp::AddCheck { table, check } => {
+                vec![Hazard::MayFail(format!("{table}: fails if existing rows violate check {}", check.name))]
             }
             LogicalOp::RebuildTable { from, to } => {
                 let mut hazards =
@@ -201,11 +214,13 @@ impl LogicalOp {
             LogicalOp::CreateTable { .. }
             | LogicalOp::AddColumn { .. }
             | LogicalOp::CreateIndex { .. }
-            | LogicalOp::AddForeignKey { .. } => '+',
+            | LogicalOp::AddForeignKey { .. }
+            | LogicalOp::AddCheck { .. } => '+',
             LogicalOp::DropTable { .. }
             | LogicalOp::DropColumn { .. }
             | LogicalOp::DropIndex { .. }
-            | LogicalOp::DropForeignKey { .. } => '-',
+            | LogicalOp::DropForeignKey { .. }
+            | LogicalOp::DropCheck { .. } => '-',
             LogicalOp::AlterColumn { .. }
             | LogicalOp::SetPrimaryKey { .. }
             | LogicalOp::RenameTable { .. }
@@ -222,6 +237,12 @@ impl LogicalOp {
             }
             LogicalOp::DropTable { table } => (format!("drop table {}", table.name), Vec::new()),
             LogicalOp::RenameTable { from, to } => (format!("rename table {from} -> {to}"), Vec::new()),
+            LogicalOp::AddCheck { table, check } => {
+                (format!("add check {} on {table}", check.name), vec![check.expr.clone()])
+            }
+            LogicalOp::DropCheck { table, check } => {
+                (format!("drop check {} on {table}", check.name), Vec::new())
+            }
             LogicalOp::RenameColumn { table, from, to } => {
                 (format!("rename column {table}.{from} -> {to}"), Vec::new())
             }
@@ -294,6 +315,12 @@ impl LogicalOp {
                             fk.ref_columns.join(", ")
                         ));
                     }
+                }
+                for check in to.checks.values().filter(|c| from.checks.get(&c.name) != Some(*c)) {
+                    lines.push(format!("+ check {}: {}", check.name, check.expr));
+                }
+                for check in from.checks.values().filter(|c| !to.checks.contains_key(&c.name)) {
+                    lines.push(format!("- check {}", check.name));
                 }
                 for fk in &from.foreign_keys {
                     if !to.foreign_keys.iter().any(|f| f.same_shape(fk)) {

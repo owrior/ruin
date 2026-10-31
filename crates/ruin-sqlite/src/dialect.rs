@@ -191,6 +191,9 @@ impl SqlWriter for SqliteDialect {
         for fk in &table.foreign_keys {
             lines.push(self.foreign_key_clause(&table.name, fk));
         }
+        for check in table.checks.values() {
+            lines.push(self.check_clause(check));
+        }
         Ok(format!("CREATE TABLE {} (\n  {}\n)", self.quote_ident(name), lines.join(",\n  ")))
     }
 }
@@ -249,7 +252,9 @@ impl Dialect for SqliteDialect {
             LogicalOp::AlterColumn { .. }
             | LogicalOp::SetPrimaryKey { .. }
             | LogicalOp::AddForeignKey { .. }
-            | LogicalOp::DropForeignKey { .. } => false,
+            | LogicalOp::DropForeignKey { .. }
+            | LogicalOp::AddCheck { .. }
+            | LogicalOp::DropCheck { .. } => false,
         }
     }
 

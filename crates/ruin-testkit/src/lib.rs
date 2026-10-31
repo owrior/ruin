@@ -20,6 +20,7 @@ use ruin_core::{Database, LogicalOp, Plan, PlanOptions, Schema, plan};
 /// this list against the directory, so a new fixture cannot be silently skipped.
 pub const FIXTURES: &[&str] = &[
     "add_column_in_place",
+    "check_constraints",
     "create_from_empty",
     "drop_tables_in_fk_order",
     "expression_default",
@@ -158,6 +159,7 @@ macro_rules! fixture_tests {
     ($db:expr $(, #[$attr:meta])* $(,)?) => {
         $crate::fixture_tests!(@each $db, [$(#[$attr])*],
             add_column_in_place,
+            check_constraints,
             create_from_empty,
             drop_tables_in_fk_order,
             expression_default,

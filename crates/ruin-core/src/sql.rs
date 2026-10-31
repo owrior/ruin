@@ -9,7 +9,7 @@ use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::logical::LogicalOp;
 use crate::physical::Statement;
-use crate::schema::{Column, ForeignKey, Index, ReferentialAction, Table};
+use crate::schema::{Check, Column, ForeignKey, Index, ReferentialAction, Table};
 use crate::types::LogicalType;
 
 pub trait SqlWriter {
@@ -64,6 +64,10 @@ pub trait SqlWriter {
         s
     }
 
+    fn check_clause(&self, check: &Check) -> String {
+        format!("CONSTRAINT {} CHECK ({})", self.quote_ident(&check.name), check.expr)
+    }
+
     /// `CREATE TABLE` for `table`'s definition under the given name (rebuilds use a temporary
     /// name). Indexes are created separately.
     fn create_table(&self, table: &Table, name: &str) -> Result<String> {
@@ -73,6 +77,9 @@ pub trait SqlWriter {
         }
         for fk in &table.foreign_keys {
             lines.push(self.foreign_key_clause(&table.name, fk));
+        }
+        for check in table.checks.values() {
+            lines.push(self.check_clause(check));
         }
         Ok(format!("CREATE TABLE {} (\n  {}\n)", self.quote_ident(name), lines.join(",\n  ")))
     }
@@ -161,6 +168,14 @@ pub trait SqlWriter {
         format!("ALTER TABLE {} ADD {}", self.quote_ident(table), self.foreign_key_clause(table, fk))
     }
 
+    fn add_check(&self, table: &str, check: &Check) -> String {
+        format!("ALTER TABLE {} ADD {}", self.quote_ident(table), self.check_clause(check))
+    }
+
+    fn drop_check(&self, table: &str, check: &Check) -> String {
+        format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote_ident(table), self.quote_ident(&check.name))
+    }
+
     fn drop_foreign_key(&self, table: &str, fk: &ForeignKey) -> String {
         format!(
             "ALTER TABLE {} DROP CONSTRAINT {}",
@@ -210,9 +225,31 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::DropIndex { table, index } => vec![d.drop_index(table, index)],
         LogicalOp::AddForeignKey { table, fk } => vec![d.add_foreign_key(table, fk)],
         LogicalOp::DropForeignKey { table, fk } => vec![d.drop_foreign_key(table, fk)],
+        LogicalOp::AddCheck { table, check } => vec![d.add_check(table, check)],
+        LogicalOp::DropCheck { table, check } => vec![d.drop_check(table, check)],
         LogicalOp::RebuildTable { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
     };
     Ok(sql.into_iter().map(Statement::from).collect())
+}
+
+/// Removes parentheses that wrap the whole expression: `((-1))` → `-1`, but `(a) + (b)` stays.
+pub fn strip_wrapping_parens(mut s: &str) -> &str {
+    while s.starts_with('(') && s.ends_with(')') {
+        let mut depth = 0;
+        let wraps = s.char_indices().all(|(i, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            depth > 0 || i == s.len() - 1
+        });
+        if !wraps {
+            break;
+        }
+        s = s[1..s.len() - 1].trim();
+    }
+    s
 }

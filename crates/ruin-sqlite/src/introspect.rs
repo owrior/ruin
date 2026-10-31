@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
-use ruin_core::schema::{Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+use ruin_core::schema::{Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
 use ruin_core::{Dialect, Error, Result};
 use rusqlite::Connection;
+use sqlparser::ast::{ColumnOption, Statement, TableConstraint};
+use sqlparser::dialect::SQLiteDialect;
+use sqlparser::parser::Parser;
 
 use crate::dialect::SqliteDialect;
 
@@ -80,6 +83,7 @@ fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql:
         primary_key,
         indexes: introspect_indexes(conn, name)?,
         foreign_keys: introspect_foreign_keys(conn, name)?,
+        checks: parse_checks(name, sql)?,
         ..Table::new(name)
     })
 }
@@ -155,4 +159,40 @@ fn introspect_foreign_keys(conn: &Connection, table: &str) -> Result<Vec<Foreign
         fk.ref_columns.push(to.unwrap_or_default());
     }
     Ok(fks.into_iter().map(|(_, fk)| fk).collect())
+}
+
+/// SQLite keeps check constraints only in the stored `CREATE TABLE` text, so parse it. Unnamed
+/// checks get `<table>_check<n>`. Expressions come back in sqlparser's canonical rendering, which
+/// `_ruin_meta` maps to the source written in HCL.
+fn parse_checks(table: &str, sql: &str) -> Result<BTreeMap<String, Check>> {
+    let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
+        .map_err(|e| Error::Database(format!("{table}: cannot parse stored definition: {e}")))?;
+    let Some(Statement::CreateTable(create)) = statements.into_iter().next() else {
+        return Err(Error::Database(format!("{table}: stored definition is not CREATE TABLE")));
+    };
+
+    let column_checks = create.columns.iter().flat_map(|col| {
+        col.options.iter().filter_map(|opt| match &opt.option {
+            ColumnOption::Check(c) => Some((opt.name.as_ref().or(c.name.as_ref()), c.expr.to_string())),
+            _ => None,
+        })
+    });
+    let table_checks = create.constraints.iter().filter_map(|c| match c {
+        TableConstraint::Check(c) => Some((c.name.as_ref(), c.expr.to_string())),
+        _ => None,
+    });
+
+    let mut checks = BTreeMap::new();
+    let mut unnamed = 0;
+    for (name, expr) in column_checks.chain(table_checks).collect::<Vec<_>>() {
+        let name = match name {
+            Some(ident) => ident.value.clone(),
+            None => {
+                unnamed += 1;
+                format!("{table}_check{unnamed}")
+            }
+        };
+        checks.insert(name.clone(), Check { name, expr });
+    }
+    Ok(checks)
 }

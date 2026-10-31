@@ -1,0 +1,29 @@
+---
+source: crates/ruin-postgres/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + add column accounts.credit
+      credit int not null default 0
+#1 + add check balance_non_negative on accounts  (after #0)
+      balance >= 0
+      ! may fail: accounts: fails if existing rows violate check balance_non_negative
+#2 + add check credit_non_negative on accounts  (after #0)
+      credit >= 0
+      ! may fail: accounts: fails if existing rows violate check credit_non_negative
+#3 + add check kind_known on accounts  (after #0)
+      kind IN ('a', 'b')
+      ! may fail: accounts: fails if existing rows violate check kind_known
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "accounts" ADD COLUMN "credit" integer NOT NULL DEFAULT 0;
+
+-- #1
+ALTER TABLE "accounts" ADD CONSTRAINT "balance_non_negative" CHECK (balance >= 0);
+
+-- #2
+ALTER TABLE "accounts" ADD CONSTRAINT "credit_non_negative" CHECK (credit >= 0);
+
+-- #3
+ALTER TABLE "accounts" ADD CONSTRAINT "kind_known" CHECK (kind IN ('a', 'b'));

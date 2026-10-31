@@ -28,8 +28,15 @@ pub const META_DDL: &str =
 
 const EXPRESSIONS_KEY: &str = "expressions";
 
-/// Column defaults as written in HCL, keyed by `table.column`.
-pub type DefaultSources = BTreeMap<String, String>;
+/// Expressions as written in HCL: column defaults keyed by `table.column`, checks keyed by
+/// `table.check_name`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpressionSources {
+    #[serde(default)]
+    pub defaults: BTreeMap<String, String>,
+    #[serde(default)]
+    pub checks: BTreeMap<String, String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recorded {
@@ -37,46 +44,73 @@ pub struct Recorded {
     pub rendered: String,
 }
 
+/// Keyed like [`ExpressionSources`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpressionMeta {
-    /// Keyed by `table.column`.
+    #[serde(default)]
     pub defaults: BTreeMap<String, Recorded>,
+    #[serde(default)]
+    pub checks: BTreeMap<String, Recorded>,
 }
 
-fn key(table: &str, column: &str) -> String {
-    format!("{table}.{column}")
+fn key(table: &str, item: &str) -> String {
+    format!("{table}.{item}")
 }
 
-/// Every column default in `schema`, as written.
-pub fn default_sources(schema: &Schema) -> DefaultSources {
-    schema
-        .tables
-        .values()
-        .flat_map(|t| t.columns.values().filter_map(|c| Some((key(&t.name, &c.name), c.default.clone()?))))
-        .collect()
+/// Every default and check expression in `schema`, as written.
+pub fn expression_sources(schema: &Schema) -> ExpressionSources {
+    let mut sources = ExpressionSources::default();
+    for t in schema.tables.values() {
+        for c in t.columns.values() {
+            if let Some(d) = &c.default {
+                sources.defaults.insert(key(&t.name, &c.name), d.clone());
+            }
+        }
+        for check in t.checks.values() {
+            sources.checks.insert(key(&t.name, &check.name), check.expr.clone());
+        }
+    }
+    sources
 }
 
-/// Replaces rendered defaults that still match their recording with the recorded source.
+/// Replaces rendered expressions that still match their recording with the recorded source.
 pub fn reconcile(schema: &mut Schema, meta: &ExpressionMeta) {
+    let restore = |recorded: Option<&Recorded>, live: &mut String| {
+        if let Some(rec) = recorded
+            && *live == rec.rendered
+        {
+            *live = rec.source.clone();
+        }
+    };
     for table in schema.tables.values_mut() {
         for col in table.columns.values_mut() {
-            let Some(rec) = meta.defaults.get(&key(&table.name, &col.name)) else { continue };
-            if col.default.as_deref() == Some(rec.rendered.as_str()) {
-                col.default = Some(rec.source.clone());
+            if let Some(default) = &mut col.default {
+                restore(meta.defaults.get(&key(&table.name, &col.name)), default);
             }
+        }
+        for check in table.checks.values_mut() {
+            restore(meta.checks.get(&key(&table.name, &check.name)), &mut check.expr);
         }
     }
 }
 
 /// Pairs each source with how the engine rendered it in `introspected` (the raw, unreconciled
 /// schema read right after applying).
-pub fn record(sources: &DefaultSources, introspected: &Schema) -> ExpressionMeta {
+pub fn record(sources: &ExpressionSources, introspected: &Schema) -> ExpressionMeta {
     let mut meta = ExpressionMeta::default();
+    let pair =
+        |source: &String, rendered: &String| Recorded { source: source.clone(), rendered: rendered.clone() };
     for table in introspected.tables.values() {
         for col in table.columns.values() {
             let k = key(&table.name, &col.name);
-            if let (Some(source), Some(rendered)) = (sources.get(&k), &col.default) {
-                meta.defaults.insert(k, Recorded { source: source.clone(), rendered: rendered.clone() });
+            if let (Some(source), Some(rendered)) = (sources.defaults.get(&k), &col.default) {
+                meta.defaults.insert(k, pair(source, rendered));
+            }
+        }
+        for check in table.checks.values() {
+            let k = key(&table.name, &check.name);
+            if let Some(source) = sources.checks.get(&k) {
+                meta.checks.insert(k, pair(source, &check.expr));
             }
         }
     }
@@ -99,14 +133,14 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     Ok(schema)
 }
 
-/// Executes a plan, then records how the engine rendered the plan's default expressions.
+/// Executes a plan, then records how the engine rendered the plan's expressions.
 ///
 /// The record is written after the DDL commits. If writing it fails, the schema change has still
 /// happened; the next plan may show cosmetic default changes, and applying them re-records.
 pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<()> {
     db.execute(&plan.physical)?;
     let introspected = db.introspect()?;
-    let meta = record(&plan.default_sources, &introspected);
+    let meta = record(&plan.expression_sources, &introspected);
     let json = serde_json::to_string(&meta).expect("meta serializes");
     db.write_meta(EXPRESSIONS_KEY, &json)
 }
@@ -128,7 +162,7 @@ mod tests {
     fn recorded_rendering_maps_back_to_source() {
         let desired = schema_with_default("'a' || 'b'");
         let introspected = schema_with_default("('a'::text || 'b'::text)");
-        let meta = record(&default_sources(&desired), &introspected);
+        let meta = record(&expression_sources(&desired), &introspected);
 
         let mut live = introspected.clone();
         reconcile(&mut live, &meta);
@@ -138,7 +172,7 @@ mod tests {
     #[test]
     fn changed_rendering_is_left_alone() {
         let desired = schema_with_default("'a' || 'b'");
-        let meta = record(&default_sources(&desired), &schema_with_default("('a'::text || 'b'::text)"));
+        let meta = record(&expression_sources(&desired), &schema_with_default("('a'::text || 'b'::text)"));
 
         let mut live = schema_with_default("'zz'::text");
         reconcile(&mut live, &meta);

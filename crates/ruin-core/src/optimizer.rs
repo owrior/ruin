@@ -157,12 +157,12 @@ impl OptimizerRule for DependencyOrder {
 fn phase(op: &LogicalOp) -> u8 {
     match op {
         LogicalOp::RenameTable { .. } | LogicalOp::RenameColumn { .. } => 0,
-        LogicalOp::DropForeignKey { .. } | LogicalOp::DropIndex { .. } => 0,
+        LogicalOp::DropForeignKey { .. } | LogicalOp::DropIndex { .. } | LogicalOp::DropCheck { .. } => 0,
         LogicalOp::CreateTable { .. } => 1,
         LogicalOp::RebuildTable { .. } => 2,
         LogicalOp::AddColumn { .. } | LogicalOp::AlterColumn { .. } | LogicalOp::SetPrimaryKey { .. } => 3,
         LogicalOp::DropColumn { .. } => 4,
-        LogicalOp::CreateIndex { .. } | LogicalOp::AddForeignKey { .. } => 5,
+        LogicalOp::CreateIndex { .. } | LogicalOp::AddForeignKey { .. } | LogicalOp::AddCheck { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
     }
 }
@@ -245,9 +245,13 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (CreateTable { .. } | RebuildTable { .. }, _) | (_, DropTable { .. }) => true,
         // Free up columns before changing or removing them.
         (
-            DropIndex { .. } | DropForeignKey { .. },
+            DropIndex { .. } | DropForeignKey { .. } | DropCheck { .. },
             DropColumn { .. } | AlterColumn { .. } | SetPrimaryKey { .. },
         ) => true,
+        // Replacing a check with the same name.
+        (DropCheck { check: old, .. }, AddCheck { check: new, .. }) => old.name == new.name,
+        // New checks need their columns in final shape.
+        (AddColumn { .. } | AlterColumn { .. }, AddCheck { .. }) => true,
         // Replacing an index with the same name.
         (DropIndex { index: old, .. }, CreateIndex { index: new, .. }) => old.name == new.name,
         // New indexes and keys need their columns in final shape.
