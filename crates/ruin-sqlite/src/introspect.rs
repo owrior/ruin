@@ -4,8 +4,8 @@ use indexmap::IndexMap;
 use ruin_core::schema::{
     Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
 };
-use ruin_core::{Dialect, Error, Result};
-use rusqlite::Connection;
+use ruin_core::{Dialect, Error, Result, Version};
+use rusqlite::{Connection, OptionalExtension};
 use sqlparser::ast::{ColumnOption, Statement, TableConstraint};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
@@ -52,6 +52,24 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
 }
 
 fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql: &str) -> Result<Table> {
+    // Generated columns (3.31+) are hidden from pragma_table_info, so a rebuild would silently
+    // drop them. Refuse instead. hidden = 2 (virtual) or 3 (stored).
+    if dialect.version() >= Version::new(3, 31, 0) {
+        let generated: Option<String> = conn
+            .query_row(
+                "SELECT name FROM pragma_table_xinfo(?1) WHERE hidden IN (2, 3) LIMIT 1",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if let Some(col) = generated {
+            return Err(Error::Database(format!(
+                "{name}.{col} is a generated column, which ruin does not model yet"
+            )));
+        }
+    }
+
     let mut columns: IndexMap<String, Column> = IndexMap::new();
     let mut pk_cols: Vec<(i64, String)> = Vec::new();
 

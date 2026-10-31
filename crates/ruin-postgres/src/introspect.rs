@@ -1,7 +1,8 @@
 //! Reads the connection's `current_schema()` from `pg_catalog`.
 //!
 //! Not modelled yet, and therefore ignored: unique constraints (as opposed to unique indexes),
-//! exclusion constraints, generated columns, and tables in other schemas. Expression and partial
+//! exclusion constraints, and tables in other schemas. Generated columns are rejected: their
+//! expression would otherwise read as a default. Expression and partial
 //! indexes are rejected rather than mis-read.
 
 use std::collections::BTreeMap;
@@ -11,7 +12,7 @@ use postgres::Client;
 use ruin_core::schema::{
     Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
 };
-use ruin_core::{Dialect, Error, LogicalType, Result};
+use ruin_core::{Dialect, Error, LogicalType, Result, Version};
 
 use crate::database::pg_err;
 use crate::dialect::PostgresDialect;
@@ -26,12 +27,14 @@ WHERE n.nspname = current_schema()
   AND c.relname NOT LIKE '\_ruin\_%'
 ORDER BY c.relname";
 
+/// `{generated}` is `a.attgenerated <> ''` on 12+ (where generated columns exist), else `false`.
 const COLUMNS: &str = r"
 SELECT a.attname::text,
        format_type(a.atttypid, a.atttypmod),
        a.attnotnull,
        pg_get_expr(d.adbin, d.adrelid),
-       a.attidentity <> ''
+       a.attidentity <> '',
+       {generated}
 FROM pg_attribute a
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
@@ -115,6 +118,10 @@ fn check_expr(def: &str) -> String {
     def.trim().to_string()
 }
 
+fn generated_column_error(table: &str, column: &str) -> Error {
+    Error::Database(format!("{table}.{column} is a generated column, which ruin does not model yet"))
+}
+
 pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Schema> {
     let tables: Vec<(u32, String)> =
         client.query(TABLES, &[]).map_err(pg_err)?.iter().map(|r| (r.get(0), r.get(1))).collect();
@@ -146,9 +153,14 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
 }
 
 fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, name: &str) -> Result<Table> {
+    let generated =
+        if dialect.version() >= Version::new(12, 0, 0) { "a.attgenerated <> ''" } else { "false" };
     let mut columns = IndexMap::new();
-    for row in client.query(COLUMNS, &[&oid]).map_err(pg_err)? {
+    for row in client.query(&COLUMNS.replace("{generated}", generated), &[&oid]).map_err(pg_err)? {
         let col: String = row.get(0);
+        if row.get::<_, bool>(5) {
+            return Err(generated_column_error(name, &col));
+        }
         let ty: String = row.get(1);
         let not_null: bool = row.get(2);
         columns.insert(

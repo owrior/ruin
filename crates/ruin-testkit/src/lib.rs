@@ -132,6 +132,14 @@ pub fn stale_plan_is_rejected(db: &mut dyn Database) {
     assert!(err.to_string().contains("plan is stale"), "{err}");
 }
 
+/// Generated columns are not modelled; reading a schema that has one fails clearly instead of
+/// misreading it (Postgres reports the expression as a default; SQLite hides the column).
+pub fn generated_columns_are_refused(db: &mut dyn Database) {
+    db.execute_script("CREATE TABLE gen (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)").unwrap();
+    let err = current_state(db).unwrap_err().to_string();
+    assert!(err.contains("gen.b is a generated column"), "{err}");
+}
+
 /// Changes made outside ruin show up in the next plan.
 pub fn drift_is_detected(db: &mut dyn Database) {
     let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
@@ -190,6 +198,13 @@ macro_rules! fixture_tests {
         fn stale_plan_is_rejected() {
             let mut db = $db;
             $crate::stale_plan_is_rejected(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn generated_columns_are_refused() {
+            let mut db = $db;
+            $crate::generated_columns_are_refused(&mut *db);
         }
 
         #[test]
