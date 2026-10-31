@@ -47,25 +47,12 @@ jobs:
       fail-fast: false
       matrix:
         pg: ["14", "15", "16", "17", "18"]
-    services:
-      postgres:
-        image: postgres:${{ matrix.pg }}
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      RUIN_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p ruin-postgres --locked --test live -- --include-ignored
+      # Same script as local runs: starts the server with TLS on and runs the live suite.
+      - run: scripts/test-postgres.sh ${{ matrix.pg }}
 
   features:
     name: feature combinations

@@ -21,7 +21,11 @@ trap cleanup EXIT
 
 for v in "${versions[@]}"; do
   echo "==> postgres:$v"
-  cid=$(docker run -d --rm -e POSTGRES_PASSWORD=postgres -p 127.0.0.1::5432 "postgres:$v")
+  # TLS on, with the image's self-signed certificate, so the suite runs over TLS.
+  cid=$(docker run -d --rm -e POSTGRES_PASSWORD=postgres -p 127.0.0.1::5432 "postgres:$v" \
+    -c ssl=on \
+    -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem \
+    -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key)
   port=$(docker port "$cid" 5432/tcp | head -n1 | sed 's/.*://')
 
   # The image's init phase serves only the unix socket; TCP answers once the real server is up.

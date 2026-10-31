@@ -18,15 +18,16 @@ they are picked up with related work rather than forgotten.
 - **M3**: renames (`renamed_from`), check constraints, views with dependency-aware recreation,
   enums.
 
-## Next: hardening
+## Done: hardening
 
-- [ ] Detect generated columns. Postgres reports a generated column's expression in the same
-  place as a default, so today ruin would read it as one. At minimum, refuse clearly.
-- [ ] Postgres TLS (`sslmode=require`) for hosted Postgres.
-- [ ] Unique constraints, as distinct from unique indexes.
-- [ ] Count drop-and-recreate operations as "replace" in plan summaries.
+- Generated columns are detected and refused with a clear error, instead of being misread
+  (Postgres) or silently dropped by a rebuild (SQLite).
+- Postgres TLS following libpq's `sslmode` (`disable` through `verify-full`, plus
+  `sslrootcert`), via rustls. The live suite runs over TLS.
+- Unique constraints, as distinct from unique indexes.
+- Drop-and-recreate pairs count as "replace" in plan summaries.
 
-## Then: E1–E5, expand/migrate/contract
+## Next: E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
 

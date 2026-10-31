@@ -7,6 +7,9 @@ edition.workspace = true
 ruin-core.workspace = true
 indexmap.workspace = true
 postgres.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+tokio-postgres-rustls.workspace = true
 
 [dev-dependencies]
 ruin-hcl.workspace = true

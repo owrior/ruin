@@ -116,3 +116,28 @@ fn out_of_band_default_change_is_drift() {
         plan.logical.explain()
     );
 }
+
+fn with_param(url: &str, param: &str) -> String {
+    format!("{url}{}{param}", if url.contains('?') { '&' } else { '?' })
+}
+
+/// `sslmode=require` encrypts (the test server has TLS on with a self-signed certificate).
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn tls_require_encrypts() {
+    let url = with_param(&std::env::var("RUIN_PG_URL").expect(NEEDS_SERVER), "sslmode=require");
+    let mut db = PostgresDatabase::connect(&url).unwrap_or_else(|e| panic!("{e}"));
+    let ssl = db.query_scalar("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()").unwrap();
+    assert_eq!(ssl.as_deref(), Some("t"));
+}
+
+/// `sslmode=verify-full` refuses a certificate no trusted root vouches for.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn tls_verify_full_rejects_untrusted_certificate() {
+    let url = with_param(&std::env::var("RUIN_PG_URL").expect(NEEDS_SERVER), "sslmode=verify-full");
+    let Err(err) = PostgresDatabase::connect(&url) else {
+        panic!("connected despite an untrusted certificate")
+    };
+    assert!(err.to_string().to_lowercase().contains("certificate"), "{err}");
+}

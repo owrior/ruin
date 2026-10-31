@@ -1,10 +1,8 @@
-use postgres::{Client, NoTls, SimpleQueryMessage};
+use postgres::{Client, SimpleQueryMessage};
 use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version, state};
 
 use crate::dialect::PostgresDialect;
 use crate::introspect::introspect;
-
-// TODO: TLS (`sslmode=require`) via postgres-native-tls or rustls.
 
 pub struct PostgresDatabase {
     client: Client,
@@ -24,14 +22,24 @@ pub(crate) fn pg_err(e: postgres::Error) -> Error {
             }
             Error::Database(msg)
         }
-        None => Error::Database(e.to_string()),
+        // Connection and TLS failures keep the reason in the source chain.
+        None => {
+            let mut msg = e.to_string();
+            let mut source = std::error::Error::source(&e);
+            while let Some(cause) = source {
+                msg.push_str(&format!(": {cause}"));
+                source = cause.source();
+            }
+            Error::Database(msg)
+        }
     }
 }
 
 impl PostgresDatabase {
     /// Connects and builds the dialect for the server's reported version.
     pub fn connect(url: &str) -> Result<Self> {
-        let mut client = Client::connect(url, NoTls).map_err(pg_err)?;
+        let (url, tls) = crate::tls::connector(url)?;
+        let mut client = Client::connect(&url, tls).map_err(pg_err)?;
         let reported: String = client.query_one("SHOW server_version", &[]).map_err(pg_err)?.get(0);
         let version = Version::parse(&reported)
             .ok_or_else(|| Error::Database(format!("unrecognised postgres version `{reported}`")))?;
