@@ -24,8 +24,11 @@ use std::path::Path;
 
 use features::Features;
 pub use features::{FeatureDecl, FeatureValues, parse_flag};
+use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
-use ruin_core::schema::{Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+use ruin_core::schema::{
+    Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
+};
 use ruin_core::types::{LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
 
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +113,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureValues) -> Resu
             match block.identifier.as_str() {
                 "feature" => {}
                 "table" => parser.table(block, file)?,
+                "view" => parser.view(block, file)?,
                 other => return Err(invalid(format!("{file}: unknown block `{other}`"))),
             }
         }
@@ -196,6 +200,43 @@ impl Parser<'_> {
         Ok(())
     }
 
+    fn view(&mut self, block: &Block, file: &str) -> Result<()> {
+        let name = label(block)?;
+        let ctx = format!("view {name}");
+        check_attrs(&block.body, &ctx, &["sql", "depends_on", "enabled"])?;
+        if !self.features.enabled(&block.body, &ctx)? {
+            self.disabled.insert(name, self.features.reason(&block.body));
+            return Ok(());
+        }
+        if self.schema.views.contains_key(&name) {
+            return Err(invalid(format!("{file}: view `{name}` defined twice")));
+        }
+        let sql = match attr(&block.body, "sql") {
+            Some(expr) => string_value(expr).map_err(|e| invalid(format!("{ctx}: `sql` {e}")))?,
+            None => return Err(invalid(format!("{ctx}: missing `sql`"))),
+        };
+        let depends_on = match attr(&block.body, "depends_on") {
+            None => Vec::new(),
+            Some(Expression::Array(items)) => items
+                .iter()
+                .map(|item| match item {
+                    Expression::Traversal(t) => match (&t.expr, t.operators.as_slice()) {
+                        (Expression::Variable(kind), [TraversalOperator::GetAttr(dep)])
+                            if matches!(kind.as_str(), "table" | "view") =>
+                        {
+                            Ok(dep.as_str().to_string())
+                        }
+                        _ => Err(invalid(format!("{ctx}: expected table.<name> or view.<name>"))),
+                    },
+                    _ => Err(invalid(format!("{ctx}: expected table.<name> or view.<name>"))),
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => return Err(invalid(format!("{ctx}: `depends_on` must be a list"))),
+        };
+        self.schema.views.insert(name.clone(), View { name, sql, depends_on });
+        Ok(())
+    }
+
     fn check_disabled_references(&self) -> Result<()> {
         let mut problems = BTreeSet::new();
         let mut check = |owner: &str, what: &str, key: String| {
@@ -203,6 +244,11 @@ impl Parser<'_> {
                 problems.insert(format!("{owner}: {what} `{key}` is disabled ({reason})"));
             }
         };
+        for view in self.schema.views.values() {
+            for dep in &view.depends_on {
+                check(&format!("view {}", view.name), "dependency", dep.clone());
+            }
+        }
         for table in self.schema.tables.values() {
             let t = &table.name;
             let pk_cols = table.primary_key.iter().flat_map(|pk| &pk.columns);
@@ -230,6 +276,19 @@ impl Parser<'_> {
         } else {
             Err(invalid(problems.into_iter().collect::<Vec<_>>().join("\n")))
         }
+    }
+}
+
+/// A plain string, or a template/heredoc evaluated with no variables (`<<-SQL ... SQL`).
+fn string_value(expr: &Expression) -> std::result::Result<String, String> {
+    match expr {
+        Expression::String(s) => Ok(s.clone()),
+        Expression::TemplateExpr(_) => match expr.evaluate(&Context::new()) {
+            Ok(hcl::Value::String(s)) => Ok(s),
+            Ok(_) => Err("must be a string".into()),
+            Err(e) => Err(format!("cannot be evaluated: {e}")),
+        },
+        _ => Err("must be a string or heredoc".into()),
     }
 }
 
@@ -525,6 +584,26 @@ pub fn to_hcl(schema: &Schema) -> String {
         }
         out.push_str("}\n");
     }
+    for view in schema.views.values() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        writeln!(out, "view {:?} {{", view.name).unwrap();
+        out.push_str("  sql = <<-SQL\n");
+        for line in view.sql.trim().replace("${", "$${").replace("%{", "%%{").lines() {
+            writeln!(out, "    {}", line.trim_end()).unwrap();
+        }
+        out.push_str("  SQL\n");
+        if !view.depends_on.is_empty() {
+            let deps: Vec<String> = view
+                .depends_on
+                .iter()
+                .map(|d| format!("{}.{d}", if schema.views.contains_key(d) { "view" } else { "table" }))
+                .collect();
+            writeln!(out, "  depends_on = [{}]", deps.join(", ")).unwrap();
+        }
+        out.push_str("}\n");
+    }
     out
 }
 
@@ -613,6 +692,15 @@ table "posts" {
     expr = sql("id > 0")
   }
 }
+
+view "user_posts" {
+  sql = <<-SQL
+    SELECT u.email, p.id
+    FROM users u
+    JOIN posts p ON p.user_id = u.id
+  SQL
+  depends_on = [table.users, table.posts]
+}
 "#;
 
     #[test]
@@ -634,6 +722,9 @@ table "posts" {
         assert_eq!(fk.ref_columns, vec!["id"]);
         assert_eq!(fk.on_delete, ReferentialAction::Cascade);
         assert_eq!(posts.checks["posts_id_positive"].expr, "id > 0");
+        let view = &schema.views["user_posts"];
+        assert_eq!(view.sql, "SELECT u.email, p.id\nFROM users u\nJOIN posts p ON p.user_id = u.id\n");
+        assert_eq!(view.depends_on, ["users", "posts"]);
         schema.validate().unwrap();
     }
 

@@ -239,6 +239,8 @@ impl Dialect for SqliteDialect {
             | LogicalOp::DropIndex { .. }
             | LogicalOp::RenameTable { .. }
             | LogicalOp::RenameColumn { .. }
+            | LogicalOp::CreateView { .. }
+            | LogicalOp::DropView { .. }
             | LogicalOp::RebuildTable { .. } => true,
             // https://www.sqlite.org/lang_altertable.html#altertabaddcol
             LogicalOp::AddColumn { column, .. } => {

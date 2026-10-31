@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use postgres::Client;
-use ruin_core::schema::{Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+use ruin_core::schema::{
+    Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
+};
 use ruin_core::{Dialect, Error, Result};
 
 use crate::database::pg_err;
@@ -83,6 +85,13 @@ JOIN pg_class rt ON rt.oid = c.confrelid
 WHERE c.conrelid = $1 AND c.contype = 'f'
 ORDER BY c.conname";
 
+const VIEWS: &str = r"
+SELECT c.relname::text, pg_get_viewdef(c.oid)
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = current_schema() AND c.relkind = 'v'
+ORDER BY c.relname";
+
 const CHECKS: &str = r"
 SELECT c.conname::text, pg_get_constraintdef(c.oid)
 FROM pg_constraint c
@@ -105,6 +114,11 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
     for (oid, name) in tables {
         let table = introspect_table(client, dialect, oid, &name)?;
         schema.tables.insert(name, table);
+    }
+    for row in client.query(VIEWS, &[]).map_err(pg_err)? {
+        let name: String = row.get(0);
+        let sql: String = row.get(1);
+        schema.views.insert(name.clone(), View { name, sql, depends_on: Vec::new() });
     }
     Ok(schema)
 }

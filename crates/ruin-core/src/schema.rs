@@ -15,6 +15,20 @@ use crate::types::LogicalType;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Schema {
     pub tables: BTreeMap<String, Table>,
+    #[serde(default)]
+    pub views: BTreeMap<String, View>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct View {
+    pub name: String,
+    /// The view's query. Compared after normalization and `_ruin_meta` reconciliation, since
+    /// engines rewrite stored view definitions.
+    pub sql: String,
+    /// Tables and views this one reads. Declared in HCL and/or filled in by
+    /// `views::resolve_dependencies`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -226,6 +240,18 @@ impl Schema {
                 if fk.columns.len() != fk.ref_columns.len() {
                     problems.push(format!("{}: foreign key column count mismatch", table.name));
                 }
+            }
+        }
+        for view in self.views.values() {
+            if self.tables.contains_key(&view.name) {
+                problems.push(format!("view {} has the same name as a table", view.name));
+            }
+            for dep in view
+                .depends_on
+                .iter()
+                .filter(|d| !self.tables.contains_key(*d) && !self.views.contains_key(*d))
+            {
+                problems.push(format!("view {}: depends on unknown table or view {dep}", view.name));
             }
         }
         if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }

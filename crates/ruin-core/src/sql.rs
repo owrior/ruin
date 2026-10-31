@@ -9,7 +9,7 @@ use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::logical::LogicalOp;
 use crate::physical::Statement;
-use crate::schema::{Check, Column, ForeignKey, Index, ReferentialAction, Table};
+use crate::schema::{Check, Column, ForeignKey, Index, ReferentialAction, Table, View};
 use crate::types::LogicalType;
 
 pub trait SqlWriter {
@@ -168,6 +168,14 @@ pub trait SqlWriter {
         format!("ALTER TABLE {} ADD {}", self.quote_ident(table), self.foreign_key_clause(table, fk))
     }
 
+    fn create_view(&self, view: &View) -> String {
+        format!("CREATE VIEW {} AS {}", self.quote_ident(&view.name), view.sql.trim().trim_end_matches(';'))
+    }
+
+    fn drop_view(&self, view: &View) -> String {
+        format!("DROP VIEW {}", self.quote_ident(&view.name))
+    }
+
     fn add_check(&self, table: &str, check: &Check) -> String {
         format!("ALTER TABLE {} ADD {}", self.quote_ident(table), self.check_clause(check))
     }
@@ -226,6 +234,8 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::AddForeignKey { table, fk } => vec![d.add_foreign_key(table, fk)],
         LogicalOp::DropForeignKey { table, fk } => vec![d.drop_foreign_key(table, fk)],
         LogicalOp::AddCheck { table, check } => vec![d.add_check(table, check)],
+        LogicalOp::CreateView { view } => vec![d.create_view(view)],
+        LogicalOp::DropView { view } => vec![d.drop_view(view)],
         LogicalOp::DropCheck { table, check } => vec![d.drop_check(table, check)],
         LogicalOp::RebuildTable { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });

@@ -60,3 +60,8 @@ fn rename_table_and_column() {
 fn check_constraints() {
     run("check_constraints");
 }
+
+#[test]
+fn views() {
+    run("views");
+}

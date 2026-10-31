@@ -19,7 +19,7 @@ pub trait OptimizerRule {
 }
 
 pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
-    vec![Box::new(FoldIntoRebuild), Box::new(DependencyOrder)]
+    vec![Box::new(FoldIntoRebuild), Box::new(RecreateDependentViews), Box::new(DependencyOrder)]
 }
 
 pub fn optimize(mut plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
@@ -77,6 +77,68 @@ impl OptimizerRule for FoldIntoRebuild {
     }
 }
 
+/// Drops and recreates every view that reads something being reshaped (a column altered,
+/// dropped or renamed, a table rebuilt, renamed or dropped, or another view recreated). Postgres
+/// refuses to alter columns a view uses, and SQLite's rebuild fails while a view references the
+/// table. Follows chains of views.
+pub struct RecreateDependentViews;
+
+impl OptimizerRule for RecreateDependentViews {
+    fn name(&self) -> &'static str {
+        "recreate_dependent_views"
+    }
+
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        let mut touched: BTreeSet<String> = ops
+            .iter()
+            .filter_map(|op| match op {
+                LogicalOp::AlterColumn { table, .. }
+                | LogicalOp::DropColumn { table, .. }
+                | LogicalOp::RenameColumn { table, .. } => Some(table.clone()),
+                LogicalOp::RebuildTable { to, .. } => Some(to.name.clone()),
+                LogicalOp::RenameTable { to, .. } => Some(to.clone()),
+                LogicalOp::DropTable { table } => Some(table.name.clone()),
+                LogicalOp::DropView { view } => Some(view.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let view_names = |ops: &[LogicalOp], create: bool| -> BTreeSet<String> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    LogicalOp::CreateView { view } if create => Some(view.name.clone()),
+                    LogicalOp::DropView { view } if !create => Some(view.name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut dropped = view_names(&ops, false);
+        let mut created = view_names(&ops, true);
+
+        loop {
+            let mut changed = false;
+            for view in ctx.current.views.values() {
+                if dropped.contains(&view.name) || !view.depends_on.iter().any(|d| touched.contains(d)) {
+                    continue;
+                }
+                ops.push(LogicalOp::DropView { view: view.clone() });
+                dropped.insert(view.name.clone());
+                touched.insert(view.name.clone());
+                if let Some(want) = ctx.desired.views.get(&view.name)
+                    && created.insert(view.name.clone())
+                {
+                    ops.push(LogicalOp::CreateView { view: want.clone() });
+                }
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(LogicalPlan::from_ops(ops))
+    }
+}
+
 /// Operations a rebuild does not absorb: table creation and removal, and renames, which run
 /// before the rebuild (its `from` side already uses the new names).
 fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
@@ -86,6 +148,8 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
             | LogicalOp::DropTable { .. }
             | LogicalOp::RenameTable { .. }
             | LogicalOp::RenameColumn { .. }
+            | LogicalOp::CreateView { .. }
+            | LogicalOp::DropView { .. }
     )
 }
 
@@ -156,7 +220,7 @@ impl OptimizerRule for DependencyOrder {
 
 fn phase(op: &LogicalOp) -> u8 {
     match op {
-        LogicalOp::RenameTable { .. } | LogicalOp::RenameColumn { .. } => 0,
+        LogicalOp::RenameTable { .. } | LogicalOp::RenameColumn { .. } | LogicalOp::DropView { .. } => 0,
         LogicalOp::DropForeignKey { .. } | LogicalOp::DropIndex { .. } | LogicalOp::DropCheck { .. } => 0,
         LogicalOp::CreateTable { .. } => 1,
         LogicalOp::RebuildTable { .. } => 2,
@@ -164,6 +228,7 @@ fn phase(op: &LogicalOp) -> u8 {
         LogicalOp::DropColumn { .. } => 4,
         LogicalOp::CreateIndex { .. } | LogicalOp::AddForeignKey { .. } | LogicalOp::AddCheck { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
+        LogicalOp::CreateView { .. } => 7,
     }
 }
 
@@ -198,6 +263,28 @@ fn released_references(op: &LogicalOp) -> Vec<&str> {
 /// Whether `a` must run before `b`.
 fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     use LogicalOp::*;
+
+    // A view is dropped before anything it reads changes (and before views it reads are
+    // dropped), and created after everything it reads is in place.
+    if let DropView { view } = a {
+        let first = match b {
+            DropView { view: other } => view.depends_on.contains(&other.name),
+            CreateView { view: other } => other.name == view.name,
+            _ => view.depends_on.iter().any(|d| d == b.table_name()),
+        };
+        if first {
+            return true;
+        }
+    }
+    if let CreateView { view } = b {
+        let after = match a {
+            DropView { .. } => false,
+            _ => view.depends_on.iter().any(|d| d == a.table_name()),
+        };
+        if after {
+            return true;
+        }
+    }
 
     let same_table = a.table_name() == b.table_name();
 

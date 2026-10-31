@@ -46,6 +46,11 @@ pub trait Dialect: SqlWriter {
         crate::sql::strip_wrapping_parens(expr.trim()).to_string()
     }
 
+    /// Canonical form of a view query: whitespace collapsed, trailing `;` removed.
+    fn normalize_view(&self, sql: &str) -> String {
+        sql.trim().trim_end_matches(';').split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     /// Whether the engine can perform this operation in place, given the schema it runs against.
     /// Anything unsupported on a table is folded into a full table rebuild by the optimizer.
     fn supports_in_place(&self, op: &LogicalOp, current: &Schema) -> bool;

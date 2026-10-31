@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
-use ruin_core::schema::{Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+use ruin_core::schema::{
+    Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
+};
 use ruin_core::{Dialect, Error, Result};
 use rusqlite::Connection;
 use sqlparser::ast::{ColumnOption, Statement, TableConstraint};
@@ -32,6 +34,19 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
     for (name, sql) in tables {
         let table = introspect_table(conn, dialect, &name, &sql)?;
         schema.tables.insert(name, table);
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'view' ORDER BY name")
+        .map_err(db_err)?;
+    let views: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_err)?;
+    for (name, sql) in views {
+        let query = parse_view_query(&name, &sql)?;
+        schema.views.insert(name.clone(), View { name, sql: query, depends_on: Vec::new() });
     }
     Ok(schema)
 }
@@ -195,4 +210,14 @@ fn parse_checks(table: &str, sql: &str) -> Result<BTreeMap<String, Check>> {
         checks.insert(name.clone(), Check { name, expr });
     }
     Ok(checks)
+}
+
+/// The query part of a stored `CREATE VIEW`, in sqlparser's canonical rendering.
+fn parse_view_query(view: &str, sql: &str) -> Result<String> {
+    let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
+        .map_err(|e| Error::Database(format!("view {view}: cannot parse stored definition: {e}")))?;
+    match statements.into_iter().next() {
+        Some(Statement::CreateView(create)) => Ok(create.query.to_string()),
+        _ => Err(Error::Database(format!("view {view}: stored definition is not CREATE VIEW"))),
+    }
 }

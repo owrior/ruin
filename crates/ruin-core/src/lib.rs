@@ -26,6 +26,7 @@ pub mod sql;
 pub mod state;
 pub mod types;
 pub mod version;
+pub mod views;
 
 pub use dialect::{Capabilities, Database, Dialect};
 pub use driver::Driver;
@@ -33,7 +34,7 @@ pub use error::{Error, Result};
 pub use logical::{Hazard, LogicalOp, LogicalPlan, NodeId};
 pub use physical::{PhysicalPlan, Statement, Step};
 pub use planner::{Deferred, Plan, PlanOptions, plan};
-pub use schema::{Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+pub use schema::{Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View};
 pub use sql::SqlWriter;
 pub use types::LogicalType;
 pub use version::Version;

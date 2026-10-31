@@ -1,0 +1,79 @@
+//! View dependency discovery.
+//!
+//! A view's dependencies are the tables and views its SQL reads from. They decide ordering
+//! (create a view after what it reads; drop it before) and which views must be recreated when
+//! something they read changes shape.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{ObjectName, visit_relations};
+use sqlparser::dialect::{
+    Dialect as ParserDialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+};
+use sqlparser::parser::Parser;
+
+use crate::schema::Schema;
+
+/// Relation names referenced by `sql`, unqualified. Tries several parser dialects, since view SQL
+/// may come from any engine (`pg_get_viewdef` output needs the Postgres one). Unparseable SQL
+/// yields no names; explicit `depends_on` covers those cases.
+pub fn referenced_relations(sql: &str) -> BTreeSet<String> {
+    let dialects: [&dyn ParserDialect; 4] =
+        [&GenericDialect {}, &PostgreSqlDialect {}, &SQLiteDialect {}, &MySqlDialect {}];
+    for dialect in dialects {
+        let Ok(statements) = Parser::parse_sql(dialect, sql) else { continue };
+        let mut names = BTreeSet::new();
+        let _ = visit_relations(&statements, |rel: &ObjectName| {
+            if let Some(ident) = rel.0.last().and_then(|part| part.as_ident()) {
+                names.insert(ident.value.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        return names;
+    }
+    BTreeSet::new()
+}
+
+/// Fills each view's `depends_on` with the tables and views it reads (plus any declared
+/// explicitly), matching names case-insensitively and dropping names the schema does not define
+/// (CTEs, functions, other schemas).
+pub fn resolve_dependencies(schema: &mut Schema) {
+    let known: BTreeMap<String, String> = schema
+        .tables
+        .keys()
+        .chain(schema.views.keys())
+        .map(|name| (name.to_lowercase(), name.clone()))
+        .collect();
+    for view in schema.views.values_mut() {
+        let mut deps: BTreeSet<String> = view.depends_on.iter().cloned().collect();
+        for name in referenced_relations(&view.sql) {
+            if let Some(canonical) = known.get(&name.to_lowercase())
+                && *canonical != view.name
+            {
+                deps.insert(canonical.clone());
+            }
+        }
+        view.depends_on = deps.into_iter().collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_relations_in_joins_subqueries_and_ctes() {
+        let sql = "WITH recent AS (SELECT * FROM posts) \
+                   SELECT u.id FROM users u JOIN recent r ON r.user_id = u.id \
+                   WHERE u.id IN (SELECT user_id FROM bans)";
+        let names = referenced_relations(sql);
+        assert!(["users", "posts", "bans"].iter().all(|n| names.contains(*n)), "{names:?}");
+    }
+
+    #[test]
+    fn parses_postgres_rendered_views() {
+        let sql = " SELECT users.id,\n    users.email::text AS email\n   FROM users\n  WHERE users.active;";
+        assert!(referenced_relations(sql).contains("users"));
+    }
+}

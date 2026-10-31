@@ -29,6 +29,22 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
         }
     }
 
+    for view in desired.views.values() {
+        match current.views.get(&view.name) {
+            None => ops.push(LogicalOp::CreateView { view: view.clone() }),
+            Some(old) if dialect.normalize_view(&old.sql) != dialect.normalize_view(&view.sql) => {
+                ops.push(LogicalOp::DropView { view: old.clone() });
+                ops.push(LogicalOp::CreateView { view: view.clone() });
+            }
+            Some(_) => {}
+        }
+    }
+    for view in current.views.values() {
+        if !desired.views.contains_key(&view.name) {
+            ops.push(LogicalOp::DropView { view: view.clone() });
+        }
+    }
+
     LogicalPlan::from_ops(ops)
 }
 

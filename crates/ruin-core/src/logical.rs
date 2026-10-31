@@ -2,7 +2,7 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{Check, Column, ForeignKey, Index, PrimaryKey, Table};
+use crate::schema::{Check, Column, ForeignKey, Index, PrimaryKey, Table, View};
 
 pub type NodeId = usize;
 
@@ -75,6 +75,12 @@ pub enum LogicalOp {
         table: String,
         check: Check,
     },
+    CreateView {
+        view: View,
+    },
+    DropView {
+        view: View,
+    },
     RenameTable {
         from: String,
         to: String,
@@ -134,6 +140,7 @@ impl LogicalOp {
             LogicalOp::CreateTable { table } | LogicalOp::DropTable { table } => &table.name,
             LogicalOp::RebuildTable { to, .. } => &to.name,
             LogicalOp::RenameTable { to, .. } => to,
+            LogicalOp::CreateView { view } | LogicalOp::DropView { view } => &view.name,
             LogicalOp::RenameColumn { table, .. }
             | LogicalOp::AddColumn { table, .. }
             | LogicalOp::DropColumn { table, .. }
@@ -215,12 +222,14 @@ impl LogicalOp {
             | LogicalOp::AddColumn { .. }
             | LogicalOp::CreateIndex { .. }
             | LogicalOp::AddForeignKey { .. }
-            | LogicalOp::AddCheck { .. } => '+',
+            | LogicalOp::AddCheck { .. }
+            | LogicalOp::CreateView { .. } => '+',
             LogicalOp::DropTable { .. }
             | LogicalOp::DropColumn { .. }
             | LogicalOp::DropIndex { .. }
             | LogicalOp::DropForeignKey { .. }
-            | LogicalOp::DropCheck { .. } => '-',
+            | LogicalOp::DropCheck { .. }
+            | LogicalOp::DropView { .. } => '-',
             LogicalOp::AlterColumn { .. }
             | LogicalOp::SetPrimaryKey { .. }
             | LogicalOp::RenameTable { .. }
@@ -237,6 +246,11 @@ impl LogicalOp {
             }
             LogicalOp::DropTable { table } => (format!("drop table {}", table.name), Vec::new()),
             LogicalOp::RenameTable { from, to } => (format!("rename table {from} -> {to}"), Vec::new()),
+            LogicalOp::CreateView { view } => (
+                format!("create view {}", view.name),
+                view.sql.trim().lines().map(str::trim).map(String::from).collect(),
+            ),
+            LogicalOp::DropView { view } => (format!("drop view {}", view.name), Vec::new()),
             LogicalOp::AddCheck { table, check } => {
                 (format!("add check {} on {table}", check.name), vec![check.expr.clone()])
             }

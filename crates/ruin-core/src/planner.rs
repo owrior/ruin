@@ -86,6 +86,8 @@ pub fn plan(
     current_n.normalize();
     let mut desired_n = desired.clone();
     desired_n.normalize();
+    crate::views::resolve_dependencies(&mut current_n);
+    crate::views::resolve_dependencies(&mut desired_n);
     // From here on, "current" means current with renames applied.
     let (current_n, renames) = resolve_renames(&current_n, &desired_n)?;
 

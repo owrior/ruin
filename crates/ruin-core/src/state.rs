@@ -29,13 +29,16 @@ pub const META_DDL: &str =
 const EXPRESSIONS_KEY: &str = "expressions";
 
 /// Expressions as written in HCL: column defaults keyed by `table.column`, checks keyed by
-/// `table.check_name`.
+/// `table.check_name`, view queries keyed by view name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpressionSources {
     #[serde(default)]
     pub defaults: BTreeMap<String, String>,
     #[serde(default)]
     pub checks: BTreeMap<String, String>,
+    /// Keyed by view name.
+    #[serde(default)]
+    pub views: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +54,8 @@ pub struct ExpressionMeta {
     pub defaults: BTreeMap<String, Recorded>,
     #[serde(default)]
     pub checks: BTreeMap<String, Recorded>,
+    #[serde(default)]
+    pub views: BTreeMap<String, Recorded>,
 }
 
 fn key(table: &str, item: &str) -> String {
@@ -69,6 +74,9 @@ pub fn expression_sources(schema: &Schema) -> ExpressionSources {
         for check in t.checks.values() {
             sources.checks.insert(key(&t.name, &check.name), check.expr.clone());
         }
+    }
+    for v in schema.views.values() {
+        sources.views.insert(v.name.clone(), v.sql.clone());
     }
     sources
 }
@@ -92,6 +100,9 @@ pub fn reconcile(schema: &mut Schema, meta: &ExpressionMeta) {
             restore(meta.checks.get(&key(&table.name, &check.name)), &mut check.expr);
         }
     }
+    for view in schema.views.values_mut() {
+        restore(meta.views.get(&view.name), &mut view.sql);
+    }
 }
 
 /// Pairs each source with how the engine rendered it in `introspected` (the raw, unreconciled
@@ -112,6 +123,11 @@ pub fn record(sources: &ExpressionSources, introspected: &Schema) -> ExpressionM
             if let Some(source) = sources.checks.get(&k) {
                 meta.checks.insert(k, pair(source, &check.expr));
             }
+        }
+    }
+    for view in introspected.views.values() {
+        if let Some(source) = sources.views.get(&view.name) {
+            meta.views.insert(view.name.clone(), pair(source, &view.sql));
         }
     }
     meta
@@ -155,7 +171,7 @@ mod tests {
         let col = Column { default: Some(default.into()), ..Column::new("code", LogicalType::Text) };
         let mut table = Table::new("t");
         table.columns.insert("code".to_string(), col);
-        Schema { tables: BTreeMap::from([("t".to_string(), table)]) }
+        Schema { tables: BTreeMap::from([("t".to_string(), table)]), ..Default::default() }
     }
 
     #[test]

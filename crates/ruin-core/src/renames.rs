@@ -77,6 +77,11 @@ fn rename_table(schema: &mut Schema, old: &str, new: &str) {
             fk.ref_table = new.to_string();
         }
     }
+    for dep in schema.views.values_mut().flat_map(|v| v.depends_on.iter_mut()) {
+        if dep == old {
+            *dep = new.to_string();
+        }
+    }
 }
 
 fn rename_column(schema: &mut Schema, table_name: &str, old: &str, new: &str) {
