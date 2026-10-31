@@ -298,6 +298,19 @@ impl Dialect for PostgresDialect {
                 sql.push(format!("DROP TYPE {}", self.quote_ident(&old)));
                 Ok(sql.into_iter().map(Statement::from).collect())
             }
+            // Concurrent builds can't run in a transaction. A failed one leaves an INVALID index of
+            // the same name behind (introspection ignores those), so clear any leftover first.
+            LogicalOp::CreateIndex { table, index, concurrently: true } => {
+                let name = self.quote_ident(&index.name);
+                let create = self.create_index(table, index).replacen("INDEX", "INDEX CONCURRENTLY", 1);
+                Ok(vec![
+                    Statement::non_transactional(format!("DROP INDEX CONCURRENTLY IF EXISTS {name}")),
+                    Statement::non_transactional(create),
+                ])
+            }
+            LogicalOp::DropIndex { index, concurrently: true, .. } => Ok(vec![Statement::non_transactional(
+                format!("DROP INDEX CONCURRENTLY {}", self.quote_ident(&index.name)),
+            )]),
             LogicalOp::CreateSync { sync } => {
                 Ok(self.create_sync(sync)?.into_iter().map(Statement::from).collect())
             }

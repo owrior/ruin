@@ -47,7 +47,8 @@ JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
 WHERE c.conrelid = $1 AND c.contype = 'p'
 ORDER BY k.ord";
 
-/// Plain indexes only: those backing constraints are reported through the constraint.
+/// Plain, valid indexes only: those backing constraints are reported through the constraint,
+/// and an INVALID index (left by a failed concurrent build) is treated as absent.
 const INDEXES: &str = r"
 SELECT i.relname::text,
        ix.indisunique,
@@ -61,6 +62,7 @@ SELECT i.relname::text,
 FROM pg_index ix
 JOIN pg_class i ON i.oid = ix.indexrelid
 WHERE ix.indrelid = $1
+  AND ix.indisvalid
   AND NOT ix.indisprimary
   AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = ix.indexrelid)
 ORDER BY 1";

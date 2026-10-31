@@ -21,7 +21,7 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
                 let indexes = std::mem::take(&mut table.indexes);
                 ops.push(LogicalOp::CreateTable { table });
                 for index in indexes.into_values() {
-                    ops.push(LogicalOp::CreateIndex { table: name.clone(), index });
+                    ops.push(LogicalOp::CreateIndex { table: name.clone(), index, concurrently: false });
                 }
             }
             Some(have) => diff_table(have, want, dialect, &mut ops),
@@ -144,17 +144,33 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
 
     for index in want.indexes.values() {
         match have.indexes.get(&index.name) {
-            None => ops.push(LogicalOp::CreateIndex { table: table.clone(), index: index.clone() }),
+            None => ops.push(LogicalOp::CreateIndex {
+                table: table.clone(),
+                index: index.clone(),
+                concurrently: false,
+            }),
             Some(old) if old != index => {
-                ops.push(LogicalOp::DropIndex { table: table.clone(), index: old.clone() });
-                ops.push(LogicalOp::CreateIndex { table: table.clone(), index: index.clone() });
+                ops.push(LogicalOp::DropIndex {
+                    table: table.clone(),
+                    index: old.clone(),
+                    concurrently: false,
+                });
+                ops.push(LogicalOp::CreateIndex {
+                    table: table.clone(),
+                    index: index.clone(),
+                    concurrently: false,
+                });
             }
             Some(_) => {}
         }
     }
     for index in have.indexes.values() {
         if !want.indexes.contains_key(&index.name) {
-            ops.push(LogicalOp::DropIndex { table: table.clone(), index: index.clone() });
+            ops.push(LogicalOp::DropIndex {
+                table: table.clone(),
+                index: index.clone(),
+                concurrently: false,
+            });
         }
     }
 

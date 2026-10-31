@@ -326,8 +326,8 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             }
             out
         }
-        LogicalOp::CreateIndex { table, index } => vec![d.create_index(table, index)],
-        LogicalOp::DropIndex { table, index } => vec![d.drop_index(table, index)],
+        LogicalOp::CreateIndex { table, index, .. } => vec![d.create_index(table, index)],
+        LogicalOp::DropIndex { table, index, .. } => vec![d.drop_index(table, index)],
         LogicalOp::AddForeignKey { table, fk } => vec![d.add_foreign_key(table, fk)],
         LogicalOp::DropForeignKey { table, fk } => vec![d.drop_foreign_key(table, fk)],
         LogicalOp::AddUnique { table, unique } => vec![d.add_unique(table, unique)],

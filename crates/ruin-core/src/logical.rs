@@ -61,10 +61,16 @@ pub enum LogicalOp {
     CreateIndex {
         table: String,
         index: Index,
+        /// Build without blocking writes (Postgres `CONCURRENTLY`), set by the optimizer for
+        /// existing tables on engines that support it.
+        #[serde(default)]
+        concurrently: bool,
     },
     DropIndex {
         table: String,
         index: Index,
+        #[serde(default)]
+        concurrently: bool,
     },
     AddForeignKey {
         table: String,
@@ -228,8 +234,12 @@ impl LogicalOp {
                 Some((false, format!("unique {table}.{}", unique.name)))
             }
             LogicalOp::DropCheck { table, check } => Some((false, format!("check {table}.{}", check.name))),
-            LogicalOp::CreateIndex { table, index } => Some((true, format!("index {table}.{}", index.name))),
-            LogicalOp::DropIndex { table, index } => Some((false, format!("index {table}.{}", index.name))),
+            LogicalOp::CreateIndex { table, index, .. } => {
+                Some((true, format!("index {table}.{}", index.name)))
+            }
+            LogicalOp::DropIndex { table, index, .. } => {
+                Some((false, format!("index {table}.{}", index.name)))
+            }
             _ => None,
         }
     }
@@ -490,16 +500,16 @@ impl LogicalOp {
             LogicalOp::SetPrimaryKey { table, from, to } => {
                 (format!("set primary key on {table}"), vec![format!("{} -> {}", pk_text(from), pk_text(to))])
             }
-            LogicalOp::CreateIndex { table, index } => (
+            LogicalOp::CreateIndex { table, index, concurrently } => (
                 format!(
                     "create {}index {} on {table} ({})",
                     if index.unique { "unique " } else { "" },
                     index.name,
                     index.columns.join(", ")
                 ),
-                Vec::new(),
+                if *concurrently { vec!["concurrently, without blocking writes".into()] } else { Vec::new() },
             ),
-            LogicalOp::DropIndex { table, index } => {
+            LogicalOp::DropIndex { table, index, .. } => {
                 (format!("drop index {} on {table}", index.name), Vec::new())
             }
             LogicalOp::AddForeignKey { table, fk } => (

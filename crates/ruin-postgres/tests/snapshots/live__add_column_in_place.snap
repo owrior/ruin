@@ -7,6 +7,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (add_column_in_place))
 #1 + add column users.karma
       karma int not null default 0
 #2 + create index users_nickname_idx on users (nickname)  (after #0, #1)
+      concurrently, without blocking writes
 
 Plan: 3 to add, 0 to change, 0 to destroy.
 
@@ -17,4 +18,7 @@ ALTER TABLE "users" ADD COLUMN "nickname" text;
 ALTER TABLE "users" ADD COLUMN "karma" integer NOT NULL DEFAULT 0;
 
 -- #2
-CREATE INDEX "users_nickname_idx" ON "users" ("nickname");
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "users_nickname_idx";
+-- (runs outside transaction)
+CREATE INDEX CONCURRENTLY "users_nickname_idx" ON "users" ("nickname");

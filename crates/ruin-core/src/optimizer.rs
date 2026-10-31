@@ -23,6 +23,7 @@ pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
         Box::new(FoldIntoRebuild),
         Box::new(RestoreTriggersAfterRebuild),
         Box::new(RecreateDependentViews),
+        Box::new(ConcurrentIndexes),
         Box::new(DependencyOrder),
     ]
 }
@@ -76,6 +77,45 @@ impl OptimizerRule for FoldIntoRebuild {
                     }
                 }
                 ops.push(LogicalOp::RebuildTable { from: from.clone(), to });
+            }
+        }
+        Ok(LogicalPlan::from_ops(ops))
+    }
+}
+
+/// On engines that can, builds and drops indexes on existing tables without blocking writes.
+/// Tables created, rebuilt or dropped in the same plan gain nothing from it.
+pub struct ConcurrentIndexes;
+
+impl OptimizerRule for ConcurrentIndexes {
+    fn name(&self) -> &'static str {
+        "concurrent_indexes"
+    }
+
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        if !ctx.dialect.capabilities().concurrent_index {
+            return Ok(plan);
+        }
+        let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        let reshaped: BTreeSet<String> = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    LogicalOp::CreateTable { .. }
+                        | LogicalOp::RebuildTable { .. }
+                        | LogicalOp::DropTable { .. }
+                )
+            })
+            .map(|op| op.table_name().to_string())
+            .collect();
+        for op in &mut ops {
+            if let LogicalOp::CreateIndex { table, concurrently, .. }
+            | LogicalOp::DropIndex { table, concurrently, .. } = op
+                && ctx.current.tables.contains_key(table.as_str())
+                && !reshaped.contains(table.as_str())
+            {
+                *concurrently = true;
             }
         }
         Ok(LogicalPlan::from_ops(ops))
