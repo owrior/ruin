@@ -100,6 +100,11 @@ view "active_users" {
 }
 ```
 
+Names that aren't HCL identifiers (spaces, dots, quotes, leading digits) use index syntax in any
+reference: `columns = [column["sel ect"]]`, `references = [table["Order Items"].column["ID"]]`,
+`type = enum["Mood"]`. `ruin dump` writes this form when needed. The string form
+`references = ["t.c"]` works only when neither name contains a dot.
+
 Types: `smallint int bigint real double decimal(p,s) varchar(n) char(n) text bool bytes date
 time timestamp timestamptz uuid json enum.<name> native("engine_type")`.
 
