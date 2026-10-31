@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use hcl_edit::Decorate;
 use hcl_edit::structure::Body;
 
-use crate::{Error, Result};
+use crate::{Error, Result, single_ref};
 
 /// What [`finish_feature`] changed in one file.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -153,11 +153,13 @@ fn heredoc(sql: &str) -> Result<hcl_edit::expr::Expression> {
 /// check's `expr = sql("...")`.
 fn constraint_columns(body: &Body) -> Vec<String> {
     let mut cols = Vec::new();
-    if let Some(attr) = body.get_attribute("columns") {
-        let text = attr.value.to_string();
-        let ident = |s: &str| s.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>();
-        cols.extend(text.split("column.").skip(1).map(ident));
-        cols.extend(text.split('"').skip(1).step_by(2).map(String::from));
+    if let Some(attr) = body.get_attribute("columns")
+        && let hcl::Expression::Array(items) = hcl::Expression::from(attr.value.clone())
+    {
+        cols.extend(items.iter().filter_map(|item| match item {
+            hcl::Expression::String(s) => Some(s.clone()),
+            _ => single_ref(item, "column"),
+        }));
     }
     if let Some(attr) = body.get_attribute("expr") {
         let text = attr.value.to_string();
@@ -199,8 +201,8 @@ fn via(body: &Body, block: &str, feature: &str) -> bool {
 /// The old column a `replaces` block names (`column = column.<name>`).
 fn replaced_column(body: &Body) -> Option<String> {
     let block = body.blocks().find(|b| b.ident.as_str() == "replaces")?;
-    let text = block.body.get_attribute("column")?.value.to_string();
-    Some(text.trim().strip_prefix("column.")?.trim().to_string())
+    let expr = hcl::Expression::from(block.body.get_attribute("column")?.value.clone());
+    single_ref(&expr, "column")
 }
 
 fn refers_to(text: &str, feature: &str) -> bool {
@@ -374,5 +376,27 @@ table "users" {
         assert!(!out.contains("tighten"), "{out}");
         let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
         assert!(!schema.tables["users"].columns["status"].nullable);
+    }
+
+    #[test]
+    fn finishing_understands_index_syntax_references() {
+        let src = r#"feature "r" { lifecycle = true }
+
+table "t" {
+  column "id" { type = int }
+  column "old name" { type = text }
+  column "new name" {
+    type = text
+    replaces {
+      column = column["old name"]
+      via    = r
+    }
+  }
+  index "by old" { columns = [column["old name"]] }
+}
+"#;
+        let (out, report) = finish_feature(src, "r", &BTreeMap::new()).unwrap();
+        assert_eq!(report.removed, ["table t, column old name", "table t, index by old"]);
+        crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
     }
 }

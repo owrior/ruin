@@ -15,6 +15,11 @@
 //!   }
 //! }
 //! ```
+//!
+//! References name things with `.name`, or with an index, `["name"]`, for names that are not
+//! HCL identifiers: `column["sel ect"]`, `enum["Mood"]`,
+//! `references = [table["Order Items"].column["ID"]]`. The string form `"table.column"` is kept
+//! for two-part names only; with a dot inside a name it is ambiguous and refused.
 
 mod edit;
 mod features;
@@ -105,7 +110,7 @@ pub fn parse_str_with(src: &str, overrides: &FeatureOverrides) -> Result<Loaded>
 fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> Result<Loaded> {
     let mut bodies = Vec::new();
     for (file, src) in sources {
-        let body = hcl::parse(src).map_err(|source| Error::Parse { file: file.clone(), source })?;
+        let body = parse_body(src).map_err(|source| Error::Parse { file: file.clone(), source })?;
         if let Some(attr) = body.attributes().next() {
             return Err(invalid(format!("{file}: unexpected top-level attribute `{}`", attr.key.as_str())));
         }
@@ -158,6 +163,45 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         bindings: parser.bindings,
         backfills: parser.backfills,
     })
+}
+
+/// Parses HCL, keeping the source text of numeric `default` and `fill` values: HCL numbers are
+/// 64-bit floats, which would silently round `123456789012345678.55` or `99999999999999999999`.
+/// Such numbers are handed on as `sql("<text>")`, which becomes the same SQL literal verbatim.
+fn parse_body(src: &str) -> Result<Body, hcl::Error> {
+    let mut body = hcl_edit::parser::parse_body(src).map_err(hint_parse_error)?;
+    keep_number_text(&mut body);
+    Ok(body.into())
+}
+
+fn keep_number_text(body: &mut hcl_edit::structure::Body) {
+    use hcl_edit::expr::{Expression as E, FuncCall};
+    for mut attr in body.attributes_mut() {
+        if !matches!(attr.key.as_str(), "default" | "fill") {
+            continue;
+        }
+        let E::Number(n) = attr.value_mut() else { continue };
+        let Some(text) = n.as_repr().map(|r| r.split_whitespace().collect::<String>()) else { continue };
+        let call = FuncCall::new(hcl::Identifier::unchecked("sql"), vec![E::from(text)].into());
+        *attr.value_mut() = E::from(call);
+    }
+    for block in body.blocks_mut() {
+        keep_number_text(&mut block.body);
+    }
+}
+
+/// HCL allows one attribute per line, also in a one-line block, and the parser's complaint
+/// (`expected }`) doesn't say so. Adds that hint when it is the likely cause.
+fn hint_parse_error(e: hcl_edit::parser::Error) -> hcl::Error {
+    let before: String = e.line().chars().take(e.location().column().saturating_sub(1)).collect();
+    let in_one_line_block = before.rfind('{').is_some_and(|open| before[open..].contains('='));
+    if e.message().starts_with("invalid block body") && in_one_line_block {
+        return hcl::Error::Message(format!(
+            "{e}\n  hint: HCL allows one attribute per line; a block written on one line can hold only \
+             one attribute, so put each attribute on its own line"
+        ));
+    }
+    hcl::Error::from(e)
 }
 
 struct Parser<'a> {
@@ -227,10 +271,8 @@ impl Parser<'_> {
             };
             let rctx = format!("{ctx}, column {}, replaces", label(column)?);
             let feature = self.features.via(&rep.body, &rctx)?;
-            if let Some(Expression::Traversal(t)) = attr(&rep.body, "column")
-                && let [TraversalOperator::GetAttr(old)] = t.operators.as_slice()
-            {
-                replaced_by.insert(old.as_str().to_string(), feature);
+            if let Some(old) = attr(&rep.body, "column").and_then(|e| single_ref(e, "column")) {
+                replaced_by.insert(old, feature);
             }
         }
 
@@ -318,7 +360,7 @@ impl Parser<'_> {
                         });
                     }
                     if table.columns.insert(col.name.clone(), col).is_some() {
-                        return Err(invalid(format!("{ctx}: duplicate column")));
+                        return Err(invalid(format!("{ctx}: column `{child_name}` defined twice")));
                     }
                 }
                 "index" => {
@@ -559,16 +601,10 @@ impl Parser<'_> {
             None => Vec::new(),
             Some(Expression::Array(items)) => items
                 .iter()
-                .map(|item| match item {
-                    Expression::Traversal(t) => match (&t.expr, t.operators.as_slice()) {
-                        (Expression::Variable(kind), [TraversalOperator::GetAttr(dep)])
-                            if matches!(kind.as_str(), "table" | "view") =>
-                        {
-                            Ok(dep.as_str().to_string())
-                        }
-                        _ => Err(invalid(format!("{ctx}: expected table.<name> or view.<name>"))),
-                    },
-                    _ => Err(invalid(format!("{ctx}: expected table.<name> or view.<name>"))),
+                .map(|item| {
+                    single_ref(item, "table")
+                        .or_else(|| single_ref(item, "view"))
+                        .ok_or_else(|| invalid(format!("{ctx}: expected table.<name> or view.<name>")))
                 })
                 .collect::<Result<_>>()?,
             Some(_) => return Err(invalid(format!("{ctx}: `depends_on` must be a list"))),
@@ -772,12 +808,7 @@ fn build_sync(
 fn backfill_source(expr: &Expression, ctx: &str) -> Result<BackfillSource> {
     let err = || invalid(format!("{ctx}: `backfill` must be column.<name> or sql(\"...\")"));
     match expr {
-        Expression::Traversal(t) => match (&t.expr, t.operators.as_slice()) {
-            (Expression::Variable(v), [TraversalOperator::GetAttr(col)]) if v.as_str() == "column" => {
-                Ok(BackfillSource::Column(col.as_str().to_string()))
-            }
-            _ => Err(err()),
-        },
+        Expression::Traversal(_) => single_ref(expr, "column").map(BackfillSource::Column).ok_or_else(err),
         Expression::FuncCall(call) if call.name.name.as_str() == "sql" => match call.args.as_slice() {
             [Expression::String(s)] => Ok(BackfillSource::Sql(s.clone())),
             _ => Err(err()),
@@ -796,12 +827,9 @@ fn parse_type(expr: &Expression) -> Result<LogicalType, String> {
     };
     match expr {
         Expression::Variable(v) => neutral(v.as_str(), &[]),
-        Expression::Traversal(t) => match (&t.expr, t.operators.as_slice()) {
-            (Expression::Variable(v), [TraversalOperator::GetAttr(name)]) if v.as_str() == "enum" => {
-                Ok(LogicalType::Enum { name: name.as_str().to_string() })
-            }
-            _ => Err("expected enum.<name>".into()),
-        },
+        Expression::Traversal(_) => single_ref(expr, "enum")
+            .map(|name| LogicalType::Enum { name })
+            .ok_or_else(|| "expected enum.<name>".into()),
         Expression::String(s) => {
             let (base, args) = split_type_name(s);
             neutral(&base, &args)
@@ -844,6 +872,33 @@ fn parse_default(expr: &Expression) -> Result<String, String> {
     }
 }
 
+/// The names along a reference such as `table.users.column.id`, starting at variable `root`.
+/// Each step is an attribute (`.name`) or a string index (`["Order Items"]`), the latter for
+/// names that are not HCL identifiers.
+pub(crate) fn ref_path(expr: &Expression, root: &str) -> Option<Vec<String>> {
+    let Expression::Traversal(t) = expr else { return None };
+    let Expression::Variable(v) = &t.expr else { return None };
+    if v.as_str() != root {
+        return None;
+    }
+    t.operators
+        .iter()
+        .map(|op| match op {
+            TraversalOperator::GetAttr(id) => Some(id.as_str().to_string()),
+            TraversalOperator::Index(Expression::String(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `root.<name>` or `root["<name>"]`: the name.
+pub(crate) fn single_ref(expr: &Expression, root: &str) -> Option<String> {
+    match ref_path(expr, root)?.as_mut_slice() {
+        [name] => Some(std::mem::take(name)),
+        _ => None,
+    }
+}
+
 /// `columns = [column.a, column.b]` or `columns = ["a", "b"]`.
 fn column_list(body: &Body, ctx: &str) -> Result<Vec<String>> {
     let Some(Expression::Array(items)) = attr(body, "columns") else {
@@ -853,13 +908,7 @@ fn column_list(body: &Body, ctx: &str) -> Result<Vec<String>> {
         .iter()
         .map(|item| match item {
             Expression::String(s) => Ok(s.clone()),
-            Expression::Traversal(t) => match (&t.expr, t.operators.as_slice()) {
-                (Expression::Variable(v), [TraversalOperator::GetAttr(col)]) if v.as_str() == "column" => {
-                    Ok(col.as_str().to_string())
-                }
-                _ => Err(invalid(format!("{ctx}: expected column.<name>"))),
-            },
-            _ => Err(invalid(format!("{ctx}: expected column.<name>"))),
+            _ => single_ref(item, "column").ok_or_else(|| invalid(format!("{ctx}: expected column.<name>"))),
         })
         .collect()
 }
@@ -873,24 +922,20 @@ fn reference_list(body: &Body, ctx: &str) -> Result<(String, Vec<String>)> {
     let mut columns = Vec::new();
     for item in items {
         let (t, c) = match item {
-            Expression::String(s) => s
-                .split_once('.')
-                .map(|(t, c)| (t.to_string(), c.to_string()))
-                .ok_or_else(|| invalid(format!("{ctx}: expected \"table.column\"")))?,
-            Expression::Traversal(tr) => match (&tr.expr, tr.operators.as_slice()) {
-                (
-                    Expression::Variable(v),
-                    [
-                        TraversalOperator::GetAttr(t),
-                        TraversalOperator::GetAttr(kw),
-                        TraversalOperator::GetAttr(c),
-                    ],
-                ) if v.as_str() == "table" && kw.as_str() == "column" => {
-                    (t.as_str().to_string(), c.as_str().to_string())
+            Expression::String(s) => match s.split('.').collect::<Vec<_>>().as_slice() {
+                [t, c] => (t.to_string(), c.to_string()),
+                [_] => return Err(invalid(format!("{ctx}: expected \"table.column\", got {s:?}"))),
+                _ => {
+                    return Err(invalid(format!(
+                        "{ctx}: {s:?} is ambiguous: a name in it contains a dot; write \
+                         table[\"<table>\"].column[\"<column>\"] instead"
+                    )));
                 }
+            },
+            _ => match ref_path(item, "table").as_deref() {
+                Some([t, kw, c]) if kw == "column" => (t.clone(), c.clone()),
                 _ => return Err(invalid(format!("{ctx}: expected table.<table>.column.<column>"))),
             },
-            _ => return Err(invalid(format!("{ctx}: expected table.<table>.column.<column>"))),
         };
         match &table {
             Some(existing) if *existing != t => {
@@ -964,21 +1009,24 @@ fn parse_foreign_key(block: &Block, table_ctx: &str) -> Result<ForeignKey> {
 // ---------------------------------------------------------------------------------------------
 
 /// Renders a schema as HCL that [`parse_str`] reads back to the same schema.
+///
+/// Names that are not HCL identifiers are written as quoted labels and, in references, with
+/// index syntax: `table["Order Items"].column["ID"]`.
 pub fn to_hcl(schema: &Schema) -> String {
     let mut out = String::new();
     for e in schema.enums.values() {
-        let values: Vec<String> = e.values.iter().map(|v| format!("{v:?}")).collect();
-        writeln!(out, "enum {:?} {{\n  values = [{}]\n}}\n", e.name, values.join(", ")).unwrap();
+        let values: Vec<String> = e.values.iter().map(|v| quote(v)).collect();
+        writeln!(out, "enum {} {{\n  values = [{}]\n}}\n", quote(&e.name), values.join(", ")).unwrap();
     }
     for (i, table) in schema.tables.values().enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        writeln!(out, "table {:?} {{", table.name).unwrap();
+        writeln!(out, "table {} {{", quote(&table.name)).unwrap();
         let in_pk = |c: &str| table.primary_key.as_ref().is_some_and(|pk| pk.columns.iter().any(|p| p == c));
         for col in table.columns.values() {
-            writeln!(out, "  column {:?} {{", col.name).unwrap();
-            writeln!(out, "    type = {}", col.ty).unwrap();
+            writeln!(out, "  column {} {{", quote(&col.name)).unwrap();
+            writeln!(out, "    type = {}", type_to_hcl(&col.ty)).unwrap();
             // Identity and primary key columns are implicitly NOT NULL.
             if !col.nullable && !col.identity && !in_pk(&col.name) {
                 out.push_str("    null = false\n");
@@ -995,7 +1043,7 @@ pub fn to_hcl(schema: &Schema) -> String {
             writeln!(out, "\n  primary_key {{\n    columns = {}\n  }}", column_refs(&pk.columns)).unwrap();
         }
         for index in table.indexes.values() {
-            writeln!(out, "\n  index {:?} {{", index.name).unwrap();
+            writeln!(out, "\n  index {} {{", quote(&index.name)).unwrap();
             writeln!(out, "    columns = {}", column_refs(&index.columns)).unwrap();
             if index.unique {
                 out.push_str("    unique  = true\n");
@@ -1005,20 +1053,26 @@ pub fn to_hcl(schema: &Schema) -> String {
         for unique in table.uniques.values() {
             writeln!(
                 out,
-                "\n  unique {:?} {{\n    columns = {}\n  }}",
-                unique.name,
+                "\n  unique {} {{\n    columns = {}\n  }}",
+                quote(&unique.name),
                 column_refs(&unique.columns)
             )
             .unwrap();
         }
         for check in table.checks.values() {
-            writeln!(out, "\n  check {:?} {{\n    expr = sql({:?})\n  }}", check.name, check.expr).unwrap();
+            writeln!(
+                out,
+                "\n  check {} {{\n    expr = sql({})\n  }}",
+                quote(&check.name),
+                quote(&check.expr)
+            )
+            .unwrap();
         }
         for fk in &table.foreign_keys {
-            writeln!(out, "\n  foreign_key {:?} {{", fk.display_name(&table.name)).unwrap();
+            writeln!(out, "\n  foreign_key {} {{", quote(&fk.display_name(&table.name))).unwrap();
             writeln!(out, "    columns    = {}", column_refs(&fk.columns)).unwrap();
             let refs: Vec<_> =
-                fk.ref_columns.iter().map(|c| format!("table.{}.column.{c}", fk.ref_table)).collect();
+                fk.ref_columns.iter().map(|c| name_ref("table", &[&fk.ref_table, "column", c])).collect();
             writeln!(out, "    references = [{}]", refs.join(", ")).unwrap();
             for (key, action) in [("on_delete", fk.on_delete), ("on_update", fk.on_update)] {
                 if action != ReferentialAction::NoAction {
@@ -1033,7 +1087,7 @@ pub fn to_hcl(schema: &Schema) -> String {
         if !out.is_empty() {
             out.push('\n');
         }
-        writeln!(out, "view {:?} {{", view.name).unwrap();
+        writeln!(out, "view {} {{", quote(&view.name)).unwrap();
         out.push_str("  sql = <<-SQL\n");
         for line in view.sql.trim().replace("${", "$${").replace("%{", "%%{").lines() {
             writeln!(out, "    {}", line.trim_end()).unwrap();
@@ -1043,7 +1097,7 @@ pub fn to_hcl(schema: &Schema) -> String {
             let deps: Vec<String> = view
                 .depends_on
                 .iter()
-                .map(|d| format!("{}.{d}", if schema.views.contains_key(d) { "view" } else { "table" }))
+                .map(|d| name_ref(if schema.views.contains_key(d) { "view" } else { "table" }, &[d]))
                 .collect();
             writeln!(out, "  depends_on = [{}]", deps.join(", ")).unwrap();
         }
@@ -1052,8 +1106,60 @@ pub fn to_hcl(schema: &Schema) -> String {
     out
 }
 
+/// An HCL quoted string holding exactly `s`: escapes, plus `$${` and `%%{` so template
+/// sequences stay literal. (Rust's `{:?}` is not HCL: it writes `\u{..}` and leaves `${` alone.)
+pub(crate) fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '$' | '%' if chars.peek() == Some(&'{') => {
+                out.push(c);
+                out.push(c);
+            }
+            c if c.is_control() => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    write!(out, "\\u{unit:04x}").unwrap();
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A reference such as `table.users.column.id`. Names that are not HCL identifiers use index
+/// syntax: `table["Order Items"].column["ID"]`.
+fn name_ref(root: &str, names: &[&str]) -> String {
+    let mut out = root.to_string();
+    for name in names {
+        if hcl_edit::Ident::try_new(*name).is_ok() {
+            write!(out, ".{name}").unwrap();
+        } else {
+            write!(out, "[{}]", quote(name)).unwrap();
+        }
+    }
+    out
+}
+
+fn type_to_hcl(ty: &LogicalType) -> String {
+    match ty {
+        LogicalType::Enum { name } => name_ref("enum", &[name]),
+        LogicalType::Native(native) => format!("native({})", quote(native)),
+        other => other.to_string(),
+    }
+}
+
 fn column_refs(cols: &[String]) -> String {
-    let refs: Vec<_> = cols.iter().map(|c| format!("column.{c}")).collect();
+    let refs: Vec<_> = cols.iter().map(|c| name_ref("column", &[c])).collect();
     format!("[{}]", refs.join(", "))
 }
 
@@ -1069,7 +1175,7 @@ fn action_word(action: ReferentialAction) -> &'static str {
 
 fn default_to_hcl(sql: &str) -> String {
     let s = sql.trim();
-    if s.parse::<f64>().is_ok() {
+    if is_number_literal(s) {
         return s.to_string();
     }
     match s.to_ascii_uppercase().as_str() {
@@ -1080,9 +1186,25 @@ fn default_to_hcl(sql: &str) -> String {
     if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\''))
         && !inner.replace("''", "").contains('\'')
     {
-        return format!("{:?}", inner.replace("''", "'"));
+        return quote(&inner.replace("''", "'"));
     }
-    format!("sql({s:?})")
+    format!("sql({})", quote(s))
+}
+
+/// A number HCL and SQL both read the same way: `-12`, `3.50`, `1e-3` (not `inf`, `.5`, `0x1f`).
+pub(crate) fn is_number_literal(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (mantissa, exponent) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((int, frac)) => digits(int) && digits(frac),
+        None => digits(mantissa),
+    };
+    let exponent_ok = exponent.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)));
+    mantissa_ok && exponent_ok
 }
 
 #[cfg(test)]
@@ -1595,5 +1717,139 @@ table "posts" {
         assert!(!contract.schema.tables["posts"].columns["status"].nullable);
         let column = Element::Column { table: "posts".into(), column: "status".into() };
         assert!(contract.bindings.iter().any(|b| b.feature == "status_required" && b.element == column));
+    }
+
+    /// Names that are not HCL identifiers, or that HCL treats specially, everywhere a name can go.
+    #[test]
+    fn dump_round_trips_awkward_names() {
+        let names = [
+            "Order Items",
+            "my.users",
+            "we\"ird `t` it's",
+            "back\\slash",
+            "null",
+            "true",
+            "for",
+            "select",
+            "1st",
+            "名前",
+            "café",
+            "a-b",
+            "${x}",
+            "%{y}",
+            "tab\there",
+            "line\nbreak",
+            "bell\u{7}",
+        ];
+        let mut schema = Schema::default();
+        for name in names {
+            let e = format!("e {name}");
+            schema.enums.insert(e.clone(), Enum { name: e, values: vec![name.into(), "plain".into()] });
+        }
+        for (i, name) in names.iter().enumerate() {
+            let mut table = Table::new(*name);
+            let mut id = Column::new(*name, LogicalType::Int { bits: 32 });
+            id.nullable = false;
+            table.columns.insert(name.to_string(), id);
+            let mut other = Column::new(format!("{name}.x"), LogicalType::Enum { name: format!("e {name}") });
+            other.default = Some(format!("'{}'", name.replace('\'', "''")));
+            table.columns.insert(other.name.clone(), other);
+            let native = Column::new("n", LogicalType::Native(format!("{name}(1)")));
+            table.columns.insert("n".into(), native);
+            table.primary_key = Some(PrimaryKey { columns: vec![name.to_string()] });
+            let cols = vec![name.to_string(), format!("{name}.x")];
+            let (i_name, u_name, c_name) = (format!("i {name}"), format!("u {name}"), format!("c {name}"));
+            table.indexes.insert(i_name.clone(), Index { name: i_name, columns: cols.clone(), unique: true });
+            table.uniques.insert(u_name.clone(), Unique { name: u_name, columns: cols });
+            table.checks.insert(c_name.clone(), Check { name: c_name, expr: format!("\"{name}\" > 0") });
+            if i > 0 {
+                let target = names[i - 1];
+                table.foreign_keys.push(ForeignKey {
+                    name: Some(format!("fk {name}")),
+                    columns: vec![name.to_string()],
+                    ref_table: target.into(),
+                    ref_columns: vec![target.into()],
+                    on_delete: ReferentialAction::Cascade,
+                    on_update: ReferentialAction::NoAction,
+                });
+            }
+            schema.tables.insert(name.to_string(), table);
+            let v = format!("v {name}");
+            schema.views.insert(
+                v.clone(),
+                View { name: v, sql: "SELECT 1\n".into(), depends_on: vec![name.to_string()] },
+            );
+        }
+        let dumped = to_hcl(&schema);
+        let mut reparsed = parse_str(&dumped).unwrap_or_else(|e| panic!("{e}\n---\n{dumped}"));
+        reparsed.normalize(); // primary key columns are written without `null = false`
+        assert_eq!(schema, reparsed, "\n{dumped}");
+        assert!(dumped.contains(r#"references = [table["Order Items"].column["Order Items"]]"#), "{dumped}");
+        assert!(dumped.contains(r#"columns = [column.null, column["null.x"]]"#), "{dumped}");
+        assert!(dumped.contains(r#"type = enum["e my.users"]"#), "{dumped}");
+    }
+
+    #[test]
+    fn string_references_with_dots_are_ambiguous() {
+        let src = |reference: &str| {
+            format!(
+                "table \"my.users\" {{\n  column \"id\" {{\n    type = int\n  }}\n}}\n\
+                 table \"t\" {{\n  column \"u\" {{\n    type = int\n  }}\n  foreign_key \"fk\" {{\n    \
+                 columns    = [column.u]\n    references = [{reference}]\n  }}\n}}\n"
+            )
+        };
+        let err = parse_str(&src(r#""my.users.id""#)).unwrap_err().to_string();
+        assert!(err.contains("ambiguous") && err.contains(r#"table["<table>"]"#), "{err}");
+        let schema = parse_str(&src(r#"table["my.users"].column["id"]"#)).unwrap();
+        assert_eq!(schema.tables["t"].foreign_keys[0].ref_table, "my.users");
+        // The plain two-part form still works.
+        let schema = parse_str(&src(r#""t.u""#)).unwrap();
+        assert_eq!(schema.tables["t"].foreign_keys[0].ref_columns, ["u"]);
+    }
+
+    #[test]
+    fn numeric_defaults_keep_their_source_text() {
+        let src = r#"
+table "t" {
+  column "a" {
+    type    = decimal(38, 2)
+    default = 123456789012345678.55
+  }
+  column "b" {
+    type    = decimal(30, 0)
+    default = 99999999999999999999
+  }
+  column "c" {
+    type    = int
+    default = -  5
+  }
+}
+"#;
+        let schema = parse_str(src).unwrap();
+        let cols = &schema.tables["t"].columns;
+        assert_eq!(cols["a"].default.as_deref(), Some("123456789012345678.55"));
+        assert_eq!(cols["b"].default.as_deref(), Some("99999999999999999999"));
+        assert_eq!(cols["c"].default.as_deref(), Some("-5"));
+        let dumped = to_hcl(&schema);
+        assert!(dumped.contains("default = 99999999999999999999\n"), "{dumped}");
+        assert_eq!(parse_str(&dumped).unwrap(), schema);
+        assert!(is_number_literal("1e-3") && is_number_literal("-0.50"));
+        assert!(!is_number_literal("inf") && !is_number_literal(".5") && !is_number_literal("1."));
+    }
+
+    #[test]
+    fn one_line_blocks_with_two_attributes_get_a_hint() {
+        let err = parse_str("table \"t\" {\n  column \"id\" { type = int  null = false }\n}").unwrap_err();
+        assert!(err.to_string().contains("one attribute per line"), "{err}");
+        // Other block-body errors don't get the hint.
+        let err = parse_str("table \"t\" {\n  column \"id\" {\n    = int\n  }\n}").unwrap_err();
+        assert!(!err.to_string().contains("one attribute per line"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_columns_are_named() {
+        let err = parse_str("table \"t\" {\n  column \"a\" { type = int }\n  column \"a\" { type = int }\n}")
+            .unwrap_err();
+        assert!(err.to_string().contains("column `a` defined twice"), "{err}");
     }
 }

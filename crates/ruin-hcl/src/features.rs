@@ -41,7 +41,7 @@ use hcl::expr::{BinaryOperator, Operation, UnaryOperator};
 use hcl::{Body, Expression, TraversalOperator};
 use ruin_core::lifecycle::{BackfillSource, Stage};
 
-use crate::{Error, Result, attr, backfill_source, check_attrs, invalid, label, parse_default};
+use crate::{Error, Result, attr, backfill_source, check_attrs, invalid, label, parse_default, single_ref};
 
 /// Flag settings by name as given in `ruin.toml` or on the command line, unparsed: `off` means
 /// different things for the two kinds, so values are interpreted against the declaration.
@@ -388,14 +388,8 @@ impl Features {
         };
         let rctx = format!("{ctx}, replaces");
         check_attrs(&block.body, &rctx, &["column", "via", "using", "reverse", "sync", "batch_size"])?;
-        let old = match attr(&block.body, "column") {
-            Some(Expression::Traversal(t)) => match (&t.expr, t.operators.as_slice()) {
-                (Expression::Variable(v), [TraversalOperator::GetAttr(c)]) if v.as_str() == "column" => {
-                    c.as_str().to_string()
-                }
-                _ => return Err(invalid(format!("{rctx}: `column` must be column.<name>"))),
-            },
-            _ => return Err(invalid(format!("{rctx}: `column` must be column.<name>"))),
+        let Some(old) = attr(&block.body, "column").and_then(|e| single_ref(e, "column")) else {
+            return Err(invalid(format!("{rctx}: `column` must be column.<name>")));
         };
         let feature = self.via(&block.body, &rctx)?;
         let using = attr(&block.body, "using").map(|e| backfill_source(e, &rctx)).transpose()?;
