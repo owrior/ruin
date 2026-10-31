@@ -540,3 +540,31 @@ fn apply_without_a_terminal_refuses_instead_of_waiting() {
     assert!(stderr(&out).contains("--auto-approve"), "{}", stderr(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains("create table"), "plan is still shown");
 }
+
+#[test]
+fn feature_plan_only_shows_the_move_without_applying_it() {
+    let dir = project("plan-only", COMMENTED_TOML, RENAME);
+    ok(&dir, &["apply", "--auto-approve"]);
+
+    // Expand: the plan is shown, nothing applied, ruin.toml untouched, and no terminal needed.
+    let out = ruin_with_input(&dir, &["feature", "advance", "er", "--plan-only"], "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("advancing to expand") && stdout.contains("email_address"), "{stdout}");
+    assert!(stdout.contains("Plan only: nothing applied"), "{stdout}");
+    assert_eq!(read(dir.join("ruin.toml")), COMMENTED_TOML);
+    let again = ok(&dir, &["feature", "advance", "er", "--plan-only"]);
+    assert!(again.contains("dev's database is at off"), "nothing recorded: {again}");
+
+    // Contract: names the approval the apply would need instead of refusing.
+    ok(&dir, &["feature", "advance", "er", "--auto-approve"]);
+    ok(&dir, &["feature", "advance", "er", "--auto-approve"]);
+    let out = ok(&dir, &["feature", "advance", "er", "--plan-only"]);
+    assert!(out.contains("To apply:") && out.contains("--allow-destructive=er"), "{out}");
+    let again = ok(&dir, &["feature", "advance", "er", "--plan-only"]);
+    assert!(again.contains("dev's database is at migrate"), "nothing applied: {again}");
+
+    // --plan-only and --auto-approve contradict each other.
+    let out = ruin(&dir, &["feature", "advance", "er", "--plan-only", "--auto-approve"]);
+    assert!(!out.status.success());
+}

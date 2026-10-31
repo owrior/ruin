@@ -57,6 +57,7 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 | `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage. |
 | `ruin feature advance NAME [-e ENV] [apply flags]` | Move a lifecycle feature one stage past what the env's database recorded: writes it into ruin.toml, then applies. |
 | `ruin feature set NAME VALUE [-e ENV] [apply flags]` | Set a stage (or on/off) in ruin.toml, then apply. ruin.toml is restored if the apply fails or is declined. |
+| `ruin feature advance/set ... --plan-only` | Preview the move: plan, checks and the approval it needs (`--allow-destructive=NAME`); nothing applied, ruin.toml unchanged. For pipelines' review step. |
 | `ruin feature finish NAME [--yes] [--force] [--check-db]` | Clean up a lifecycle feature once it is at contract everywhere. |
 
 `-F name=value` overrides a feature for one run (`-F comments=off`, `-F email_rename=migrate`).

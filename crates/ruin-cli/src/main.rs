@@ -128,6 +128,9 @@ struct ApplyFlags {
     /// Apply even though the schema files describe nothing and the database has tables.
     #[arg(long)]
     allow_empty_schema: bool,
+    /// Show the plan and stop (set by `feature set/advance --plan-only`).
+    #[arg(skip)]
+    plan_only: bool,
 }
 
 #[derive(Subcommand)]
@@ -138,6 +141,10 @@ enum FeatureAction {
         name: String,
         /// A stage (off, expand, migrate, contract) for a lifecycle feature; on or off otherwise.
         value: String,
+        /// Show what the move would do (plan, checks, approvals needed) without applying it or
+        /// changing ruin.toml.
+        #[arg(long, conflicts_with = "auto_approve")]
+        plan_only: bool,
         #[command(flatten)]
         flags: ApplyFlags,
     },
@@ -145,6 +152,10 @@ enum FeatureAction {
     /// recorded, writing it into ruin.toml and applying it (see `set`).
     Advance {
         name: String,
+        /// Show what the move would do (plan, checks, approvals needed) without applying it or
+        /// changing ruin.toml.
+        #[arg(long, conflicts_with = "auto_approve")]
+        plan_only: bool,
         #[command(flatten)]
         flags: ApplyFlags,
     },
@@ -710,12 +721,12 @@ fn main() -> Result<()> {
             table.print();
         }
 
-        Command::Feature { action: FeatureAction::Set { name, value, flags } } => {
-            set_feature(&cli, name, Some(value), flags)?;
+        Command::Feature { action: FeatureAction::Set { name, value, plan_only, flags } } => {
+            set_feature(&cli, name, Some(value), &ApplyFlags { plan_only: *plan_only, ..flags.clone() })?;
         }
 
-        Command::Feature { action: FeatureAction::Advance { name, flags } } => {
-            set_feature(&cli, name, None, flags)?;
+        Command::Feature { action: FeatureAction::Advance { name, plan_only, flags } } => {
+            set_feature(&cli, name, None, &ApplyFlags { plan_only: *plan_only, ..flags.clone() })?;
         }
 
         Command::Feature { action: FeatureAction::Finish { name, yes, force, check_db } } => {
@@ -744,6 +755,8 @@ enum Applied {
     NoChanges,
     /// The confirmation was declined.
     Cancelled,
+    /// Only planned (`--plan-only`).
+    Planned,
 }
 
 /// `ruin apply`: plans (or loads `plan_file`), shows the plan, enforces the checks and the
@@ -789,6 +802,15 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     let failures = failed_checks(db.as_mut(), &plan)?;
     if !failures.is_empty() {
         bail!("refusing to apply: checks fail:\n  - {}", failures.join("\n  - "));
+    }
+    if flags.plan_only {
+        // Report what applying would need instead of refusing.
+        if let Err(e) = check_destructive(&plan, flags.allow_destructive.as_deref(), rerun) {
+            println!("\nTo apply: {e}");
+        } else if plan.is_empty() && !moves_stages(&plan) {
+            println!("\nNothing to apply.");
+        }
+        return Ok(Applied::Planned);
     }
     check_destructive(&plan, flags.allow_destructive.as_deref(), rerun)?;
 
@@ -1175,11 +1197,14 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, flags: &ApplyFlags) -
     let new = doc.to_string();
     if new != old {
         std::fs::write(&cli.config, &new).with_context(|| format!("writing {config_path}"))?;
+        let verb = if flags.plan_only { "Planning" } else { "Set" };
         match previous {
             Some(prev) => {
-                println!("Set {name} = {describe} in [env.{env}.features] of {config_path} (was {prev}).\n")
+                println!(
+                    "{verb} {name} = {describe} in [env.{env}.features] of {config_path} (was {prev}).\n"
+                )
             }
-            None => println!("Set {name} = {describe} in [env.{env}.features] of {config_path}.\n"),
+            None => println!("{verb} {name} = {describe} in [env.{env}.features] of {config_path}.\n"),
         }
     }
 
@@ -1190,11 +1215,18 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, flags: &ApplyFlags) -
     let restore = || -> Result<()> {
         if new != old {
             std::fs::write(&cli.config, &old).with_context(|| format!("restoring {config_path}"))?;
-            println!("\n{config_path} restored: {name} is back as it was.");
+            if !flags.plan_only {
+                println!("\n{config_path} restored: {name} is back as it was.");
+            }
         }
         Ok(())
     };
     match run_apply(cli, None, flags, &rerun) {
+        Ok(Applied::Planned) => {
+            restore()?;
+            println!("\nPlan only: nothing applied, {config_path} unchanged. Run `{rerun}` to apply.");
+            Ok(())
+        }
         Ok(Applied::Cancelled) => restore(),
         Ok(Applied::Done | Applied::NoChanges) => Ok(()),
         Err(e) => {
