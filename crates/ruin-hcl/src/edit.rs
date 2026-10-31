@@ -83,13 +83,26 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
         body.remove_blocks("from");
         report.made_permanent.push(path.to_string());
     }
+    if via(body, "tighten", feature) {
+        body.remove_blocks("tighten");
+        report.made_permanent.push(path.to_string());
+    }
 
     let mut remove = Vec::new();
     let mut removed_columns = Vec::new();
+    // Old columns named by finished `replaces` blocks (declared ones are removed below).
+    let mut replaced = Vec::new();
     for (i, mut structure) in body.iter_mut().enumerate() {
         let Some(child) = structure.as_block_mut() else { continue };
         let Some(label) = child.labels.first().map(|l| l.as_str().to_string()) else { continue };
         let child_path = format!("{path}, {} {label}", child.ident.as_str());
+        if via(&child.body, "replaces", feature) {
+            if let Some(old) = replaced_column(&child.body) {
+                replaced.push(old);
+            }
+            child.body.remove_blocks("replaces");
+            report.made_permanent.push(child_path.clone());
+        }
         if clean(&mut child.body, feature, &child_path, report) {
             remove.push(i);
             if child.ident.as_str() == "column" {
@@ -97,6 +110,16 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
             }
         }
     }
+    for (i, structure) in body.iter().enumerate() {
+        let Some(child) = structure.as_block() else { continue };
+        let Some(label) = child.labels.first().map(|l| l.as_str().to_string()) else { continue };
+        if child.ident.as_str() == "column" && replaced.contains(&label) && !remove.contains(&i) {
+            report.removed.push(format!("{path}, column {label}"));
+            remove.push(i);
+            removed_columns.push(label);
+        }
+    }
+    remove.sort_unstable();
     // Constraints follow their columns: those on a removed column go too.
     if !removed_columns.is_empty() {
         for (i, structure) in body.iter().enumerate() {
@@ -164,6 +187,26 @@ fn remove_keeping_headers(body: &mut Body, indices: Vec<usize>) {
             next.decor_mut().set_prefix(format!("\n{existing}"));
         }
     }
+}
+
+/// Whether a `replaces` / `tighten` block in `body` has `via = <feature>`.
+fn via(body: &Body, block: &str, feature: &str) -> bool {
+    body.blocks()
+        .filter(|b| b.ident.as_str() == block)
+        .any(|b| b.body.get_attribute("via").is_some_and(|a| refers_to(&a.value.to_string(), feature)))
+}
+
+/// The old column a `replaces` block names (`column = column.<name>`).
+fn replaced_column(body: &Body) -> Option<String> {
+    let block = body.blocks().find(|b| b.ident.as_str() == "replaces")?;
+    let text = block.body.get_attribute("column")?.value.to_string();
+    Some(text.trim().strip_prefix("column.")?.trim().to_string())
+}
+
+fn refers_to(text: &str, feature: &str) -> bool {
+    let text = text.trim();
+    let text = text.strip_prefix("feature.").unwrap_or(text);
+    text == feature || text.strip_prefix(feature).is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// Whether `key = <ref>` or `key { feature = <ref> }` refers to `feature`.
@@ -287,5 +330,49 @@ table "users" {
         let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
         assert_eq!(schema.views["user_emails"].sql.trim(), "SELECT id, email_address AS email FROM users");
         assert!(out.contains("sql = <<-SQL"), "{out}");
+    }
+
+    #[test]
+    fn finishing_shorthands_removes_their_blocks_and_the_replaced_column() {
+        let src = r#"feature "email_rename" { lifecycle = true }
+feature "status_required" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+
+  column "email" {
+    type = text
+  }
+
+  column "email_address" {
+    type = text
+    null = false
+    replaces {
+      column = column.email
+      via    = email_rename
+    }
+  }
+
+  column "status" {
+    type = text
+    null = false
+    tighten {
+      via  = status_required
+      fill = "draft"
+    }
+  }
+
+  unique "users_email_key" { columns = [column.email] }
+}
+"#;
+        let (out, report) = finish_feature(src, "email_rename", &BTreeMap::new()).unwrap();
+        assert_eq!(report.removed, ["table users, column email", "table users, unique users_email_key"]);
+        assert!(!out.contains("replaces") && !out.contains("column \"email\""), "{out}");
+        assert!(out.contains("tighten"), "other features untouched");
+
+        let (out, _) = finish_feature(&out, "status_required", &BTreeMap::new()).unwrap();
+        assert!(!out.contains("tighten"), "{out}");
+        let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+        assert!(!schema.tables["users"].columns["status"].nullable);
     }
 }

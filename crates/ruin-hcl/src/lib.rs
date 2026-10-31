@@ -200,7 +200,7 @@ impl Parser<'_> {
         let name = label(block)?;
         let ctx = format!("table {name}");
         check_attrs(&block.body, &ctx, &["enabled", "from", "until", "renamed_from"])?;
-        let presence = self.features.presence(&block.body, &ctx)?;
+        let presence = self.features.presence(&block.body, &ctx, None)?;
         self.bind(&presence, Element::Table { table: name.clone() });
         if !self.admit(&presence, name.clone(), &block.body) {
             return Ok(());
@@ -212,6 +212,27 @@ impl Parser<'_> {
         let mut table =
             Table { renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?, ..Table::new(&name) };
         let mut pending_syncs: Vec<(String, BackfillSource, SyncMode, Option<String>)> = Vec::new();
+
+        // Columns a sibling `replaces`: they are removed at that feature's contract.
+        let declared: BTreeSet<String> = block
+            .body
+            .blocks()
+            .filter(|b| b.identifier.as_str() == "column")
+            .filter_map(|b| label(b).ok())
+            .collect();
+        let mut replaced_by: BTreeMap<String, String> = BTreeMap::new();
+        for column in block.body.blocks().filter(|b| b.identifier.as_str() == "column") {
+            let Some(rep) = column.body.blocks().find(|b| b.identifier.as_str() == "replaces") else {
+                continue;
+            };
+            let rctx = format!("{ctx}, column {}, replaces", label(column)?);
+            let feature = self.features.via(&rep.body, &rctx)?;
+            if let Some(Expression::Traversal(t)) = attr(&rep.body, "column")
+                && let [TraversalOperator::GetAttr(old)] = t.operators.as_slice()
+            {
+                replaced_by.insert(old.as_str().to_string(), feature);
+            }
+        }
 
         for child in block.body.blocks() {
             let kind = child.identifier.as_str();
@@ -232,12 +253,16 @@ impl Parser<'_> {
 
             let child_name = label(child)?;
             let cctx = format!("{ctx}, {kind} {child_name}");
+            let allowed_blocks: &[&str] =
+                if kind == "column" { &["from", "until", "replaces", "tighten"] } else { &["from", "until"] };
             if let Some(nested) =
-                child.body.blocks().find(|b| !matches!(b.identifier.as_str(), "from" | "until"))
+                child.body.blocks().find(|b| !allowed_blocks.contains(&b.identifier.as_str()))
             {
                 return Err(invalid(format!("{cctx}: unexpected block `{}`", nested.identifier.as_str())));
             }
-            let presence = self.features.presence(&child.body, &cctx)?;
+            let implicit_until =
+                if kind == "column" { replaced_by.get(&child_name).map(String::as_str) } else { None };
+            let presence = self.features.presence(&child.body, &cctx, implicit_until)?;
             let element = if kind == "column" {
                 Element::Column { table: name.clone(), column: child_name.clone() }
             } else {
@@ -252,6 +277,13 @@ impl Parser<'_> {
             if kind == "column" && !presence.bound_by.is_empty() {
                 // Recorded even when absent, so constraints on a removed column are labelled too.
                 self.column_features.insert(format!("{name}.{child_name}"), presence.bound_by.clone());
+            }
+            // The undeclared old column of a `replaces`, whether or not the new one exists yet.
+            if kind == "column"
+                && let (Some(old), Some(feature)) = (&presence.replaces, &presence.from_feature)
+                && !declared.contains(old)
+            {
+                self.synthesize_replaced(&mut table, child, old, feature, presence.copy_of.is_some(), &ctx)?;
             }
             let key = if kind == "column" {
                 format!("{name}.{child_name}")
@@ -323,6 +355,40 @@ impl Parser<'_> {
             self.schema.syncs.insert(sync.name.clone(), sync);
         }
         self.schema.tables.insert(name, table);
+        Ok(())
+    }
+
+    /// The old column of a `replaces` that the schema does not declare: the new column's
+    /// definition under the old name, removed at contract. Only for plain copies; with `using`
+    /// the old column's definition differs and must be declared.
+    fn synthesize_replaced(
+        &mut self,
+        table: &mut Table,
+        new: &Block,
+        old: &str,
+        feature: &str,
+        plain_copy: bool,
+        ctx: &str,
+    ) -> Result<()> {
+        if !plain_copy {
+            return Err(invalid(format!(
+                "{ctx}: declare column `{old}`: with `using`, its definition differs from the new column's"
+            )));
+        }
+        let presence = self.features.until_presence(feature);
+        let t = table.name.clone();
+        self.bind(&presence, Element::Column { table: t.clone(), column: old.to_string() });
+        self.column_features.insert(format!("{t}.{old}"), presence.bound_by.clone());
+        if !self.admit(&presence, format!("{t}.{old}"), &new.body) {
+            return Ok(());
+        }
+        let mut col = parse_column(new, ctx)?;
+        col.name = old.to_string();
+        col.renamed_from.clear();
+        if presence.relax_not_null && !col.identity {
+            col.nullable = true;
+        }
+        table.columns.insert(col.name.clone(), col);
         Ok(())
     }
 
@@ -458,7 +524,7 @@ impl Parser<'_> {
         let name = label(block)?;
         let ctx = format!("enum {name}");
         check_attrs(&block.body, &ctx, &["values", "enabled", "from", "until"])?;
-        let presence = self.features.presence(&block.body, &ctx)?;
+        let presence = self.features.presence(&block.body, &ctx, None)?;
         self.bind(&presence, Element::Enum { name: name.clone() });
         if !self.admit(&presence, name.clone(), &block.body) {
             return Ok(());
@@ -477,7 +543,7 @@ impl Parser<'_> {
         let name = label(block)?;
         let ctx = format!("view {name}");
         check_attrs(&block.body, &ctx, &["sql", "depends_on", "enabled", "from", "until"])?;
-        let presence = self.features.presence(&block.body, &ctx)?;
+        let presence = self.features.presence(&block.body, &ctx, None)?;
         self.bind(&presence, Element::View { view: name.clone() });
         if !self.admit(&presence, name.clone(), &block.body) {
             return Ok(());
@@ -1432,5 +1498,102 @@ table "users" {
             .replace("backfill = column.email", "backfill = sql(\"lower(email)\")");
         let err = parse_str_with(&src, &flags(&[("email_rename", "contract")])).unwrap_err().to_string();
         assert!(err.contains("view user_emails: reads users.email"), "{err}");
+    }
+
+    const REPLACES: &str = r#"
+feature "email_rename" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  column "email_address" {
+    type = text
+    null = false
+    replaces {
+      column = column.email
+      via    = email_rename
+    }
+  }
+
+  primary_key { columns = [column.id] }
+}
+"#;
+
+    #[test]
+    fn replaces_expands_to_a_full_lifecycle_rename() {
+        let at = |stage| parse_str_with(REPLACES, &flags(&[("email_rename", stage)])).unwrap();
+
+        let off = at("off");
+        let users = &off.schema.tables["users"];
+        assert_eq!(
+            users.columns.keys().collect::<Vec<_>>(),
+            ["id", "email"],
+            "old column made from the new one"
+        );
+        assert!(!users.columns["email"].nullable);
+
+        let expand = at("expand");
+        let users = &expand.schema.tables["users"];
+        assert!(users.columns["email"].nullable && users.columns["email_address"].nullable);
+        assert_eq!(expand.backfills[0].source, BackfillSource::Column("email".into()));
+        let sync = expand.schema.syncs.values().next().expect("plain copies sync both ways by default");
+        assert!(sync.reverse.is_some());
+
+        let contract = at("contract");
+        let users = &contract.schema.tables["users"];
+        assert_eq!(users.columns.keys().collect::<Vec<_>>(), ["id", "email_address"]);
+        assert!(!users.columns["email_address"].nullable);
+    }
+
+    #[test]
+    fn replaces_with_a_transform_needs_the_old_column_declared() {
+        let using = REPLACES
+            .replace("via    = email_rename", "via    = email_rename\n      using  = sql(\"lower(email)\")");
+        let err = parse_str_with(&using, &flags(&[("email_rename", "expand")])).unwrap_err().to_string();
+        assert!(err.contains("declare column `email`"), "{err}");
+
+        let declared = using.replace(
+            "  column \"email_address\" {",
+            "  column \"email\" {\n    type = text\n    null = false\n  }\n  column \"email_address\" {",
+        );
+        let expand = parse_str_with(&declared, &flags(&[("email_rename", "expand")])).unwrap();
+        let sync = expand.schema.syncs.values().next().unwrap();
+        assert!(sync.reverse.is_none(), "a transform without `reverse` syncs forward only");
+        assert!(
+            expand.schema.tables["users"].columns["email"].nullable,
+            "declared old column is replaced at contract"
+        );
+        let contract = parse_str_with(&declared, &flags(&[("email_rename", "contract")])).unwrap();
+        assert!(!contract.schema.tables["users"].columns.contains_key("email"));
+    }
+
+    const TIGHTEN: &str = r#"
+feature "status_required" { lifecycle = true }
+
+table "posts" {
+  column "id" { type = int }
+  column "status" {
+    type = text
+    null = false
+    tighten {
+      via  = status_required
+      fill = "draft"
+    }
+  }
+
+  primary_key { columns = [column.id] }
+}
+"#;
+
+    #[test]
+    fn tighten_fills_then_adds_not_null_at_contract() {
+        let at = |stage| parse_str_with(TIGHTEN, &flags(&[("status_required", stage)])).unwrap();
+        assert!(at("off").schema.tables["posts"].columns["status"].nullable);
+        let expand = at("expand");
+        assert!(expand.schema.tables["posts"].columns["status"].nullable);
+        assert_eq!(expand.backfills[0].source, BackfillSource::Sql("'draft'".into()));
+        let contract = at("contract");
+        assert!(!contract.schema.tables["posts"].columns["status"].nullable);
+        let column = Element::Column { table: "posts".into(), column: "status".into() };
+        assert!(contract.bindings.iter().any(|b| b.feature == "status_required" && b.element == column));
     }
 }

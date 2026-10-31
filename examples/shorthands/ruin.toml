@@ -1,0 +1,7 @@
+[env.dev]
+url    = "sqlite://dev.db"
+schema = "schema"
+
+[env.dev.features]
+email_rename    = "expand"
+status_required = "off"

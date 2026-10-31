@@ -117,8 +117,8 @@ impl OptimizerRule for RestoreTriggersAfterRebuild {
     }
 }
 
-/// Drops and recreates every view that reads something being reshaped (a column altered,
-/// dropped or renamed, a table rebuilt, renamed or dropped, or another view recreated). Postgres
+/// Drops and recreates every view that reads something being reshaped (a column's type changed,
+/// a column dropped or renamed, a table rebuilt, renamed or dropped, or another view recreated). Postgres
 /// refuses to alter columns a view uses, and SQLite's rebuild fails while a view references the
 /// table. Follows chains of views.
 pub struct RecreateDependentViews;
@@ -133,9 +133,13 @@ impl OptimizerRule for RecreateDependentViews {
         let mut touched: BTreeSet<String> = ops
             .iter()
             .filter_map(|op| match op {
-                LogicalOp::AlterColumn { table, .. }
-                | LogicalOp::DropColumn { table, .. }
-                | LogicalOp::RenameColumn { table, .. } => Some(table.clone()),
+                // Views care about a column's type, not its nullability or default.
+                LogicalOp::AlterColumn { table, from, to } => {
+                    (!ctx.dialect.types_equivalent(&from.ty, &to.ty)).then(|| table.clone())
+                }
+                LogicalOp::DropColumn { table, .. } | LogicalOp::RenameColumn { table, .. } => {
+                    Some(table.clone())
+                }
                 LogicalOp::RebuildTable { to, .. } => Some(to.name.clone()),
                 LogicalOp::RenameTable { to, .. } => Some(to.clone()),
                 LogicalOp::DropTable { table } => Some(table.name.clone()),

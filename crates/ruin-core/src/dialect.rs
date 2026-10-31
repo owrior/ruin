@@ -44,9 +44,10 @@ pub trait Dialect: SqlWriter {
         expr.trim().to_string()
     }
 
-    /// Canonical form of a check expression, so `((x > 0))` and `x > 0` compare equal.
+    /// Canonical form of a check expression, so `((x > 0))` and `x>0` compare equal.
     fn normalize_check(&self, expr: &str) -> String {
-        crate::sql::strip_wrapping_parens(expr.trim()).to_string()
+        let stripped = crate::sql::strip_wrapping_parens(expr.trim());
+        crate::views::canonical_expr(stripped).unwrap_or_else(|| stripped.to_string())
     }
 
     /// Canonical form of a view query: whitespace collapsed, trailing `;` removed.

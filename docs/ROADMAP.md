@@ -44,10 +44,12 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
   closing E1's stale-copy gap; restored after SQLite rebuilds. `NOT NULL` stays relaxed, since
   SQLite triggers can't fill a row before the check. Early `NOT NULL` on Postgres is a possible
   refinement.
-- **E4** (next): recipes (rename, change type, add `NOT NULL`, split table).
-  - *Deferred here:* renaming a column used in a check expression can cause a harmless drop
-    and re-add of the check on Postgres. Rewrite expression identifiers as part of the rename
-    recipe.
+- **E4** (done): shorthands `replaces` (rename, or replace with a transform via `using`) and
+  `tighten` (add `NOT NULL`), both handled by `feature finish`. Instant renames now rewrite check
+  expressions, so checks no longer churn. Views are recreated only when a column's type changes,
+  not its nullability. Example: `examples/shorthands`.
+  - *Deferred:* splitting a table, which needs an `INSERT ... SELECT` backfill and cross-table
+    sync triggers.
 - **E5** (optional, Postgres only): versioned view schemas.
 
 ## Then: M4, MySQL and Postgres extras

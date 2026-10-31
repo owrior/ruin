@@ -11,6 +11,11 @@ table "people" {
   primary_key { columns = [column.id] }
 
   index "users_email_idx" { columns = [column.email_address] }
+
+  # Engines rewrite the check on RENAME COLUMN; ruin mirrors that, so the check doesn't churn.
+  check "users_email_has_at" {
+    expr = sql("email_address LIKE '%@%'")
+  }
 }
 
 table "posts" {

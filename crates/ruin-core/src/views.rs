@@ -263,6 +263,40 @@ impl VisitorMut for Swapper<'_> {
     }
 }
 
+/// An expression in sqlparser's canonical rendering, so formatting differences don't count as
+/// changes. `None` if it cannot be parsed.
+pub fn canonical_expr(expr: &str) -> Option<String> {
+    let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
+    dialects
+        .iter()
+        .find_map(|d| Parser::new(*d).try_with_sql(expr).and_then(|mut p| p.parse_expr()).ok())
+        .map(|e| e.to_string())
+}
+
+/// Renames column references in an expression (`email LIKE '%@%'` → `email_address LIKE ...`).
+/// `None` if it cannot be parsed.
+pub fn rename_column_in_expr(expr: &str, old: &str, new: &str) -> Option<String> {
+    let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
+    let mut parsed = dialects
+        .iter()
+        .find_map(|d| Parser::new(*d).try_with_sql(expr).and_then(|mut p| p.parse_expr()).ok())?;
+    let _ = visit_expressions_mut(&mut parsed, |e: &mut Expr| {
+        match e {
+            Expr::Identifier(id) if id.value.eq_ignore_ascii_case(old) => id.value = new.to_string(),
+            Expr::CompoundIdentifier(parts) => {
+                if let Some(last) = parts.last_mut()
+                    && last.value.eq_ignore_ascii_case(old)
+                {
+                    last.value = new.to_string();
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Some(parsed.to_string())
+}
+
 /// Fills each view's `depends_on` with the tables and views it reads (plus any declared
 /// explicitly), matching names case-insensitively and dropping names the schema does not define
 /// (CTEs, functions, other schemas).
@@ -363,6 +397,16 @@ mod tests {
         let swaps = [swap("users", "email", None)];
         let out = swap_columns("SELECT email FROM users", &swaps, &columns()).unwrap();
         assert_eq!(out.unresolved, ["users.email"]);
+    }
+
+    #[test]
+    fn renames_columns_in_expressions() {
+        assert_eq!(
+            rename_column_in_expr("email LIKE '%@%'", "email", "email_address").unwrap(),
+            "email_address LIKE '%@%'"
+        );
+        let stripped = crate::sql::strip_wrapping_parens("((balance>=0))");
+        assert_eq!(canonical_expr(stripped).unwrap(), canonical_expr("balance >= 0").unwrap());
     }
 
     #[test]

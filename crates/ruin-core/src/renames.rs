@@ -112,6 +112,12 @@ fn rename_column(schema: &mut Schema, table_name: &str, old: &str, new: &str) {
         for unique in table.uniques.values_mut() {
             swap(&mut unique.columns);
         }
+        // Engines rewrite check expressions on RENAME COLUMN; mirror that so checks don't churn.
+        for check in table.checks.values_mut() {
+            if let Some(renamed) = crate::views::rename_column_in_expr(&check.expr, old, new) {
+                check.expr = renamed;
+            }
+        }
         for fk in &mut table.foreign_keys {
             swap(&mut fk.columns);
         }

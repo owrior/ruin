@@ -1,0 +1,30 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: recipe_rename(& mut * db)"
+---
+=== expand
+#0 ~ alter column users.email  [email_rename]
+      drop not null
+#1 + add column users.email_address  [email_rename]
+      email_address text
+#2 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1)  [email_rename]
+      writes to email fill email_address
+      writes to email_address fill email
+#3 ~ backfill users.email_address  (after #1, #2)  [email_rename]
+      from email, where email_address is null, 1000 rows at a time
+
+Plan: 2 to add, 2 to change, 0 to destroy.
+=== contract
+#0 - drop view user_emails  [email_rename]
+#1 ? verify users.email_address has no NULL rows  (after #0)  [email_rename]
+      required before it is tightened
+#2 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0, #1)  [email_rename]
+#3 ~ alter column users.email_address  (after #2, #0, #1)  [email_rename]
+      set not null
+      ! may fail: users.email_address: fails if any row is NULL
+#4 - drop column users.email  (after #2, #0, #1)  [email_rename]
+      ! DATA LOSS: drops column users.email
+#5 + create view user_emails  (after #3, #4, #2, #0, #1)  [email_rename]
+      SELECT id, email_address AS email FROM users
+
+Plan: 0 to add, 1 to change, 1 to replace, 2 to destroy.

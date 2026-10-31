@@ -1,8 +1,9 @@
 # Expand / Migrate / Contract
 
-Status: **E1–E3 implemented**: lifecycle features, stage tracking, batched backfill,
-verification before contract, dual-write triggers, `ruin features` and `ruin feature finish`.
-E4–E5 are designed below. A runnable example is in
+Status: **E1–E4 implemented**: lifecycle features, stage tracking, batched backfill,
+verification before contract, dual-write triggers, automatic view switching, shorthands
+(`replaces`, `tighten`), `ruin features` and `ruin feature finish`. Splitting a table and E5
+remain. A runnable example is in
 [`examples/rename-column`](../../examples/rename-column).
 
 ## Problem
@@ -196,6 +197,55 @@ and keeps the view's output names, so its readers are unaffected:
 - `ruin feature finish` writes the switched SQL into the schema file, since afterwards there is
   no mapping left to apply.
 
+## Shorthands
+
+The common changes have one-block forms that expand to everything above. A runnable example
+is in [`examples/shorthands`](../../examples/shorthands).
+
+**Rename, or swap a column for a transformed one: `replaces`.**
+
+```hcl
+column "email_address" {
+  type = text
+  null = false
+  replaces {
+    column = column.email
+    via    = email_rename
+  }
+}
+```
+
+- The old column is removed at contract, and the new one is backfilled from it and synced.
+- With a plain copy, the old column need not be declared: ruin derives it from the new column's
+  definition. Keep declaring any constraints it has; they follow it out.
+- `using = sql("...")` transforms the value (say, a type change). In that case declare the old
+  column, since its definition differs. Sync defaults to `"forward"`, or `"bidirectional"` if
+  you give `reverse`.
+- Other options: `sync = "bidirectional" | "forward" | "none"`, `batch_size`.
+
+**Add `NOT NULL` to an existing column: `tighten`.**
+
+```hcl
+column "status" {
+  type = text
+  null = false
+  tighten {
+    via  = status_required
+    fill = "draft"   # or sql("..."), or column.other
+  }
+}
+```
+
+- The column stays nullable until contract.
+- `fill` fills NULLs at expand and again at migrate.
+- Contract verifies there are no NULLs left, then sets `NOT NULL`.
+
+`ruin feature finish` removes the shorthand blocks, the replaced column and the constraints on
+it.
+
+Separately, instant renames (`renamed_from`) now rewrite check expressions that mention the
+renamed column, as the database itself does, so those checks don't churn.
+
 ## Verification before contract
 
 Moving to contract tightens every column the feature added that is `NOT NULL` in its final
@@ -255,11 +305,11 @@ Afterwards, `ruin plan` in each environment shows no changes.
 
 ## Still to build
 
-### E4: recipes
+### Splitting a table
 
-Shorthand for common changes, expanding to the long form above: rename a column, change a type,
-add `NOT NULL`, split a table. The rename recipe should also rewrite identifiers in check
-expressions that mention the renamed column.
+Moving columns into a new table needs an `INSERT ... SELECT` backfill (one row per parent row)
+and sync triggers that write across tables. That is a different mechanism from the
+column-level shorthands, so it is left for later.
 
 ### E5: versioned view schemas (optional, Postgres only)
 

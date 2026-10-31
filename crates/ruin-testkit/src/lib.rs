@@ -355,6 +355,86 @@ pub fn forward_sync_never_writes_back(db: &mut dyn Database) {
     assert_eq!(db.query_scalar("SELECT email FROM users WHERE id = 2").unwrap(), None);
 }
 
+/// The `replaces` shorthand: only the final shape is written; ruin derives the old column, the
+/// backfill, two-way sync and the view switch.
+pub const RECIPE_RENAME: &str = r#"
+feature "email_rename" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  column "email_address" {
+    type = text
+    null = false
+    replaces {
+      column = column.email
+      via    = email_rename
+    }
+  }
+
+  primary_key { columns = [column.id] }
+}
+
+view "user_emails" {
+  sql = "SELECT id, email FROM users"
+}
+"#;
+
+pub fn recipe_rename(db: &mut dyn Database) -> String {
+    let stage = |db: &mut dyn Database, s| apply_stage(db, RECIPE_RENAME, "email_rename", s).unwrap().0;
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
+
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@example.com')").unwrap();
+    let expand = stage(db, Stage::Expand);
+    assert_eq!(value(db, "SELECT email_address FROM users WHERE id = 1").as_deref(), Some("a@example.com"));
+    db.execute_script("INSERT INTO users (id, email_address) VALUES (2, 'b@example.com')").unwrap();
+    assert_eq!(value(db, "SELECT email FROM users WHERE id = 2").as_deref(), Some("b@example.com"));
+    stage(db, Stage::Migrate);
+    let contract = stage(db, Stage::Contract);
+    assert_eq!(value(db, "SELECT email FROM user_emails WHERE id = 2").as_deref(), Some("b@example.com"));
+    format!("=== expand\n{}\n=== contract\n{}", expand.logical.explain(), contract.logical.explain())
+}
+
+/// The `tighten` shorthand: fill NULLs, then add NOT NULL at contract.
+pub const RECIPE_TIGHTEN: &str = r#"
+feature "status_required" { lifecycle = true }
+
+table "posts" {
+  column "id" { type = int }
+  column "status" {
+    type = text
+    null = false
+    tighten {
+      via  = status_required
+      fill = "draft"
+    }
+  }
+
+  primary_key { columns = [column.id] }
+}
+"#;
+
+pub fn recipe_tighten(db: &mut dyn Database) -> String {
+    let stage = |db: &mut dyn Database, s| apply_stage(db, RECIPE_TIGHTEN, "status_required", s).unwrap().0;
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
+
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO posts (id, status) VALUES (1, NULL), (2, 'live')").unwrap();
+    let expand = stage(db, Stage::Expand);
+    assert_eq!(value(db, "SELECT status FROM posts WHERE id = 1").as_deref(), Some("draft"));
+    // An old app instance may still write NULL until contract.
+    db.execute_script("INSERT INTO posts (id, status) VALUES (3, NULL)").unwrap();
+    stage(db, Stage::Migrate);
+    assert_eq!(value(db, "SELECT status FROM posts WHERE id = 3").as_deref(), Some("draft"));
+    let contract = stage(db, Stage::Contract);
+    assert!(
+        db.execute_script("INSERT INTO posts (id, status) VALUES (4, NULL)").is_err(),
+        "NOT NULL enforced"
+    );
+    assert_eq!(value(db, "SELECT status FROM posts WHERE id = 2").as_deref(), Some("live"));
+    format!("=== expand\n{}\n=== contract\n{}", expand.logical.explain(), contract.logical.explain())
+}
+
 /// Changes made outside ruin show up in the next plan.
 pub fn drift_is_detected(db: &mut dyn Database) {
     let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
@@ -463,6 +543,20 @@ macro_rules! fixture_tests {
         fn forward_sync_never_writes_back() {
             let mut db = $db;
             $crate::forward_sync_never_writes_back(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn recipe_rename() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("recipe_rename", $crate::recipe_rename(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn recipe_tighten() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("recipe_tighten", $crate::recipe_tighten(&mut *db));
         }
 
         #[test]

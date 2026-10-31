@@ -41,7 +41,7 @@ use hcl::expr::{BinaryOperator, Operation, UnaryOperator};
 use hcl::{Body, Expression, TraversalOperator};
 use ruin_core::lifecycle::{BackfillSource, Stage};
 
-use crate::{Error, Result, attr, backfill_source, check_attrs, invalid, label};
+use crate::{Error, Result, attr, backfill_source, check_attrs, invalid, label, parse_default};
 
 /// Flag settings by name as given in `ruin.toml` or on the command line, unparsed: `off` means
 /// different things for the two kinds, so values are interpreted against the declaration.
@@ -112,6 +112,8 @@ pub(crate) struct Presence {
     /// `from { reverse = sql("...") }`: value for the old column, for sql() backfills with
     /// bidirectional sync.
     pub reverse: Option<String>,
+    /// `replaces { column = column.x }`: the old column this one replaces.
+    pub replaces: Option<String>,
     /// `from { backfill = column.x }`: the column this one replaces, at any stage. Views reading
     /// whichever of the pair is absent are switched to the other.
     pub copy_of: Option<String>,
@@ -319,23 +321,10 @@ impl Features {
                 let (feature, stage) = self.stage_ref(expr, default, &bctx)?;
                 let backfill =
                     attr(&block.body, "backfill").map(|e| backfill_source(e, &bctx)).transpose()?;
-                let batch_size = match attr(&block.body, "batch_size") {
-                    None => None,
-                    Some(_) if backfill.is_none() => {
-                        return Err(invalid(format!("{bctx}: `batch_size` only applies with `backfill`")));
-                    }
-                    Some(Expression::Number(n)) => match n.as_u64() {
-                        Some(v) if v > 0 => Some(v as u32),
-                        _ => {
-                            return Err(invalid(format!(
-                                "{bctx}: `batch_size` must be a positive whole number"
-                            )));
-                        }
-                    },
-                    Some(_) => {
-                        return Err(invalid(format!("{bctx}: `batch_size` must be a positive whole number")));
-                    }
-                };
+                if backfill.is_none() && attr(&block.body, "batch_size").is_some() {
+                    return Err(invalid(format!("{bctx}: `batch_size` only applies with `backfill`")));
+                }
+                let batch_size = batch_size(&block.body, &bctx)?;
                 let sync = match attr(&block.body, "sync") {
                     None => None,
                     Some(Expression::String(s)) if s == "bidirectional" => Some(SyncMode::Bidirectional),
@@ -373,13 +362,123 @@ impl Features {
         }
     }
 
-    /// Resolves `enabled`, `from` and `until` for an element.
-    pub fn presence(&self, body: &Body, ctx: &str) -> Result<Presence> {
+    /// `via = <feature>` in the shorthand blocks: a lifecycle feature, no stage.
+    pub fn via(&self, body: &Body, ctx: &str) -> Result<String> {
+        let Some(expr) = attr(body, "via") else {
+            return Err(invalid(format!("{ctx}: missing `via` (the lifecycle feature)")));
+        };
+        let has_stage = match expr {
+            Expression::Traversal(t) => match &t.expr {
+                Expression::Variable(v) if v.as_str() == "feature" => t.operators.len() == 2,
+                _ => !t.operators.is_empty(),
+            },
+            _ => false,
+        };
+        if has_stage {
+            return Err(invalid(format!("{ctx}: `via` takes a feature name, without a stage")));
+        }
+        Ok(self.stage_ref(expr, Stage::Expand, ctx)?.0)
+    }
+
+    /// `replaces { column = column.old, via = f, using = sql(..), reverse = sql(..), sync = .., batch_size = n }`
+    /// as the equivalent `from` spec, plus the old column's name.
+    fn replaces_spec(&self, body: &Body, ctx: &str) -> Result<Option<(LifecycleSpec, String)>> {
+        let Some(block) = body.blocks().find(|b| b.identifier.as_str() == "replaces") else {
+            return Ok(None);
+        };
+        let rctx = format!("{ctx}, replaces");
+        check_attrs(&block.body, &rctx, &["column", "via", "using", "reverse", "sync", "batch_size"])?;
+        let old = match attr(&block.body, "column") {
+            Some(Expression::Traversal(t)) => match (&t.expr, t.operators.as_slice()) {
+                (Expression::Variable(v), [TraversalOperator::GetAttr(c)]) if v.as_str() == "column" => {
+                    c.as_str().to_string()
+                }
+                _ => return Err(invalid(format!("{rctx}: `column` must be column.<name>"))),
+            },
+            _ => return Err(invalid(format!("{rctx}: `column` must be column.<name>"))),
+        };
+        let feature = self.via(&block.body, &rctx)?;
+        let using = attr(&block.body, "using").map(|e| backfill_source(e, &rctx)).transpose()?;
+        let reverse = match attr(&block.body, "reverse") {
+            None => None,
+            Some(Expression::FuncCall(call)) if call.name.name.as_str() == "sql" => {
+                match call.args.as_slice() {
+                    [Expression::String(s)] => Some(s.clone()),
+                    _ => return Err(invalid(format!("{rctx}: sql() takes one string argument"))),
+                }
+            }
+            Some(_) => return Err(invalid(format!("{rctx}: `reverse` must be sql(\"...\")"))),
+        };
+        // Defaults: a plain copy syncs both ways; a transform syncs back only with `reverse`.
+        let sync = match attr(&block.body, "sync") {
+            None if using.is_none() || reverse.is_some() => Some(SyncMode::Bidirectional),
+            None => Some(SyncMode::Forward),
+            Some(Expression::String(s)) if s == "bidirectional" => Some(SyncMode::Bidirectional),
+            Some(Expression::String(s)) if s == "forward" => Some(SyncMode::Forward),
+            Some(Expression::String(s)) if s == "none" => None,
+            Some(_) => {
+                return Err(invalid(format!(
+                    "{rctx}: `sync` must be \"bidirectional\", \"forward\" or \"none\""
+                )));
+            }
+        };
+        let batch_size = batch_size(&block.body, &rctx)?;
+        let backfill = Some(using.unwrap_or(BackfillSource::Column(old.clone())));
+        Ok(Some((LifecycleSpec { feature, stage: Stage::Expand, backfill, batch_size, sync, reverse }, old)))
+    }
+
+    /// `tighten { via = f, fill = "..." | 0 | sql("...") | column.x, batch_size = n }`.
+    #[allow(clippy::type_complexity)]
+    fn tighten_spec(
+        &self,
+        body: &Body,
+        ctx: &str,
+    ) -> Result<Option<(String, Option<BackfillSource>, Option<u32>)>> {
+        let Some(block) = body.blocks().find(|b| b.identifier.as_str() == "tighten") else { return Ok(None) };
+        let tctx = format!("{ctx}, tighten");
+        check_attrs(&block.body, &tctx, &["via", "fill", "batch_size"])?;
+        let feature = self.via(&block.body, &tctx)?;
+        let fill = match attr(&block.body, "fill") {
+            None => None,
+            Some(e @ Expression::Traversal(_)) => Some(backfill_source(e, &tctx)?),
+            Some(e) => Some(BackfillSource::Sql(
+                parse_default(e).map_err(|m| invalid(format!("{tctx}: `fill`: {m}")))?,
+            )),
+        };
+        Ok(Some((feature, fill, batch_size(&block.body, &tctx)?)))
+    }
+
+    /// The presence of a column removed when `feature` reaches contract (`until = feature`).
+    pub fn until_presence(&self, feature: &str) -> Presence {
+        let current = self.stage(feature).unwrap_or(Stage::Off);
+        Presence {
+            present: current < Stage::Contract,
+            absent_by_lifecycle: current >= Stage::Contract,
+            relax_not_null: current >= Stage::Expand,
+            bound_by: vec![feature.to_string()],
+            ..Presence::default()
+        }
+    }
+
+    /// Resolves `enabled`, `from` / `replaces`, `until` and `tighten` for an element.
+    /// `implicit_until` marks a column a sibling `replaces`.
+    pub fn presence(&self, body: &Body, ctx: &str, implicit_until: Option<&str>) -> Result<Presence> {
         let enabled = attr(body, "enabled").map_or(Ok(true), |e| self.eval(e, ctx))?;
         let mut p = Presence { present: enabled, ..Presence::default() };
-        if let Some(LifecycleSpec { feature, stage: at, backfill, batch_size, sync, reverse }) =
-            self.lifecycle_spec(body, "from", Stage::Expand, ctx)?
-        {
+
+        let from = self.lifecycle_spec(body, "from", Stage::Expand, ctx)?;
+        let from = match (from, self.replaces_spec(body, ctx)?) {
+            (Some(_), Some(_)) => {
+                return Err(invalid(format!("{ctx}: use either `from` or `replaces`, not both")));
+            }
+            (Some(spec), None) => Some(spec),
+            (None, Some((spec, old))) => {
+                p.replaces = Some(old);
+                Some(spec)
+            }
+            (None, None) => None,
+        };
+        if let Some(LifecycleSpec { feature, stage: at, backfill, batch_size, sync, reverse }) = from {
             let current = self.stage(&feature).unwrap_or(Stage::Off);
             if current < at {
                 p.present = false;
@@ -387,10 +486,10 @@ impl Features {
             }
             p.relax_not_null |= current < Stage::Contract;
             p.from_feature = Some(feature.clone());
-            // Backfills run on entering expand and migrate; at contract the source may be gone.
             if let Some(BackfillSource::Column(old)) = &backfill {
                 p.copy_of = Some(old.clone());
             }
+            // Backfills run on entering expand and migrate; at contract the source may be gone.
             p.backfill = backfill.filter(|_| current < Stage::Contract);
             p.batch_size = batch_size;
             // Triggers only while both app versions may run.
@@ -398,15 +497,32 @@ impl Features {
             p.reverse = reverse;
             p.bound_by.push(feature);
         }
-        if let Some(LifecycleSpec { feature, stage: at, .. }) =
-            self.lifecycle_spec(body, "until", Stage::Contract, ctx)?
-        {
+
+        let until = match self.lifecycle_spec(body, "until", Stage::Contract, ctx)? {
+            Some(spec) => Some((spec.feature, spec.stage)),
+            None => implicit_until.map(|f| (f.to_string(), Stage::Contract)),
+        };
+        if let Some((feature, at)) = until {
             let current = self.stage(&feature).unwrap_or(Stage::Off);
             if current >= at {
                 p.present = false;
                 p.absent_by_lifecycle = enabled;
             }
             p.relax_not_null |= current >= Stage::Expand;
+            p.bound_by.push(feature);
+        }
+
+        if let Some((feature, fill, batch_size)) = self.tighten_spec(body, ctx)? {
+            if p.from_feature.is_some() {
+                return Err(invalid(format!(
+                    "{ctx}: `tighten` applies to existing columns, not ones added with `from`"
+                )));
+            }
+            let current = self.stage(&feature).unwrap_or(Stage::Off);
+            p.relax_not_null |= current < Stage::Contract;
+            p.from_feature = Some(feature.clone());
+            p.backfill = fill.filter(|_| current < Stage::Contract);
+            p.batch_size = batch_size;
             p.bound_by.push(feature);
         }
         Ok(p)
@@ -426,6 +542,18 @@ impl Features {
             .map(|n| format!("{n}={}", self.values.get(n).map_or("off".to_string(), ToString::to_string)))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+/// `batch_size = <positive whole number>`, if given.
+fn batch_size(body: &Body, ctx: &str) -> Result<Option<u32>> {
+    match attr(body, "batch_size") {
+        None => Ok(None),
+        Some(Expression::Number(n)) => match n.as_u64() {
+            Some(v) if v > 0 => Ok(Some(v as u32)),
+            _ => Err(invalid(format!("{ctx}: `batch_size` must be a positive whole number"))),
+        },
+        Some(_) => Err(invalid(format!("{ctx}: `batch_size` must be a positive whole number"))),
     }
 }
 
