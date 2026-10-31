@@ -25,8 +25,106 @@ pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
         Box::new(RecreateDependentViews),
         Box::new(ConcurrentIndexes),
         Box::new(RecreateChecksAroundRenames),
+        Box::new(RecreateForeignKeysAroundKeyChanges),
         Box::new(DependencyOrder),
     ]
+}
+
+/// Drops the foreign keys that depend on a key being changed, and adds them back afterwards.
+///
+/// Engines refuse to drop a primary key, unique constraint or index a foreign key relies on
+/// (Postgres: `constraint ... depends on index`; MySQL: `Cannot drop index 'PRIMARY'`), and
+/// MySQL refuses to change the type of a column on either side of a foreign key. Where the
+/// dialect changes keys in place, every foreign key touching such a key is recreated around the
+/// change. (Table rebuilds recreate their keys anyway, and are left alone.)
+pub struct RecreateForeignKeysAroundKeyChanges;
+
+impl OptimizerRule for RecreateForeignKeysAroundKeyChanges {
+    fn name(&self) -> &'static str {
+        "recreate_foreign_keys_around_key_changes"
+    }
+
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        // (table, column) pairs: keys being dropped or replaced, which referencing foreign keys
+        // depend on, and columns whose type changes where that needs the keys out of the way.
+        let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut retyped: BTreeSet<(String, String)> = BTreeSet::new();
+        let pairs = |table: &str, cols: &[String]| -> Vec<(String, String)> {
+            cols.iter().map(|c| (table.to_string(), c.clone())).collect()
+        };
+        for op in &ops {
+            match op {
+                LogicalOp::SetPrimaryKey { table, from: Some(pk), .. } => {
+                    keys.extend(pairs(table, &pk.columns))
+                }
+                LogicalOp::DropUnique { table, unique } => keys.extend(pairs(table, &unique.columns)),
+                LogicalOp::DropIndex { table, index, .. } => keys.extend(pairs(table, &index.columns)),
+                LogicalOp::AlterColumn { table, from, to }
+                    if !ctx.dialect.alter_type_keeps_foreign_keys()
+                        && !ctx.dialect.types_equivalent(&from.ty, &to.ty) =>
+                {
+                    retyped.insert((table.clone(), to.name.clone()));
+                }
+                _ => {}
+            }
+        }
+        if keys.is_empty() && retyped.is_empty() {
+            return Ok(LogicalPlan::from_ops(ops));
+        }
+        // Tables whose foreign keys are handled wholesale: created, dropped or rebuilt.
+        let reshaped: BTreeSet<String> = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    LogicalOp::CreateTable { .. }
+                        | LogicalOp::DropTable { .. }
+                        | LogicalOp::RebuildTable { .. }
+                )
+            })
+            .map(|op| op.table_name().to_string())
+            .collect();
+
+        for (name, table) in &ctx.current.tables {
+            if reshaped.contains(name) {
+                continue;
+            }
+            for fk in &table.foreign_keys {
+                let touches = |set: &BTreeSet<(String, String)>, t: &str, cols: &[String]| {
+                    cols.iter().any(|c| set.contains(&(t.to_string(), c.clone())))
+                };
+                let depends = touches(&keys, &fk.ref_table, &fk.ref_columns)
+                    || touches(&retyped, &fk.ref_table, &fk.ref_columns)
+                    || touches(&retyped, name, &fk.columns);
+                let drop = LogicalOp::DropForeignKey { table: name.clone(), fk: fk.clone() };
+                if !depends || !ctx.dialect.supports_in_place(&drop, ctx.current) {
+                    continue;
+                }
+                let dropped = ops.iter().any(
+                    |op| matches!(op, LogicalOp::DropForeignKey { table: t, fk: f } if t == name && f.same_shape(fk)),
+                );
+                if dropped {
+                    continue;
+                }
+                ops.push(drop);
+                let wanted = ctx
+                    .desired
+                    .tables
+                    .get(name)
+                    .and_then(|t| t.foreign_keys.iter().find(|f| f.same_shape(fk)));
+                if let Some(want) = wanted {
+                    let added = ops.iter().any(|op| {
+                        matches!(op, LogicalOp::AddForeignKey { table: t, fk: f } if t == name && f.same_shape(want))
+                    });
+                    if !added {
+                        ops.push(LogicalOp::AddForeignKey { table: name.clone(), fk: want.clone() });
+                    }
+                }
+            }
+        }
+        Ok(LogicalPlan::from_ops(ops))
+    }
 }
 
 pub fn optimize(mut plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
@@ -554,6 +652,7 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
             | RenameTable { .. }
             | RenameColumn { .. }
             | AddColumn { .. }
+            | AlterColumn { .. }
             | SetPrimaryKey { .. }
             | CreateIndex { .. }
             | AddUnique { .. }

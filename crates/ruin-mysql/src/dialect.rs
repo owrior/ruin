@@ -79,14 +79,60 @@ impl Default for MysqlDialect {
 
 /// Types MySQL cannot index (without a prefix length, which would change what "unique" means).
 fn unindexable(ty: &LogicalType) -> bool {
-    matches!(ty, LogicalType::Text | LogicalType::Bytes | LogicalType::Json)
+    match ty {
+        LogicalType::Text | LogicalType::Bytes | LogicalType::Json => true,
+        LogicalType::Native(s) => {
+            let base = split_type_name(&s.to_ascii_lowercase()).0;
+            base.ends_with("text") || base.ends_with("blob") || base == "json"
+        }
+        _ => false,
+    }
 }
 
 fn is_literal(expr: &str) -> bool {
     let s = expr.trim();
     s.parse::<f64>().is_ok()
         || matches!(s.to_ascii_uppercase().as_str(), "NULL" | "TRUE" | "FALSE")
-        || (s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') && !s[1..s.len() - 1].contains('\''))
+        || standard_string_literal(s).is_some()
+}
+
+/// Type text as MySQL reports it in `COLUMN_TYPE`: lower case, no space after commas.
+fn canonical_type_text(ty: &str) -> String {
+    ty.trim().to_ascii_lowercase().replace(", ", ",")
+}
+
+/// Splits `CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` into its default and `ON UPDATE` parts.
+pub(crate) fn split_on_update(expr: &str) -> Option<(&str, &str)> {
+    let i = expr.to_ascii_uppercase().find(" ON UPDATE ")?;
+    Some((expr[..i].trim(), expr[i + " ON UPDATE ".len()..].trim()))
+}
+
+/// A numeric literal in one spelling: `0.00` → `0`, `-12.500` → `-12.5`, `1e3` → `1000`.
+fn canonical_number(s: &str) -> Option<String> {
+    let body = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let numeric = !body.is_empty()
+        && body.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && body.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '-' | '+'));
+    if !numeric || s.parse::<f64>().is_err() {
+        return None;
+    }
+    let negative = s.starts_with('-');
+    let out = if body.contains(['e', 'E']) {
+        s.parse::<f64>().ok()?.abs().to_string()
+    } else {
+        let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+        let int = int.trim_start_matches('0');
+        let frac = frac.trim_end_matches('0');
+        let int = if int.is_empty() { "0" } else { int };
+        if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+    };
+    Some(if negative && out != "0" { format!("-{out}") } else { out })
+}
+
+/// A plain string literal in standard SQL (`'it''s'`), unescaped; `None` for anything else.
+fn standard_string_literal(expr: &str) -> Option<String> {
+    let inner = expr.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+    (!inner.replace("''", "").contains('\'')).then(|| inner.replace("''", "'"))
 }
 
 /// Removes charset introducers (`_utf8mb4'x'` → `'x'`) and backticks, which MySQL adds when it
@@ -153,18 +199,30 @@ impl SqlWriter for MysqlDialect {
     }
 
     /// Literal defaults are written as-is, except on TEXT/BLOB/JSON columns, which (like any
-    /// expression default) need parentheses.
+    /// expression default) need parentheses. String literals are standard SQL in the schema
+    /// (`'it''s'`), so backslashes are escaped for MySQL, which would otherwise read `\t` as a
+    /// tab. A MySQL `ON UPDATE` clause is kept as part of the default (see `introspect`).
     fn column_def(&self, col: &Column) -> String {
         let mut def = format!("{} {}", self.quote_ident(&col.name), self.render_type(&col.ty));
         if !col.nullable {
             def.push_str(" NOT NULL");
         }
         if let Some(d) = &col.default {
-            let keyword = matches!(d.trim().to_ascii_uppercase().as_str(), "CURRENT_TIMESTAMP" | "NOW()");
-            if keyword || (is_literal(d) && !unindexable(&col.ty)) {
-                def.push_str(&format!(" DEFAULT {d}"));
+            let (value, on_update) = match split_on_update(d) {
+                Some((value, on_update)) => (value, Some(on_update)),
+                None => (d.as_str(), None),
+            };
+            let upper = value.trim().to_ascii_uppercase();
+            let keyword = upper == "NOW()" || upper.starts_with("CURRENT_TIMESTAMP") || upper == "NULL";
+            let value =
+                standard_string_literal(value).map_or_else(|| value.to_string(), |s| self.quote_literal(&s));
+            if keyword || (is_literal(&value) && !unindexable(&col.ty)) {
+                def.push_str(&format!(" DEFAULT {value}"));
             } else {
-                def.push_str(&format!(" DEFAULT ({d})"));
+                def.push_str(&format!(" DEFAULT ({value})"));
+            }
+            if let Some(on_update) = on_update {
+                def.push_str(&format!(" ON UPDATE {on_update}"));
             }
         }
         if col.identity {
@@ -258,16 +316,21 @@ impl Dialect for MysqlDialect {
         }
     }
 
+    /// Maps a `COLUMN_TYPE` to a neutral type only when that type renders back to the same
+    /// column type. Anything the neutral type would lose (`tinyint`, `unsigned`, `zerofill`,
+    /// `mediumtext`, `datetime(6)`, ...) stays `native(...)`: `MODIFY COLUMN` restates the
+    /// whole type, so a lossy reading would silently change the column on the next alter.
     fn parse_native_type(&self, native: &str) -> LogicalType {
-        let lower = native.trim().to_ascii_lowercase();
-        let base = lower.trim_end_matches(" zerofill").trim_end_matches(" unsigned").trim();
-        if base == "tinyint(1)" {
-            return LogicalType::Bool;
-        }
-        let (name, args) = split_type_name(base);
-        match lookup_alias(ALIASES, &name) {
-            Some(family) => family.with_args(&args),
-            None => LogicalType::Native(native.trim().to_string()),
+        let lower = canonical_type_text(native);
+        let (name, args) = split_type_name(&lower);
+        let neutral = if lower == "tinyint(1)" {
+            Some(LogicalType::Bool)
+        } else {
+            lookup_alias(ALIASES, &name).map(|family| family.with_args(&args))
+        };
+        match neutral {
+            Some(ty) if canonical_type_text(&self.render_type(&ty)) == lower => ty,
+            _ => LogicalType::Native(lower),
         }
     }
 
@@ -277,19 +340,37 @@ impl Dialect for MysqlDialect {
             LogicalType::Varchar { len: None } | LogicalType::Enum { .. } => {
                 LogicalType::Varchar { len: Some(DEFAULT_VARCHAR) }
             }
-            LogicalType::Native(s) => LogicalType::Native(s.to_ascii_lowercase()),
+            // What MySQL stores when the length or precision is left out.
+            LogicalType::Char { len: None } => LogicalType::Char { len: Some(1) },
+            LogicalType::Decimal { precision: None, .. } => {
+                LogicalType::Decimal { precision: Some(10), scale: Some(0) }
+            }
+            LogicalType::Decimal { precision: Some(p), scale: None } => {
+                LogicalType::Decimal { precision: Some(*p), scale: Some(0) }
+            }
+            // `native("BIGINT")` is plain `bigint`.
+            LogicalType::Native(s) => self.parse_native_type(s),
             other => other.clone(),
         };
         canon(a) == canon(b)
     }
 
+    /// Also canonicalises numbers (`0.00`, `-12.500`, `1e3`), which MySQL reports with the
+    /// column's scale, and keeps `ON UPDATE` (see `introspect`) as part of the default.
     fn normalize_default(&self, expr: &str) -> String {
+        if let Some((value, on_update)) = split_on_update(expr) {
+            return format!(
+                "{} ON UPDATE {}",
+                self.normalize_default(value),
+                self.normalize_default(on_update)
+            );
+        }
         let s = strip_mysql_decoration(strip_wrapping_parens(expr.trim()));
         match s.to_ascii_uppercase().as_str() {
             "TRUE" => "1".into(),
             "FALSE" => "0".into(),
             "NOW()" | "CURRENT_TIMESTAMP()" => "CURRENT_TIMESTAMP".into(),
-            _ => s,
+            _ => canonical_number(&s).unwrap_or(s),
         }
     }
 
@@ -340,6 +421,29 @@ impl Dialect for MysqlDialect {
                     }
                 }
             }
+            for fk in &table.foreign_keys {
+                let Some(target) = schema.tables.get(&fk.ref_table) else { continue };
+                let keys: Vec<&Vec<String>> = target
+                    .primary_key
+                    .iter()
+                    .map(|pk| &pk.columns)
+                    .chain(target.uniques.values().map(|u| &u.columns))
+                    .chain(target.indexes.values().map(|i| &i.columns))
+                    .collect();
+                if !keys.iter().any(|cols| cols.starts_with(&fk.ref_columns)) {
+                    return Err(Error::Schema(format!(
+                        "{}: foreign key {} references {}({}), but MySQL needs a key on {} whose leading \
+                         columns are exactly ({}), in that order; reorder the foreign key's columns to match \
+                         a key, or add one",
+                        table.name,
+                        fk.display_name(&table.name),
+                        fk.ref_table,
+                        fk.ref_columns.join(", "),
+                        fk.ref_table,
+                        fk.ref_columns.join(", ")
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -348,8 +452,45 @@ impl Dialect for MysqlDialect {
         !matches!(op, LogicalOp::RebuildTable { .. })
     }
 
+    fn alter_type_keeps_foreign_keys(&self) -> bool {
+        false
+    }
+
     fn hazards(&self, op: &LogicalOp) -> Vec<Hazard> {
         let mut hazards = op.hazards();
+        // `ADD COLUMN ... NOT NULL` without a default does not fail on MySQL: existing rows get
+        // the type's implicit default, except for dates and times, whose zero value strict mode
+        // rejects.
+        if let LogicalOp::AddColumn { table, column } = op
+            && !column.nullable
+            && column.default.is_none()
+        {
+            hazards.retain(|h| !matches!(h, Hazard::MayFail(_)));
+            let fill = match &column.ty {
+                LogicalType::Int { .. } | LogicalType::Float { .. } | LogicalType::Decimal { .. } => {
+                    Some("0")
+                }
+                LogicalType::Bool => Some("0 (false)"),
+                LogicalType::Varchar { .. }
+                | LogicalType::Char { .. }
+                | LogicalType::Text
+                | LogicalType::Bytes
+                | LogicalType::Uuid => Some("''"),
+                LogicalType::Json => Some("JSON null"),
+                _ => None,
+            };
+            hazards.push(match fill {
+                Some(fill) => Hazard::Fills(format!(
+                    "{table}.{} is NOT NULL without a default; MySQL sets it to {fill} in existing rows",
+                    column.name
+                )),
+                None => Hazard::MayFail(format!(
+                    "{table}.{} is NOT NULL without a default; MySQL fills existing rows with the type's \
+                     zero value ({}), which fails for dates and enum values",
+                    column.name, column.ty
+                )),
+            });
+        }
         if let LogicalOp::AlterColumn { table, from, to } = op
             && !self.types_equivalent(&from.ty, &to.ty)
         {
@@ -369,6 +510,28 @@ impl Dialect for MysqlDialect {
                 self.quote_ident(table),
                 self.column_def(to)
             ))]),
+            // MySQL creates an index named after a foreign key when no existing index covers its
+            // columns, and keeps it when the key is dropped. It is dropped too (if it exists), or
+            // the next plan would find an undeclared index. (Introspection hides any index named
+            // after its foreign key, so ruin cannot tell such an index from a declared one.)
+            LogicalOp::DropForeignKey { table, fk } => {
+                let name = fk.display_name(table);
+                let drop_index =
+                    format!("DROP INDEX {} ON {}", self.quote_ident(&name), self.quote_ident(table));
+                Ok(vec![
+                    Statement::from(self.drop_foreign_key(table, fk)),
+                    Statement::from(format!(
+                        "SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS \
+                         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {} AND INDEX_NAME = {}) > 0, {}, 'DO 0')",
+                        self.quote_literal(table),
+                        self.quote_literal(&name),
+                        self.quote_literal(&drop_index)
+                    )),
+                    Statement::from("PREPARE ruin_ddl FROM @ruin_ddl".to_string()),
+                    Statement::from("EXECUTE ruin_ddl".to_string()),
+                    Statement::from("DEALLOCATE PREPARE ruin_ddl".to_string()),
+                ])
+            }
             LogicalOp::CreateSync { sync } => {
                 Ok(self.create_sync(sync)?.into_iter().map(Statement::from).collect())
             }
@@ -456,10 +619,69 @@ mod tests {
     fn alias_table_maps_column_types() {
         let d = MysqlDialect::default();
         assert_eq!(d.parse_native_type("tinyint(1)"), LogicalType::Bool);
-        assert_eq!(d.parse_native_type("int unsigned"), LogicalType::Int { bits: 32 });
+        assert_eq!(d.parse_native_type("int"), LogicalType::Int { bits: 32 });
         assert_eq!(d.parse_native_type("varchar(80)"), LogicalType::Varchar { len: Some(80) });
         assert_eq!(d.parse_native_type("datetime"), LogicalType::Timestamp { tz: false });
-        assert_eq!(d.parse_native_type("longtext"), LogicalType::Text);
+        assert_eq!(
+            d.parse_native_type("decimal(10,2)"),
+            LogicalType::Decimal { precision: Some(10), scale: Some(2) }
+        );
+        assert_eq!(d.parse_native_type("text"), LogicalType::Text);
+    }
+
+    /// `MODIFY COLUMN` restates the type, so whatever a neutral type would lose stays native.
+    #[test]
+    fn lossy_column_types_stay_native() {
+        let d = MysqlDialect::default();
+        for ty in [
+            "tinyint",
+            "mediumint",
+            "int unsigned",
+            "int(6) unsigned zerofill",
+            "longtext",
+            "mediumtext",
+            "binary(16)",
+            "datetime(6)",
+            "enum('a','b')",
+        ] {
+            assert_eq!(d.parse_native_type(ty), LogicalType::Native(ty.into()), "{ty}");
+        }
+        assert!(d.types_equivalent(&LogicalType::Native("BIGINT".into()), &LogicalType::Int { bits: 64 }));
+        assert!(d.types_equivalent(
+            &LogicalType::Decimal { precision: None, scale: None },
+            &d.parse_native_type("decimal(10,0)")
+        ));
+    }
+
+    #[test]
+    fn defaults_compare_numbers_by_value() {
+        let d = MysqlDialect::default();
+        for (a, b) in [("0.00", "0"), ("-12.500", "-12.5"), ("1e3", "1000"), ("-0.0", "0"), ("007", "7")] {
+            assert_eq!(d.normalize_default(a), d.normalize_default(b), "{a} vs {b}");
+        }
+        assert_ne!(d.normalize_default("'0.00'"), d.normalize_default("0"));
+        assert_eq!(
+            d.normalize_default("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"),
+            d.normalize_default("now() on update now()")
+        );
+    }
+
+    #[test]
+    fn string_defaults_escape_backslashes() {
+        let d = MysqlDialect::default();
+        let col = Column {
+            default: Some(r"'O''Brien \ C:\temp'".into()),
+            ..Column::new("a", LogicalType::Varchar { len: Some(50) })
+        };
+        assert_eq!(d.column_def(&col), r"`a` VARCHAR(50) DEFAULT 'O''Brien \\ C:\\temp'");
+        let col = Column {
+            default: Some("CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)".into()),
+            ..Column::new("u", LogicalType::Native("datetime(6)".into()))
+        };
+        assert_eq!(
+            d.column_def(&col),
+            "`u` datetime(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"
+        );
     }
 
     #[test]

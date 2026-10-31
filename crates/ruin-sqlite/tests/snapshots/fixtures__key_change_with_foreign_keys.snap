@@ -1,0 +1,21 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_foreign_keys))"
+---
+#0 ± rebuild table t
+      ~ primary key: (a) -> (a, b)
+      + unique t_a_key (a)
+      ! table rewrite: t is recreated and its rows copied
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_t" (
+  "a" INTEGER NOT NULL,
+  "b" INTEGER NOT NULL,
+  PRIMARY KEY ("a", "b"),
+  CONSTRAINT "t_a_key" UNIQUE ("a")
+);
+INSERT INTO "_ruin_new_t" ("a", "b") SELECT "a", "b" FROM "t";
+DROP TABLE "t";
+ALTER TABLE "_ruin_new_t" RENAME TO "t";

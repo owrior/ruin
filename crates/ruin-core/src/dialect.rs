@@ -80,6 +80,13 @@ pub trait Dialect: SqlWriter {
     /// Anything unsupported on a table is folded into a full table rebuild by the optimizer.
     fn supports_in_place(&self, op: &LogicalOp, current: &Schema) -> bool;
 
+    /// Whether a column's type can change while a foreign key uses it (either side). Postgres
+    /// re-checks the key itself; MySQL refuses (`ERROR 3780`), so the optimizer drops the
+    /// key first and adds it back afterwards.
+    fn alter_type_keeps_foreign_keys(&self) -> bool {
+        true
+    }
+
     /// Risks of an operation on this engine and version. The default covers what is true
     /// everywhere (data loss, possible failures); dialects add engine-specific costs such as
     /// table rewrites and long locks.
@@ -116,6 +123,12 @@ pub trait Database {
     fn dialect(&self) -> &dyn Dialect;
 
     fn introspect(&mut self) -> Result<Schema>;
+
+    /// Brings a view query recorded in `_ruin_meta` by an older version of ruin into the form
+    /// `introspect` reports now, so a changed reading does not count as a changed view.
+    fn normalize_recorded_view(&mut self, sql: &str) -> Result<String> {
+        Ok(sql.to_string())
+    }
 
     /// Runs a plan's steps in order, honouring each step's kind (batched steps repeat until they
     /// change no rows; checks abort if their query returns something unexpected).

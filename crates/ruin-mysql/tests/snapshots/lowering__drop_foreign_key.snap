@@ -1,0 +1,14 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 - drop foreign key child(parent_id) -> parent
+
+Plan: 0 to add, 0 to change, 1 to destroy.
+
+-- #0
+ALTER TABLE `child` DROP FOREIGN KEY `child_parent_fk`;
+SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'child' AND INDEX_NAME = 'child_parent_fk') > 0, 'DROP INDEX `child_parent_fk` ON `child`', 'DO 0');
+PREPARE ruin_ddl FROM @ruin_ddl;
+EXECUTE ruin_ddl;
+DEALLOCATE PREPARE ruin_ddl;

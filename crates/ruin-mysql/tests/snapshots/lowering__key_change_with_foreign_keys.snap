@@ -1,0 +1,55 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 - drop foreign key r(a) -> t
+#1 - drop foreign key user_tags(tag_id) -> tags
+#2 ~ set primary key on t  (after #0)
+      (a) -> (a, b)
+#3 ~ alter column tags.id  (after #1)
+      type int -> bigint
+      ! may fail: tags.id: existing values must convert from int to bigint
+      ! table rewrite: tags.id: changing int to bigint copies the table
+#4 ~ alter column user_tags.tag_id  (after #1)
+      type int -> bigint
+      ! may fail: user_tags.tag_id: existing values must convert from int to bigint
+      ! table rewrite: user_tags.tag_id: changing int to bigint copies the table
+#5 + add unique t_a_key on t (a)
+      ! may fail: t: fails if existing rows have duplicate (a)
+#6 + add foreign key r(a) -> t(a)  (after #2, #5)
+#7 + add foreign key user_tags(tag_id) -> tags(id)  (after #3, #4)
+
+Plan: 1 to add, 3 to change, 2 to replace, 0 to destroy.
+
+-- #0
+ALTER TABLE `r` DROP FOREIGN KEY `r_t_fk`;
+SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'r' AND INDEX_NAME = 'r_t_fk') > 0, 'DROP INDEX `r_t_fk` ON `r`', 'DO 0');
+PREPARE ruin_ddl FROM @ruin_ddl;
+EXECUTE ruin_ddl;
+DEALLOCATE PREPARE ruin_ddl;
+
+-- #1
+ALTER TABLE `user_tags` DROP FOREIGN KEY `user_tags_tag_fk`;
+SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_tags' AND INDEX_NAME = 'user_tags_tag_fk') > 0, 'DROP INDEX `user_tags_tag_fk` ON `user_tags`', 'DO 0');
+PREPARE ruin_ddl FROM @ruin_ddl;
+EXECUTE ruin_ddl;
+DEALLOCATE PREPARE ruin_ddl;
+
+-- #2
+ALTER TABLE `t` DROP PRIMARY KEY;
+ALTER TABLE `t` ADD PRIMARY KEY (`a`, `b`);
+
+-- #3
+ALTER TABLE `tags` MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT;
+
+-- #4
+ALTER TABLE `user_tags` MODIFY COLUMN `tag_id` BIGINT NOT NULL;
+
+-- #5
+ALTER TABLE `t` ADD CONSTRAINT `t_a_key` UNIQUE (`a`);
+
+-- #6
+ALTER TABLE `r` ADD CONSTRAINT `r_t_fk` FOREIGN KEY (`a`) REFERENCES `t` (`a`);
+
+-- #7
+ALTER TABLE `user_tags` ADD CONSTRAINT `user_tags_tag_fk` FOREIGN KEY (`tag_id`) REFERENCES `tags` (`id`);

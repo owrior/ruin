@@ -1,0 +1,19 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (drop_foreign_key))"
+---
+#0 ± rebuild table child
+      - foreign key (parent_id) -> parent
+      ! table rewrite: child is recreated and its rows copied
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_child" (
+  "id" INTEGER NOT NULL,
+  "parent_id" INTEGER,
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_child" ("id", "parent_id") SELECT "id", "parent_id" FROM "child";
+DROP TABLE "child";
+ALTER TABLE "_ruin_new_child" RENAME TO "child";

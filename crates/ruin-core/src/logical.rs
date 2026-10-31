@@ -180,6 +180,9 @@ pub enum Hazard {
     TableRewrite(String),
     /// May fail depending on existing data (narrowing a type, adding NOT NULL, ...).
     MayFail(String),
+    /// Existing rows get a value nobody wrote (MySQL fills a new NOT NULL column without a
+    /// default with `0`, `''`, ...).
+    Fills(String),
 }
 
 impl Hazard {
@@ -194,6 +197,7 @@ impl fmt::Display for Hazard {
             Hazard::DataLoss(d) => write!(f, "DATA LOSS: {d}"),
             Hazard::TableRewrite(d) => write!(f, "table rewrite: {d}"),
             Hazard::MayFail(d) => write!(f, "may fail: {d}"),
+            Hazard::Fills(d) => write!(f, "fills existing rows: {d}"),
         }
     }
 }
@@ -239,6 +243,12 @@ impl LogicalOp {
             }
             LogicalOp::DropIndex { table, index, .. } => {
                 Some((false, format!("index {table}.{}", index.name)))
+            }
+            LogicalOp::AddForeignKey { table, fk } => {
+                Some((true, format!("foreign key {table}.{}", fk.display_name(table))))
+            }
+            LogicalOp::DropForeignKey { table, fk } => {
+                Some((false, format!("foreign key {table}.{}", fk.display_name(table))))
             }
             _ => None,
         }

@@ -2,8 +2,14 @@
 //!
 //! Unique constraints and unique indexes are the same thing in MySQL; both come back as unique
 //! constraints (the dialect normalises desired unique indexes the same way). Indexes MySQL
-//! created implicitly for foreign keys are skipped. Generated and functional-index columns are
-//! rejected rather than misread.
+//! created implicitly for foreign keys are skipped.
+//!
+//! What ruin does not model is refused with an error naming the object, rather than misread:
+//! `MODIFY COLUMN` restates a whole column, so anything left out here would be silently dropped
+//! by the next alter. That covers generated and invisible columns, column comments and
+//! collations, and fulltext, spatial, prefix, descending and invisible indexes. Column types the
+//! neutral types cannot express exactly stay `native(...)`, and `ON UPDATE` is kept as part of
+//! the default.
 
 use std::collections::BTreeMap;
 
@@ -21,18 +27,24 @@ use crate::dialect::MysqlDialect;
 const NUMERIC_TYPES: &[&str] =
     &["tinyint", "smallint", "mediumint", "int", "bigint", "decimal", "float", "double", "bit", "year"];
 
+fn unsupported(what: String) -> Error {
+    Error::Database(format!("{what}, which ruin does not model yet"))
+}
+
 pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
-    let tables: Vec<String> = conn
+    let database: Option<String> = conn.query_first("SELECT DATABASE()").map_err(my_err)?;
+    let database = database.ok_or_else(|| Error::Database("the connection URL names no database".into()))?;
+    let tables: Vec<(String, Option<String>)> = conn
         .query(
-            "SELECT TABLE_NAME FROM information_schema.TABLES \
+            "SELECT TABLE_NAME, TABLE_COLLATION FROM information_schema.TABLES \
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME NOT LIKE '\\_ruin\\_%' \
              ORDER BY TABLE_NAME",
         )
         .map_err(my_err)?;
 
     let mut schema = Schema::default();
-    for name in tables {
-        let table = introspect_table(conn, dialect, &name)?;
+    for (name, collation) in tables {
+        let table = introspect_table(conn, dialect, &name, collation.as_deref())?;
         schema.tables.insert(name, table);
     }
 
@@ -40,6 +52,7 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         .query("SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME")
         .map_err(my_err)?;
     for (name, sql) in views {
+        let sql = strip_database_qualifier(&sql, &database);
         schema.views.insert(name.clone(), View { name, sql, depends_on: Vec::new() });
     }
 
@@ -57,26 +70,46 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
     Ok(schema)
 }
 
-fn introspect_table(conn: &mut Conn, dialect: &MysqlDialect, name: &str) -> Result<Table> {
-    type ColumnRow = (String, String, String, Option<String>, String, String);
+fn introspect_table(
+    conn: &mut Conn,
+    dialect: &MysqlDialect,
+    name: &str,
+    table_collation: Option<&str>,
+) -> Result<Table> {
+    type ColumnRow = (String, String, String, Option<String>, String, String, Option<String>, String);
     let rows: Vec<ColumnRow> = conn
         .exec(
-            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, DATA_TYPE \
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, DATA_TYPE, COLLATION_NAME, \
+                    COLUMN_COMMENT \
              FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
              ORDER BY ORDINAL_POSITION",
             (name,),
         )
         .map_err(my_err)?;
     let mut columns = IndexMap::new();
-    for (col, ty, nullable, default, extra, data_type) in rows {
+    for (col, ty, nullable, default, extra, data_type, collation, comment) in rows {
         let extra_lower = extra.to_ascii_lowercase();
         if extra_lower.contains("generated") && !extra_lower.contains("default_generated") {
             return Err(Error::Database(format!(
                 "{name}.{col} is a generated column, which ruin does not model yet"
             )));
         }
+        if extra_lower.contains("invisible") {
+            return Err(unsupported(format!("{name}.{col} is an invisible column")));
+        }
+        if !comment.is_empty() {
+            return Err(unsupported(format!("{name}.{col} has a column comment ({comment:?})")));
+        }
+        if let (Some(collation), Some(table_collation)) = (&collation, table_collation)
+            && collation != table_collation
+        {
+            return Err(unsupported(format!(
+                "{name}.{col} has collation {collation}, unlike its table ({table_collation}); \
+                 per-column character sets and collations are not modelled"
+            )));
+        }
         // String literals are reported unquoted; expression defaults are marked DEFAULT_GENERATED.
-        let default = default.map(|d| {
+        let mut default = default.map(|d| {
             if extra_lower.contains("default_generated")
                 || NUMERIC_TYPES.contains(&data_type.to_ascii_lowercase().as_str())
             {
@@ -85,6 +118,13 @@ fn introspect_table(conn: &mut Conn, dialect: &MysqlDialect, name: &str) -> Resu
                 format!("'{}'", d.replace('\'', "''"))
             }
         });
+        // `ON UPDATE CURRENT_TIMESTAMP` has no neutral form; it is kept, losslessly, as part of
+        // the default (`sql("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")`), which is also
+        // how the dialect writes it back.
+        if let Some(i) = extra_lower.find("on update ") {
+            let on_update = extra[i + "on update ".len()..].split_whitespace().next().unwrap_or_default();
+            default = Some(format!("{} ON UPDATE {on_update}", default.as_deref().unwrap_or("NULL")));
+        }
         columns.insert(
             col.clone(),
             Column {
@@ -134,20 +174,34 @@ fn introspect_table(conn: &mut Conn, dialect: &MysqlDialect, name: &str) -> Resu
     let mut primary_key = None;
     let mut indexes = BTreeMap::new();
     let mut uniques = BTreeMap::new();
-    let stats: Vec<(String, i64, Option<String>)> = conn
+    type StatRow = (String, i64, Option<String>, String, Option<i64>, Option<String>, String);
+    let stats: Vec<StatRow> = conn
         .exec(
-            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS \
+            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, SUB_PART, COLLATION, IS_VISIBLE \
+             FROM information_schema.STATISTICS \
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX",
             (name,),
         )
         .map_err(my_err)?;
     let mut grouped: IndexMap<String, (bool, Vec<String>)> = IndexMap::new();
-    for (index, non_unique, col) in stats {
+    for (index, non_unique, col, index_type, sub_part, collation, visible) in stats {
         let Some(col) = col else {
-            return Err(Error::Database(format!(
-                "{name}: index {index} is on an expression, which ruin does not model yet"
-            )));
+            return Err(unsupported(format!("{name}: index {index} is on an expression")));
         };
+        if !index_type.eq_ignore_ascii_case("BTREE") && !index_type.eq_ignore_ascii_case("HASH") {
+            return Err(unsupported(format!("{name}: index {index} is a {index_type} index")));
+        }
+        if let Some(len) = sub_part {
+            return Err(unsupported(format!(
+                "{name}: index {index} indexes a prefix of {col} ({col}({len}))"
+            )));
+        }
+        if collation.as_deref() == Some("D") {
+            return Err(unsupported(format!("{name}: index {index} sorts {col} descending")));
+        }
+        if visible.eq_ignore_ascii_case("NO") {
+            return Err(unsupported(format!("{name}: index {index} is invisible")));
+        }
         grouped.entry(index).or_insert_with(|| (non_unique == 0, Vec::new())).1.push(col);
     }
     for (index, (unique, columns)) in grouped {
@@ -175,7 +229,127 @@ fn introspect_table(conn: &mut Conn, dialect: &MysqlDialect, name: &str) -> Resu
             (name,),
         )
         .map_err(my_err)?;
-    let checks = check_rows.into_iter().map(|(n, expr)| (n.clone(), Check { name: n, expr })).collect();
+    let checks = check_rows
+        .into_iter()
+        .map(|(n, expr)| (n.clone(), Check { name: n, expr: clean_check_clause(&expr) }))
+        .collect();
 
     Ok(Table { columns, primary_key, indexes, uniques, foreign_keys, checks, ..Table::new(name) })
+}
+
+/// Rebuilds `sql` piece by piece: `code` maps each stretch outside string literals, `literal`
+/// each literal (quotes included). Literals may escape with a backslash or a doubled quote.
+fn map_sql(
+    sql: &str,
+    mut code: impl FnMut(&str) -> String,
+    mut literal: impl FnMut(&str) -> String,
+) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    while let Some(start) = rest.find('\'') {
+        out.push_str(&code(&rest[..start]));
+        let bytes = rest.as_bytes();
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
+                b'\'' => break,
+                _ => i += 1,
+            }
+        }
+        let end = (i + 1).min(rest.len());
+        out.push_str(&literal(&rest[start..end]));
+        rest = &rest[end..];
+    }
+    out.push_str(&code(rest));
+    out
+}
+
+/// MySQL reports view queries with every table qualified by its database
+/// (`` `shop`.`orders` ``). Qualification by the current database is dropped, so a dumped view
+/// reads the tables of whichever database it is applied to.
+pub(crate) fn strip_database_qualifier(sql: &str, database: &str) -> String {
+    let qualifier = format!("`{}`.", database.replace('`', "``"));
+    map_sql(sql, |code| code.replace(&qualifier, ""), str::to_string)
+}
+
+/// `CHECK_CLAUSE` is the expression escaped once more as if inside a string (`'` → `\'`,
+/// `\` → `\\`), with charset introducers added: `(a <> 'it''s')` comes back as
+/// `` (`a` <> _latin1\'it\\\'s\') ``. Rewrites it as one would write it, `` (`a` <> 'it''s') ``,
+/// which MySQL reads back as the same check.
+pub(crate) fn clean_check_clause(expr: &str) -> String {
+    let mut unescaped = String::with_capacity(expr.len());
+    let mut chars = expr.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some(&next @ ('\'' | '\\'))) => {
+                unescaped.push(next);
+                chars.next();
+            }
+            _ => unescaped.push(c),
+        }
+    }
+    // Inside literals, `\'` becomes `''`; other backslash escapes are valid MySQL and stay.
+    let literal = |lit: &str| {
+        let mut s = String::with_capacity(lit.len());
+        let mut chars = lit.chars();
+        while let Some(c) = chars.next() {
+            match (c, c == '\\') {
+                (_, true) => match chars.next() {
+                    Some('\'') => s.push_str("''"),
+                    Some(other) => {
+                        s.push('\\');
+                        s.push(other);
+                    }
+                    None => s.push('\\'),
+                },
+                (c, false) => s.push(c),
+            }
+        }
+        s
+    };
+    map_sql(&unescaped, strip_introducers, literal)
+}
+
+/// Charset introducers directly before a literal: `_utf8mb4` at the end of a stretch of code.
+fn strip_introducers(code: &str) -> String {
+    let trimmed = code.trim_end_matches(|c: char| c.is_ascii_alphanumeric());
+    match trimmed.strip_suffix('_') {
+        Some(before)
+            if trimmed.len() < code.len()
+                && !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '`') =>
+        {
+            before.to_string()
+        }
+        _ => code.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn views_lose_their_own_database_qualifier() {
+        let sql =
+            "select `o`.`id` AS `id` from (`shop`.`orders` `o` join `other`.`c` on(('`shop`.' = `o`.`x`)))";
+        assert_eq!(
+            strip_database_qualifier(sql, "shop"),
+            "select `o`.`id` AS `id` from (`orders` `o` join `other`.`c` on(('`shop`.' = `o`.`x`)))"
+        );
+    }
+
+    #[test]
+    fn check_clauses_read_as_written() {
+        // As reported by MySQL 8.4 for CHECK (status IN ('open','closed')), (a <> 'it''s') and
+        // (a <> 'b\\s').
+        assert_eq!(
+            clean_check_clause(r"(`status` in (_latin1\'open\',_utf8mb4\'closed\'))"),
+            "(`status` in ('open','closed'))"
+        );
+        assert_eq!(clean_check_clause(r"(`a` <> _latin1\'it\\\'s\')"), "(`a` <> 'it''s')");
+        assert_eq!(clean_check_clause(r"(`a` <> _latin1\'b\\\\s\')"), r"(`a` <> 'b\\s')");
+        assert_eq!(clean_check_clause("(`my_col` > 0)"), "(`my_col` > 0)");
+    }
 }

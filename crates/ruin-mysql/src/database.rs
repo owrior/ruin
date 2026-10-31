@@ -11,7 +11,16 @@ pub struct MysqlDatabase {
 }
 
 pub(crate) fn my_err(e: mysql::Error) -> Error {
-    Error::Database(e.to_string())
+    Error::Database(error_text(&e))
+}
+
+/// The server's own wording (`ERROR 3822 (HY000): ...`); the driver's `Display` wraps it in
+/// `MySqlError { ... }`.
+fn error_text(e: &mysql::Error) -> String {
+    match e {
+        mysql::Error::MySqlError(e) => format!("ERROR {} ({}): {}", e.code, e.state, e.message),
+        other => other.to_string(),
+    }
 }
 
 pub(crate) fn value_text(value: &Value) -> Option<String> {
@@ -52,12 +61,26 @@ impl Database for MysqlDatabase {
         introspect(&mut self.conn, &self.dialect)
     }
 
+    /// Views were once recorded with every table qualified by the database name.
+    fn normalize_recorded_view(&mut self, sql: &str) -> Result<String> {
+        let database: Option<String> = self.conn.query_first("SELECT DATABASE()").map_err(my_err)?;
+        Ok(match database {
+            Some(db) => crate::introspect::strip_database_qualifier(sql, &db),
+            None => sql.to_string(),
+        })
+    }
+
     /// Steps run one by one: MySQL commits each DDL statement on its own.
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport> {
         let mut report = ExecReport::default();
         for step in &plan.steps {
             let fail = |e: mysql::Error| {
-                Error::Database(format!("{e}\n  while running step #{}: {}", step.node, step.sql))
+                Error::Database(format!(
+                    "{}\n  while running step #{}: {}",
+                    error_text(&e),
+                    step.node,
+                    step.sql
+                ))
             };
             match &step.kind {
                 StepKind::Exec => self.conn.query_drop(&step.sql).map_err(fail)?,

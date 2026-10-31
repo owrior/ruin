@@ -487,7 +487,7 @@ fn main() -> Result<()> {
 
         Command::Dump => {
             let mut db = connect(&cli.url()?)?;
-            print!("{}", ruin_hcl::to_hcl(&state::current_state(db.as_mut())?));
+            print!("{}", ruin_hcl::to_hcl(&state::dump_state(db.as_mut())?));
         }
 
         Command::Drift => {

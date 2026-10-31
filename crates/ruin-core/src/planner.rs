@@ -111,7 +111,7 @@ pub fn plan(
     dialect.normalize_schema(&mut desired_n);
     dialect.validate_schema(&desired_n)?;
     if !dialect.capabilities().native_enums {
-        add_enum_checks(&mut desired_n, dialect);
+        add_enum_checks(&mut desired_n, &current_n, dialect);
     }
     crate::views::resolve_dependencies(&mut current_n);
     crate::views::resolve_dependencies(&mut desired_n);
@@ -176,19 +176,52 @@ pub fn plan(
 }
 
 /// Engines without enum types enforce enum columns with a generated check instead:
-/// `<table>_<column>_enum`, `column IN ('a', 'b')`. Changing the values changes the check.
-fn add_enum_checks(schema: &mut Schema, dialect: &dyn Dialect) {
+/// `column IN ('a', 'b')`, named by [`enum_check_name`]. Changing the values changes the check.
+/// A check created under the older name, `<table>_<column>_enum`, keeps that name.
+fn add_enum_checks(schema: &mut Schema, current: &Schema, dialect: &dyn Dialect) {
     let enums = schema.enums.clone();
     for table in schema.tables.values_mut() {
         for col in table.columns.values() {
             let crate::types::LogicalType::Enum { name } = &col.ty else { continue };
             let Some(e) = enums.get(name) else { continue };
-            let values: Vec<String> = e.values.iter().map(|v| dialect.quote_literal(v)).collect();
-            let check_name = format!("{}_{}_enum", table.name, col.name);
-            let expr = format!("{} IN ({})", dialect.quote_ident(&col.name), values.join(", "));
+            let legacy = legacy_enum_check_name(&table.name, &col.name);
+            let existing = current.tables.get(&table.name).is_some_and(|t| t.checks.contains_key(&legacy));
+            let check_name = if existing { legacy } else { enum_check_name(&table.name, &col.name) };
+            let expr = enum_check_expr(dialect, &col.name, &e.values);
             table.checks.insert(check_name.clone(), crate::schema::Check { name: check_name, expr });
         }
     }
+}
+
+/// The check enforcing an enum column where there are no enum types.
+pub fn enum_check_expr(dialect: &dyn Dialect, column: &str, values: &[String]) -> String {
+    let values: Vec<String> = values.iter().map(|v| dialect.quote_literal(v)).collect();
+    format!("{} IN ({})", dialect.quote_ident(column), values.join(", "))
+}
+
+/// Name of the generated enum check on `table.column`: readable, unique per database (MySQL
+/// check names are database-wide, and `a_b`.`c` and `a`.`b_c` must not collide), and at most 64
+/// bytes (MySQL's identifier limit): `<table>_<column>` cut to fit, then `_enum_` and a hash of
+/// the exact table and column names.
+pub fn enum_check_name(table: &str, column: &str) -> String {
+    const MAX: usize = 64;
+    let hash: String =
+        Sha256::digest(format!("{table}\0{column}")).iter().take(4).map(|b| format!("{b:02x}")).collect();
+    let suffix = format!("_enum_{hash}");
+    let mut prefix = format!("{table}_{column}");
+    let mut cut = MAX - suffix.len();
+    if prefix.len() > cut {
+        while !prefix.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        prefix.truncate(cut);
+    }
+    prefix + &suffix
+}
+
+/// The name generated enum checks had before [`enum_check_name`].
+pub fn legacy_enum_check_name(table: &str, column: &str) -> String {
+    format!("{table}_{column}_enum")
 }
 
 /// Adds every table and column that `desired` would drop back into it, so the diff contains no
