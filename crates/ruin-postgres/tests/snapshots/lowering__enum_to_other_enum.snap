@@ -1,0 +1,24 @@
+---
+source: crates/ruin-postgres/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + create enum member_role
+      (member, admin)
+#1 ~ alter column m.role  (after #0)
+      type enum.role -> enum.member_role
+      ! may fail: m.role: changing enum.role to enum.member_role: fails if an existing value does not convert
+      ! table rewrite: m.role: changing enum.role to enum.member_role rewrites the table under an ACCESS EXCLUSIVE lock
+#2 - drop enum role  (after #1)
+
+Plan: 1 to add, 1 to change, 1 to destroy.
+
+-- #0
+CREATE TYPE "member_role" AS ENUM ('member', 'admin');
+
+-- #1
+ALTER TABLE "m" ALTER COLUMN "role" DROP DEFAULT;
+ALTER TABLE "m" ALTER COLUMN "role" TYPE "member_role" USING "role"::text::"member_role";
+ALTER TABLE "m" ALTER COLUMN "role" SET DEFAULT 'member';
+
+-- #2
+DROP TYPE "role";

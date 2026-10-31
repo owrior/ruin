@@ -1,0 +1,23 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (narrow_types))"
+---
+#0 ± rebuild table t
+      ~ code: type text -> int
+      ! table rewrite: t is recreated and its rows copied
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_t" (
+  "id" INTEGER NOT NULL,
+  "name" VARCHAR(20),
+  "price" DECIMAL(10, 4),
+  "n" BIGINT,
+  "code" INTEGER,
+  "wide" VARCHAR(5),
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_t" ("id", "name", "price", "n", "code", "wide") SELECT "id", "name", "price", "n", "code", "wide" FROM "t";
+DROP TABLE "t";
+ALTER TABLE "_ruin_new_t" RENAME TO "t";

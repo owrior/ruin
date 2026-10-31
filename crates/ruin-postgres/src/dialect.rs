@@ -123,9 +123,10 @@ impl PostgresDialect {
             if update.is_empty() { "NULL;".to_string() } else { update.join("\n    ") }
         );
         let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
+        let tag = dollar_tag(&body);
         Ok(vec![
             format!(
-                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS $ruin$\n{body}\n$ruin$"
+                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS {tag}\n{body}\n{tag}"
             ),
             format!(
                 "CREATE TRIGGER {f} BEFORE INSERT OR UPDATE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
@@ -147,6 +148,55 @@ impl PostgresDialect {
 
     fn supports(&self, feature: Feature) -> bool {
         FEATURES.supports(feature, self.version)
+    }
+
+    /// Every change to one column, ordered so each statement can succeed:
+    ///
+    /// - Removing identity also drops the default: a `serial` column reads as identity, and its
+    ///   `nextval()` default is what makes it one.
+    /// - A default typed for the old type blocks `ALTER TYPE` (`default for column cannot be cast
+    ///   automatically`), so it is dropped first and the new one set afterwards.
+    /// - Enums convert through text: there is no cast between two enum types.
+    /// - A new identity starts after the largest existing value, not at 1.
+    fn alter_column_all(&self, table: &str, from: &Column, to: &Column) -> Vec<String> {
+        let col = &to.name;
+        let q = self.quote_ident(col);
+        let mut out = Vec::new();
+        let retype = !self.types_equivalent(&from.ty, &to.ty);
+        let mut default_cleared = false;
+        if from.identity && !to.identity {
+            out.push(format!("{} DROP IDENTITY IF EXISTS", self.alter_column(table, col)));
+            out.push(self.set_column_default(table, col, None));
+            default_cleared = true;
+        }
+        if retype {
+            if from.default.is_some() && !default_cleared {
+                out.push(self.set_column_default(table, col, None));
+                default_cleared = true;
+            }
+            let ty = self.render_type(&to.ty);
+            let via_text = matches!(from.ty, LogicalType::Enum { .. }) && !matches!(to.ty, LogicalType::Text);
+            let value = if via_text { format!("{q}::text") } else { q.clone() };
+            out.push(format!("{} TYPE {ty} USING {value}::{ty}", self.alter_column(table, col)));
+        }
+        let set_default = if default_cleared { to.default.is_some() } else { from.default != to.default };
+        if set_default {
+            out.push(self.set_column_default(table, col, to.default.as_deref()));
+        }
+        if from.nullable != to.nullable {
+            out.push(self.set_column_nullable(table, col, to.nullable));
+        }
+        if !from.identity && to.identity {
+            out.push(format!("{} ADD {}", self.alter_column(table, col), self.identity_clause()));
+            // `setval(seq, max + 1, false)`: the next value handed out is one past the largest.
+            out.push(format!(
+                "SELECT setval(pg_get_serial_sequence({}, {}), coalesce(max({q}), 0) + 1, false) FROM {}",
+                self.quote_literal(&self.quote_ident(table)),
+                self.quote_literal(col),
+                self.quote_ident(table)
+            ));
+        }
+        out
     }
 }
 
@@ -298,6 +348,29 @@ impl Dialect for PostgresDialect {
 
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
         match op {
+            LogicalOp::AlterColumn { table, from, to } => {
+                Ok(self.alter_column_all(table, from, to).into_iter().map(Statement::from).collect())
+            }
+            // The primary key keeps the name it was created with (renamed tables, adopted
+            // databases, names Postgres truncated), so look it up rather than assume
+            // `<table>_pkey`.
+            LogicalOp::SetPrimaryKey { table, from, to } => {
+                let mut out = Vec::new();
+                if from.is_some() {
+                    let body = format!(
+                        "BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', {}, conname) \
+                         FROM pg_constraint WHERE conrelid = {}::regclass AND contype = 'p'); END",
+                        self.quote_literal(table),
+                        self.quote_literal(&self.quote_ident(table))
+                    );
+                    let tag = dollar_tag(&body);
+                    out.push(format!("DO {tag} {body} {tag}"));
+                }
+                if let Some(pk) = to {
+                    out.push(self.add_primary_key(table, &pk.columns));
+                }
+                Ok(out.into_iter().map(Statement::from).collect())
+            }
             // ADD VALUE cannot be used by later statements in the same transaction (and before 12
             // could not run in one at all), so it runs on its own.
             LogicalOp::AddEnumValue { name, value, after, before } => {
@@ -314,7 +387,7 @@ impl Dialect for PostgresDialect {
                 Ok(vec![Statement::non_transactional(sql)])
             }
             LogicalOp::RecreateEnum { from, to, columns } => {
-                let old = format!("{}__ruin_old", to.name);
+                let old = fit_identifier(&to.name, "__ruin_old");
                 let mut sql = vec![
                     format!(
                         "ALTER TYPE {} RENAME TO {}",
@@ -389,6 +462,34 @@ impl Dialect for PostgresDialect {
         }
         hazards
     }
+}
+
+/// Postgres silently truncates identifiers to this many bytes.
+const MAX_IDENTIFIER: usize = 63;
+
+/// `base` + `suffix` as an identifier Postgres keeps whole: when too long, `base` is shortened
+/// and a hash of it keeps the result distinct (truncation could otherwise give back `base`).
+fn fit_identifier(base: &str, suffix: &str) -> String {
+    if base.len() + suffix.len() <= MAX_IDENTIFIER {
+        return format!("{base}{suffix}");
+    }
+    // FNV-1a: stable across builds and platforms.
+    let hash =
+        base.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    let hash = format!("_{:08x}", hash as u32);
+    let mut keep = MAX_IDENTIFIER - suffix.len() - hash.len();
+    while !base.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{hash}{suffix}", &base[..keep])
+}
+
+/// A dollar-quote tag (`$ruin$`, `$ruin1$`, ...) that does not occur in `body`.
+fn dollar_tag(body: &str) -> String {
+    (0..)
+        .map(|i| if i == 0 { "$ruin$".to_string() } else { format!("$ruin{i}$") })
+        .find(|tag| !body.contains(tag.as_str()))
+        .expect("some tag is free")
 }
 
 /// A native type in `format_type`'s spelling: `timestamptz(0)` → `timestamp(0) with time zone`,
@@ -501,6 +602,25 @@ mod tests {
         ] {
             assert_eq!(d.parse_native_type(ty), LogicalType::Native(ty.into()), "{ty}");
         }
+    }
+
+    #[test]
+    fn generated_names_fit_the_identifier_limit() {
+        assert_eq!(fit_identifier("role", "__ruin_old"), "role__ruin_old");
+        let long = "e".repeat(63);
+        let fitted = fit_identifier(&long, "__ruin_old");
+        assert_eq!(fitted.len(), 63);
+        assert!(fitted.ends_with("__ruin_old") && fitted != long, "{fitted}");
+        assert_ne!(fitted, fit_identifier(&"e".repeat(62), "__ruin_old"));
+        // Multi-byte characters are never split.
+        assert!(fit_identifier(&"é".repeat(40), "__ruin_old").len() <= 63);
+    }
+
+    #[test]
+    fn dollar_tag_avoids_the_body() {
+        assert_eq!(dollar_tag("x || 'a'"), "$ruin$");
+        assert_eq!(dollar_tag("x || '$ruin$'"), "$ruin1$");
+        assert_eq!(dollar_tag("'$ruin$' || '$ruin1$'"), "$ruin2$");
     }
 
     /// Hand-written native spellings match the catalog's, so they converge.

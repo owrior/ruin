@@ -1,0 +1,12 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + add check t_v_enum on t
+      `v` IN ('a', 'b')
+      ! may fail: t: fails if existing rows violate check t_v_enum
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `t` ADD CONSTRAINT `t_v_enum` CHECK (`v` IN ('a', 'b'));

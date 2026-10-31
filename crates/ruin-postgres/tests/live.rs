@@ -308,3 +308,90 @@ fn unmodelled_objects_are_refused() {
         assert!(err.contains(expected) && err.ends_with("which ruin does not model yet"), "{sql}:\n{err}");
     }
 }
+
+/// Changing a primary key drops the constraint by its real name, whatever it is: kept from
+/// before a table rename, chosen by hand, or truncated by Postgres for a long table name.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn primary_key_change_uses_the_real_constraint_name() {
+    use ruin_core::PlanOptions;
+    let schema = |table: &str, renamed_from: Option<&str>, key: &str| {
+        let renamed = renamed_from.map(|r| format!("renamed_from = \"{r}\"")).unwrap_or_default();
+        ruin_hcl::parse_str(&format!(
+            "table \"{table}\" {{\n  {renamed}\n  column \"id\" {{ type = int }}\n  column \"k\" {{\n    type = int\n    null = false\n  }}\n  primary_key {{ columns = [{key}] }}\n}}"
+        ))
+        .unwrap()
+    };
+    let one = "column.id";
+    let two = "column.id, column.k";
+
+    // Renamed: Postgres keeps `items_pkey`.
+    let mut db = fresh_db();
+    ruin_testkit::apply_converged(&mut *db, &schema("items", None, one), &PlanOptions::default());
+    db.execute_script("INSERT INTO items VALUES (1, 2)").unwrap();
+    ruin_testkit::apply_converged(&mut *db, &schema("things", Some("items"), two), &PlanOptions::default());
+
+    // Adopted with a hand-picked name.
+    let (mut db, _) =
+        introspect_legacy("CREATE TABLE t (id int, k int NOT NULL, CONSTRAINT my_pk PRIMARY KEY (id))");
+    ruin_testkit::apply_converged(&mut *db, &schema("t", None, two), &PlanOptions::default());
+
+    // `<60 chars>_pkey` is truncated to 63 bytes.
+    let long = "l".repeat(60);
+    let mut db = fresh_db();
+    ruin_testkit::apply_converged(&mut *db, &schema(&long, None, one), &PlanOptions::default());
+    ruin_testkit::apply_converged(&mut *db, &schema(&long, None, two), &PlanOptions::default());
+}
+
+/// A plain apply would truncate and round; the non-destructive plan keeps those columns as they
+/// are, values included, and applies the rest.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn lossy_type_changes_are_deferred() {
+    use ruin_core::PlanOptions;
+    let dir = ruin_testkit::fixtures_dir().join("narrow_types");
+    let mut db = fresh_db();
+    ruin_testkit::apply_converged(
+        &mut *db,
+        &ruin_testkit::load(&dir.join("from.hcl")),
+        &PlanOptions::default(),
+    );
+    db.execute_script("INSERT INTO t VALUES (1, 'abcdefghij', 1.2345, 5, '42', 'xy')").unwrap();
+
+    let desired = ruin_testkit::load(&dir.join("to.hcl"));
+    let plan = ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::non_destructive());
+    assert_eq!(plan.deferred.len(), 2, "{:?}", plan.deferred);
+    let kept = db.query_scalar("SELECT name || ' ' || price FROM t").unwrap();
+    assert_eq!(kept.as_deref(), Some("abcdefghij 1.2345"));
+
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let rest = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(rest.is_destructive(), "{}", rest.logical.explain());
+}
+
+/// A backfill expression containing `$ruin$` doesn't end the trigger function's dollar quote.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn sync_body_may_contain_the_dollar_tag() {
+    use ruin_core::lifecycle::Stage;
+    let schema = r#"
+feature "tag" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "email" { type = text }
+  column "tagged" {
+    type = text
+    from {
+      feature  = tag.expand
+      backfill = sql("email || '$ruin$'")
+      sync     = "forward"
+    }
+  }
+  primary_key { columns = [column.id] }
+}"#;
+    let mut db = fresh_db();
+    ruin_testkit::apply_stage(&mut *db, schema, "tag", Stage::Off).unwrap();
+    ruin_testkit::apply_stage(&mut *db, schema, "tag", Stage::Expand).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    assert_eq!(db.query_scalar("SELECT tagged FROM users").unwrap().as_deref(), Some("a$ruin$"));
+}

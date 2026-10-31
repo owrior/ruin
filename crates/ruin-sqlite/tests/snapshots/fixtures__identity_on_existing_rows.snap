@@ -1,0 +1,18 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (identity_on_existing_rows))"
+---
+#0 ± rebuild table t
+      ~ id: identity false -> true
+      ! table rewrite: t is recreated and its rows copied
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_t" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "name" VARCHAR(10)
+);
+INSERT INTO "_ruin_new_t" ("id", "name") SELECT "id", "name" FROM "t";
+DROP TABLE "t";
+ALTER TABLE "_ruin_new_t" RENAME TO "t";

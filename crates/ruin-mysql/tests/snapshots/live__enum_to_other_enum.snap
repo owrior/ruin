@@ -1,0 +1,6 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (enum_to_other_enum))"
+---
+
+Plan: 0 to add, 0 to change, 0 to destroy.

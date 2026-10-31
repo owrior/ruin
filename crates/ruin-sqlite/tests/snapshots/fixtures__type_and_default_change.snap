@@ -1,0 +1,23 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (type_and_default_change))"
+---
+#0 ± rebuild table t
+      ~ flag: type bool -> int
+      ~ flag: default TRUE -> 1
+      ~ n: type int -> varchar(10)
+      ~ n: default 7 -> '7'
+      ! table rewrite: t is recreated and its rows copied
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_t" (
+  "id" INTEGER NOT NULL,
+  "flag" INTEGER DEFAULT 1,
+  "n" VARCHAR(10) DEFAULT '7',
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_t" ("id", "flag", "n") SELECT "id", "flag", "n" FROM "t";
+DROP TABLE "t";
+ALTER TABLE "_ruin_new_t" RENAME TO "t";

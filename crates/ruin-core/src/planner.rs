@@ -12,7 +12,7 @@ use crate::logical::{Hazard, LogicalPlan};
 use crate::optimizer::{OptContext, optimize};
 use crate::physical::PhysicalPlan;
 use crate::renames::resolve_renames;
-use crate::schema::Schema;
+use crate::schema::{Column, Schema};
 use crate::state::{ExpressionSources, expression_sources};
 use crate::version::Version;
 
@@ -74,8 +74,21 @@ impl PlanOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Deferred {
-    DropTable { table: String },
-    DropColumn { table: String, column: String, warning: Option<String> },
+    DropTable {
+        table: String,
+    },
+    DropColumn {
+        table: String,
+        column: String,
+        warning: Option<String>,
+    },
+    /// A type change that would truncate or round existing values.
+    ChangeType {
+        table: String,
+        column: String,
+        from: String,
+        to: String,
+    },
 }
 
 impl fmt::Display for Deferred {
@@ -88,6 +101,9 @@ impl fmt::Display for Deferred {
                     write!(f, " (warning: {w})")?;
                 }
                 Ok(())
+            }
+            Deferred::ChangeType { table, column, from, to } => {
+                write!(f, "change {table}.{column} from {from} to {to}")
             }
         }
     }
@@ -118,8 +134,11 @@ pub fn plan(
     // From here on, "current" means current with renames applied.
     let (current_n, renames) = resolve_renames(&current_n, &desired_n)?;
 
-    let deferred =
-        if options.defer_destructive { retain_destructive(&current_n, &mut desired_n) } else { Vec::new() };
+    let deferred = if options.defer_destructive {
+        retain_destructive(&current_n, &mut desired_n, dialect)
+    } else {
+        Vec::new()
+    };
 
     let mut logical = diff(&current_n, &desired_n, dialect);
     logical.nodes.splice(0..0, LogicalPlan::from_ops(renames).nodes);
@@ -194,7 +213,7 @@ fn add_enum_checks(schema: &mut Schema, dialect: &dyn Dialect) {
 /// Adds every table and column that `desired` would drop back into it, so the diff contains no
 /// data loss. Working on the target schema (rather than filtering operations afterwards) keeps
 /// ordering and table rebuilds coherent: a SQLite rebuild simply carries the kept column along.
-fn retain_destructive(current: &Schema, desired: &mut Schema) -> Vec<Deferred> {
+fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dialect) -> Vec<Deferred> {
     let mut deferred = Vec::new();
     for (name, have) in &current.tables {
         match desired.tables.get_mut(name) {
@@ -204,7 +223,27 @@ fn retain_destructive(current: &Schema, desired: &mut Schema) -> Vec<Deferred> {
             }
             Some(want) => {
                 for col in have.columns.values() {
-                    if want.columns.contains_key(&col.name) {
+                    if let Some(wanted) = want.columns.get_mut(&col.name) {
+                        // A type change that truncates or rounds values in place keeps the old
+                        // type (and the default written for it). Rebuilds copy values unchanged.
+                        let op = LogicalOp::AlterColumn {
+                            table: name.clone(),
+                            from: col.clone(),
+                            to: Column { ty: wanted.ty.clone(), ..col.clone() },
+                        };
+                        if !dialect.types_equivalent(&col.ty, &wanted.ty)
+                            && dialect.supports_in_place(&op, current)
+                            && dialect.hazards(&op).iter().any(Hazard::is_destructive)
+                        {
+                            deferred.push(Deferred::ChangeType {
+                                table: name.clone(),
+                                column: col.name.clone(),
+                                from: col.ty.to_string(),
+                                to: wanted.ty.to_string(),
+                            });
+                            wanted.ty = col.ty.clone();
+                            wanted.default = col.default.clone();
+                        }
                         continue;
                     }
                     let warning = (!col.nullable && col.default.is_none()).then(|| {

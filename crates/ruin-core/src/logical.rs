@@ -313,11 +313,15 @@ impl LogicalOp {
             }
             LogicalOp::AlterColumn { table, from, to } => {
                 let mut hazards = Vec::new();
-                if from.ty != to.ty {
-                    hazards.push(Hazard::MayFail(format!(
-                        "{table}.{}: existing values must convert from {} to {}",
-                        to.name, from.ty, to.ty
-                    )));
+                let change = format!("{table}.{}: changing {} to {}", to.name, from.ty, to.ty);
+                match crate::casts::classify_cast(&from.ty, &to.ty) {
+                    crate::casts::CastSafety::Safe => {}
+                    crate::casts::CastSafety::MayFail(why) => {
+                        hazards.push(Hazard::MayFail(format!("{change}: {why}")))
+                    }
+                    crate::casts::CastSafety::Lossy(why) => {
+                        hazards.push(Hazard::DataLoss(format!("{change}: {why}")))
+                    }
                 }
                 if from.nullable && !to.nullable {
                     hazards.push(Hazard::MayFail(format!("{table}.{}: fails if any row is NULL", to.name)));

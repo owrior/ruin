@@ -5,6 +5,8 @@
 //! - `from.hcl`: starting schema, applied to an empty database
 //! - `seed.sql` (optional): rows inserted after `from` is applied
 //! - `to.hcl`: target schema
+//! - `after.sql` (optional): statements run after migrating, before the check (e.g. inserts
+//!   that exercise new defaults or identity columns)
 //! - `check.sql` + `check.expected` (optional): query run after migrating and its expected
 //!   output; `check.<dialect>.sql` overrides `check.sql` where SQL differs
 //!
@@ -24,12 +26,17 @@ pub const FIXTURES: &[&str] = &[
     "check_constraints",
     "create_from_empty",
     "drop_tables_in_fk_order",
+    "enum_to_other_enum",
     "enum_value_removed",
     "enums_add_values",
     "expression_default",
+    "identity_on_existing_rows",
     "index_on_dependent_table",
+    "long_enum_name_value_removed",
+    "narrow_types",
     "rebuild_preserves_rows",
     "rename_table_and_column",
+    "type_and_default_change",
     "unique_constraints",
     "views",
     "widen_types",
@@ -86,6 +93,9 @@ pub fn run_fixture(db: &mut dyn Database, name: &str) -> String {
     }
 
     let plan = apply_converged(db, &load(&dir.join("to.hcl")), &PlanOptions::default());
+    if let Ok(after) = std::fs::read_to_string(dir.join("after.sql")) {
+        db.execute_script(&after).unwrap_or_else(|e| panic!("after.sql for {name}: {e}"));
+    }
 
     let dialect_check = dir.join(format!("check.{}.sql", db.dialect().name()));
     let check =
@@ -481,12 +491,17 @@ macro_rules! fixture_tests {
             check_constraints,
             create_from_empty,
             drop_tables_in_fk_order,
+            enum_to_other_enum,
             enum_value_removed,
             enums_add_values,
             expression_default,
+            identity_on_existing_rows,
             index_on_dependent_table,
+            long_enum_name_value_removed,
+            narrow_types,
             rebuild_preserves_rows,
             rename_table_and_column,
+            type_and_default_change,
             unique_constraints,
             views,
             widen_types,

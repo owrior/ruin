@@ -4,11 +4,9 @@ expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sq
 ---
 #0 ~ alter column t.n
       type int -> bigint
-      ! may fail: t.n: existing values must convert from int to bigint
       ! table rewrite: t.n: changing int to bigint copies the table
 #1 ~ alter column t.s
       type varchar(10) -> text
-      ! may fail: t.s: existing values must convert from varchar(10) to text
       ! table rewrite: t.s: changing varchar(10) to text copies the table
 
 Plan: 0 to add, 2 to change, 0 to destroy.
