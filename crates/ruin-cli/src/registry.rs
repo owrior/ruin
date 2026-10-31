@@ -18,11 +18,20 @@ fn names() -> String {
     drivers().iter().map(|d| d.name()).collect::<Vec<_>>().join(", ")
 }
 
-pub fn connect(url: &str) -> Result<Box<dyn Database>> {
+fn driver_for(url: &str) -> Result<&'static dyn Driver> {
     match drivers().into_iter().find(|d| d.handles_url(url)) {
-        Some(driver) => Ok(driver.connect(url)?),
+        Some(driver) => Ok(driver),
         None => bail!("no driver for `{url}` (compiled in: {})", names()),
     }
+}
+
+pub fn connect(url: &str) -> Result<Box<dyn Database>> {
+    Ok(driver_for(url)?.connect(url)?)
+}
+
+/// The dialect of a URL's engine, at the newest version ruin knows, without connecting.
+pub fn dialect_for_url(url: &str) -> Result<Box<dyn Dialect>> {
+    Ok(driver_for(url)?.dialect(None)?)
 }
 
 /// Resolves `postgres`, `postgres@14` or `sqlite@3.40` to a dialect for offline planning.
@@ -32,8 +41,41 @@ pub fn dialect(spec: &str) -> Result<Box<dyn Dialect>> {
         None => (spec, None),
     };
     let name = if name == "postgresql" { "postgres" } else { name };
-    match drivers().into_iter().find(|d| d.name() == name) {
-        Some(driver) => Ok(driver.dialect(version)?),
-        None => bail!("unknown dialect `{name}` (compiled in: {})", names()),
+    let Some(driver) = drivers().into_iter().find(|d| d.name() == name) else {
+        bail!("unknown dialect `{name}` (compiled in: {})", names());
+    };
+    // A newer major version may change SQL or hazards in ways ruin doesn't know; planning for
+    // it as if it were the newest known version would be guesswork.
+    let newest = driver.dialect(None)?.version();
+    if let Some(v) = version
+        && v.major > newest.major
+    {
+        bail!(
+            "{name} {v} is newer than ruin knows (newest: {newest}); use --dialect {name}@{} or leave the \
+             version out",
+            newest.major
+        );
+    }
+    Ok(driver.dialect(version)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn refuses_versions_newer_than_known() {
+        let err = dialect("postgres@99").err().expect("refused").to_string();
+        assert!(err.contains("newer than ruin knows"), "{err}");
+        assert!(dialect("postgres@14").is_ok());
+        assert!(dialect("postgresql").is_ok());
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn dialect_from_url_needs_no_connection() {
+        assert_eq!(dialect_for_url("sqlite://nowhere/x.db").unwrap().name(), "sqlite");
+        assert!(dialect_for_url("oracle://x").is_err());
     }
 }

@@ -16,9 +16,9 @@ use serde::Deserialize;
 #[derive(Parser)]
 #[command(name = "ruin", version)]
 struct Cli {
-    /// Environment from ruin.toml.
-    #[arg(long, short, global = true, default_value = "dev")]
-    env: String,
+    /// Environment from ruin.toml [default: dev].
+    #[arg(long, short, global = true)]
+    env: Option<String>,
 
     /// Database URL (overrides the environment), e.g. sqlite://dev.db.
     #[arg(long, global = true)]
@@ -152,40 +152,72 @@ impl Cli {
         toml::from_str(&text).with_context(|| format!("parsing {}", self.config.display()))
     }
 
+    fn env_name(&self) -> &str {
+        self.env.as_deref().unwrap_or("dev")
+    }
+
     fn env_config(&self) -> Result<Option<EnvConfig>> {
         if !self.config.exists() {
             return Ok(None);
         }
-        let text = std::fs::read_to_string(&self.config)
-            .with_context(|| format!("reading {}", self.config.display()))?;
-        let mut config: Config =
-            toml::from_str(&text).with_context(|| format!("parsing {}", self.config.display()))?;
-        Ok(config.env.shift_remove(&self.env))
+        Ok(self.config()?.env.shift_remove(self.env_name()))
+    }
+
+    /// Why the environment can't supply `what` (`--url` or `--schema`).
+    fn no_env(&self, flag: &str, value: &str) -> anyhow::Error {
+        let config = self.config.display();
+        let env = self.env_name();
+        if !self.config.exists() {
+            anyhow::anyhow!(
+                "no {config} found in this directory, and no {flag} given: pass {flag} {value} \
+                 (plan and apply need both --url and --schema), or create {config} with an [env.{env}] section"
+            )
+        } else {
+            let names = self.config().map(|c| c.env.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+            anyhow::anyhow!(
+                "{config} has no [env.{env}] (environments: {}); pass {flag} {value} or choose one with -e",
+                if names.is_empty() { "none".to_string() } else { names.join(", ") }
+            )
+        }
     }
 
     fn url(&self) -> Result<String> {
         if let Some(url) = &self.url {
             return Ok(url.clone());
         }
-        match self.env_config()? {
-            Some(env) => Ok(env.url),
-            None => {
-                bail!("no database: pass --url or define [env.{}] in {}", self.env, self.config.display())
-            }
-        }
+        self.env_config()?.map(|env| env.url).ok_or_else(|| self.no_env("--url", "<database url>"))
     }
 
     fn schema_path(&self) -> Result<PathBuf> {
         if let Some(path) = &self.schema {
             return Ok(path.clone());
         }
-        Ok(self.env_config()?.map(|e| e.schema).unwrap_or_else(default_schema_dir))
+        if let Some(env) = self.env_config()? {
+            return Ok(env.schema);
+        }
+        // Without a config, `--url` alone works when the schema is in the default place.
+        if !self.config.exists() && default_schema_dir().exists() {
+            return Ok(default_schema_dir());
+        }
+        Err(self.no_env("--schema", "<directory or .hcl file>"))
     }
 
-    /// Flag overrides: the environment's `[env.X.features]`, then `--feature` on top.
+    /// Whether the environment's settings (its `[env.X.features]`) apply: when its database is
+    /// the one in use, or it was named with `-e`. With `--url` the database is another one, and
+    /// the environment's feature stages would not describe it.
+    fn uses_env(&self) -> bool {
+        self.url.is_none() || self.env.is_some()
+    }
+
+    /// Flag overrides: the environment's `[env.X.features]` (see [`Cli::uses_env`]), then
+    /// `--feature` on top.
     fn feature_overrides(&self) -> Result<FeatureOverrides> {
-        let configured = self.env_config()?.map(|e| e.features).unwrap_or_default();
-        let mut values = config_feature_values(&configured, &self.env)?;
+        let configured = if self.uses_env() {
+            self.env_config()?.map(|e| e.features).unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        let mut values = config_feature_values(&configured, self.env_name())?;
         for flag in &self.features {
             let (name, value) = ruin_hcl::parse_flag(flag)?;
             values.insert(name, value);
@@ -194,7 +226,28 @@ impl Cli {
     }
 
     fn load(&self, path: &Path) -> Result<Loaded> {
-        Ok(ruin_hcl::load(path, &self.feature_overrides()?)?)
+        if !path.exists() {
+            let source = if self.schema.is_some() {
+                "--schema".to_string()
+            } else {
+                format!("[env.{}] in {}", self.env_name(), self.config.display())
+            };
+            bail!("schema path {} (from {source}) does not exist", path.display());
+        }
+        let overrides = self.feature_overrides()?;
+        let loaded = ruin_hcl::load(path, &overrides);
+        if loaded.is_err() && self.uses_env() && self.env_config()?.is_some_and(|e| !e.features.is_empty()) {
+            // The error may come from the environment's feature settings rather than the files.
+            return loaded.with_context(|| {
+                format!(
+                    "loading {} with the features set in [env.{}.features] of {}",
+                    path.display(),
+                    self.env_name(),
+                    self.config.display()
+                )
+            });
+        }
+        Ok(loaded?)
     }
 
     fn desired(&self) -> Result<Loaded> {
@@ -453,7 +506,17 @@ fn main() -> Result<()> {
 
         Command::Validate => {
             let desired = cli.desired()?;
-            desired.schema.validate().map_err(anyhow::Error::msg)?;
+            // The engine's rules (name clashes, identifier lengths) need to know the engine, which
+            // the URL says; no connection is made.
+            let url = match &cli.url {
+                Some(url) => Some(url.clone()),
+                None => cli.env_config()?.map(|e| e.url),
+            };
+            let dialect = url.as_deref().map(registry::dialect_for_url).transpose()?;
+            match &dialect {
+                Some(dialect) => ruin_core::validate::validate_for(&desired.schema, dialect.as_ref())?,
+                None => desired.schema.validate().map_err(anyhow::Error::msg)?,
+            }
             print_features(&desired.features);
             // Every lifecycle feature must be able to reach contract (e.g. views switchable).
             for (feature, value) in &desired.features {
@@ -465,7 +528,16 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            println!("Schema is valid: {} table(s).", desired.schema.tables.len());
+            match &dialect {
+                Some(d) => {
+                    println!("Schema is valid for {}: {} table(s).", d.name(), desired.schema.tables.len())
+                }
+                None => println!(
+                    "Schema is valid: {} table(s). Engine-specific rules (name clashes, identifier length) \
+                     were not checked: pass --url or define an environment to check them.",
+                    desired.schema.tables.len()
+                ),
+            }
             let config = cli.config()?;
             if !config.env.is_empty() {
                 for feature in FeatureTable::load(&config, false)?.ready_to_finish() {
@@ -505,7 +577,8 @@ fn main() -> Result<()> {
 
 fn load_plan(path: &Path, dialect: &dyn Dialect) -> Result<Plan> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let plan: Plan = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let mut plan: Plan =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     if plan.version != ruin_core::planner::PLAN_FORMAT_VERSION {
         bail!("{} was written by an incompatible ruin version", path.display());
     }
@@ -519,7 +592,23 @@ fn load_plan(path: &Path, dialect: &dyn Dialect) -> Result<Plan> {
             dialect.version()
         );
     }
+    rederive(&mut plan, dialect).with_context(|| path.display().to_string())?;
     Ok(plan)
+}
+
+/// A plan file is only data: its hazards are worked out again from its operations, so the
+/// destructive-change gate can't be bypassed by editing them, and its SQL must be exactly what
+/// the operations lower to, so edited SQL (or steps pointing at the wrong operation) is refused.
+fn rederive(plan: &mut Plan, dialect: &dyn Dialect) -> Result<()> {
+    for node in &mut plan.logical.nodes {
+        node.hazards = dialect.hazards(&node.op);
+    }
+    if dialect.lower(&plan.logical)? != plan.physical {
+        bail!(
+            "the plan's SQL does not match its operations (was the file edited?); re-plan with `ruin plan --out`"
+        );
+    }
+    Ok(())
 }
 
 /// Every feature's value per environment, for `ruin features` and finish checks.
@@ -757,4 +846,68 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     }
     println!("Done. `ruin plan` in each environment should now show no changes.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cli(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("ruin").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn destructive_flags_are_mutually_exclusive() {
+        let err = Cli::try_parse_from(["ruin", "apply", "--allow-destructive", "--apply-non-destructive"])
+            .err()
+            .expect("conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(err.to_string().contains("cannot be used with"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_config_says_so() {
+        let c = cli(&["--config", "/nonexistent/ruin.toml", "plan"]);
+        let err = c.schema_path().unwrap_err().to_string();
+        assert!(err.contains("no /nonexistent/ruin.toml found") && err.contains("--schema"), "{err}");
+        let err = c.url().unwrap_err().to_string();
+        assert!(err.contains("--url"), "{err}");
+        let c = cli(&["--config", "/nonexistent/ruin.toml", "--schema", "s", "--url", "sqlite://x", "plan"]);
+        assert_eq!(c.schema_path().unwrap(), PathBuf::from("s"));
+    }
+
+    #[test]
+    fn environment_features_follow_the_environment() {
+        assert!(cli(&["plan"]).uses_env());
+        assert!(cli(&["--schema", "s", "plan"]).uses_env(), "the env's database is still the target");
+        assert!(!cli(&["--url", "sqlite://x", "plan"]).uses_env());
+        assert!(cli(&["--url", "sqlite://x", "-e", "dev", "plan"]).uses_env());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn saved_plans_are_rederived() {
+        let dialect = registry::dialect("sqlite").unwrap();
+        let from = ruin_hcl::parse_str("table \"t\" {\n  column \"id\" { type = int }\n}\n").unwrap();
+        let to = Schema::default();
+        let plan = ruin_core::plan(&from, &to, dialect.as_ref(), &PlanOptions::default()).unwrap();
+        assert!(plan.is_destructive());
+        let saved: Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+
+        let mut ok = saved.clone();
+        rederive(&mut ok, dialect.as_ref()).unwrap();
+        assert_eq!(ok, plan);
+
+        // Stripped hazards come back, so the destructive gate still applies.
+        let mut stripped = saved.clone();
+        stripped.logical.nodes.iter_mut().for_each(|n| n.hazards.clear());
+        rederive(&mut stripped, dialect.as_ref()).unwrap();
+        assert!(stripped.is_destructive());
+
+        // Edited SQL is refused.
+        let mut edited = saved;
+        edited.physical.steps[0].sql = "DROP TABLE important".into();
+        let err = rederive(&mut edited, dialect.as_ref()).unwrap_err().to_string();
+        assert!(err.contains("does not match its operations"), "{err}");
+    }
 }

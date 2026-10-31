@@ -41,12 +41,12 @@ use ruin_core::types::{Family, LogicalType, NEUTRAL_ALIASES, lookup_alias, split
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("{file}: {source}")]
-    Parse { file: String, source: hcl::Error },
+    #[error("{file}: {error}")]
+    Parse { file: String, error: hcl::Error },
     #[error("{0}")]
     Invalid(String),
-    #[error("{path}: {source}")]
-    Io { path: String, source: std::io::Error },
+    #[error("{path}: {error}")]
+    Io { path: String, error: std::io::Error },
 }
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -73,7 +73,7 @@ pub struct Loaded {
 /// Loads a schema path (a directory of `.hcl` files, or one file) with feature overrides.
 pub fn load(path: &Path, overrides: &FeatureOverrides) -> Result<Loaded> {
     let files = if path.is_dir() {
-        let io = |source| Error::Io { path: path.display().to_string(), source };
+        let io = |error| Error::Io { path: path.display().to_string(), error };
         let mut files: Vec<_> = std::fs::read_dir(path)
             .map_err(io)?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -88,7 +88,7 @@ pub fn load(path: &Path, overrides: &FeatureOverrides) -> Result<Loaded> {
     let mut sources = Vec::new();
     for file in files {
         let src = std::fs::read_to_string(&file)
-            .map_err(|source| Error::Io { path: file.display().to_string(), source })?;
+            .map_err(|error| Error::Io { path: file.display().to_string(), error })?;
         sources.push((file.display().to_string(), src));
     }
     load_sources(&sources, overrides)
@@ -110,7 +110,7 @@ pub fn parse_str_with(src: &str, overrides: &FeatureOverrides) -> Result<Loaded>
 fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> Result<Loaded> {
     let mut bodies = Vec::new();
     for (file, src) in sources {
-        let body = parse_body(src).map_err(|source| Error::Parse { file: file.clone(), source })?;
+        let body = parse_body(src).map_err(|error| Error::Parse { file: file.clone(), error })?;
         if let Some(attr) = body.attributes().next() {
             return Err(invalid(format!("{file}: unexpected top-level attribute `{}`", attr.key.as_str())));
         }
