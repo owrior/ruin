@@ -552,6 +552,16 @@ fn failed_checks(db: &mut dyn Database, plan: &Plan) -> Result<Vec<String>> {
 }
 
 fn confirm() -> Result<bool> {
+    use std::io::IsTerminal as _;
+    // Without a terminal nobody can answer, and an open but silent stdin (CI, agents, editors)
+    // would block forever.
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "apply needs confirmation, but stdin is not a terminal: review the plan above and pass \
+             --auto-approve to apply it without asking (or run `ruin plan -o plan.json`, then \
+             `ruin apply plan.json --auto-approve`)"
+        );
+    }
     print!("Do you want to perform these actions? Only 'yes' will be accepted: ");
     std::io::stdout().flush()?;
     let mut line = String::new();
@@ -1286,6 +1296,12 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
          moves {retargeted} foreign key(s) to the new columns."
     );
     if !yes {
+        use std::io::IsTerminal as _;
+        if !std::io::stdin().is_terminal() {
+            bail!(
+                "finish needs confirmation, but stdin is not a terminal: review the changes above and pass --yes"
+            );
+        }
         print!("Write these changes? Only 'yes' will be accepted: ");
         std::io::stdout().flush()?;
         let mut line = String::new();

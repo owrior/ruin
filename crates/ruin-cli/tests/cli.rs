@@ -298,7 +298,7 @@ fn feature_advance_writes_the_stage_and_applies_it() {
 }
 
 #[test]
-fn feature_set_restores_ruin_toml_when_the_apply_fails_or_is_declined() {
+fn feature_set_restores_ruin_toml_when_the_apply_fails_or_is_refused() {
     let dir = project("set-restore", COMMENTED_TOML, RENAME);
     ok(&dir, &["apply", "--auto-approve"]);
 
@@ -308,14 +308,15 @@ fn feature_set_restores_ruin_toml_when_the_apply_fails_or_is_declined() {
     assert!(stderr(&out).contains("cannot move from off to migrate"), "{}", stderr(&out));
     assert_eq!(read(dir.join("ruin.toml")), COMMENTED_TOML);
 
-    // Declining the confirmation restores it too.
-    let out = ruin_with_input(&dir, &["feature", "set", "er", "expand"], "no\n");
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Apply cancelled"));
+    // No terminal to confirm on: refused straight away (no hang), and ruin.toml restored, even
+    // with an answer waiting on stdin.
+    let out = ruin_with_input(&dir, &["feature", "set", "er", "expand"], "yes\n");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("stdin is not a terminal") && stderr(&out).contains("--auto-approve"));
     assert_eq!(read(dir.join("ruin.toml")), COMMENTED_TOML);
 
-    // Accepted: written and applied; another environment with -e.
-    let out = ruin_with_input(&dir, &["feature", "set", "er", "expand"], "yes\n");
+    // Approved: written and applied; another environment with -e.
+    let out = ruin(&dir, &["feature", "set", "er", "expand", "--auto-approve"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(read(dir.join("ruin.toml")).contains("er = \"expand\""));
     let out = ok(&dir, &["-e", "prod", "feature", "set", "er", "expand", "--auto-approve"]);
@@ -516,4 +517,26 @@ fn config_urls_read_environment_variables() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn apply_without_a_terminal_refuses_instead_of_waiting() {
+    let dir = project(
+        "no-tty",
+        "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n",
+        "table \"t\" {\n  column \"id\" { type = int }\n  primary_key { columns = [column.id] }\n}\n",
+    );
+    // stdin is an open pipe nobody writes to: this used to block forever.
+    let child = Command::new(env!("CARGO_BIN_EXE_ruin"))
+        .args(["apply"])
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--auto-approve"), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("create table"), "plan is still shown");
 }
