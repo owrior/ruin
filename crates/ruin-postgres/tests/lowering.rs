@@ -80,3 +80,13 @@ fn enum_value_removed() {
 fn unique_constraints() {
     run("unique_constraints");
 }
+
+#[test]
+fn rename_table_with_rebuild() {
+    run("rename_table_with_rebuild");
+}
+
+#[test]
+fn rename_column_with_rebuild() {
+    run("rename_column_with_rebuild");
+}

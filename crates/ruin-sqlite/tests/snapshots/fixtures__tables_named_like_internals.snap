@@ -1,0 +1,11 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (tables_named_like_internals))"
+---
+#0 + add column bruins.name
+      name text
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "bruins" ADD COLUMN "name" TEXT;

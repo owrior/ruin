@@ -1,0 +1,41 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (rename_table_with_rebuild))"
+---
+#0 ~ rename column members.org_id -> organization_id
+#1 - drop view org_names
+#2 ~ rename table orgs -> organizations  (after #1)
+#3 ~ rename column organizations.id -> org_key  (after #2, #1)
+#4 ± rebuild table organizations  (after #2, #3, #1)
+      ~ name: set not null
+      ! table rewrite: organizations is recreated and its rows copied
+      ! may fail: organizations.name: fails if any row is NULL
+#5 + create view org_names  (after #2, #3, #4, #1)
+      SELECT org_key, name FROM organizations
+
+Plan: 0 to add, 4 to change, 1 to replace, 0 to destroy.
+
+-- #0
+ALTER TABLE "members" RENAME COLUMN "org_id" TO "organization_id";
+
+-- #1
+DROP VIEW "org_names";
+
+-- #2
+ALTER TABLE "orgs" RENAME TO "organizations";
+
+-- #3
+ALTER TABLE "organizations" RENAME COLUMN "id" TO "org_key";
+
+-- #4
+CREATE TABLE "_ruin_new_organizations" (
+  "org_key" INTEGER NOT NULL,
+  "name" VARCHAR(50) NOT NULL,
+  PRIMARY KEY ("org_key")
+);
+INSERT INTO "_ruin_new_organizations" ("org_key", "name") SELECT "org_key", "name" FROM "organizations";
+DROP TABLE "organizations";
+ALTER TABLE "_ruin_new_organizations" RENAME TO "organizations";
+
+-- #5
+CREATE VIEW "org_names" AS SELECT org_key, name FROM organizations;

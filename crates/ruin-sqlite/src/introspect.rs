@@ -17,10 +17,12 @@ fn db_err(e: rusqlite::Error) -> Error {
 }
 
 pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> {
+    // Exact prefixes: in LIKE `_` is a wildcard (and LIKE ignores case), which would hide user
+    // tables such as `bruins`. SQLite reserves `sqlite_` in any case; ruin's prefix is exact.
     let mut stmt = conn
         .prepare(
             "SELECT name, sql FROM sqlite_master
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_ruin_%'
+             WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT GLOB '_ruin_*'
              ORDER BY name",
         )
         .map_err(db_err)?;
@@ -38,7 +40,7 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
 
     let mut stmt = conn
         .prepare(
-            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '\\_ruin\\_sync\\_%' ESCAPE '\\' ORDER BY name",
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '_ruin_sync_*' ORDER BY name",
         )
         .map_err(db_err)?;
     let triggers: Vec<(String, String)> = stmt

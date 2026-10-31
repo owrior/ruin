@@ -544,6 +544,8 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (RenameTable { .. }, _) => true,
         (RenameColumn { .. }, RenameTable { .. } | RenameColumn { .. }) => false,
         (RenameColumn { .. }, _) => true,
+        // A rebuild's `from` side already uses the new names, so it runs after the renames.
+        (RebuildTable { .. }, RenameTable { .. } | RenameColumn { .. }) => false,
         // A table exists before anything else touches it, and is dropped after.
         (CreateTable { .. } | RebuildTable { .. }, _) | (_, DropTable { .. }) => true,
         // Free up columns before changing or removing them.
