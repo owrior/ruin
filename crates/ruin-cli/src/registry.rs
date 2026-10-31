@@ -25,8 +25,14 @@ fn driver_for(url: &str) -> Result<&'static dyn Driver> {
     }
 }
 
+/// Connects to an existing database (a missing SQLite file is an error).
 pub fn connect(url: &str) -> Result<Box<dyn Database>> {
     Ok(driver_for(url)?.connect(url)?)
+}
+
+/// Connects, creating the database first where the engine can (a SQLite file). For `apply`.
+pub fn connect_or_create(url: &str) -> Result<Box<dyn Database>> {
+    Ok(driver_for(url)?.connect_or_create(url)?)
 }
 
 /// The dialect of a URL's engine, at the newest version ruin knows, without connecting.

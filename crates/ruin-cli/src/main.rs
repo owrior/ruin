@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use registry::connect;
+use registry::{connect, connect_or_create};
 use ruin_core::lifecycle::{self, Stage};
 use ruin_core::{Database, Dialect, Hazard, Plan, PlanOptions, Schema, StepKind, state};
 use ruin_hcl::{FeatureOverrides, FeatureValue, FeatureValues, Loaded};
@@ -422,7 +422,9 @@ fn main() -> Result<()> {
             apply_non_destructive,
             allow_skip,
         } => {
-            let mut db = connect(&cli.url()?)?;
+            // A saved plan was made against an existing database; only a fresh apply creates one.
+            let url = cli.url()?;
+            let mut db = if plan_file.is_some() { connect(&url)? } else { connect_or_create(&url)? };
             let current = state::current_state(db.as_mut())?;
             let plan = match plan_file {
                 Some(path) => {

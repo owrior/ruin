@@ -4,7 +4,7 @@ use ruin_core::{
     Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema, StepKind, Version, state,
 };
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::dialect::SqliteDialect;
 use crate::introspect::introspect;
@@ -37,11 +37,43 @@ impl SqliteDatabase {
         Self::from_connection(Connection::open_in_memory().map_err(db_err)?)
     }
 
-    /// Accepts `sqlite://path/to.db`, `sqlite::memory:`, or a bare path.
+    /// Opens an existing database file; fails, rather than creating an empty one, if the file is
+    /// missing.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(Error::Database(format!(
+                "database file not found: {} (`ruin apply` creates it)",
+                path.display()
+            )));
+        }
+        let flags =
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        Self::from_connection(Connection::open_with_flags(path, flags).map_err(db_err)?)
+    }
+
+    /// Accepts `sqlite://path/to.db`, `sqlite::memory:`, or a bare path. Creates the file if
+    /// it is missing.
     pub fn from_url(url: &str) -> Result<Self> {
+        match Self::url_path(url) {
+            None => Self::open_in_memory(),
+            Some(path) => Self::open(path),
+        }
+    }
+
+    /// Like [`SqliteDatabase::from_url`], but a missing file is an error.
+    pub fn from_url_existing(url: &str) -> Result<Self> {
+        match Self::url_path(url) {
+            None => Self::open_in_memory(),
+            Some(path) => Self::open_existing(path),
+        }
+    }
+
+    /// The file a URL names, or `None` for an in-memory database.
+    fn url_path(url: &str) -> Option<&str> {
         match url {
-            "sqlite::memory:" | "sqlite://:memory:" => Self::open_in_memory(),
-            _ => Self::open(url.strip_prefix("sqlite://").unwrap_or(url)),
+            "sqlite::memory:" | "sqlite://:memory:" => None,
+            _ => Some(url.strip_prefix("sqlite://").unwrap_or(url)),
         }
     }
 

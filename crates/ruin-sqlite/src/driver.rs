@@ -14,6 +14,10 @@ impl Driver for SqliteDriver {
     }
 
     fn connect(&self, url: &str) -> Result<Box<dyn Database>> {
+        Ok(Box::new(SqliteDatabase::from_url_existing(url)?))
+    }
+
+    fn connect_or_create(&self, url: &str) -> Result<Box<dyn Database>> {
         Ok(Box::new(SqliteDatabase::from_url(url)?))
     }
 
