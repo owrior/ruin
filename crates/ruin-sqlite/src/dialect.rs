@@ -302,7 +302,23 @@ fn is_constant_default(expr: &str) -> bool {
     let s = expr.trim();
     s.parse::<f64>().is_ok()
         || matches!(s.to_ascii_uppercase().as_str(), "NULL" | "TRUE" | "FALSE")
-        || (s.len() >= 2 && s.starts_with('\'') && s.ends_with('\''))
+        || is_string_literal(s)
+}
+
+/// Exactly one `'...'` literal (with `''` escapes) — not `'a' || 'b'`.
+fn is_string_literal(s: &str) -> bool {
+    let Some(body) = s.strip_prefix('\'') else { return false };
+    let mut chars = body.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\'' {
+            if chars.peek().is_some_and(|(_, n)| *n == '\'') {
+                chars.next();
+                continue;
+            }
+            return i == body.len() - 1;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -327,6 +343,15 @@ mod tests {
         assert!(d.types_equivalent(&int, &big));
         assert!(d.types_equivalent(&LogicalType::Varchar { len: Some(10) }, &LogicalType::Text));
         assert!(!d.types_equivalent(&int, &LogicalType::Text));
+    }
+
+    #[test]
+    fn recognises_single_string_literals() {
+        assert!(is_string_literal("'draft'"));
+        assert!(is_string_literal("'it''s'"));
+        assert!(!is_string_literal("'a' || 'b'"));
+        assert!(!is_string_literal("'unterminated"));
+        assert!(!is_constant_default("'a' || 'b'"));
     }
 
     #[test]

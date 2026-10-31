@@ -10,6 +10,7 @@ use crate::logical::{Hazard, LogicalPlan};
 use crate::optimizer::{OptContext, optimize};
 use crate::physical::PhysicalPlan;
 use crate::schema::Schema;
+use crate::state::{DefaultSources, default_sources};
 use crate::version::Version;
 
 pub const PLAN_FORMAT_VERSION: u32 = 2;
@@ -29,6 +30,10 @@ pub struct Plan {
     /// Destructive changes left out of this plan because they were not allowed.
     #[serde(default)]
     pub deferred: Vec<Deferred>,
+    /// Column defaults as written in the schema files, recorded after apply so later reads can
+    /// recognise the engine's rewritten form (see `state`).
+    #[serde(default)]
+    pub default_sources: DefaultSources,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -103,6 +108,7 @@ pub fn plan(
         logical,
         physical,
         deferred,
+        default_sources: default_sources(desired),
     })
 }
 

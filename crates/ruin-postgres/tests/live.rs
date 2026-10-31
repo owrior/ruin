@@ -40,6 +40,14 @@ impl Database for TempDb {
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         self.db.query_scalar(sql)
     }
+
+    fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
+        self.db.read_meta(key)
+    }
+
+    fn write_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        self.db.write_meta(key, value)
+    }
 }
 
 impl Drop for TempDb {
@@ -80,4 +88,31 @@ fn swaps_database_in_url() {
         "postgres://u:p@h/t1?sslmode=disable"
     );
     assert_eq!(with_database("postgres://h:5432", "t1"), "postgres://h:5432/t1");
+}
+
+/// A default rewritten by Postgres converges via `_ruin_meta`, but a default changed outside
+/// ruin still shows up as drift.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn out_of_band_default_change_is_drift() {
+    use ruin_core::state::current_state;
+    use ruin_core::{LogicalOp, PlanOptions, plan};
+
+    let mut db = fresh_db();
+    let desired = ruin_testkit::load(&ruin_testkit::fixtures_dir().join("expression_default/to.hcl"));
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+
+    // Without the recorded expressions the engine's rewritten forms differ from the source.
+    let raw = db.introspect().unwrap();
+    assert_eq!(raw.tables["labels"].columns["code"].default.as_deref(), Some("('a'::text || 'b'::text)"));
+
+    db.execute_script("ALTER TABLE labels ALTER COLUMN code SET DEFAULT 'zz'").unwrap();
+    let current = current_state(&mut *db).unwrap();
+    let plan = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let ops: Vec<_> = plan.logical.ops().collect();
+    assert!(
+        matches!(ops.as_slice(), [LogicalOp::AlterColumn { to, .. }] if to.name == "code"),
+        "{}",
+        plan.logical.explain()
+    );
 }

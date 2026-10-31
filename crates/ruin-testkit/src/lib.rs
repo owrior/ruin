@@ -13,7 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
-use ruin_core::{Database, Plan, PlanOptions, Schema, plan};
+use ruin_core::state::{apply, current_state};
+use ruin_core::{Database, LogicalOp, Plan, PlanOptions, Schema, plan};
 
 /// Every fixture directory, sorted. [`fixture_tests!`] generates one test per entry and checks
 /// this list against the directory, so a new fixture cannot be silently skipped.
@@ -21,6 +22,7 @@ pub const FIXTURES: &[&str] = &[
     "add_column_in_place",
     "create_from_empty",
     "drop_tables_in_fk_order",
+    "expression_default",
     "index_on_dependent_table",
     "rebuild_preserves_rows",
     "widen_types",
@@ -47,11 +49,11 @@ pub fn load(path: &Path) -> Schema {
 
 /// Plans `desired` against the live database, applies it, and asserts convergence.
 pub fn apply_converged(db: &mut dyn Database, desired: &Schema, options: &PlanOptions) -> Plan {
-    let current = db.introspect().unwrap();
+    let current = current_state(db).unwrap();
     let plan = plan(&current, desired, db.dialect(), options).unwrap();
-    db.execute(&plan.physical).unwrap_or_else(|e| panic!("{e}\n\n{}", plan.physical.to_sql()));
+    apply(db, &plan).unwrap_or_else(|e| panic!("{e}\n\n{}", plan.physical.to_sql()));
 
-    let after = db.introspect().unwrap();
+    let after = current_state(db).unwrap();
     let mut replan = ruin_core::plan(&after, desired, db.dialect(), options).unwrap();
     // A deferred-destructive plan legitimately leaves the deferred work behind.
     replan.deferred.clear();
@@ -107,7 +109,7 @@ pub fn non_destructive_defers_drops(db: &mut dyn Database) -> String {
     assert_eq!(legacy.as_deref(), Some("x"), "kept column lost its data");
 
     // Only the deferred drops remain.
-    let after = db.introspect().unwrap();
+    let after = current_state(db).unwrap();
     let rest = ruin_core::plan(&after, &desired, db.dialect(), &PlanOptions::default()).unwrap();
     assert_eq!(rest.logical.nodes.len(), 2, "{}", rest.logical.explain());
     assert!(rest.is_destructive());
@@ -117,12 +119,30 @@ pub fn non_destructive_defers_drops(db: &mut dyn Database) -> String {
 /// A saved plan is refused once the database changes underneath it.
 pub fn stale_plan_is_rejected(db: &mut dyn Database) {
     let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
-    let current = db.introspect().unwrap();
+    let current = current_state(db).unwrap();
     let plan = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
 
     db.execute_script("CREATE TABLE sneaky (x INTEGER)").unwrap();
-    let err = plan.verify_against(&db.introspect().unwrap()).unwrap_err();
+    let err = plan.verify_against(&current_state(db).unwrap()).unwrap_err();
     assert!(err.to_string().contains("plan is stale"), "{err}");
+}
+
+/// Changes made outside ruin show up in the next plan.
+pub fn drift_is_detected(db: &mut dyn Database) {
+    let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
+    apply_converged(db, &desired, &PlanOptions::default());
+    db.execute_script("ALTER TABLE posts ADD COLUMN extra INTEGER").unwrap();
+
+    let current = current_state(db).unwrap();
+    let plan = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let drops_extra = plan.logical.ops().any(|op| match op {
+        LogicalOp::DropColumn { column, .. } => column.name == "extra",
+        LogicalOp::RebuildTable { from, to } => {
+            from.columns.contains_key("extra") && !to.columns.contains_key("extra")
+        }
+        _ => false,
+    });
+    assert!(drops_extra, "{}", plan.logical.explain());
 }
 
 /// Generates the shared test suite for a dialect. `$db` must evaluate to a fresh, empty
@@ -139,6 +159,7 @@ macro_rules! fixture_tests {
             add_column_in_place,
             create_from_empty,
             drop_tables_in_fk_order,
+            expression_default,
             index_on_dependent_table,
             rebuild_preserves_rows,
             widen_types,
@@ -159,6 +180,13 @@ macro_rules! fixture_tests {
         fn stale_plan_is_rejected() {
             let mut db = $db;
             $crate::stale_plan_is_rejected(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn drift_is_detected() {
+            let mut db = $db;
+            $crate::drift_is_detected(&mut *db);
         }
 
         #[test]

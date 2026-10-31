@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version};
+use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version, state};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -88,6 +88,36 @@ impl Database for SqliteDatabase {
 
     fn execute_script(&mut self, sql: &str) -> Result<()> {
         self.conn.execute_batch(sql).map_err(db_err)
+    }
+
+    fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [state::META_TABLE],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if !exists {
+            return Ok(None);
+        }
+        self.conn
+            .query_row("SELECT value FROM _ruin_meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(db_err)
+    }
+
+    fn write_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute_batch(state::META_DDL).map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO _ruin_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [key, value],
+            )
+            .map_err(db_err)?;
+        Ok(())
     }
 
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {

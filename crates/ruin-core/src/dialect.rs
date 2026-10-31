@@ -85,4 +85,10 @@ pub trait Database {
     /// First column of the first row as text, or `None` for NULL / no rows. Used for checks
     /// such as backfill verification.
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>>;
+
+    /// Reads a value from ruin's `_ruin_meta` table; `None` if the key or table is absent.
+    fn read_meta(&mut self, key: &str) -> Result<Option<String>>;
+
+    /// Writes a value to `_ruin_meta`, creating the table on first use (see `state::META_DDL`).
+    fn write_meta(&mut self, key: &str, value: &str) -> Result<()>;
 }

@@ -22,6 +22,7 @@ pub mod physical;
 pub mod planner;
 pub mod schema;
 pub mod sql;
+pub mod state;
 pub mod types;
 pub mod version;
 

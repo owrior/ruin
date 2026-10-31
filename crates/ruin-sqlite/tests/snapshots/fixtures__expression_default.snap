@@ -1,0 +1,22 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (expression_default))"
+---
+#0 ± rebuild table labels
+      + code text default 'a' || 'b'
+      + slug text default lower('ABC')
+      ! table rewrite: labels is recreated and its rows copied
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_labels" (
+  "id" INTEGER NOT NULL,
+  "name" TEXT,
+  "code" TEXT DEFAULT ('a' || 'b'),
+  "slug" TEXT DEFAULT (lower('ABC')),
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_labels" ("id", "name") SELECT "id", "name" FROM "labels";
+DROP TABLE "labels";
+ALTER TABLE "_ruin_new_labels" RENAME TO "labels";

@@ -45,3 +45,8 @@ fn widen_types() {
 fn index_on_dependent_table() {
     run("index_on_dependent_table");
 }
+
+#[test]
+fn expression_default() {
+    run("expression_default");
+}

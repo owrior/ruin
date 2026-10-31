@@ -1,5 +1,5 @@
 use postgres::{Client, NoTls, SimpleQueryMessage};
-use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version};
+use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version, state};
 
 use crate::dialect::PostgresDialect;
 use crate::introspect::introspect;
@@ -77,6 +77,33 @@ impl Database for PostgresDatabase {
 
     fn execute_script(&mut self, sql: &str) -> Result<()> {
         self.client.batch_execute(sql).map_err(pg_err)
+    }
+
+    fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
+        let exists: bool = self
+            .client
+            // A literal, not a parameter: to_regclass takes `cstring` on older servers.
+            .query_one("SELECT to_regclass('_ruin_meta') IS NOT NULL", &[])
+            .map_err(pg_err)?
+            .get(0);
+        if !exists {
+            return Ok(None);
+        }
+        let row =
+            self.client.query_opt("SELECT value FROM _ruin_meta WHERE key = $1", &[&key]).map_err(pg_err)?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
+    fn write_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        self.client.batch_execute(state::META_DDL).map_err(pg_err)?;
+        self.client
+            .execute(
+                "INSERT INTO _ruin_meta (key, value) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                &[&key, &value],
+            )
+            .map_err(pg_err)?;
+        Ok(())
     }
 
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {

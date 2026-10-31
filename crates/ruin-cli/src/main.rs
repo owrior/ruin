@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use registry::connect;
-use ruin_core::{Dialect, Hazard, Plan, PlanOptions};
+use ruin_core::{Dialect, Hazard, Plan, PlanOptions, state};
 use ruin_hcl::{FeatureValues, Loaded};
 use serde::Deserialize;
 
@@ -69,6 +69,10 @@ enum Command {
     },
     /// Print the live database schema as HCL.
     Dump,
+    /// Check whether the database matches the schema files.
+    ///
+    /// Exit status: 0 in sync, 2 drift detected, 1 error.
+    Drift,
     /// Check schema files for errors without touching a database.
     Validate,
     /// Plan between two schema files offline, for any dialect.
@@ -198,7 +202,7 @@ fn main() -> Result<()> {
         Command::Plan { out, non_destructive } => {
             let desired = cli.desired()?;
             let mut db = connect(&cli.url()?)?;
-            let current = db.introspect()?;
+            let current = state::current_state(db.as_mut())?;
             let options = PlanOptions { defer_destructive: *non_destructive };
             let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
             print_features(&desired.features);
@@ -217,7 +221,7 @@ fn main() -> Result<()> {
 
         Command::Apply { plan: plan_file, auto_approve, allow_destructive, apply_non_destructive } => {
             let mut db = connect(&cli.url()?)?;
-            let current = db.introspect()?;
+            let current = state::current_state(db.as_mut())?;
             let plan = match plan_file {
                 Some(path) => {
                     if *apply_non_destructive {
@@ -257,7 +261,7 @@ fn main() -> Result<()> {
                 println!("Apply cancelled.");
                 return Ok(());
             }
-            db.execute(&plan.physical)?;
+            state::apply(db.as_mut(), &plan)?;
             let s = plan.logical.summary();
             println!("\nApply complete! {} added, {} changed, {} destroyed.", s.create, s.change, s.destroy);
             if !plan.deferred.is_empty() {
@@ -267,7 +271,22 @@ fn main() -> Result<()> {
 
         Command::Dump => {
             let mut db = connect(&cli.url()?)?;
-            print!("{}", ruin_hcl::to_hcl(&db.introspect()?));
+            print!("{}", ruin_hcl::to_hcl(&state::current_state(db.as_mut())?));
+        }
+
+        Command::Drift => {
+            let desired = cli.desired()?;
+            let mut db = connect(&cli.url()?)?;
+            let current = state::current_state(db.as_mut())?;
+            let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &PlanOptions::default())?;
+            print_features(&desired.features);
+            if plan.is_empty() {
+                println!("No drift. The database matches the schema.");
+                return Ok(());
+            }
+            println!("Drift detected. Changes needed to match the schema:\n");
+            println!("{}", plan.logical.explain());
+            std::process::exit(2);
         }
 
         Command::Validate => {
