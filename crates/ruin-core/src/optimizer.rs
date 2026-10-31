@@ -42,7 +42,7 @@ impl OptimizerRule for FoldIntoRebuild {
         let needs_rebuild: BTreeSet<String> = plan
             .ops()
             .filter(|op| !matches!(op, LogicalOp::CreateTable { .. } | LogicalOp::DropTable { .. }))
-            .filter(|op| !ctx.dialect.supports_in_place(op))
+            .filter(|op| !ctx.dialect.supports_in_place(op, ctx.current))
             .map(|op| op.table_name().to_string())
             .collect();
         if needs_rebuild.is_empty() {
@@ -136,6 +136,7 @@ impl OptimizerRule for DependencyOrder {
             .map(|&i| Node {
                 op: slots[i].take().expect("each op placed once"),
                 deps: before[i].iter().map(|a| position[a]).collect(),
+                hazards: Vec::new(),
             })
             .collect();
         Ok(LogicalPlan { nodes })

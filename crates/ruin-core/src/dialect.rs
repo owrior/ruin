@@ -1,10 +1,12 @@
 use crate::error::Result;
-use crate::logical::{LogicalOp, LogicalPlan};
-use crate::physical::PhysicalPlan;
+use crate::logical::{Hazard, LogicalOp, LogicalPlan};
+use crate::physical::{PhysicalPlan, Statement, Step};
 use crate::schema::Schema;
+use crate::sql::{SqlWriter, lower_standard};
 use crate::types::LogicalType;
+use crate::version::Version;
 
-/// Coarse feature flags the optimizer consults.
+/// Coarse feature flags, derived from the dialect and its version.
 #[derive(Debug, Clone, Copy)]
 pub struct Capabilities {
     /// DDL can run inside a transaction and roll back (SQLite, Postgres: yes; MySQL: no).
@@ -13,17 +15,20 @@ pub struct Capabilities {
     pub concurrent_index: bool,
 }
 
-/// Pure translation layer for one SQL engine. No I/O happens here, so everything a dialect does
-/// can be tested without a database.
-pub trait Dialect {
+/// Pure translation layer for one SQL engine *at one version*. No I/O happens here, so
+/// everything a dialect does can be tested without a database.
+///
+/// Statement syntax comes from the [`SqlWriter`] supertrait (standard SQL unless overridden).
+pub trait Dialect: SqlWriter {
     fn name(&self) -> &'static str;
+
+    /// The server version this dialect instance targets.
+    fn version(&self) -> Version;
 
     fn capabilities(&self) -> Capabilities;
 
     /// Maps a native type spelling to the neutral type space via the dialect's alias table.
     fn parse_native_type(&self, native: &str) -> LogicalType;
-
-    fn render_type(&self, ty: &LogicalType) -> String;
 
     /// Whether two types are the same *on this engine*. SQLite, for example, stores `int` and
     /// `bigint` identically, so changing one into the other must not produce a diff.
@@ -36,15 +41,37 @@ pub trait Dialect {
         expr.trim().to_string()
     }
 
-    /// Whether the engine can perform this operation in place. Anything unsupported on a table is
-    /// folded into a full table rebuild by the optimizer.
-    fn supports_in_place(&self, op: &LogicalOp) -> bool;
+    /// Whether the engine can perform this operation in place, given the schema it runs against.
+    /// Anything unsupported on a table is folded into a full table rebuild by the optimizer.
+    fn supports_in_place(&self, op: &LogicalOp, current: &Schema) -> bool;
+
+    /// Risks of an operation on this engine and version. The default covers what is true
+    /// everywhere (data loss, possible failures); dialects add engine-specific costs such as
+    /// table rewrites and long locks.
+    fn hazards(&self, op: &LogicalOp) -> Vec<Hazard> {
+        op.hazards()
+    }
+
+    /// Statements for one operation. Override to handle dialect-only operations (e.g. table
+    /// rebuilds) and delegate the rest to [`lower_standard`].
+    fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
+        lower_standard(self, op)
+    }
 
     /// Lowers an optimized, ordered logical plan to concrete statements.
-    fn lower(&self, plan: &LogicalPlan) -> Result<PhysicalPlan>;
+    fn lower(&self, plan: &LogicalPlan) -> Result<PhysicalPlan> {
+        let mut steps = Vec::new();
+        for (id, node) in plan.nodes.iter().enumerate() {
+            for stmt in self.lower_op(&node.op)? {
+                steps.push(Step { node: id, sql: stmt.sql, transactional: stmt.transactional });
+            }
+        }
+        Ok(PhysicalPlan { dialect: self.name().into(), steps })
+    }
 }
 
-/// A live connection: the I/O half of a dialect.
+/// A live connection: the I/O half of a dialect. Its dialect is built for the connected
+/// server's version.
 pub trait Database {
     fn dialect(&self) -> &dyn Dialect;
 

@@ -21,6 +21,26 @@ pub struct Step {
     pub transactional: bool,
 }
 
+/// One statement produced when lowering a logical operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Statement {
+    pub sql: String,
+    pub transactional: bool,
+}
+
+impl Statement {
+    /// A statement that must run outside a transaction (e.g. `CREATE INDEX CONCURRENTLY`).
+    pub fn non_transactional(sql: impl Into<String>) -> Self {
+        Statement { sql: sql.into(), transactional: false }
+    }
+}
+
+impl From<String> for Statement {
+    fn from(sql: String) -> Self {
+        Statement { sql, transactional: true }
+    }
+}
+
 impl Step {
     pub fn new(node: NodeId, sql: impl Into<String>) -> Self {
         Step { node, sql: sql.into(), transactional: true }

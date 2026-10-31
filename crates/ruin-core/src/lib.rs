@@ -14,18 +14,24 @@
 
 pub mod dialect;
 pub mod diff;
+pub mod driver;
 pub mod error;
 pub mod logical;
 pub mod optimizer;
 pub mod physical;
 pub mod planner;
 pub mod schema;
+pub mod sql;
 pub mod types;
+pub mod version;
 
 pub use dialect::{Capabilities, Database, Dialect};
+pub use driver::Driver;
 pub use error::{Error, Result};
 pub use logical::{Hazard, LogicalOp, LogicalPlan, NodeId};
-pub use physical::{PhysicalPlan, Step};
+pub use physical::{PhysicalPlan, Statement, Step};
 pub use planner::{Deferred, Plan, PlanOptions, plan};
 pub use schema::{Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+pub use sql::SqlWriter;
 pub use types::LogicalType;
+pub use version::Version;

@@ -1,13 +1,14 @@
+mod registry;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use ruin_core::{Database, Dialect, Hazard, Plan, PlanOptions};
+use registry::connect;
+use ruin_core::{Dialect, Hazard, Plan, PlanOptions};
 use ruin_hcl::{FeatureValues, Loaded};
-use ruin_postgres::PostgresDialect;
-use ruin_sqlite::{SqliteDatabase, SqliteDialect};
 use serde::Deserialize;
 
 /// Declarative, Terraform-style schema management for SQL databases.
@@ -74,6 +75,7 @@ enum Command {
     Diff {
         from: PathBuf,
         to: PathBuf,
+        /// Target dialect, optionally with a version: `sqlite`, `postgres@14`, `sqlite@3.40`.
         #[arg(long, default_value = "sqlite")]
         dialect: String,
     },
@@ -148,26 +150,6 @@ impl Cli {
     }
 }
 
-fn connect(url: &str) -> Result<Box<dyn Database>> {
-    if url.starts_with("sqlite:") || url.ends_with(".db") || url.ends_with(".sqlite") {
-        return Ok(Box::new(SqliteDatabase::from_url(url)?));
-    }
-    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-        bail!(
-            "the postgres driver is not implemented yet (offline lowering works: `ruin diff --dialect postgres`)"
-        );
-    }
-    bail!("unrecognised database url: {url}")
-}
-
-fn dialect_named(name: &str) -> Result<&'static dyn Dialect> {
-    match name {
-        "sqlite" => Ok(&SqliteDialect),
-        "postgres" | "postgresql" => Ok(&PostgresDialect),
-        other => bail!("unknown dialect `{other}` (sqlite, postgres)"),
-    }
-}
-
 fn print_features(features: &FeatureValues) {
     if features.is_empty() {
         return;
@@ -187,7 +169,7 @@ fn print_plan(plan: &Plan) {
     } else {
         println!("ruin will perform the following actions:\n");
         println!("{}\n", plan.logical.explain());
-        println!("SQL ({}):\n", plan.dialect);
+        println!("SQL ({} {}):\n", plan.dialect, plan.dialect_version);
         print!("{}", plan.physical.to_sql());
     }
     if !plan.deferred.is_empty() {
@@ -298,8 +280,8 @@ fn main() -> Result<()> {
         Command::Diff { from, to, dialect } => {
             let from = cli.load(from)?;
             let to = cli.load(to)?;
-            let plan =
-                ruin_core::plan(&from.schema, &to.schema, dialect_named(dialect)?, &PlanOptions::default())?;
+            let dialect = registry::dialect(dialect)?;
+            let plan = ruin_core::plan(&from.schema, &to.schema, dialect.as_ref(), &PlanOptions::default())?;
             print_features(&to.features);
             print_plan(&plan);
         }
@@ -313,8 +295,15 @@ fn load_plan(path: &Path, dialect: &dyn Dialect) -> Result<Plan> {
     if plan.version != ruin_core::planner::PLAN_FORMAT_VERSION {
         bail!("{} was written by an incompatible ruin version", path.display());
     }
-    if plan.dialect != dialect.name() {
-        bail!("{} targets {}, but the database is {}", path.display(), plan.dialect, dialect.name());
+    if plan.dialect != dialect.name() || plan.dialect_version != dialect.version() {
+        bail!(
+            "{} was made for {} {}, but the database is {} {}; re-plan against this database",
+            path.display(),
+            plan.dialect,
+            plan.dialect_version,
+            dialect.name(),
+            dialect.version()
+        );
     }
     Ok(plan)
 }

@@ -10,14 +10,17 @@ use crate::logical::{Hazard, LogicalPlan};
 use crate::optimizer::{OptContext, optimize};
 use crate::physical::PhysicalPlan;
 use crate::schema::Schema;
+use crate::version::Version;
 
-pub const PLAN_FORMAT_VERSION: u32 = 1;
+pub const PLAN_FORMAT_VERSION: u32 = 2;
 
 /// A saved plan: what to run, and the exact database state it was computed against.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub version: u32,
     pub dialect: String,
+    /// Server version the plan was lowered for; SQL and hazards can differ between versions.
+    pub dialect_version: Version,
     /// Fingerprint of the introspected schema the plan was made from. `apply` refuses to run a
     /// plan whose fingerprint no longer matches the live database.
     pub fingerprint: String,
@@ -83,7 +86,10 @@ pub fn plan(
 
     let logical = diff(&current_n, &desired_n, dialect);
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
-    let logical = optimize(logical, &ctx)?;
+    let mut logical = optimize(logical, &ctx)?;
+    for node in &mut logical.nodes {
+        node.hazards = dialect.hazards(&node.op);
+    }
     if options.defer_destructive && logical.hazards().iter().any(Hazard::is_destructive) {
         return Err(Error::Schema("internal: destructive operation survived retention".into()));
     }
@@ -92,6 +98,7 @@ pub fn plan(
     Ok(Plan {
         version: PLAN_FORMAT_VERSION,
         dialect: dialect.name().to_string(),
+        dialect_version: dialect.version(),
         fingerprint: fingerprint(current),
         logical,
         physical,

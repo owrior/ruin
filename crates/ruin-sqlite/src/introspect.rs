@@ -14,7 +14,7 @@ fn db_err(e: rusqlite::Error) -> Error {
 pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> {
     let mut stmt = conn
         .prepare(
-            "SELECT name, sql FROM sqlite_schema
+            "SELECT name, sql FROM sqlite_master
              WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_ruin_%'
              ORDER BY name",
         )

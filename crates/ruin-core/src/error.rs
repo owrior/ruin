@@ -13,6 +13,9 @@ pub enum Error {
     #[error("{dialect} cannot lower operation: {op}")]
     Unsupported { dialect: &'static str, op: String },
 
+    #[error("{dialect} {version} is not supported (minimum {minimum})")]
+    UnsupportedVersion { dialect: &'static str, version: String, minimum: String },
+
     #[error("plan is stale: database changed since the plan was made (expected {expected}, found {found})")]
     StalePlan { expected: String, found: String },
 

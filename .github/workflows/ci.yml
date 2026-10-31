@@ -40,6 +40,17 @@ jobs:
       # insta fails on snapshot mismatches when CI=true (set by GitHub Actions).
       - run: cargo test --workspace --locked
 
+  features:
+    name: feature combinations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p ruin-cli --locked --no-default-features
+      - run: cargo check -p ruin-cli --locked --no-default-features --features sqlite
+      - run: cargo check -p ruin-cli --locked --no-default-features --features postgres
+
   msrv:
     name: msrv (1.88)
     runs-on: ubuntu-latest

@@ -19,6 +19,9 @@ pub struct LogicalPlan {
 pub struct Node {
     pub op: LogicalOp,
     pub deps: Vec<NodeId>,
+    /// Risks of this operation on the target dialect and version, filled in by the planner.
+    #[serde(default)]
+    pub hazards: Vec<Hazard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +127,7 @@ impl LogicalOp {
         }
     }
 
+    /// Dialect-independent risks. Dialects extend these via `Dialect::hazards`.
     pub fn hazards(&self) -> Vec<Hazard> {
         match self {
             LogicalOp::DropTable { table } => {
@@ -328,7 +332,9 @@ fn pk_text(pk: &Option<PrimaryKey>) -> String {
 
 impl LogicalPlan {
     pub fn from_ops(ops: impl IntoIterator<Item = LogicalOp>) -> Self {
-        LogicalPlan { nodes: ops.into_iter().map(|op| Node { op, deps: Vec::new() }).collect() }
+        LogicalPlan {
+            nodes: ops.into_iter().map(|op| Node { op, deps: Vec::new(), hazards: Vec::new() }).collect(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -340,7 +346,7 @@ impl LogicalPlan {
     }
 
     pub fn hazards(&self) -> Vec<Hazard> {
-        self.ops().flat_map(LogicalOp::hazards).collect()
+        self.nodes.iter().flat_map(|n| n.hazards.iter().cloned()).collect()
     }
 
     pub fn summary(&self) -> Summary {
@@ -370,7 +376,7 @@ impl LogicalPlan {
             for line in details {
                 writeln!(out, "      {line}").unwrap();
             }
-            for hazard in node.op.hazards() {
+            for hazard in &node.hazards {
                 writeln!(out, "      ! {hazard}").unwrap();
             }
         }

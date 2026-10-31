@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema};
+use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version};
 use rusqlite::Connection;
 
 use crate::dialect::SqliteDialect;
@@ -17,11 +17,11 @@ fn db_err(e: rusqlite::Error) -> Error {
 
 impl SqliteDatabase {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self::from_connection(Connection::open(path).map_err(db_err)?))
+        Self::from_connection(Connection::open(path).map_err(db_err)?)
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        Ok(Self::from_connection(Connection::open_in_memory().map_err(db_err)?))
+        Self::from_connection(Connection::open_in_memory().map_err(db_err)?)
     }
 
     /// Accepts `sqlite://path/to.db`, `sqlite::memory:`, or a bare path.
@@ -32,8 +32,12 @@ impl SqliteDatabase {
         }
     }
 
-    pub fn from_connection(conn: Connection) -> Self {
-        SqliteDatabase { conn, dialect: SqliteDialect }
+    /// Wraps a connection, building the dialect for the library version it reports.
+    pub fn from_connection(conn: Connection) -> Result<Self> {
+        let reported: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0)).map_err(db_err)?;
+        let version = Version::parse(&reported)
+            .ok_or_else(|| Error::Database(format!("unrecognised sqlite version `{reported}`")))?;
+        Ok(SqliteDatabase { conn, dialect: SqliteDialect::new(version)? })
     }
 
     pub fn connection(&self) -> &Connection {

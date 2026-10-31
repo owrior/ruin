@@ -10,7 +10,7 @@ fn run(name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name);
     let from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
     let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
-    let plan = plan(&from, &to, &PostgresDialect, &PlanOptions::default()).unwrap();
+    let plan = plan(&from, &to, &PostgresDialect::default(), &PlanOptions::default()).unwrap();
     insta::assert_snapshot!(name, format!("{}\n\n{}", plan.logical.explain(), plan.physical.to_sql()));
 }
 

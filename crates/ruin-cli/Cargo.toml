@@ -10,10 +10,15 @@ path = "src/main.rs"
 [dependencies]
 ruin-core.workspace = true
 ruin-hcl.workspace = true
-ruin-sqlite.workspace = true
-ruin-postgres.workspace = true
+ruin-sqlite = { workspace = true, optional = true }
+ruin-postgres = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+
+[features]
+default = ["sqlite", "postgres"]
+sqlite = ["dep:ruin-sqlite"]
+postgres = ["dep:ruin-postgres"]

@@ -4,11 +4,12 @@
 //! from the start keeps the logical plan honest: SQLite folds most changes into table rebuilds,
 //! while Postgres performs them in place.
 
-use ruin_core::logical::{LogicalOp, LogicalPlan};
-use ruin_core::physical::{PhysicalPlan, Step};
-use ruin_core::schema::{Column, ForeignKey, ReferentialAction, Table};
+use ruin_core::logical::{Hazard, LogicalOp};
+use ruin_core::schema::{Column, Schema};
+use ruin_core::sql::SqlWriter;
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
-use ruin_core::{Capabilities, Dialect, Error, Result};
+use ruin_core::version::{FeatureTable, Version};
+use ruin_core::{Capabilities, Database, Dialect, Driver, Error, Result};
 
 /// Names as written by users and as reported by `format_type()` / `information_schema`.
 const ALIASES: &[(&str, Family)] = &[
@@ -45,26 +46,49 @@ const ALIASES: &[(&str, Family)] = &[
     ("json", Family::Json),
 ];
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PostgresDialect;
+/// Identity columns arrived in 10; older servers are long out of support.
+pub const MIN_VERSION: Version = Version::new(10, 0, 0);
 
-impl Dialect for PostgresDialect {
-    fn name(&self) -> &'static str {
-        "postgres"
-    }
+/// Newest version this dialect has been checked against; the default for offline planning.
+pub const LATEST_VERSION: Version = Version::new(18, 0, 0);
 
-    fn capabilities(&self) -> Capabilities {
-        Capabilities { transactional_ddl: true, concurrent_index: true }
-    }
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Feature {
+    /// `ADD COLUMN ... DEFAULT <constant>` without rewriting the table.
+    FastColumnDefault,
+}
 
-    fn parse_native_type(&self, native: &str) -> LogicalType {
-        let (base, args) = split_type_name(native);
-        match lookup_alias(ALIASES, &base) {
-            Some(family) => family.with_args(&args),
-            None => LogicalType::Native(native.trim().to_string()),
+const FEATURES: FeatureTable<Feature> = FeatureTable(&[(Feature::FastColumnDefault, Version::new(11, 0, 0))]);
+
+#[derive(Debug, Clone, Copy)]
+pub struct PostgresDialect {
+    version: Version,
+}
+
+impl PostgresDialect {
+    pub fn new(version: Version) -> Result<Self> {
+        if version < MIN_VERSION {
+            return Err(Error::UnsupportedVersion {
+                dialect: "postgres",
+                version: version.to_string(),
+                minimum: MIN_VERSION.to_string(),
+            });
         }
+        Ok(PostgresDialect { version })
     }
 
+    fn supports(&self, feature: Feature) -> bool {
+        FEATURES.supports(feature, self.version)
+    }
+}
+
+impl Default for PostgresDialect {
+    fn default() -> Self {
+        PostgresDialect { version: LATEST_VERSION }
+    }
+}
+
+impl SqlWriter for PostgresDialect {
     fn render_type(&self, ty: &LogicalType) -> String {
         match ty {
             LogicalType::Int { bits: 16 } => "smallint".into(),
@@ -92,6 +116,38 @@ impl Dialect for PostgresDialect {
         }
     }
 
+    /// Postgres needs an explicit cast when there is no implicit one (e.g. `text` → `integer`).
+    fn alter_column_type(&self, table: &str, col: &Column) -> String {
+        let ty = self.render_type(&col.ty);
+        format!(
+            "{} TYPE {ty} USING {}::{ty}",
+            self.alter_column(table, &col.name),
+            self.quote_ident(&col.name)
+        )
+    }
+}
+
+impl Dialect for PostgresDialect {
+    fn name(&self) -> &'static str {
+        "postgres"
+    }
+
+    fn version(&self) -> Version {
+        self.version
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities { transactional_ddl: true, concurrent_index: true }
+    }
+
+    fn parse_native_type(&self, native: &str) -> LogicalType {
+        let (base, args) = split_type_name(native);
+        match lookup_alias(ALIASES, &base) {
+            Some(family) => family.with_args(&args),
+            None => LogicalType::Native(native.trim().to_string()),
+        }
+    }
+
     fn types_equivalent(&self, a: &LogicalType, b: &LogicalType) -> bool {
         match (a, b) {
             (LogicalType::Native(x), LogicalType::Native(y)) => x.eq_ignore_ascii_case(y),
@@ -99,133 +155,67 @@ impl Dialect for PostgresDialect {
         }
     }
 
-    fn supports_in_place(&self, op: &LogicalOp) -> bool {
+    fn supports_in_place(&self, op: &LogicalOp, _current: &Schema) -> bool {
         !matches!(op, LogicalOp::RebuildTable { .. })
     }
 
-    fn lower(&self, plan: &LogicalPlan) -> Result<PhysicalPlan> {
-        let mut steps = Vec::new();
-        for (id, node) in plan.nodes.iter().enumerate() {
-            let mut push = |sql: String| steps.push(Step::new(id, sql));
-            match &node.op {
-                LogicalOp::CreateTable { table } => push(self.create_table(table)),
-                LogicalOp::DropTable { table } => push(format!("DROP TABLE {}", q(&table.name))),
-                LogicalOp::AddColumn { table, column } => {
-                    push(format!("ALTER TABLE {} ADD COLUMN {}", q(table), self.column_def(column)))
-                }
-                LogicalOp::DropColumn { table, column } => {
-                    push(format!("ALTER TABLE {} DROP COLUMN {}", q(table), q(&column.name)))
-                }
-                LogicalOp::AlterColumn { table, from, to } => {
-                    let alter = format!("ALTER TABLE {} ALTER COLUMN {}", q(table), q(&to.name));
-                    if !self.types_equivalent(&from.ty, &to.ty) {
-                        let ty = self.render_type(&to.ty);
-                        push(format!("{alter} TYPE {ty} USING {}::{ty}", q(&to.name)));
-                    }
-                    if from.default != to.default {
-                        match &to.default {
-                            Some(d) => push(format!("{alter} SET DEFAULT {d}")),
-                            None => push(format!("{alter} DROP DEFAULT")),
-                        }
-                    }
-                    if from.nullable != to.nullable {
-                        push(format!("{alter} {} NOT NULL", if to.nullable { "DROP" } else { "SET" }));
-                    }
-                    if from.identity != to.identity {
-                        push(if to.identity {
-                            format!("{alter} ADD GENERATED BY DEFAULT AS IDENTITY")
-                        } else {
-                            format!("{alter} DROP IDENTITY")
-                        });
-                    }
-                }
-                LogicalOp::SetPrimaryKey { table, from, to } => {
-                    if from.is_some() {
-                        // TODO: use the introspected constraint name once Postgres introspection
-                        // lands; `<table>_pkey` is only the default.
-                        push(format!(
-                            "ALTER TABLE {} DROP CONSTRAINT {}",
-                            q(table),
-                            q(&format!("{table}_pkey"))
-                        ));
-                    }
-                    if let Some(pk) = to {
-                        push(format!("ALTER TABLE {} ADD PRIMARY KEY ({})", q(table), q_list(&pk.columns)));
-                    }
-                }
-                LogicalOp::CreateIndex { table, index } => push(format!(
-                    "CREATE {}INDEX {} ON {} ({})",
-                    if index.unique { "UNIQUE " } else { "" },
-                    q(&index.name),
-                    q(table),
-                    q_list(&index.columns)
-                )),
-                LogicalOp::DropIndex { index, .. } => push(format!("DROP INDEX {}", q(&index.name))),
-                LogicalOp::AddForeignKey { table, fk } => {
-                    push(format!("ALTER TABLE {} ADD {}", q(table), fk_constraint(table, fk)))
-                }
-                LogicalOp::DropForeignKey { table, fk } => {
-                    push(format!("ALTER TABLE {} DROP CONSTRAINT {}", q(table), q(&fk.display_name(table))))
-                }
-                op @ LogicalOp::RebuildTable { .. } => {
-                    return Err(Error::Unsupported { dialect: self.name(), op: format!("{op:?}") });
-                }
+    fn hazards(&self, op: &LogicalOp) -> Vec<Hazard> {
+        let mut hazards = op.hazards();
+        match op {
+            LogicalOp::AddColumn { table, column }
+                if column.default.is_some() && !self.supports(Feature::FastColumnDefault) =>
+            {
+                hazards.push(Hazard::TableRewrite(format!(
+                    "{table}: ADD COLUMN with a default rewrites the table before Postgres 11"
+                )));
             }
+            LogicalOp::AlterColumn { table, from, to } if !binary_coercible(&from.ty, &to.ty) => {
+                hazards.push(Hazard::TableRewrite(format!(
+                    "{table}.{}: changing {} to {} rewrites the table under an ACCESS EXCLUSIVE lock",
+                    to.name, from.ty, to.ty
+                )));
+            }
+            _ => {}
         }
-        Ok(PhysicalPlan { dialect: self.name().into(), steps })
+        hazards
     }
 }
 
-impl PostgresDialect {
-    fn column_def(&self, col: &Column) -> String {
-        let mut def = format!("{} {}", q(&col.name), self.render_type(&col.ty));
-        if col.identity {
-            def.push_str(" GENERATED BY DEFAULT AS IDENTITY");
-        }
-        if !col.nullable {
-            def.push_str(" NOT NULL");
-        }
-        if let Some(d) = &col.default {
-            def.push_str(&format!(" DEFAULT {d}"));
-        }
-        def
-    }
-
-    fn create_table(&self, table: &Table) -> String {
-        let mut lines: Vec<String> = table.columns.values().map(|c| self.column_def(c)).collect();
-        if let Some(pk) = &table.primary_key {
-            lines.push(format!("PRIMARY KEY ({})", q_list(&pk.columns)));
-        }
-        for fk in &table.foreign_keys {
-            lines.push(fk_constraint(&table.name, fk));
-        }
-        format!("CREATE TABLE {} (\n  {}\n)", q(&table.name), lines.join(",\n  "))
+/// Type changes Postgres performs without rewriting rows: same type, lengthening or unbounding
+/// a `varchar`, or `varchar` → `text`.
+fn binary_coercible(from: &LogicalType, to: &LogicalType) -> bool {
+    match (from, to) {
+        _ if from == to => true,
+        (LogicalType::Varchar { len: Some(a) }, LogicalType::Varchar { len: Some(b) }) => b >= a,
+        (LogicalType::Varchar { .. }, LogicalType::Varchar { len: None } | LogicalType::Text) => true,
+        _ => false,
     }
 }
 
-fn fk_constraint(table: &str, fk: &ForeignKey) -> String {
-    let mut s = format!(
-        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
-        q(&fk.display_name(table)),
-        q_list(&fk.columns),
-        q(&fk.ref_table),
-        q_list(&fk.ref_columns)
-    );
-    if fk.on_delete != ReferentialAction::NoAction {
-        s.push_str(&format!(" ON DELETE {}", fk.on_delete.as_sql()));
-    }
-    if fk.on_update != ReferentialAction::NoAction {
-        s.push_str(&format!(" ON UPDATE {}", fk.on_update.as_sql()));
-    }
-    s
-}
+pub struct PostgresDriver;
 
-fn q(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
+impl Driver for PostgresDriver {
+    fn name(&self) -> &'static str {
+        "postgres"
+    }
 
-fn q_list(idents: &[String]) -> String {
-    idents.iter().map(|i| q(i)).collect::<Vec<_>>().join(", ")
+    fn handles_url(&self, url: &str) -> bool {
+        url.starts_with("postgres://") || url.starts_with("postgresql://")
+    }
+
+    fn connect(&self, _url: &str) -> Result<Box<dyn Database>> {
+        Err(Error::Database(
+            "the postgres driver is not implemented yet (offline lowering works: `ruin diff --dialect postgres`)"
+                .into(),
+        ))
+    }
+
+    fn dialect(&self, version: Option<Version>) -> Result<Box<dyn Dialect>> {
+        Ok(Box::new(match version {
+            Some(v) => PostgresDialect::new(v)?,
+            None => PostgresDialect::default(),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -234,7 +224,7 @@ mod tests {
 
     #[test]
     fn alias_table_maps_catalog_spellings() {
-        let d = PostgresDialect;
+        let d = PostgresDialect::default();
         assert_eq!(d.parse_native_type("character varying(80)"), LogicalType::Varchar { len: Some(80) });
         assert_eq!(d.parse_native_type("int8"), LogicalType::Int { bits: 64 });
         assert_eq!(d.parse_native_type("timestamp with time zone"), LogicalType::Timestamp { tz: true });
@@ -243,7 +233,22 @@ mod tests {
 
     #[test]
     fn int_and_bigint_differ_on_postgres() {
-        let d = PostgresDialect;
+        let d = PostgresDialect::default();
         assert!(!d.types_equivalent(&LogicalType::Int { bits: 32 }, &LogicalType::Int { bits: 64 }));
+    }
+
+    #[test]
+    fn rejects_versions_below_minimum() {
+        let err = PostgresDialect::new(Version::new(9, 6, 0)).unwrap_err();
+        assert!(err.to_string().contains("postgres 9.6.0 is not supported (minimum 10.0.0)"), "{err}");
+    }
+
+    #[test]
+    fn varchar_widening_is_free() {
+        let v = |n| LogicalType::Varchar { len: Some(n) };
+        assert!(binary_coercible(&v(10), &v(20)));
+        assert!(binary_coercible(&v(10), &LogicalType::Text));
+        assert!(!binary_coercible(&v(20), &v(10)));
+        assert!(!binary_coercible(&LogicalType::Int { bits: 32 }, &LogicalType::Int { bits: 64 }));
     }
 }
