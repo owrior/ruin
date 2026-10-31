@@ -41,7 +41,26 @@ pub enum LogicalType {
         name: String,
     },
     /// Escape hatch for types ruin does not model; compared verbatim (case-insensitively).
-    Native(String),
+    Native(#[serde(with = "native_repr")] String),
+}
+
+/// Serializes `Native`'s name as `{"name": ...}`: an internally tagged enum can't carry a bare
+/// string in a newtype variant.
+mod native_repr {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Repr<T> {
+        name: T,
+    }
+
+    pub fn serialize<S: Serializer>(name: &str, s: S) -> Result<S::Ok, S::Error> {
+        Repr { name }.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        Ok(Repr::<String>::deserialize(d)?.name)
+    }
 }
 
 impl fmt::Display for LogicalType {
@@ -184,5 +203,18 @@ mod tests {
     fn neutral_aliases_are_case_insensitive() {
         assert_eq!(lookup_alias(NEUTRAL_ALIASES, "BIGINT"), Some(Family::BigInt));
         assert_eq!(lookup_alias(NEUTRAL_ALIASES, "nope"), None);
+    }
+}
+
+#[cfg(test)]
+mod serde_tests {
+    use super::LogicalType;
+
+    #[test]
+    fn native_round_trips() {
+        let t = LogicalType::Native("varchar(20)[]".into());
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json, r#"{"kind":"native","name":"varchar(20)[]"}"#);
+        assert_eq!(serde_json::from_str::<LogicalType>(&json).unwrap(), t);
     }
 }
