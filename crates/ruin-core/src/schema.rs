@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::ignore::{Ignore, Unmanaged};
 use crate::types::LogicalType;
 
 // TODO: named schemas / namespaces (Postgres `schema`, MySQL databases). SQLite has none, so
@@ -22,6 +23,13 @@ pub struct Schema {
     /// Dual-write triggers ruin maintains during a lifecycle migration, by name.
     #[serde(default)]
     pub syncs: BTreeMap<String, SyncTrigger>,
+    /// Desired state: objects the schema files leave unmanaged (the `ignore` block).
+    #[serde(default, skip_serializing_if = "Ignore::is_empty")]
+    pub ignore: Ignore,
+    /// Current state: objects in the database ruin does not manage, because it cannot represent
+    /// them (from introspection) or the ignore rules leave them out (see [`crate::ignore`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmanaged: Vec<Unmanaged>,
 }
 
 /// Keeps a column added by a lifecycle feature in step with the column it replaces while old and
@@ -110,8 +118,8 @@ pub struct Table {
     pub columns: IndexMap<String, Column>,
     pub primary_key: Option<PrimaryKey>,
     pub indexes: BTreeMap<String, Index>,
-    /// Foreign keys are matched structurally, not by name, because some engines (SQLite) do not
-    /// report constraint names back.
+    /// Foreign keys are matched by name, and by shape where the database reports no name (a
+    /// SQLite key declared without `CONSTRAINT <name>`).
     pub foreign_keys: Vec<ForeignKey>,
     /// Previous names, newest last. Desired-state only: tells the planner to rename instead of
     /// drop-and-create.
@@ -221,6 +229,16 @@ impl ForeignKey {
             && self.on_update == other.on_update
     }
 
+    /// The same foreign key: same shape, and the same name unless one side has none (SQLite
+    /// reports no name for a key declared without `CONSTRAINT <name>`).
+    pub fn same(&self, other: &ForeignKey) -> bool {
+        self.same_shape(other)
+            && match (&self.name, &other.name) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+
     pub fn display_name(&self, table: &str) -> String {
         self.name.clone().unwrap_or_else(|| format!("{table}_{}_fkey", self.columns.join("_")))
     }
@@ -278,6 +296,18 @@ impl Schema {
         }
     }
 
+    /// Whether a column a view reads (`table.column`, or a bare column) is one the ignore rules
+    /// leave unmanaged, so the schema files cannot declare it.
+    fn ignores_column(&self, column: &str) -> bool {
+        use crate::ignore::ObjectKind;
+        match column.split_once('.') {
+            Some(_) => self.ignore.matches(ObjectKind::Column, column),
+            None => {
+                self.tables.keys().any(|t| self.ignore.matches(ObjectKind::Column, &format!("{t}.{column}")))
+            }
+        }
+    }
+
     /// Checks references inside the schema (columns named by keys and indexes exist, foreign keys
     /// point at real tables and columns).
     pub fn validate(&self) -> Result<(), String> {
@@ -318,6 +348,8 @@ impl Schema {
                     problems.push(format!("{}: foreign key uses unknown column {c}", table.name));
                 }
                 match self.tables.get(&fk.ref_table) {
+                    // Left unmanaged: ruin can't see its columns.
+                    None if self.ignore.matches(crate::ignore::ObjectKind::Table, &fk.ref_table) => {}
                     None => problems.push(format!(
                         "{}: foreign key references unknown table {}",
                         table.name, fk.ref_table
@@ -365,13 +397,20 @@ impl Schema {
                 .depends_on
                 .iter()
                 .filter(|d| !self.tables.contains_key(*d) && !self.views.contains_key(*d))
+                .filter(|d| {
+                    !self.ignore.matches(crate::ignore::ObjectKind::Table, d)
+                        && !self.ignore.matches(crate::ignore::ObjectKind::View, d)
+                })
             {
                 problems.push(format!("view {}: depends on unknown table or view {dep}", view.name));
             }
-            for col in crate::views::unknown_columns(&view.sql, self) {
+            for col in
+                crate::views::unknown_columns(&view.sql, self).into_iter().filter(|c| !self.ignores_column(c))
+            {
                 problems.push(format!("view {}: reads {col}, which does not exist", view.name));
             }
         }
+        problems.extend(crate::ignore::declared_and_ignored(self));
         problems.extend(crate::validate::neutral_problems(self));
         if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
     }

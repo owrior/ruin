@@ -33,6 +33,7 @@ pub use features::{FeatureDecl, FeatureOverrides, FeatureValue, FeatureValues, p
 use features::{Features, Presence, SyncMode};
 use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
+use ruin_core::ignore::{Ignore, ObjectKind};
 use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stages};
 use ruin_core::schema::{
     Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
@@ -167,6 +168,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
                 "table" => parser.table(block, file)?,
                 "view" => parser.view(block, file)?,
                 "enum" => parser.enumeration(block, file)?,
+                "ignore" => parse_ignore(block, file, &mut parser.schema.ignore)?,
                 other => return Err(invalid(format!("{file}: unknown block `{other}`"))),
             }
         }
@@ -1501,6 +1503,36 @@ fn parse_check(block: &Block, table_ctx: &str) -> Result<Check> {
     Ok(Check { name, expr })
 }
 
+/// `ignore { tables = [...], columns = ["t.c"], ... }`: objects ruin leaves unmanaged. Several
+/// blocks (in any files) add up.
+fn parse_ignore(block: &Block, file: &str, into: &mut Ignore) -> Result<()> {
+    let ctx = format!("{file}: ignore");
+    if !block.labels.is_empty() {
+        return Err(invalid(format!("{ctx}: the `ignore` block takes no label")));
+    }
+    if let Some(child) = block.body.blocks().next() {
+        return Err(invalid(format!("{ctx}: unexpected block `{}`", child.identifier.as_str())));
+    }
+    let kinds: Vec<&str> = ObjectKind::ALL.iter().map(|k| k.attribute()).collect();
+    check_attrs(&block.body, &ctx, &kinds)?;
+    for kind in ObjectKind::ALL {
+        for pattern in string_list_attr(&block.body, kind.attribute(), &ctx)? {
+            if kind.is_child() && !pattern.contains('.') {
+                return Err(invalid(format!(
+                    "{ctx}: {} entry {pattern:?} must name its table too: \"<table>.{pattern}\" \
+                     (a glob like \"*.{pattern}\" matches it on any table)",
+                    kind.attribute()
+                )));
+            }
+            let list = into.patterns_mut(kind);
+            if !list.contains(&pattern) {
+                list.push(pattern);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_foreign_key(block: &Block, table_ctx: &str) -> Result<ForeignKey> {
     let name = label(block)?;
     let ctx = format!("{table_ctx}, foreign_key {name}");
@@ -1591,6 +1623,7 @@ pub fn to_hcl(schema: &Schema) -> String {
         }
         out.push_str("}\n");
     }
+    write_ignore(&mut out, schema);
     out
 }
 
@@ -1631,6 +1664,56 @@ pub(crate) fn references_hcl(fk: &ForeignKey) -> String {
     let refs: Vec<_> =
         fk.ref_columns.iter().map(|c| name_ref("table", &[&fk.ref_table, "column", c])).collect();
     format!("[{}]", refs.join(", "))
+}
+
+/// The `ignore` block of a dump: every rule, each with a comment saying why when the database
+/// says (what ruin could not model), then what is left unmanaged as a consequence.
+fn write_ignore(out: &mut String, schema: &Schema) {
+    if schema.ignore.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(
+        "# Objects ruin leaves unmanaged: it never creates, changes or drops them, and refuses plans\n\
+         # that would drop them as a side effect. Most are things ruin does not model yet.\n",
+    );
+    out.push_str("ignore {\n");
+    let mut first = true;
+    for kind in ObjectKind::ALL {
+        let patterns = schema.ignore.patterns(kind);
+        if patterns.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        writeln!(out, "  {} = [", kind.attribute()).unwrap();
+        for pattern in patterns {
+            let reason = schema
+                .unmanaged
+                .iter()
+                .find(|u| u.kind == kind && u.key() == *pattern)
+                .and_then(|u| u.reason.as_deref());
+            if let Some(reason) = reason {
+                writeln!(out, "    # {}", reason.replace('\n', " ")).unwrap();
+            }
+            writeln!(out, "    {},", quote(pattern)).unwrap();
+        }
+        out.push_str("  ]\n");
+    }
+    out.push_str("}\n");
+    let implied: Vec<String> = schema
+        .unmanaged
+        .iter()
+        .filter(|u| !u.refused && u.reason.is_some() && !schema.ignore.matches(u.kind, &u.key()))
+        .map(|u| format!("#   {u}"))
+        .collect();
+    if !implied.is_empty() {
+        writeln!(out, "# Also unmanaged, as a consequence:\n{}", implied.join("\n")).unwrap();
+    }
 }
 
 /// An HCL quoted string holding exactly `s`: escapes, plus `$${` and `%%{` so template
@@ -2679,5 +2762,47 @@ table "users" {
         let loaded = parse_str_with(&src, &flags(&[("email_rename", "expand")])).unwrap();
         let sync = loaded.schema.syncs.values().next().unwrap();
         assert_eq!(sync.source, Some(BackfillSource::Sql("lower(email)".into())));
+    }
+
+    #[test]
+    fn ignore_blocks_add_up() {
+        let schema = parse_str(
+            r#"
+ignore {
+  tables  = ["measurements", "audit_*"]
+  indexes = ["shops.shops_name_hash"]
+}
+ignore {
+  tables      = ["audit_*"]
+  constraints = ["*.shops_region_fk"]
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(schema.ignore.tables, ["measurements", "audit_*"]);
+        assert_eq!(schema.ignore.indexes, ["shops.shops_name_hash"]);
+        assert_eq!(schema.ignore.constraints, ["*.shops_region_fk"]);
+    }
+
+    #[test]
+    fn ignore_blocks_are_checked() {
+        let err = |src: &str| parse_str(src).unwrap_err().to_string();
+        assert!(err("ignore {\n  index = [\"a.b\"]\n}").contains("unknown attribute `index`"));
+        let bare = err("ignore {\n  indexes = [\"shops_name_hash\"]\n}");
+        assert!(bare.contains("must name its table too") && bare.contains("\"*.shops_name_hash\""), "{bare}");
+        assert!(err("ignore \"x\" {\n  tables = [\"a\"]\n}").contains("takes no label"));
+    }
+
+    #[test]
+    fn dumped_ignore_blocks_parse_back_with_their_comments() {
+        use ruin_core::{ObjectKind, Unmanaged};
+        let mut schema = Schema::default();
+        let partitioned = Unmanaged::refused(ObjectKind::Table, None, "measurements", "is partitioned");
+        let hash = Unmanaged::refused(ObjectKind::Index, Some("Odd \"t\""), "i", "uses hash");
+        schema.ignore = Ignore::for_refused([&partitioned, &hash]);
+        schema.unmanaged = vec![partitioned, hash];
+        let hcl = to_hcl(&schema);
+        assert!(hcl.contains("    # is partitioned\n    \"measurements\",\n"), "{hcl}");
+        assert_eq!(parse_str(&hcl).unwrap().ignore, schema.ignore, "{hcl}");
     }
 }

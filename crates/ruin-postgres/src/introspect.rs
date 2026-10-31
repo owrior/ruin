@@ -1,11 +1,12 @@
 //! Reads the connection's `current_schema()` from `pg_catalog`.
 //!
-//! What ruin does not model is refused with an error naming the object and the property, rather
-//! than silently dropped or misread: generated columns, domain-typed columns, partitioned,
-//! inherited and unlogged tables, indexes other than plain ascending b-trees on columns
-//! (expressions, `WHERE`, `INCLUDE`, `DESC`/`NULLS`, operator classes, collations, other access
-//! methods), `NULLS NOT DISTINCT`, deferrable constraints, `MATCH FULL` foreign keys, foreign keys
-//! to other schemas, and exclusion constraints.
+//! What ruin does not model is recorded in [`Schema::unmanaged`], naming the object and the
+//! property, rather than silently dropped or misread: generated columns, domain-typed columns,
+//! partitioned, inherited and unlogged tables, indexes other than plain ascending b-trees on
+//! columns (expressions, `WHERE`, `INCLUDE`, `DESC`/`NULLS`, operator classes, collations, other
+//! access methods), `NULLS NOT DISTINCT`, deferrable constraints, `MATCH FULL` foreign keys,
+//! foreign keys to other schemas, and exclusion constraints. Planning refuses them unless an
+//! `ignore` rule covers them.
 //!
 //! Column types that the neutral types can't hold exactly (arrays, `timestamp(3)`, `time with
 //! time zone`, ...) are kept verbatim as `native(...)`.
@@ -22,7 +23,7 @@ use postgres::Client;
 use ruin_core::schema::{
     Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
 };
-use ruin_core::{Dialect, Error, LogicalType, Result, Version};
+use ruin_core::{Dialect, Error, LogicalType, ObjectKind, Result, Unmanaged, Version};
 
 use crate::database::pg_err;
 use crate::dialect::PostgresDialect;
@@ -66,7 +67,7 @@ WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum";
 
 const PRIMARY_KEY: &str = r"
-SELECT a.attname::text
+SELECT a.attname::text, c.conname::text
 FROM pg_constraint c
 CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
@@ -156,7 +157,13 @@ SELECT c.conname::text,
          WHEN c.condeferrable THEN 'is DEFERRABLE'
          WHEN {key_atts} < ix.indnatts THEN 'has INCLUDE columns'
          WHEN {nulls_not_distinct} THEN 'is NULLS NOT DISTINCT'
-       END
+       END,
+       array(
+         SELECT a.attname::text
+         FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+         ORDER BY k.ord
+       )
 FROM pg_constraint c
 LEFT JOIN pg_index ix ON ix.indexrelid = c.conindid
 WHERE c.conrelid = $1 AND c.contype IN ('p', 'u', 'x')
@@ -212,13 +219,9 @@ fn check_expr(def: &str) -> String {
     def.trim().to_string()
 }
 
-fn generated_column_error(table: &str, column: &str) -> Error {
-    Error::Database(format!("{table}.{column} is a generated column, which ruin does not model yet"))
-}
-
-/// `"<what> ..., which ruin does not model yet"`: the shared shape of introspection refusals.
-fn unmodelled(what: String) -> Error {
-    Error::Database(format!("{what}, which ruin does not model yet"))
+/// `"<object> <what>, which ruin does not model yet"`: the shared shape of refusals.
+fn unmodelled(kind: ObjectKind, table: Option<&str>, name: &str, what: impl std::fmt::Display) -> Unmanaged {
+    Unmanaged::refused(kind, table, name, format!("{what}, which ruin does not model yet"))
 }
 
 /// Version-dependent catalog expressions substituted into the queries above.
@@ -235,21 +238,23 @@ fn catalog_sql(sql: &str, version: Version) -> String {
 
 pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Schema> {
     let mut schema = Schema::default();
+    let mut refused = Vec::new();
     for row in client.query(TABLES, &[]).map_err(pg_err)? {
         let (oid, name): (u32, String) = (row.get(0), row.get(1));
-        if row.get::<_, bool>(2) {
-            return Err(unmodelled(format!("table {name} is partitioned (PARTITION BY)")));
+        let refusal = if row.get::<_, bool>(2) {
+            Some("is partitioned (PARTITION BY)".to_string())
+        } else if row.get::<_, bool>(3) {
+            Some("is UNLOGGED".to_string())
+        } else if let Some(parents) = row.get::<_, Option<String>>(4) {
+            Some(format!("inherits from {parents} (INHERITS)"))
+        } else {
+            row.get::<_, Option<String>>(5).map(|children| format!("is inherited by {children} (INHERITS)"))
+        };
+        if let Some(what) = refusal {
+            refused.push(unmodelled(ObjectKind::Table, None, &name, what));
+            continue;
         }
-        if row.get::<_, bool>(3) {
-            return Err(unmodelled(format!("table {name} is UNLOGGED")));
-        }
-        if let Some(parents) = row.get::<_, Option<String>>(4) {
-            return Err(unmodelled(format!("table {name} inherits from {parents} (INHERITS)")));
-        }
-        if let Some(children) = row.get::<_, Option<String>>(5) {
-            return Err(unmodelled(format!("table {name} is inherited by {children} (INHERITS)")));
-        }
-        let table = introspect_table(client, dialect, oid, &name)?;
+        let table = introspect_table(client, dialect, oid, &name, &mut refused)?;
         schema.tables.insert(name, table);
     }
     for row in client.query(ENUMS, &[]).map_err(pg_err)? {
@@ -274,19 +279,31 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
         let sql: String = row.get(1);
         schema.views.insert(name.clone(), View { name, sql, depends_on: Vec::new() });
     }
+    schema.unmanaged = refused;
     Ok(schema)
 }
 
-fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, name: &str) -> Result<Table> {
+fn introspect_table(
+    client: &mut Client,
+    dialect: &PostgresDialect,
+    oid: u32,
+    name: &str,
+    refused: &mut Vec<Unmanaged>,
+) -> Result<Table> {
     let sql = |q: &str| catalog_sql(q, dialect.version());
     let mut columns = IndexMap::new();
     for row in client.query(&sql(COLUMNS), &[&oid]).map_err(pg_err)? {
         let col: String = row.get(0);
+        let column = |what: String| {
+            unmodelled(ObjectKind::Column, Some(name), &col, what).with_columns(vec![col.clone()])
+        };
         if row.get::<_, bool>(5) {
-            return Err(generated_column_error(name, &col));
+            refused.push(column("is a generated column".into()));
+            continue;
         }
         if let Some(domain) = row.get::<_, Option<String>>(6) {
-            return Err(unmodelled(format!("{name}.{col} has the domain type {domain}")));
+            refused.push(column(format!("has the domain type {domain}")));
+            continue;
         }
         let ty: String = row.get(1);
         let not_null: bool = row.get(2);
@@ -302,35 +319,44 @@ fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, na
         );
     }
 
+    // Constraints with a property ruin can't represent are left out below, by name.
+    let mut quirky = std::collections::BTreeSet::new();
     for row in client.query(&sql(CONSTRAINT_QUIRKS), &[&oid]).map_err(pg_err)? {
         if let Some(quirk) = row.get::<_, Option<String>>(1) {
-            return Err(unmodelled(format!("{name}: constraint {} {quirk}", row.get::<_, String>(0))));
+            let constraint: String = row.get(0);
+            refused.push(
+                unmodelled(ObjectKind::Constraint, Some(name), &constraint, quirk).with_columns(row.get(2)),
+            );
+            quirky.insert(constraint);
         }
     }
 
-    let pk_columns: Vec<String> =
-        client.query(PRIMARY_KEY, &[&oid]).map_err(pg_err)?.iter().map(|r| r.get(0)).collect();
-    let primary_key = (!pk_columns.is_empty()).then_some(PrimaryKey { columns: pk_columns });
+    let pk: Vec<(String, String)> =
+        client.query(PRIMARY_KEY, &[&oid]).map_err(pg_err)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let primary_key = (!pk.is_empty() && !pk.iter().any(|(_, c)| quirky.contains(c)))
+        .then(|| PrimaryKey { columns: pk.into_iter().map(|(col, _)| col).collect() });
 
     let mut indexes = BTreeMap::new();
     for row in client.query(&sql(INDEXES), &[&oid]).map_err(pg_err)? {
         let index_name: String = row.get(0);
-        let refuse = |what: &str| Err(unmodelled(format!("{name}: index {index_name} {what}")));
         let method: String = row.get(4);
-        if row.get::<_, bool>(3) {
-            return refuse("uses expressions or a WHERE clause");
-        }
-        if method != "btree" {
-            return refuse(&format!("uses the {method} access method"));
-        }
-        if row.get::<_, bool>(5) {
-            return refuse("has INCLUDE columns");
-        }
-        if row.get::<_, bool>(6) {
-            return refuse("orders a column DESC or NULLS FIRST");
-        }
-        if let Some(quirk) = row.get::<_, Option<String>>(7) {
-            return refuse(&format!("uses {quirk}"));
+        let expressions = row.get::<_, bool>(3);
+        let quirk = if expressions {
+            Some("uses expressions or a WHERE clause".to_string())
+        } else if method != "btree" {
+            Some(format!("uses the {method} access method"))
+        } else if row.get::<_, bool>(5) {
+            Some("has INCLUDE columns".to_string())
+        } else if row.get::<_, bool>(6) {
+            Some("orders a column DESC or NULLS FIRST".to_string())
+        } else {
+            row.get::<_, Option<String>>(7).map(|q| format!("uses {q}"))
+        };
+        if let Some(what) = quirk {
+            let refusal = unmodelled(ObjectKind::Index, Some(name), &index_name, what);
+            // With expressions (or a WHERE clause) the columns it reads aren't all listed.
+            refused.push(if expressions { refusal } else { refusal.with_columns(row.get(2)) });
+            continue;
         }
         indexes
             .insert(index_name.clone(), Index { name: index_name, unique: row.get(1), columns: row.get(2) });
@@ -340,20 +366,27 @@ fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, na
     for row in client.query(&sql(FOREIGN_KEYS), &[&oid]).map_err(pg_err)? {
         let fk_name: String = row.get(0);
         let ref_table: String = row.get(1);
-        let refuse = |what: String| Err(unmodelled(format!("{name}: foreign key {fk_name} {what}")));
-        if let Some(schema) = row.get::<_, Option<String>>(6) {
-            return refuse(format!("references {schema}.{ref_table}, a table in another schema"));
-        }
-        match row.get::<_, String>(7).as_str() {
-            "s" => {}
-            "f" => return refuse("is MATCH FULL".into()),
-            _ => return refuse("is MATCH PARTIAL".into()),
-        }
-        if row.get::<_, bool>(8) {
-            return refuse("is DEFERRABLE".into());
-        }
-        if row.get::<_, bool>(9) {
-            return refuse("sets only some columns ON DELETE SET NULL/DEFAULT (...)".into());
+        let quirk = if let Some(schema) = row.get::<_, Option<String>>(6) {
+            Some(format!("references {schema}.{ref_table}, a table in another schema"))
+        } else if row.get::<_, String>(7) == "f" {
+            Some("is MATCH FULL".to_string())
+        } else if row.get::<_, String>(7) != "s" {
+            Some("is MATCH PARTIAL".to_string())
+        } else if row.get::<_, bool>(8) {
+            Some("is DEFERRABLE".to_string())
+        } else if row.get::<_, bool>(9) {
+            Some("sets only some columns ON DELETE SET NULL/DEFAULT (...)".to_string())
+        } else {
+            None
+        };
+        if let Some(what) = quirk {
+            let local_target = row.get::<_, Option<String>>(6).is_none();
+            refused.push(
+                unmodelled(ObjectKind::Constraint, Some(name), &fk_name, format!("(a foreign key) {what}"))
+                    .with_columns(row.get(2))
+                    .with_depends_on(if local_target { vec![ref_table] } else { Vec::new() }),
+            );
+            continue;
         }
         let action = |code: String| match code.as_str() {
             "a" => Ok(ReferentialAction::NoAction),
@@ -383,6 +416,9 @@ fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, na
     let mut uniques = BTreeMap::new();
     for row in client.query(UNIQUES, &[&oid]).map_err(pg_err)? {
         let unique_name: String = row.get(0);
+        if quirky.contains(&unique_name) {
+            continue;
+        }
         uniques.insert(unique_name.clone(), Unique { name: unique_name, columns: row.get(1) });
     }
 

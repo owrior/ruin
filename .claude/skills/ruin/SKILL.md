@@ -132,8 +132,39 @@ table rewrite, may fail).
   depends on the old name.
 - **On/off features:** `feature "x" { default = false }` plus `enabled = feature.x` on an
   element, for work in progress kept out of some environments.
-- **Adopting an existing database:** `ruin dump > schema/schema.hcl`, then `ruin plan` should
-  say "No changes".
+- **Adopting an existing database:** see below.
+
+## Adopting an existing database
+
+`ruin dump > schema/schema.hcl` writes the live schema as HCL; `ruin plan` should then say "No
+changes".
+
+Objects ruin does not model yet (partial, expression or non-btree indexes, partitioned tables,
+per-column collations, deferrable or `MATCH FULL` keys, triggers on views, ...) are all reported
+at once, and plan/apply refuse until each is listed in an `ignore` block. `dump` writes that block,
+with a comment per entry saying why:
+
+```hcl
+ignore {
+  tables      = ["measurements", "audit_*"]     # globs: * and ?
+  views       = ["legacy_report"]
+  columns     = ["orders.note"]                 # "<table>.<name>" for everything but tables/views
+  indexes     = ["shops.shops_name_hash", "*.tmp_*"]
+  constraints = ["shops.shops_region_fk"]       # unique, check, foreign key, primary key
+  triggers    = ["v.v_ins"]
+}
+```
+
+- Ignored objects are left unmanaged: not diffed, never created, changed or dropped. Ignoring a
+  table covers its indexes, constraints and triggers. Anything can be ignored, not only what ruin
+  can't model (e.g. tables another tool owns).
+- What uses an ignored column (an index, constraint, foreign key) is unmanaged too.
+- A plan that would harm an ignored object as a side effect is refused, naming it: dropping its
+  table or a column it uses, a SQLite table rebuild, dropping or renaming what an ignored view
+  reads. Change the object by hand first.
+- Declaring an object that an ignore rule also matches is an error.
+- A new environment built from the files won't have ignored objects; foreign keys to an ignored
+  table only work where that table exists.
 
 ## Zero-downtime changes (expand / migrate / contract)
 

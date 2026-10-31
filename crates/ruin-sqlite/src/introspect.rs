@@ -1,9 +1,11 @@
 //! Reads a live SQLite database into a [`Schema`].
 //!
-//! What ruin does not model is refused with an error naming the object, rather than read
-//! partially: a table rebuild recreates a table from the schema, so anything missing from it
-//! (a collation, `WITHOUT ROWID`, a partial index's `WHERE`) would be silently lost. The user's
-//! own triggers are the exception: they are kept verbatim and re-created after a rebuild.
+//! What ruin does not model is not read partially: a table rebuild recreates a table from the
+//! schema, so anything missing from it (a collation, `WITHOUT ROWID`, a partial index's `WHERE`)
+//! would be silently lost. Each such object is recorded in [`Schema::unmanaged`] with the reason,
+//! and left out; planning refuses unless an `ignore` rule covers it, and refuses rebuilds of a
+//! table with an unmanaged part. The user's own triggers are kept verbatim and re-created after a
+//! rebuild.
 
 use std::collections::BTreeMap;
 
@@ -12,8 +14,8 @@ use ruin_core::schema::{
     Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
 };
 use ruin_core::types::split_type_name;
-use ruin_core::{Dialect, Error, Result, Version};
-use rusqlite::{Connection, OptionalExtension};
+use ruin_core::{Dialect, Error, ObjectKind, Result, Unmanaged, Version};
+use rusqlite::Connection;
 use sqlparser::ast::{ColumnOption, CreateTable, Expr, Statement, TableConstraint};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
@@ -24,8 +26,8 @@ fn db_err(e: rusqlite::Error) -> Error {
     Error::Database(e.to_string())
 }
 
-fn unmodelled(what: String) -> Error {
-    Error::Database(format!("{what}, which ruin does not model yet"))
+fn refuse(kind: ObjectKind, table: Option<&str>, name: &str, reason: impl Into<String>) -> Unmanaged {
+    Unmanaged::refused(kind, table, name, reason)
 }
 
 pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> {
@@ -45,11 +47,13 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
         .map_err(db_err)?;
 
     let mut schema = Schema::default();
+    let mut refused = Vec::new();
     for (name, sql) in tables {
-        let table = introspect_table(conn, dialect, &name, &sql)?;
-        schema.tables.insert(name, table);
+        if let Some(table) = introspect_table(conn, dialect, &name, &sql, &mut refused)? {
+            schema.tables.insert(name, table);
+        }
     }
-    resolve_implicit_references(&mut schema)?;
+    resolve_implicit_references(&mut schema, &mut refused);
 
     let mut stmt = conn
         .prepare("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
@@ -69,7 +73,12 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
             t.triggers.insert(name, sql);
         } else if !table.starts_with("_ruin_") {
             // On a view: views are dropped and recreated freely, which would lose it.
-            return Err(unmodelled(format!("view {table} has trigger {name}; triggers on views are")));
+            refused.push(refuse(
+                ObjectKind::Trigger,
+                Some(&table),
+                &name,
+                "is a trigger on a view, which ruin does not model yet (views are dropped and recreated freely)",
+            ));
         }
     }
 
@@ -82,26 +91,45 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
         .collect::<rusqlite::Result<_>>()
         .map_err(db_err)?;
     for (name, sql) in views {
-        let query = parse_view_query(&name, &sql)?;
-        schema.views.insert(name.clone(), View { name, sql: query, depends_on: Vec::new() });
+        match parse_view_query(&name, &sql) {
+            Ok(query) => {
+                schema.views.insert(name.clone(), View { name, sql: query, depends_on: Vec::new() });
+            }
+            Err(e) => refused.push(refuse(ObjectKind::View, None, &name, format!("cannot be read: {e}"))),
+        }
     }
+    schema.unmanaged = refused;
     Ok(schema)
 }
 
-fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql: &str) -> Result<Table> {
+/// `None` when the table as a whole is refused (recorded in `refused`).
+fn introspect_table(
+    conn: &Connection,
+    dialect: &SqliteDialect,
+    name: &str,
+    sql: &str,
+    refused: &mut Vec<Unmanaged>,
+) -> Result<Option<Table>> {
     // Generated columns (3.31+) are hidden from pragma_table_info, so a rebuild would silently
-    // drop them. Refuse instead. hidden = 2 (virtual) or 3 (stored).
+    // drop them. Recorded as unmanaged instead. hidden = 2 (virtual) or 3 (stored).
     if dialect.version() >= Version::new(3, 31, 0) {
-        let generated: Option<String> = conn
-            .query_row(
-                "SELECT name FROM pragma_table_xinfo(?1) WHERE hidden IN (2, 3) LIMIT 1",
-                [name],
-                |r| r.get(0),
-            )
-            .optional()
+        let mut stmt =
+            conn.prepare("SELECT name FROM pragma_table_xinfo(?1) WHERE hidden IN (2, 3)").map_err(db_err)?;
+        let generated: Vec<String> = stmt
+            .query_map([name], |r| r.get(0))
+            .map_err(db_err)?
+            .collect::<rusqlite::Result<_>>()
             .map_err(db_err)?;
-        if let Some(col) = generated {
-            return Err(unmodelled(format!("{name}.{col} is a generated column")));
+        for col in generated {
+            refused.push(
+                refuse(
+                    ObjectKind::Column,
+                    Some(name),
+                    &col,
+                    "is a generated column, which ruin does not model yet",
+                )
+                .with_columns(vec![col.clone()]),
+            );
         }
     }
 
@@ -146,45 +174,78 @@ fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql:
         col.identity = true;
     }
 
-    let create = parse_create_table(name, sql, &declared_types)?;
-    refuse_unmodelled_table_options(name, &create)?;
+    let create = match parse_create_table(name, sql, &declared_types) {
+        Ok(create) => create,
+        Err(e) => {
+            refused.push(refuse(ObjectKind::Table, None, name, format!("cannot be read: {e}")));
+            return Ok(None);
+        }
+    };
+    if let Some(reason) = unmodelled_table_option(&create) {
+        refused.push(refuse(ObjectKind::Table, None, name, reason));
+        return Ok(None);
+    }
+    for (col, collation) in column_collations(&create) {
+        if let Some(key) = columns.keys().find(|k| k.eq_ignore_ascii_case(&col)).cloned() {
+            columns.shift_remove(&key);
+            refused.push(
+                refuse(
+                    ObjectKind::Column,
+                    Some(name),
+                    &key,
+                    format!("uses COLLATE {collation}, which ruin does not model yet"),
+                )
+                .with_columns(vec![key.clone()]),
+            );
+        }
+    }
     let mut foreign_keys = introspect_foreign_keys(conn, name)?;
     name_foreign_keys(&create, &mut foreign_keys);
 
-    Ok(Table {
+    Ok(Some(Table {
         columns,
         primary_key,
-        indexes: introspect_indexes(conn, name)?,
+        indexes: introspect_indexes(conn, name, refused)?,
         foreign_keys,
         checks: parse_checks(name, &create),
-        uniques: parse_uniques(name, &create)?,
+        uniques: parse_uniques(name, &create, refused),
         ..Table::new(name)
-    })
+    }))
 }
 
-/// `WITHOUT ROWID`, `STRICT` and column collations live only in the `CREATE TABLE` text, and a
-/// rebuild would drop them.
-fn refuse_unmodelled_table_options(table: &str, create: &CreateTable) -> Result<()> {
+/// `WITHOUT ROWID` and `STRICT` live only in the `CREATE TABLE` text, and a rebuild would drop
+/// them.
+fn unmodelled_table_option(create: &CreateTable) -> Option<&'static str> {
     if create.without_rowid {
-        return Err(unmodelled(format!("{table} is a WITHOUT ROWID table")));
+        Some("is a WITHOUT ROWID table, which ruin does not model yet")
+    } else if create.strict {
+        Some("is a STRICT table, which ruin does not model yet")
+    } else {
+        None
     }
-    if create.strict {
-        return Err(unmodelled(format!("{table} is a STRICT table")));
-    }
+}
+
+/// Columns with a collation other than `BINARY`, which lives only in the `CREATE TABLE` text.
+fn column_collations(create: &CreateTable) -> Vec<(String, String)> {
+    let mut found = Vec::new();
     for col in &create.columns {
         for opt in &col.options {
             if let ColumnOption::Collation(collation) = &opt.option {
                 let collation = collation.to_string();
                 if !collation.trim_matches('"').eq_ignore_ascii_case("BINARY") {
-                    return Err(unmodelled(format!("{table}.{} uses COLLATE {collation}", col.name.value)));
+                    found.push((col.name.value.clone(), collation));
                 }
             }
         }
     }
-    Ok(())
+    found
 }
 
-fn introspect_indexes(conn: &Connection, table: &str) -> Result<BTreeMap<String, Index>> {
+fn introspect_indexes(
+    conn: &Connection,
+    table: &str,
+    refused: &mut Vec<Unmanaged>,
+) -> Result<BTreeMap<String, Index>> {
     // origin 'c' = CREATE INDEX; 'pk' and 'u' are implied by table constraints.
     let mut stmt = conn
         .prepare(
@@ -203,28 +264,42 @@ fn introspect_indexes(conn: &Connection, table: &str) -> Result<BTreeMap<String,
         .map_err(db_err)?;
     let mut indexes = BTreeMap::new();
     for (name, unique, partial) in list {
-        if partial {
-            return Err(unmodelled(format!("{table}: index {name} has a WHERE clause (a partial index)")));
-        }
         let parts: Vec<(i64, Option<String>, bool, Option<String>)> = cols_stmt
             .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .map_err(db_err)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_err)?;
         let mut columns = Vec::new();
+        let mut problem = partial.then(|| "has a WHERE clause (a partial index)".to_string());
+        let mut on_expression = false;
         for (cid, column, desc, coll) in parts {
             let Some(column) = column.filter(|_| cid >= 0) else {
-                return Err(unmodelled(format!("{table}: index {name} is on an expression")));
+                on_expression = true;
+                problem.get_or_insert_with(|| "is on an expression".to_string());
+                continue;
             };
             if desc {
-                return Err(unmodelled(format!("{table}: index {name} orders {column} DESC")));
+                problem.get_or_insert_with(|| format!("orders {column} DESC"));
             }
             if let Some(coll) = coll.filter(|c| !c.eq_ignore_ascii_case("BINARY")) {
-                return Err(unmodelled(format!("{table}: index {name} uses COLLATE {coll} on {column}")));
+                problem.get_or_insert_with(|| format!("uses COLLATE {coll} on {column}"));
             }
             columns.push(column);
         }
-        indexes.insert(name.clone(), Index { name, columns, unique });
+        match problem {
+            Some(problem) => {
+                let refusal = refuse(
+                    ObjectKind::Index,
+                    Some(table),
+                    &name,
+                    format!("{problem}, which ruin does not model yet"),
+                );
+                refused.push(if on_expression { refusal } else { refusal.with_columns(columns) });
+            }
+            None => {
+                indexes.insert(name.clone(), Index { name, columns, unique });
+            }
+        }
     }
     Ok(indexes)
 }
@@ -285,7 +360,7 @@ fn introspect_foreign_keys(conn: &Connection, table: &str) -> Result<Vec<Foreign
 /// `REFERENCES users` without a column list targets the parent's primary key. SQLite reports no
 /// columns for it, so take them from the parent. Also matches the parent's name exactly, since
 /// SQLite reports it as written in the `REFERENCES` clause (identifiers ignore case).
-fn resolve_implicit_references(schema: &mut Schema) -> Result<()> {
+fn resolve_implicit_references(schema: &mut Schema, refused: &mut Vec<Unmanaged>) {
     let keys: BTreeMap<String, (String, Option<Vec<String>>)> = schema
         .tables
         .values()
@@ -294,30 +369,38 @@ fn resolve_implicit_references(schema: &mut Schema) -> Result<()> {
         })
         .collect();
     for table in schema.tables.values_mut() {
-        for fk in &mut table.foreign_keys {
+        let mut kept = Vec::new();
+        for mut fk in std::mem::take(&mut table.foreign_keys) {
             let parent = keys.get(&fk.ref_table.to_lowercase());
             if let Some((name, _)) = parent {
                 fk.ref_table = name.clone();
             }
-            if !fk.ref_columns.is_empty() {
-                continue;
-            }
-            match parent {
-                Some((_, Some(pk))) if pk.len() == fk.columns.len() => fk.ref_columns = pk.clone(),
-                _ => {
-                    return Err(Error::Database(format!(
-                        "{}: foreign key ({}) references {} without naming columns, and {} has no \
-                         primary key of matching width to stand in for them",
-                        table.name,
-                        fk.columns.join(", "),
-                        fk.ref_table,
-                        fk.ref_table
-                    )));
+            if fk.ref_columns.is_empty() {
+                match parent {
+                    Some((_, Some(pk))) if pk.len() == fk.columns.len() => fk.ref_columns = pk.clone(),
+                    _ => {
+                        let reason = format!(
+                            "(foreign key ({}) -> {}) references {} without naming columns, and {} has no \
+                             primary key of matching width to stand in for them",
+                            fk.columns.join(", "),
+                            fk.ref_table,
+                            fk.ref_table,
+                            fk.ref_table
+                        );
+                        let name = fk.display_name(&table.name);
+                        refused.push(
+                            refuse(ObjectKind::Constraint, Some(&table.name), &name, reason)
+                                .with_columns(fk.columns.clone())
+                                .with_depends_on(vec![fk.ref_table.clone()]),
+                        );
+                        continue;
+                    }
                 }
             }
+            kept.push(fk);
         }
+        table.foreign_keys = kept;
     }
-    Ok(())
 }
 
 /// Constraint names (`CONSTRAINT x FOREIGN KEY ...`) are only in the stored `CREATE TABLE` text.
@@ -464,10 +547,14 @@ fn replace_words(sql: &str, words: &str, with: &str) -> String {
 
 /// Unique constraints, column- and table-level, from the stored `CREATE TABLE` text. Unnamed ones
 /// get Postgres' convention, `<table>_<columns>_key`.
-fn parse_uniques(table: &str, create: &CreateTable) -> Result<BTreeMap<String, Unique>> {
+fn parse_uniques(
+    table: &str,
+    create: &CreateTable,
+    refused: &mut Vec<Unmanaged>,
+) -> BTreeMap<String, Unique> {
     let column_level = create.columns.iter().flat_map(|col| {
         col.options.iter().filter_map(move |opt| match &opt.option {
-            ColumnOption::Unique(u) => Some(Ok((
+            ColumnOption::Unique(u) => Some(Ok::<_, (Option<String>, String)>((
                 opt.name.as_ref().or(u.name.as_ref()).map(|i| i.value.clone()),
                 vec![col.name.value.clone()],
             ))),
@@ -476,26 +563,41 @@ fn parse_uniques(table: &str, create: &CreateTable) -> Result<BTreeMap<String, U
     });
     let table_level = create.constraints.iter().filter_map(|c| match c {
         TableConstraint::Unique(u) => {
+            let name = u.name.as_ref().map(|i| i.value.clone());
             let columns = u
                 .columns
                 .iter()
                 .map(|ic| match &ic.column.expr {
                     Expr::Identifier(ident) => Ok(ident.value.clone()),
-                    other => Err(unmodelled(format!("{table}: unique constraint on {other}"))),
+                    other => Err(format!("is a unique constraint on {other}, which ruin does not model yet")),
                 })
-                .collect::<Result<Vec<_>>>();
-            Some(columns.map(|columns| (u.name.as_ref().map(|i| i.value.clone()), columns)))
+                .collect::<std::result::Result<Vec<_>, _>>();
+            Some(match columns {
+                Ok(columns) => Ok((name, columns)),
+                Err(reason) => Err((name, reason)),
+            })
         }
         _ => None,
     });
 
     let mut uniques = BTreeMap::new();
+    let mut unnamed = 0;
     for item in column_level.chain(table_level).collect::<Vec<_>>() {
-        let (name, columns) = item?;
-        let name = name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_")));
-        uniques.insert(name.clone(), Unique { name, columns });
+        match item {
+            Ok((name, columns)) => {
+                let name = name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_")));
+                uniques.insert(name.clone(), Unique { name, columns });
+            }
+            Err((name, reason)) => {
+                let name = name.unwrap_or_else(|| {
+                    unnamed += 1;
+                    format!("{table}_unique{unnamed}")
+                });
+                refused.push(refuse(ObjectKind::Constraint, Some(table), &name, reason));
+            }
+        }
     }
-    Ok(uniques)
+    uniques
 }
 
 #[cfg(test)]

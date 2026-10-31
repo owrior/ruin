@@ -244,7 +244,7 @@ fn serial_columns_read_as_identity() {
     assert_eq!(col("orders", "n").default.as_deref(), Some("nextval('shared_seq'::regclass)"));
 }
 
-/// What ruin does not model is refused at introspection, naming the object and the property,
+/// What ruin does not model is refused when planning, naming the object and the property,
 /// instead of being dropped or misread and then lost on a fresh apply.
 #[test]
 #[ignore = "needs a Postgres server: set RUIN_PG_URL"]
@@ -252,61 +252,155 @@ fn unmodelled_objects_are_refused() {
     let base = "CREATE TABLE t (id int PRIMARY KEY, a text, b int, c int, d timestamp);
                 CREATE TABLE r (x int, y int, PRIMARY KEY (x, y));";
     let mut cases = vec![
-        ("CREATE INDEX t_hash ON t USING hash (a)", "t: index t_hash uses the hash access method"),
-        ("CREATE INDEX t_brin ON t USING brin (d)", "t: index t_brin uses the brin access method"),
+        ("CREATE INDEX t_hash ON t USING hash (a)", "index t.t_hash uses the hash access method"),
+        ("CREATE INDEX t_brin ON t USING brin (d)", "index t.t_brin uses the brin access method"),
         (
             "CREATE INDEX t_desc ON t (d DESC NULLS LAST)",
-            "t: index t_desc orders a column DESC or NULLS FIRST",
+            "index t.t_desc orders a column DESC or NULLS FIRST",
         ),
-        ("CREATE INDEX t_nf ON t (d NULLS FIRST)", "t: index t_nf orders a column DESC or NULLS FIRST"),
-        ("CREATE INDEX t_inc ON t (b) INCLUDE (a)", "t: index t_inc has INCLUDE columns"),
-        ("CREATE INDEX t_ops ON t (a text_pattern_ops)", "t: index t_ops uses a non-default operator class"),
-        ("CREATE INDEX t_coll ON t (a COLLATE \"C\")", "t: index t_coll uses a non-default collation"),
-        ("CREATE INDEX t_part ON t (b) WHERE b > 0", "t: index t_part uses expressions or a WHERE clause"),
-        ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE (b) DEFERRABLE", "t: constraint t_u is DEFERRABLE"),
-        ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE (b) INCLUDE (c)", "t: constraint t_u has INCLUDE columns"),
+        ("CREATE INDEX t_nf ON t (d NULLS FIRST)", "index t.t_nf orders a column DESC or NULLS FIRST"),
+        ("CREATE INDEX t_inc ON t (b) INCLUDE (a)", "index t.t_inc has INCLUDE columns"),
+        ("CREATE INDEX t_ops ON t (a text_pattern_ops)", "index t.t_ops uses a non-default operator class"),
+        ("CREATE INDEX t_coll ON t (a COLLATE \"C\")", "index t.t_coll uses a non-default collation"),
+        ("CREATE INDEX t_part ON t (b) WHERE b > 0", "index t.t_part uses expressions or a WHERE clause"),
+        ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE (b) DEFERRABLE", "constraint t.t_u is DEFERRABLE"),
+        ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE (b) INCLUDE (c)", "constraint t.t_u has INCLUDE columns"),
         (
             "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b, c) REFERENCES r (x, y) MATCH FULL",
-            "t: foreign key t_fk is MATCH FULL",
+            "constraint t.t_fk (a foreign key) is MATCH FULL",
         ),
         (
             "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b, c) REFERENCES r (x, y) \
              DEFERRABLE INITIALLY DEFERRED",
-            "t: foreign key t_fk is DEFERRABLE",
+            "constraint t.t_fk (a foreign key) is DEFERRABLE",
         ),
         (
             "CREATE SCHEMA billing; CREATE TABLE billing.t (x int PRIMARY KEY);
              ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b) REFERENCES billing.t (x)",
-            "t: foreign key t_fk references billing.t, a table in another schema",
+            "constraint t.t_fk (a foreign key) references billing.t, a table in another schema",
         ),
         ("CREATE TABLE p (id int, at date) PARTITION BY RANGE (at)", "table p is partitioned (PARTITION BY)"),
         ("CREATE TABLE u (e text) INHERITS (t)", "table t is inherited by u (INHERITS)"),
         ("CREATE UNLOGGED TABLE u (id int)", "table u is UNLOGGED"),
         (
             "CREATE DOMAIN positive_int AS int CHECK (VALUE > 0); CREATE TABLE u (n positive_int)",
-            "u.n has the domain type positive_int",
+            "column u.n has the domain type positive_int",
         ),
         (
             "CREATE EXTENSION IF NOT EXISTS btree_gist; \
              ALTER TABLE t ADD CONSTRAINT t_ex EXCLUDE USING gist (b WITH =)",
-            "t: constraint t_ex is an exclusion constraint",
+            "constraint t.t_ex is an exclusion constraint",
         ),
     ];
     if fresh_db().dialect().version() >= ruin_core::Version::new(15, 0, 0) {
         cases.extend([
-            ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE NULLS NOT DISTINCT (b)", "t: constraint t_u is NULLS NOT DISTINCT"),
-            ("CREATE UNIQUE INDEX t_nnd ON t (b) NULLS NOT DISTINCT", "t: index t_nnd uses NULLS NOT DISTINCT"),
+            ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE NULLS NOT DISTINCT (b)", "constraint t.t_u is NULLS NOT DISTINCT"),
+            ("CREATE UNIQUE INDEX t_nnd ON t (b) NULLS NOT DISTINCT", "index t.t_nnd uses NULLS NOT DISTINCT"),
             (
                 "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b, c) REFERENCES r (x, y) ON DELETE SET NULL (b)",
-                "t: foreign key t_fk sets only some columns",
+                "constraint t.t_fk (a foreign key) sets only some columns",
             ),
         ]);
     }
     for (sql, expected) in cases {
         let (_db, schema) = introspect_legacy(&format!("{base}\n{sql}"));
-        let err = schema.expect_err(sql).to_string();
-        assert!(err.contains(expected) && err.ends_with("which ruin does not model yet"), "{sql}:\n{err}");
+        let mut schema = schema.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let err =
+            ruin_core::ignore::isolate_or_err(&mut schema, &Default::default()).expect_err(sql).to_string();
+        assert!(err.contains(expected) && err.contains("which ruin does not model yet"), "{sql}:\n{err}");
     }
+}
+
+/// The adopter's legacy databases: every unmodelled object is reported at once; the dump
+/// ignores each of them and plans clean; and changes that would drop one are refused.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn unmodelled_objects_can_be_ignored() {
+    use ruin_core::{PlanOptions, plan};
+    let mut legacy = String::from(
+        "CREATE SCHEMA billing;
+         CREATE TABLE billing.accounts (id int PRIMARY KEY, name text);
+         CREATE TABLE regions (country char(2), code text, name text, PRIMARY KEY (country, code));
+         CREATE TABLE shops (
+           id int PRIMARY KEY,
+           country char(2) NOT NULL,
+           region text NOT NULL,
+           account_id int REFERENCES billing.accounts(id),
+           parent_id int,
+           name text NOT NULL,
+           created timestamp,
+           CONSTRAINT shops_region_fk FOREIGN KEY (country, region) REFERENCES regions(country, code)
+             MATCH FULL DEFERRABLE INITIALLY DEFERRED,
+           CONSTRAINT shops_parent_fk FOREIGN KEY (parent_id) REFERENCES shops(id) ON DELETE SET NULL
+         );
+         CREATE INDEX shops_name_hash ON shops USING hash (name);
+         CREATE INDEX shops_created_desc ON shops (created DESC NULLS LAST);
+         CREATE INDEX shops_country_inc ON shops (country) INCLUDE (name);
+         CREATE INDEX shops_name_brin ON shops USING brin (created);
+         ALTER TABLE shops ADD CONSTRAINT shops_name_len CHECK (length(name) < 100) NOT VALID;
+         CREATE TABLE measurements (id bigint NOT NULL, logdate date NOT NULL, v int, PRIMARY KEY (id, logdate))
+           PARTITION BY RANGE (logdate);
+         CREATE TABLE measurements_2026 PARTITION OF measurements FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+         CREATE TABLE parent_t (id int PRIMARY KEY, a text);
+         CREATE TABLE child_t (b text) INHERITS (parent_t);",
+    );
+    if fresh_db().dialect().version() >= ruin_core::Version::new(15, 0, 0) {
+        legacy.push_str(
+            "ALTER TABLE shops ADD CONSTRAINT shops_name_uq UNIQUE NULLS NOT DISTINCT (name, region);",
+        );
+    }
+    legacy.push_str(
+        "INSERT INTO billing.accounts VALUES (1, 'b');
+         INSERT INTO regions VALUES ('US', 'CA', 'Cal');
+         INSERT INTO shops VALUES (1, 'US', 'CA', 1, NULL, 's1', now());",
+    );
+    let (mut db, schema) = introspect_legacy(&legacy);
+    let current = schema.unwrap();
+
+    let err =
+        ruin_core::ignore::isolate_or_err(&mut current.clone(), &Default::default()).unwrap_err().to_string();
+    for expected in [
+        "table measurements is partitioned",
+        "table parent_t is inherited by child_t",
+        "table child_t inherits from parent_t",
+        "index shops.shops_name_hash uses the hash access method",
+        "index shops.shops_created_desc orders a column DESC",
+        "index shops.shops_country_inc has INCLUDE columns",
+        "index shops.shops_name_brin uses the brin access method",
+        "constraint shops.shops_region_fk (a foreign key) is MATCH FULL",
+        "constraint shops.shops_account_id_fkey (a foreign key) references billing.accounts",
+    ] {
+        assert!(err.contains(expected), "missing {expected:?} in:\n{err}");
+    }
+
+    let dumped = ruin_hcl::to_hcl(&ruin_core::state::dump_state(&mut *db).unwrap());
+    let desired = ruin_hcl::parse_str(&dumped).unwrap_or_else(|e| panic!("{e}\n{dumped}"));
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(p.is_empty(), "{dumped}\n{}", p.logical.explain());
+    assert!(
+        dumped.contains("\"shops.shops_name_hash\",") && dumped.contains("\"measurements\","),
+        "{dumped}"
+    );
+
+    // Dropping a column an ignored index uses would drop the index too.
+    let without_created = dumped.replace("  column \"created\" {\n    type = timestamp\n  }\n", "");
+    assert_ne!(without_created, dumped);
+    let desired = ruin_hcl::parse_str(&without_created).unwrap();
+    let err = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
+    assert!(err.contains("dropping column shops.created would drop index shops.shops_created_desc"), "{err}");
+
+    // Changes that leave the ignored objects alone apply, and they survive.
+    let with_extra = dumped.replace(
+        "  column \"created\" {",
+        "  column \"extra\" {\n    type = text\n  }\n  column \"created\" {",
+    );
+    ruin_testkit::apply_converged(
+        &mut *db,
+        &ruin_hcl::parse_str(&with_extra).unwrap(),
+        &PlanOptions::default(),
+    );
+    let indexes = db.query_scalar("SELECT count(*) FROM pg_indexes WHERE tablename = 'shops'").unwrap();
+    assert!(indexes.as_deref().is_some_and(|n| n.parse::<i32>().unwrap() >= 5), "{indexes:?}");
 }
 
 /// Changing a primary key drops the constraint by its real name, whatever it is: kept from

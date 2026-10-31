@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
+assertion_line: 81
 expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_foreign_keys))"
 ---
 #0 - drop foreign key r(a) -> t

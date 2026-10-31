@@ -151,6 +151,7 @@ pub fn plan(
     crate::validate::check_rules(desired, dialect)?;
 
     let mut current_n = current.clone();
+    crate::ignore::isolate_or_err(&mut current_n, &desired.ignore)?;
     current_n.normalize();
     let mut desired_n = desired.clone();
     desired_n.normalize();
@@ -234,6 +235,7 @@ pub fn plan(
     );
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
+    crate::ignore::check_plan(&logical, &current_n.unmanaged)?;
     for node in &mut logical.nodes {
         node.hazards = dialect.hazards(&node.op);
         node.feature = label(&node.op, &options.bindings);

@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
+assertion_line: 79
 expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_foreign_keys))"
 ---
 #0 - drop foreign key r(a) -> t

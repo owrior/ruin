@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
+assertion_line: 79
 expression: "$crate :: run_fixture(& mut * db, stringify! (long_enum_name_value_removed))"
 ---
 #0 - drop check t_v_enum_8a3ce405 on t

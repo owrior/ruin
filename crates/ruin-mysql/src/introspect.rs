@@ -4,9 +4,9 @@
 //! constraints (the dialect normalises desired unique indexes the same way). Indexes MySQL
 //! created implicitly for foreign keys are skipped.
 //!
-//! What ruin does not model is refused with an error naming the object, rather than misread:
-//! `MODIFY COLUMN` restates a whole column, so anything left out here would be silently dropped
-//! by the next alter. That covers generated and invisible columns, column comments and
+//! What ruin does not model is recorded in [`Schema::unmanaged`], naming the object, rather than
+//! misread: `MODIFY COLUMN` restates a whole column, so anything left out here would be silently
+//! dropped by the next alter. Planning refuses them unless an `ignore` rule covers them. That covers generated and invisible columns, column comments and
 //! collations, and fulltext, spatial, prefix, descending and invisible indexes. Column types the
 //! neutral types cannot express exactly stay `native(...)`, and `ON UPDATE` is kept as part of
 //! the default.
@@ -19,7 +19,7 @@ use mysql::prelude::Queryable;
 use ruin_core::schema::{
     Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, SyncTrigger, Table, Unique, View,
 };
-use ruin_core::{Dialect, Error, Result};
+use ruin_core::{Dialect, Error, ObjectKind, Result, Unmanaged};
 
 use crate::database::my_err;
 use crate::dialect::MysqlDialect;
@@ -27,8 +27,8 @@ use crate::dialect::MysqlDialect;
 const NUMERIC_TYPES: &[&str] =
     &["tinyint", "smallint", "mediumint", "int", "bigint", "decimal", "float", "double", "bit", "year"];
 
-fn unsupported(what: String) -> Error {
-    Error::Database(format!("{what}, which ruin does not model yet"))
+fn unsupported(kind: ObjectKind, table: &str, name: &str, what: impl std::fmt::Display) -> Unmanaged {
+    Unmanaged::refused(kind, Some(table), name, format!("{what}, which ruin does not model yet"))
 }
 
 pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
@@ -43,8 +43,9 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         .map_err(my_err)?;
 
     let mut schema = Schema::default();
+    let mut refused = Vec::new();
     for (name, collation) in tables {
-        let table = introspect_table(conn, dialect, &name, collation.as_deref())?;
+        let table = introspect_table(conn, dialect, &name, collation.as_deref(), &mut refused)?;
         schema.tables.insert(name, table);
     }
 
@@ -67,6 +68,7 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         let base = ["_ins", "_upd"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
         schema.syncs.insert(base.to_string(), SyncTrigger::named(base, table));
     }
+    schema.unmanaged = refused;
     Ok(schema)
 }
 
@@ -75,6 +77,7 @@ fn introspect_table(
     dialect: &MysqlDialect,
     name: &str,
     table_collation: Option<&str>,
+    refused: &mut Vec<Unmanaged>,
 ) -> Result<Table> {
     type ColumnRow = (String, String, String, Option<String>, String, String, Option<String>, String);
     let rows: Vec<ColumnRow> = conn
@@ -89,24 +92,23 @@ fn introspect_table(
     let mut columns = IndexMap::new();
     for (col, ty, nullable, default, extra, data_type, collation, comment) in rows {
         let extra_lower = extra.to_ascii_lowercase();
-        if extra_lower.contains("generated") && !extra_lower.contains("default_generated") {
-            return Err(Error::Database(format!(
-                "{name}.{col} is a generated column, which ruin does not model yet"
-            )));
-        }
-        if extra_lower.contains("invisible") {
-            return Err(unsupported(format!("{name}.{col} is an invisible column")));
-        }
-        if !comment.is_empty() {
-            return Err(unsupported(format!("{name}.{col} has a column comment ({comment:?})")));
-        }
-        if let (Some(collation), Some(table_collation)) = (&collation, table_collation)
-            && collation != table_collation
-        {
-            return Err(unsupported(format!(
-                "{name}.{col} has collation {collation}, unlike its table ({table_collation}); \
-                 per-column character sets and collations are not modelled"
-            )));
+        let quirk = if extra_lower.contains("generated") && !extra_lower.contains("default_generated") {
+            Some("is a generated column".to_string())
+        } else if extra_lower.contains("invisible") {
+            Some("is an invisible column".to_string())
+        } else if !comment.is_empty() {
+            Some(format!("has a column comment ({comment:?})"))
+        } else {
+            match (&collation, table_collation) {
+                (Some(collation), Some(table_collation)) if collation != table_collation => {
+                    Some(format!("has collation {collation}, unlike its table ({table_collation})"))
+                }
+                _ => None,
+            }
+        };
+        if let Some(what) = quirk {
+            refused.push(unsupported(ObjectKind::Column, name, &col, what).with_columns(vec![col.clone()]));
+            continue;
         }
         // String literals are reported unquoted; expression defaults are marked DEFAULT_GENERATED.
         let mut default = default.map(|d| {
@@ -183,28 +185,37 @@ fn introspect_table(
             (name,),
         )
         .map_err(my_err)?;
-    let mut grouped: IndexMap<String, (bool, Vec<String>)> = IndexMap::new();
+    // (unique, columns, what ruin can't model about it, whether some part is an expression)
+    let mut grouped: IndexMap<String, (bool, Vec<String>, Option<String>, bool)> = IndexMap::new();
     for (index, non_unique, col, index_type, sub_part, collation, visible) in stats {
+        let entry = grouped.entry(index).or_insert_with(|| (non_unique == 0, Vec::new(), None, false));
         let Some(col) = col else {
-            return Err(unsupported(format!("{name}: index {index} is on an expression")));
+            entry.2.get_or_insert_with(|| "is on an expression".to_string());
+            entry.3 = true;
+            continue;
         };
-        if !index_type.eq_ignore_ascii_case("BTREE") && !index_type.eq_ignore_ascii_case("HASH") {
-            return Err(unsupported(format!("{name}: index {index} is a {index_type} index")));
+        let quirk = if !index_type.eq_ignore_ascii_case("BTREE") && !index_type.eq_ignore_ascii_case("HASH") {
+            Some(format!("is a {index_type} index"))
+        } else if let Some(len) = sub_part {
+            Some(format!("indexes a prefix of {col} ({col}({len}))"))
+        } else if collation.as_deref() == Some("D") {
+            Some(format!("sorts {col} descending"))
+        } else if visible.eq_ignore_ascii_case("NO") {
+            Some("is invisible".to_string())
+        } else {
+            None
+        };
+        if let Some(quirk) = quirk {
+            entry.2.get_or_insert(quirk);
         }
-        if let Some(len) = sub_part {
-            return Err(unsupported(format!(
-                "{name}: index {index} indexes a prefix of {col} ({col}({len}))"
-            )));
-        }
-        if collation.as_deref() == Some("D") {
-            return Err(unsupported(format!("{name}: index {index} sorts {col} descending")));
-        }
-        if visible.eq_ignore_ascii_case("NO") {
-            return Err(unsupported(format!("{name}: index {index} is invisible")));
-        }
-        grouped.entry(index).or_insert_with(|| (non_unique == 0, Vec::new())).1.push(col);
+        entry.1.push(col);
     }
-    for (index, (unique, columns)) in grouped {
+    for (index, (unique, columns, quirk, expression)) in grouped {
+        if let Some(what) = quirk {
+            let refusal = unsupported(ObjectKind::Index, name, &index, what);
+            refused.push(if expression { refusal } else { refusal.with_columns(columns) });
+            continue;
+        }
         if index == "PRIMARY" {
             primary_key = Some(PrimaryKey { columns });
         } else if unique {

@@ -151,12 +151,66 @@ pub fn stale_plan_is_rejected(db: &mut dyn Database) {
     assert!(err.to_string().contains("plan is stale"), "{err}");
 }
 
-/// Generated columns are not modelled; reading a schema that has one fails clearly instead of
-/// misreading it (Postgres reports the expression as a default; SQLite hides the column).
+const GEN_TABLE: &str = r#"
+table "gen" {
+  column "a" {
+    type = int
+  }
+}
+"#;
+
+/// Generated columns are not modelled: planning against a table that has one fails clearly,
+/// naming it, instead of misreading it (Postgres reports the expression as a default; SQLite hides
+/// the column), until an `ignore` rule leaves it unmanaged. `ruin dump` writes that rule.
 pub fn generated_columns_are_refused(db: &mut dyn Database) {
     db.execute_script("CREATE TABLE gen (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)").unwrap();
-    let err = current_state(db).unwrap_err().to_string();
-    assert!(err.contains("gen.b is a generated column"), "{err}");
+    let current = current_state(db).unwrap();
+    let err =
+        plan(&current, &load_str(GEN_TABLE), db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
+    assert!(err.contains("column gen.b is a generated column"), "{err}");
+    assert!(err.contains(r#"columns = ["gen.b"]"#), "the error suggests an ignore block: {err}");
+
+    let ignored = load_str(&format!("{GEN_TABLE}\nignore {{\n  columns = [\"gen.b\"]\n}}\n"));
+    let p = plan(&current, &ignored, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(p.is_empty(), "{}", p.logical.explain());
+
+    let dumped = ruin_hcl::to_hcl(&ruin_core::state::dump_state(db).unwrap());
+    assert!(dumped.contains("\"gen.b\",") && dumped.contains("# is a generated column"), "{dumped}");
+    let p = plan(&current, &load_str(&dumped), db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(p.is_empty(), "{dumped}\n{}", p.logical.explain());
+}
+
+/// A table the `ignore` block names is never dropped, created or changed, and the schema
+/// files can't also declare it.
+pub fn ignored_tables_are_left_alone(db: &mut dyn Database) {
+    db.execute_script("CREATE TABLE legacy_audit (id INTEGER PRIMARY KEY, note VARCHAR(50))").unwrap();
+    db.execute_script("INSERT INTO legacy_audit (id, note) VALUES (1, 'kept')").unwrap();
+    let managed = r#"
+table "t" {
+  column "id" {
+    type = int
+  }
+  primary_key {
+    columns = [column.id]
+  }
+}
+"#;
+    let current = current_state(db).unwrap();
+    let p = plan(&current, &load_str(managed), db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(p.is_destructive(), "without the rule the table is dropped: {}", p.logical.explain());
+
+    let desired = load_str(&format!("{managed}\nignore {{\n  tables = [\"legacy_*\"]\n}}\n"));
+    let p = apply_converged(db, &desired, &PlanOptions::default());
+    assert!(!p.is_destructive(), "{}", p.logical.explain());
+    assert_eq!(db.query_scalar("SELECT note FROM legacy_audit").unwrap().as_deref(), Some("kept"));
+
+    let both = load_str(&format!(
+        "{managed}\ntable \"legacy_audit\" {{\n  column \"id\" {{\n    type = int\n  }}\n}}\n\
+         ignore {{\n  tables = [\"legacy_*\"]\n}}\n"
+    ));
+    let current = current_state(db).unwrap();
+    let err = plan(&current, &both, db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
+    assert!(err.contains("table legacy_audit is declared in the schema files, but also ignored"), "{err}");
 }
 
 /// Schema for the expand/migrate/contract walkthrough: rename `users.email` to `email_address`.
@@ -902,6 +956,13 @@ macro_rules! fixture_tests {
         fn generated_columns_are_refused() {
             let mut db = $db;
             $crate::generated_columns_are_refused(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn ignored_tables_are_left_alone() {
+            let mut db = $db;
+            $crate::ignored_tables_are_left_alone(&mut *db);
         }
 
         #[test]

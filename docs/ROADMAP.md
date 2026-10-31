@@ -37,6 +37,15 @@ they are picked up with related work rather than forgotten.
   widenings carry no hazard, conversions that can only fail are "may fail", and in-place
   truncation or rounding is DATA LOSS (deferred by `--apply-non-destructive`).
 
+## Done: adoption and usability
+
+- `ignore { tables, views, columns, indexes, constraints, triggers }` (names or `*`/`?` globs)
+  leaves objects unmanaged. Introspection no longer stops at the first object ruin can't model:
+  it records every one with the reason, and planning lists them all with an `ignore` block that
+  would cover them. `ruin dump` writes that block, commented. Plans that would drop an ignored
+  object as a side effect (its table dropped or rebuilt, a column it uses dropped, what an ignored
+  view reads dropped or renamed) are refused.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -97,14 +106,15 @@ Deferred:
 - Per-dialect options and the `dialect "postgres" {}` HCL block.
 - MariaDB, which is refused rather than half-supported.
 - MySQL column comments, per-column collations, invisible columns, and fulltext, spatial,
-  prefix, descending and invisible indexes: refused at introspection for now. Table options
+  prefix, descending and invisible indexes: refused unless ignored, for now. Table options
   (engine, default collation) and user triggers are not read at all.
 - MySQL `AUTO_INCREMENT` on a column that only a secondary index keys: `CREATE TABLE` fails,
   because indexes are created after the table.
 
 ## Known limitations
 
-- Postgres introspection refuses what ruin does not model yet, naming the object and property:
+- Postgres planning refuses what ruin does not model yet, unless an `ignore` rule covers it,
+  naming the object and property:
   partitioned, inherited and unlogged tables; domain-typed columns; indexes other than plain
   ascending b-trees on columns (other access methods, `DESC`/`NULLS FIRST`, `INCLUDE`,
   expressions, `WHERE`, operator classes, collations, `NULLS NOT DISTINCT`); deferrable,

@@ -19,6 +19,10 @@ pub enum Error {
     #[error("plan is stale: database changed since the plan was made (expected {expected}, found {found})")]
     StalePlan { expected: String, found: String },
 
+    /// The database has objects ruin cannot represent and no `ignore` rule covers.
+    #[error("{0}")]
+    Unmodelled(String),
+
     #[error("database error: {0}")]
     Database(String),
 }

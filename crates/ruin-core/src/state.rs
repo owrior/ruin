@@ -195,11 +195,19 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
 }
 
 /// The live schema as `ruin dump` writes it: [`current_state`], with enums put back together
-/// on engines that store them as text plus a generated check, so the dump is portable.
+/// on engines that store them as text plus a generated check, so the dump is portable, and an
+/// `ignore` rule for every object ruin cannot model (those objects and what depends on them are
+/// in `unmanaged`, not in the tables).
 pub fn dump_state(db: &mut dyn Database) -> Result<Schema> {
     let mut schema = current_state(db)?;
     let meta = read_expression_meta(db)?;
     restore_enums(&mut schema, &meta, db.dialect());
+    // What ruin can't model goes into the dump's `ignore` block, and out of the schema along with
+    // what depends on it, so the dump plans clean against the database it came from.
+    let rules = crate::ignore::Ignore::for_refused(&schema.unmanaged);
+    let uncovered = crate::ignore::isolate(&mut schema, &rules);
+    debug_assert!(uncovered.is_empty(), "rules cover every refusal");
+    schema.ignore = rules;
     Ok(schema)
 }
 

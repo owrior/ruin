@@ -176,27 +176,93 @@ fn modify_column_keeps_what_it_restates() {
     assert_eq!(row(&mut db, "updated_at").trim(), "timestamp DEFAULT_GENERATED on update CURRENT_TIMESTAMP");
 }
 
-/// What ruin cannot represent is refused at introspection, naming the object, rather than
-/// dumped as something else.
+/// What ruin cannot represent is refused when planning, naming the object, rather than dumped
+/// as something else.
 #[test]
 #[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
 fn unmodelled_features_are_refused() {
     for (ddl, message) in [
-        ("CREATE TABLE t (id INT, body TEXT, FULLTEXT KEY t_ft (body))", "t: index t_ft is a FULLTEXT index"),
+        ("CREATE TABLE t (id INT, body TEXT, FULLTEXT KEY t_ft (body))", "index t.t_ft is a FULLTEXT index"),
         (
             "CREATE TABLE t (email VARCHAR(100), KEY t_pre (email(10)))",
-            "t: index t_pre indexes a prefix of email",
+            "index t.t_pre indexes a prefix of email",
         ),
-        ("CREATE TABLE t (a INT, KEY t_desc (a DESC))", "t: index t_desc sorts a descending"),
-        ("CREATE TABLE t (a VARCHAR(10) CHARACTER SET latin1)", "t.a has collation latin1_swedish_ci"),
-        ("CREATE TABLE t (a INT COMMENT 'hello')", "t.a has a column comment"),
-        ("CREATE TABLE t (a INT, b INT INVISIBLE)", "t.b is an invisible column"),
+        ("CREATE TABLE t (a INT, KEY t_desc (a DESC))", "index t.t_desc sorts a descending"),
+        ("CREATE TABLE t (a VARCHAR(10) CHARACTER SET latin1)", "column t.a has collation latin1_swedish_ci"),
+        ("CREATE TABLE t (a INT COMMENT 'hello')", "column t.a has a column comment"),
+        ("CREATE TABLE t (a INT, b INT INVISIBLE)", "column t.b is an invisible column"),
     ] {
         let mut db = fresh_db();
         db.execute_script(ddl).unwrap();
-        let err = current_state(&mut *db).unwrap_err().to_string();
+        let mut schema = current_state(&mut *db).unwrap();
+        let err =
+            ruin_core::ignore::isolate_or_err(&mut schema, &Default::default()).unwrap_err().to_string();
         assert!(err.contains(message) && err.contains("ruin does not model"), "{ddl}: {err}");
     }
+}
+
+/// The adopter's legacy MySQL database: the dump leaves the unmodelled objects unmanaged and
+/// plans clean, and changes that would drop one are refused.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn unmodelled_objects_can_be_ignored() {
+    let mut db = fresh_db();
+    db.execute_script(
+        "CREATE TABLE customers (
+           id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+           email VARCHAR(191) NOT NULL,
+           bio MEDIUMTEXT,
+           UNIQUE KEY uq_email (email),
+           KEY idx_email_prefix (email(10)),
+           FULLTEXT KEY ft_bio (bio)
+         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+         CREATE TABLE orders (
+           id BIGINT NOT NULL AUTO_INCREMENT,
+           customer_id INT UNSIGNED NOT NULL,
+           note VARCHAR(50) CHARACTER SET latin1 COLLATE latin1_bin DEFAULT 'none',
+           memo VARCHAR(20) COMMENT 'free text',
+           PRIMARY KEY (id),
+           KEY orders_note (note),
+           CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES customers (id) ON DELETE CASCADE
+         );
+         INSERT INTO customers (email, bio) VALUES ('a@b.c', 'hello');
+         INSERT INTO orders (customer_id) VALUES (1);",
+    )
+    .unwrap();
+    let (dumped, _) = dump_and_replan(&mut *db);
+    for expected in [
+        "\"customers.idx_email_prefix\",",
+        "\"customers.ft_bio\",",
+        "\"orders.note\",",
+        "\"orders.memo\",",
+        "index orders.orders_note uses column orders.note",
+    ] {
+        assert!(dumped.contains(expected), "missing {expected:?} in:\n{dumped}");
+    }
+
+    // Dropping email would drop the ignored prefix index on it.
+    let current = current_state(&mut *db).unwrap();
+    let without_email =
+        dumped.replace("  column \"email\" {\n    type = varchar(191)\n    null = false\n  }\n", "");
+    let without_email =
+        without_email.replace("\n  unique \"uq_email\" {\n    columns = [column.email]\n  }\n", "");
+    assert_ne!(without_email, dumped);
+    let desired = ruin_hcl::parse_str(&without_email).unwrap_or_else(|e| panic!("{e}\n{without_email}"));
+    let err =
+        ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
+    assert!(
+        err.contains("dropping column customers.email would drop index customers.idx_email_prefix"),
+        "{err}"
+    );
+
+    // Other changes go ahead and leave them be.
+    let widened = dumped.replace("native(\"mediumtext\")", "native(\"longtext\")");
+    assert_ne!(widened, dumped);
+    apply_converged(&mut *db, &ruin_hcl::parse_str(&widened).unwrap(), &PlanOptions::default());
+    let kept = db
+        .query_scalar("SELECT count(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME IN ('idx_email_prefix', 'ft_bio')")
+        .unwrap();
+    assert_eq!(kept.as_deref(), Some("2"));
 }
 
 /// Enum columns are text plus a generated check on MySQL; the dump puts the enum back.
