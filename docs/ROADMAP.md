@@ -89,8 +89,15 @@ Deferred:
 
 ## Known limitations
 
-- Introspection ignores what ruin does not model yet: exclusion constraints, and partial or
-  expression indexes (the latter are refused rather than misread).
+- Postgres introspection refuses what ruin does not model yet, naming the object and property:
+  partitioned, inherited and unlogged tables; domain-typed columns; indexes other than plain
+  ascending b-trees on columns (other access methods, `DESC`/`NULLS FIRST`, `INCLUDE`,
+  expressions, `WHERE`, operator classes, collations, `NULLS NOT DISTINCT`); deferrable,
+  `MATCH FULL` and cross-schema foreign keys; deferrable or `INCLUDE` unique constraints and
+  primary keys; and exclusion constraints. Column types the neutral set can't hold exactly
+  (arrays, `timestamp(3)`, `time with time zone`) are kept as `native(...)`.
+- Postgres `serial` columns are read as `identity = true`; `GENERATED ALWAYS AS IDENTITY` is
+  read as `identity = true` too, and ruin creates identity columns `BY DEFAULT`.
 - Foreign-key cycles between two tables created in the same plan are rejected.
 - Widening a type is flagged "may fail", which is too cautious. It should come from a
   per-dialect table of safe casts.

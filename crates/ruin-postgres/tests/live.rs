@@ -141,3 +141,170 @@ fn tls_verify_full_rejects_untrusted_certificate() {
     };
     assert!(err.to_string().to_lowercase().contains("certificate"), "{err}");
 }
+
+/// A database built by `legacy` SQL, and what introspection makes of it.
+fn introspect_legacy(legacy: &str) -> (Box<dyn Database>, Result<Schema>) {
+    let mut db = fresh_db();
+    db.execute_script(legacy).unwrap_or_else(|e| panic!("{legacy}: {e}"));
+    let schema = ruin_core::state::current_state(&mut *db);
+    (db, schema)
+}
+
+/// Adopts a legacy database: the dump plans clean against it, and applied to an empty database
+/// it converges. Returns the dump.
+fn adopt(legacy: &str) -> String {
+    use ruin_core::{PlanOptions, plan};
+    let (db, schema) = introspect_legacy(legacy);
+    let schema = schema.unwrap_or_else(|e| panic!("{e}"));
+    let dumped = ruin_hcl::to_hcl(&schema);
+    let desired = ruin_hcl::parse_str(&dumped).unwrap_or_else(|e| panic!("{e}\n{dumped}"));
+    let replan = plan(&schema, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(replan.is_empty(), "dump does not match its database:\n{}\n{dumped}", replan.logical.explain());
+
+    let mut fresh = fresh_db();
+    ruin_testkit::apply_converged(&mut *fresh, &desired, &PlanOptions::default());
+    dumped
+}
+
+/// Types the neutral set can't hold exactly (precision, time zones, arrays) are kept verbatim,
+/// and a later edit elsewhere leaves them, and their values, alone.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn unmodelled_type_details_are_kept() {
+    use ruin_core::PlanOptions;
+    use ruin_core::state::current_state;
+    let legacy = "CREATE TABLE events (
+        id int PRIMARY KEY,
+        at_tz timestamptz(0) NOT NULL DEFAULT now(),
+        at_ms timestamp(3),
+        t_tz time(3) with time zone,
+        labels varchar(20)[],
+        amounts numeric(10,2)[],
+        ids int[]
+    );
+    INSERT INTO events (id, labels, amounts) VALUES (1, '{a,b}', '{1.5,2}');";
+    let dumped = adopt(legacy);
+    for ty in [
+        r#"native("timestamp(0) with time zone")"#,
+        r#"native("timestamp(3) without time zone")"#,
+        r#"native("time(3) with time zone")"#,
+        r#"native("character varying(20)[]")"#,
+        r#"native("numeric(10,2)[]")"#,
+        r#"native("integer[]")"#,
+    ] {
+        assert!(dumped.contains(ty), "{ty} missing from:\n{dumped}");
+    }
+
+    // Hand-written spellings converge too, and an unrelated edit keeps the arrays arrays.
+    let (mut db, _) = introspect_legacy(legacy);
+    let schema = r#"
+table "events" {
+  column "id" { type = int }
+  column "at_tz" {
+    type    = native("timestamptz(0)")
+    null    = false
+    default = sql("now()")
+  }
+  column "at_ms" { type = native("timestamp(3)") }
+  column "t_tz" { type = native("timetz(3)") }
+  column "labels" { type = native("varchar(20)[]") }
+  column "amounts" { type = native("numeric(10, 2)[]") }
+  column "ids" { type = native("int[]") }
+  column "note" { type = text }
+  primary_key { columns = [column.id] }
+}"#;
+    let desired = ruin_hcl::parse_str(schema).unwrap();
+    let plan = ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+    assert_eq!(plan.logical.nodes.len(), 1, "{}", plan.logical.explain());
+    assert_eq!(db.query_scalar("SELECT labels[2] FROM events").unwrap().as_deref(), Some("b"));
+    let labels = current_state(&mut *db).unwrap().tables["events"].columns["labels"].ty.to_string();
+    assert_eq!(labels, r#"native("character varying(20)[]")"#);
+}
+
+/// `serial` / `bigserial` read as identity columns, not as a `nextval()` default naming a
+/// sequence a fresh database wouldn't have.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn serial_columns_read_as_identity() {
+    let legacy = r#"CREATE TABLE "user" (id serial PRIMARY KEY, name text);
+        CREATE TABLE orders (id bigserial PRIMARY KEY);
+        CREATE TABLE fixed (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+        INSERT INTO "user" (name) VALUES ('a');"#;
+    adopt(legacy);
+    let shared = "CREATE SEQUENCE shared_seq; ALTER TABLE orders ADD n int DEFAULT nextval('shared_seq');";
+    let (_db, schema) = introspect_legacy(&format!("{legacy}\n{shared}"));
+    let schema = schema.unwrap();
+    let col = |t: &str, c: &str| schema.tables[t].columns[c].clone();
+    assert!(col("user", "id").identity && col("user", "id").default.is_none());
+    assert!(col("orders", "id").identity && col("orders", "id").default.is_none());
+    // Recreated BY DEFAULT: see the introspection module docs.
+    assert!(col("fixed", "id").identity);
+    // nextval() on a sequence the column doesn't own is just an expression default.
+    assert!(!col("orders", "n").identity);
+    assert_eq!(col("orders", "n").default.as_deref(), Some("nextval('shared_seq'::regclass)"));
+}
+
+/// What ruin does not model is refused at introspection, naming the object and the property,
+/// instead of being dropped or misread and then lost on a fresh apply.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn unmodelled_objects_are_refused() {
+    let base = "CREATE TABLE t (id int PRIMARY KEY, a text, b int, c int, d timestamp);
+                CREATE TABLE r (x int, y int, PRIMARY KEY (x, y));";
+    let mut cases = vec![
+        ("CREATE INDEX t_hash ON t USING hash (a)", "t: index t_hash uses the hash access method"),
+        ("CREATE INDEX t_brin ON t USING brin (d)", "t: index t_brin uses the brin access method"),
+        (
+            "CREATE INDEX t_desc ON t (d DESC NULLS LAST)",
+            "t: index t_desc orders a column DESC or NULLS FIRST",
+        ),
+        ("CREATE INDEX t_nf ON t (d NULLS FIRST)", "t: index t_nf orders a column DESC or NULLS FIRST"),
+        ("CREATE INDEX t_inc ON t (b) INCLUDE (a)", "t: index t_inc has INCLUDE columns"),
+        ("CREATE INDEX t_ops ON t (a text_pattern_ops)", "t: index t_ops uses a non-default operator class"),
+        ("CREATE INDEX t_coll ON t (a COLLATE \"C\")", "t: index t_coll uses a non-default collation"),
+        ("CREATE INDEX t_part ON t (b) WHERE b > 0", "t: index t_part uses expressions or a WHERE clause"),
+        ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE (b) DEFERRABLE", "t: constraint t_u is DEFERRABLE"),
+        ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE (b) INCLUDE (c)", "t: constraint t_u has INCLUDE columns"),
+        (
+            "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b, c) REFERENCES r (x, y) MATCH FULL",
+            "t: foreign key t_fk is MATCH FULL",
+        ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b, c) REFERENCES r (x, y) \
+             DEFERRABLE INITIALLY DEFERRED",
+            "t: foreign key t_fk is DEFERRABLE",
+        ),
+        (
+            "CREATE SCHEMA billing; CREATE TABLE billing.t (x int PRIMARY KEY);
+             ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b) REFERENCES billing.t (x)",
+            "t: foreign key t_fk references billing.t, a table in another schema",
+        ),
+        ("CREATE TABLE p (id int, at date) PARTITION BY RANGE (at)", "table p is partitioned (PARTITION BY)"),
+        ("CREATE TABLE u (e text) INHERITS (t)", "table t is inherited by u (INHERITS)"),
+        ("CREATE UNLOGGED TABLE u (id int)", "table u is UNLOGGED"),
+        (
+            "CREATE DOMAIN positive_int AS int CHECK (VALUE > 0); CREATE TABLE u (n positive_int)",
+            "u.n has the domain type positive_int",
+        ),
+        (
+            "CREATE EXTENSION IF NOT EXISTS btree_gist; \
+             ALTER TABLE t ADD CONSTRAINT t_ex EXCLUDE USING gist (b WITH =)",
+            "t: constraint t_ex is an exclusion constraint",
+        ),
+    ];
+    if fresh_db().dialect().version() >= ruin_core::Version::new(15, 0, 0) {
+        cases.extend([
+            ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE NULLS NOT DISTINCT (b)", "t: constraint t_u is NULLS NOT DISTINCT"),
+            ("CREATE UNIQUE INDEX t_nnd ON t (b) NULLS NOT DISTINCT", "t: index t_nnd uses NULLS NOT DISTINCT"),
+            (
+                "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b, c) REFERENCES r (x, y) ON DELETE SET NULL (b)",
+                "t: foreign key t_fk sets only some columns",
+            ),
+        ]);
+    }
+    for (sql, expected) in cases {
+        let (_db, schema) = introspect_legacy(&format!("{base}\n{sql}"));
+        let err = schema.expect_err(sql).to_string();
+        assert!(err.contains(expected) && err.ends_with("which ruin does not model yet"), "{sql}:\n{err}");
+    }
+}

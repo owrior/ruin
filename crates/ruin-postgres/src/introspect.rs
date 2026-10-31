@@ -1,8 +1,19 @@
 //! Reads the connection's `current_schema()` from `pg_catalog`.
 //!
-//! Not modelled yet, and therefore ignored: exclusion constraints and tables in other schemas. Generated columns are rejected: their
-//! expression would otherwise read as a default. Expression and partial
-//! indexes are rejected rather than mis-read.
+//! What ruin does not model is refused with an error naming the object and the property, rather
+//! than silently dropped or misread: generated columns, domain-typed columns, partitioned,
+//! inherited and unlogged tables, indexes other than plain ascending b-trees on columns
+//! (expressions, `WHERE`, `INCLUDE`, `DESC`/`NULLS`, operator classes, collations, other access
+//! methods), `NULLS NOT DISTINCT`, deferrable constraints, `MATCH FULL` foreign keys, foreign keys
+//! to other schemas, and exclusion constraints.
+//!
+//! Column types that the neutral types can't hold exactly (arrays, `timestamp(3)`, `time with
+//! time zone`, ...) are kept verbatim as `native(...)`.
+//!
+//! A `serial` column (a `nextval()` default on a sequence owned by the column) reads as
+//! `identity = true`, so it plans clean and recreates on a fresh database. `GENERATED ALWAYS AS
+//! IDENTITY` also reads as `identity = true`; ruin creates identity columns `BY DEFAULT`, so a
+//! recreated column accepts explicit values the original would have refused.
 
 use std::collections::BTreeMap;
 
@@ -17,7 +28,14 @@ use crate::database::pg_err;
 use crate::dialect::PostgresDialect;
 
 const TABLES: &str = r"
-SELECT c.oid, c.relname::text
+SELECT c.oid,
+       c.relname::text,
+       c.relkind = 'p',
+       c.relpersistence = 'u',
+       (SELECT string_agg(p.relname, ', ' ORDER BY p.relname)
+          FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent WHERE i.inhrelid = c.oid),
+       (SELECT string_agg(ch.relname, ', ' ORDER BY ch.relname)
+          FROM pg_inherits i JOIN pg_class ch ON ch.oid = i.inhrelid WHERE i.inhparent = c.oid)
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = current_schema()
@@ -27,15 +45,23 @@ WHERE n.nspname = current_schema()
 ORDER BY c.relname";
 
 /// `{generated}` is `a.attgenerated <> ''` on 12+ (where generated columns exist), else `false`.
+/// `serial` is true for a `nextval()` default on the sequence the column owns.
 const COLUMNS: &str = r"
 SELECT a.attname::text,
        format_type(a.atttypid, a.atttypmod),
        a.attnotnull,
        pg_get_expr(d.adbin, d.adrelid),
        a.attidentity <> '',
-       {generated}
+       {generated},
+       CASE WHEN t.typtype = 'd' THEN format_type(a.atttypid, NULL) END,
+       a.attidentity = '' AND s.seq IS NOT NULL
+         AND pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', s.seq::text)
 FROM pg_attribute a
+JOIN pg_type t ON t.oid = a.atttypid
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+LEFT JOIN LATERAL (
+  SELECT pg_get_serial_sequence(a.attrelid::regclass::text, a.attname)::regclass AS seq
+) s ON true
 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum";
 
@@ -48,7 +74,8 @@ WHERE c.conrelid = $1 AND c.contype = 'p'
 ORDER BY k.ord";
 
 /// Plain, valid indexes only: those backing constraints are reported through the constraint,
-/// and an INVALID index (left by a failed concurrent build) is treated as absent.
+/// and an INVALID index (left by a failed concurrent build) is treated as absent. Only key
+/// columns are listed; `{key_atts}` is `ix.indnkeyatts` on 11+ (where `INCLUDE` exists).
 const INDEXES: &str = r"
 SELECT i.relname::text,
        ix.indisunique,
@@ -56,17 +83,42 @@ SELECT i.relname::text,
          SELECT a.attname::text
          FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
          JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+         WHERE k.ord <= {key_atts}
          ORDER BY k.ord
        ),
-       ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL
+       ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL,
+       am.amname::text,
+       {key_atts} < ix.indnatts,
+       EXISTS (SELECT 1 FROM unnest(ix.indoption::int2[]) o WHERE o <> 0),
+       {index_quirks}
 FROM pg_index ix
 JOIN pg_class i ON i.oid = ix.indexrelid
+JOIN pg_am am ON am.oid = i.relam
 WHERE ix.indrelid = $1
   AND ix.indisvalid
   AND NOT ix.indisprimary
   AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = ix.indexrelid)
 ORDER BY 1";
 
+/// Index properties ruin can't represent beyond those `INDEXES` reports by name: a non-default
+/// operator class or collation, or (15+) `NULLS NOT DISTINCT`. Text describing the first found.
+const INDEX_QUIRKS: &str = r"
+CASE
+  WHEN EXISTS (
+    SELECT 1 FROM unnest(ix.indclass::oid[]) WITH ORDINALITY AS k(opc, ord)
+    JOIN pg_opclass o ON o.oid = k.opc
+    WHERE k.ord <= {key_atts} AND NOT o.opcdefault
+  ) THEN 'a non-default operator class'
+  WHEN EXISTS (
+    SELECT 1 FROM unnest(ix.indcollation::oid[], ix.indkey::int2[]) AS k(coll, attnum)
+    JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+    WHERE k.coll <> 0 AND k.coll <> a.attcollation
+  ) THEN 'a non-default collation'
+  WHEN {nulls_not_distinct} THEN 'NULLS NOT DISTINCT'
+END";
+
+/// `rt_other_schema` names the referenced table's schema when it isn't the referencing one's.
+/// `{set_cols}` is whether `ON DELETE SET NULL (cols)` lists columns (15+), else `false`.
 const FOREIGN_KEYS: &str = r"
 SELECT c.conname::text,
        rt.relname::text,
@@ -83,10 +135,31 @@ SELECT c.conname::text,
          ORDER BY k.ord
        ),
        c.confdeltype::text,
-       c.confupdtype::text
+       c.confupdtype::text,
+       CASE WHEN rt.relnamespace <> t.relnamespace THEN rn.nspname::text END,
+       c.confmatchtype::text,
+       c.condeferrable,
+       {set_cols}
 FROM pg_constraint c
+JOIN pg_class t ON t.oid = c.conrelid
 JOIN pg_class rt ON rt.oid = c.confrelid
+JOIN pg_namespace rn ON rn.oid = rt.relnamespace
 WHERE c.conrelid = $1 AND c.contype = 'f'
+ORDER BY c.conname";
+
+/// Primary key, unique and exclusion constraints with a property ruin can't represent: what it
+/// is, and the constraint's name.
+const CONSTRAINT_QUIRKS: &str = r"
+SELECT c.conname::text,
+       CASE
+         WHEN c.contype = 'x' THEN 'is an exclusion constraint'
+         WHEN c.condeferrable THEN 'is DEFERRABLE'
+         WHEN {key_atts} < ix.indnatts THEN 'has INCLUDE columns'
+         WHEN {nulls_not_distinct} THEN 'is NULLS NOT DISTINCT'
+       END
+FROM pg_constraint c
+LEFT JOIN pg_index ix ON ix.indexrelid = c.conindid
+WHERE c.conrelid = $1 AND c.contype IN ('p', 'u', 'x')
 ORDER BY c.conname";
 
 const SYNC_TRIGGERS: &str = r"
@@ -143,12 +216,39 @@ fn generated_column_error(table: &str, column: &str) -> Error {
     Error::Database(format!("{table}.{column} is a generated column, which ruin does not model yet"))
 }
 
-pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Schema> {
-    let tables: Vec<(u32, String)> =
-        client.query(TABLES, &[]).map_err(pg_err)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+/// `"<what> ..., which ruin does not model yet"`: the shared shape of introspection refusals.
+fn unmodelled(what: String) -> Error {
+    Error::Database(format!("{what}, which ruin does not model yet"))
+}
 
+/// Version-dependent catalog expressions substituted into the queries above.
+fn catalog_sql(sql: &str, version: Version) -> String {
+    let since = |major, new: &'static str, old: &'static str| {
+        if version >= Version::new(major, 0, 0) { new } else { old }
+    };
+    sql.replace("{index_quirks}", INDEX_QUIRKS)
+        .replace("{generated}", since(12, "a.attgenerated <> ''", "false"))
+        .replace("{key_atts}", since(11, "ix.indnkeyatts", "ix.indnatts"))
+        .replace("{nulls_not_distinct}", since(15, "coalesce(ix.indnullsnotdistinct, false)", "false"))
+        .replace("{set_cols}", since(15, "c.confdelsetcols IS NOT NULL", "false"))
+}
+
+pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Schema> {
     let mut schema = Schema::default();
-    for (oid, name) in tables {
+    for row in client.query(TABLES, &[]).map_err(pg_err)? {
+        let (oid, name): (u32, String) = (row.get(0), row.get(1));
+        if row.get::<_, bool>(2) {
+            return Err(unmodelled(format!("table {name} is partitioned (PARTITION BY)")));
+        }
+        if row.get::<_, bool>(3) {
+            return Err(unmodelled(format!("table {name} is UNLOGGED")));
+        }
+        if let Some(parents) = row.get::<_, Option<String>>(4) {
+            return Err(unmodelled(format!("table {name} inherits from {parents} (INHERITS)")));
+        }
+        if let Some(children) = row.get::<_, Option<String>>(5) {
+            return Err(unmodelled(format!("table {name} is inherited by {children} (INHERITS)")));
+        }
         let table = introspect_table(client, dialect, oid, &name)?;
         schema.tables.insert(name, table);
     }
@@ -178,25 +278,34 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
 }
 
 fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, name: &str) -> Result<Table> {
-    let generated =
-        if dialect.version() >= Version::new(12, 0, 0) { "a.attgenerated <> ''" } else { "false" };
+    let sql = |q: &str| catalog_sql(q, dialect.version());
     let mut columns = IndexMap::new();
-    for row in client.query(&COLUMNS.replace("{generated}", generated), &[&oid]).map_err(pg_err)? {
+    for row in client.query(&sql(COLUMNS), &[&oid]).map_err(pg_err)? {
         let col: String = row.get(0);
         if row.get::<_, bool>(5) {
             return Err(generated_column_error(name, &col));
         }
+        if let Some(domain) = row.get::<_, Option<String>>(6) {
+            return Err(unmodelled(format!("{name}.{col} has the domain type {domain}")));
+        }
         let ty: String = row.get(1);
         let not_null: bool = row.get(2);
+        let serial: bool = row.get(7);
         columns.insert(
             col.clone(),
             Column {
                 nullable: !not_null,
-                default: row.get(3),
-                identity: row.get(4),
+                default: if serial { None } else { row.get(3) },
+                identity: row.get::<_, bool>(4) || serial,
                 ..Column::new(col, dialect.parse_native_type(&ty))
             },
         );
+    }
+
+    for row in client.query(&sql(CONSTRAINT_QUIRKS), &[&oid]).map_err(pg_err)? {
+        if let Some(quirk) = row.get::<_, Option<String>>(1) {
+            return Err(unmodelled(format!("{name}: constraint {} {quirk}", row.get::<_, String>(0))));
+        }
     }
 
     let pk_columns: Vec<String> =
@@ -204,19 +313,48 @@ fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, na
     let primary_key = (!pk_columns.is_empty()).then_some(PrimaryKey { columns: pk_columns });
 
     let mut indexes = BTreeMap::new();
-    for row in client.query(INDEXES, &[&oid]).map_err(pg_err)? {
+    for row in client.query(&sql(INDEXES), &[&oid]).map_err(pg_err)? {
         let index_name: String = row.get(0);
+        let refuse = |what: &str| Err(unmodelled(format!("{name}: index {index_name} {what}")));
+        let method: String = row.get(4);
         if row.get::<_, bool>(3) {
-            return Err(Error::Database(format!(
-                "{name}: index {index_name} uses expressions or a WHERE clause, which ruin does not model yet"
-            )));
+            return refuse("uses expressions or a WHERE clause");
+        }
+        if method != "btree" {
+            return refuse(&format!("uses the {method} access method"));
+        }
+        if row.get::<_, bool>(5) {
+            return refuse("has INCLUDE columns");
+        }
+        if row.get::<_, bool>(6) {
+            return refuse("orders a column DESC or NULLS FIRST");
+        }
+        if let Some(quirk) = row.get::<_, Option<String>>(7) {
+            return refuse(&format!("uses {quirk}"));
         }
         indexes
             .insert(index_name.clone(), Index { name: index_name, unique: row.get(1), columns: row.get(2) });
     }
 
     let mut foreign_keys = Vec::new();
-    for row in client.query(FOREIGN_KEYS, &[&oid]).map_err(pg_err)? {
+    for row in client.query(&sql(FOREIGN_KEYS), &[&oid]).map_err(pg_err)? {
+        let fk_name: String = row.get(0);
+        let ref_table: String = row.get(1);
+        let refuse = |what: String| Err(unmodelled(format!("{name}: foreign key {fk_name} {what}")));
+        if let Some(schema) = row.get::<_, Option<String>>(6) {
+            return refuse(format!("references {schema}.{ref_table}, a table in another schema"));
+        }
+        match row.get::<_, String>(7).as_str() {
+            "s" => {}
+            "f" => return refuse("is MATCH FULL".into()),
+            _ => return refuse("is MATCH PARTIAL".into()),
+        }
+        if row.get::<_, bool>(8) {
+            return refuse("is DEFERRABLE".into());
+        }
+        if row.get::<_, bool>(9) {
+            return refuse("sets only some columns ON DELETE SET NULL/DEFAULT (...)".into());
+        }
         let action = |code: String| match code.as_str() {
             "a" => Ok(ReferentialAction::NoAction),
             "r" => Ok(ReferentialAction::Restrict),
@@ -226,8 +364,8 @@ fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, na
             other => Err(Error::Database(format!("unknown referential action code `{other}`"))),
         };
         foreign_keys.push(ForeignKey {
-            name: Some(row.get(0)),
-            ref_table: row.get(1),
+            name: Some(fk_name.clone()),
+            ref_table,
             columns: row.get(2),
             ref_columns: row.get(3),
             on_delete: action(row.get(4))?,

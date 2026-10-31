@@ -230,19 +230,44 @@ impl Dialect for PostgresDialect {
         }
     }
 
+    /// Only an exact `name` or `name(args)` maps to a neutral type, and only with the arguments
+    /// that type carries. Anything else (arrays, `timestamp(3)`, `time with time zone`, ...) stays
+    /// `native(...)` verbatim, so nothing is silently dropped.
     fn parse_native_type(&self, native: &str) -> LogicalType {
-        let (base, args) = split_type_name(native);
-        match lookup_alias(ALIASES, &base) {
-            Some(family) => family.with_args(&args),
-            None => LogicalType::Native(native.trim().to_string()),
-        }
+        let native = native.trim();
+        let neutral = || {
+            let (base, args) = split_type_name(native);
+            let open = native.find('(');
+            // Nothing may follow the closing parenthesis (`[]`, `with time zone`, ...).
+            if open.is_some_and(|_| !native.ends_with(')')) || base.contains(['[', ')']) {
+                return None;
+            }
+            let written = open.map_or(0, |o| native[o + 1..native.len() - 1].split(',').count());
+            if args.len() != written {
+                return None;
+            }
+            let family = lookup_alias(ALIASES, &base)?;
+            let max_args = match family {
+                Family::Decimal => 2,
+                Family::Varchar | Family::Char => 1,
+                _ => 0,
+            };
+            (args.len() <= max_args).then(|| family.with_args(&args))
+        };
+        neutral().unwrap_or_else(|| LogicalType::Native(native.to_string()))
     }
 
+    /// Native types are compared in `format_type`'s spelling, so `native("timestamptz(0)")` or
+    /// `native("int[]")` in a schema file matches what the catalog reports.
     fn types_equivalent(&self, a: &LogicalType, b: &LogicalType) -> bool {
-        match (a, b) {
-            (LogicalType::Native(x), LogicalType::Native(y)) => x.eq_ignore_ascii_case(y),
-            _ => a == b,
-        }
+        let canonical = |t: &LogicalType| match t {
+            LogicalType::Native(s) => match self.parse_native_type(&canonical_native(s)) {
+                LogicalType::Native(s) => LogicalType::Native(s.to_ascii_lowercase()),
+                neutral => neutral,
+            },
+            other => other.clone(),
+        };
+        canonical(a) == canonical(b)
     }
 
     /// `pg_get_expr` reports defaults with casts and lower-case keywords (`'draft'::text`,
@@ -366,6 +391,50 @@ impl Dialect for PostgresDialect {
     }
 }
 
+/// A native type in `format_type`'s spelling: `timestamptz(0)` → `timestamp(0) with time zone`,
+/// `time(3)` → `time(3) without time zone`, `varchar(20)[]` → `character varying(20)[]`.
+fn canonical_native(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let mut elem = s.as_str();
+    let mut dims = 0;
+    while let Some(rest) = elem.strip_suffix("[]") {
+        elem = rest.trim_end();
+        dims += 1;
+    }
+    let (base, precision) = match elem.find('(') {
+        Some(open) if elem.ends_with(')') => (&elem[..open], &elem[open..]),
+        _ => (elem, ""),
+    };
+    let elem = match base.trim() {
+        "timestamptz" => format!("timestamp{precision} with time zone"),
+        "timetz" => format!("time{precision} with time zone"),
+        "timestamp" | "time" if !precision.is_empty() => {
+            format!("{}{precision} without time zone", base.trim())
+        }
+        _ => match PostgresDialect::default().parse_native_type(elem) {
+            LogicalType::Native(_) => elem.to_string(),
+            neutral => catalog_spelling(&neutral),
+        },
+    };
+    // Postgres does not enforce array dimensions; `format_type` always says `[]`.
+    format!("{elem}{}", if dims > 0 { "[]" } else { "" })
+}
+
+/// How `format_type` spells a neutral type (used for array elements).
+fn catalog_spelling(ty: &LogicalType) -> String {
+    match ty {
+        LogicalType::Varchar { len: Some(n) } => format!("character varying({n})"),
+        LogicalType::Varchar { len: None } => "character varying".into(),
+        LogicalType::Char { len } => format!("character({})", len.unwrap_or(1)),
+        LogicalType::Decimal { precision: Some(p), scale } => format!("numeric({p},{})", scale.unwrap_or(0)),
+        LogicalType::Timestamp { tz: false } => "timestamp without time zone".into(),
+        LogicalType::Timestamp { tz: true } => "timestamp with time zone".into(),
+        LogicalType::Time => "time without time zone".into(),
+        LogicalType::Float { bits: 64 } => "double precision".into(),
+        other => PostgresDialect::default().render_type(other),
+    }
+}
+
 /// The leading `'...'` string literal of `s` (with `''` escapes), if it starts with one.
 fn quoted_literal_prefix(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
@@ -408,6 +477,52 @@ mod tests {
         assert_eq!(d.parse_native_type("int8"), LogicalType::Int { bits: 64 });
         assert_eq!(d.parse_native_type("timestamp with time zone"), LogicalType::Timestamp { tz: true });
         assert_eq!(d.parse_native_type("citext"), LogicalType::Native("citext".into()));
+        assert_eq!(
+            d.parse_native_type("numeric(10,2)"),
+            LogicalType::Decimal { precision: Some(10), scale: Some(2) }
+        );
+    }
+
+    /// Anything the neutral types can't hold exactly stays native, verbatim.
+    #[test]
+    fn keeps_unmodelled_type_details() {
+        let d = PostgresDialect::default();
+        for ty in [
+            "timestamp(0) with time zone",
+            "timestamp(3) without time zone",
+            "time(3) with time zone",
+            "time with time zone",
+            "character varying(20)[]",
+            "numeric(10,2)[]",
+            "integer[]",
+            "text[]",
+            "bit(1)",
+            "interval",
+        ] {
+            assert_eq!(d.parse_native_type(ty), LogicalType::Native(ty.into()), "{ty}");
+        }
+    }
+
+    /// Hand-written native spellings match the catalog's, so they converge.
+    #[test]
+    fn native_spellings_compare_as_the_catalog_reports_them() {
+        let d = PostgresDialect::default();
+        let n = |s: &str| LogicalType::Native(s.into());
+        for (written, catalog) in [
+            ("timestamptz(0)", "timestamp(0) with time zone"),
+            ("TIMESTAMP(3)", "timestamp(3) without time zone"),
+            ("timetz", "time with time zone"),
+            ("varchar(20)[]", "character varying(20)[]"),
+            ("numeric(10, 2)[]", "numeric(10,2)[]"),
+            ("int[]", "integer[]"),
+            ("text[][]", "text[]"),
+        ] {
+            // Postgres doesn't track array dimensions: `text[][]` is `text[]`.
+            assert!(d.types_equivalent(&n(written), &n(catalog)), "{written} vs {catalog}");
+        }
+        assert!(d.types_equivalent(&n("integer"), &LogicalType::Int { bits: 32 }));
+        assert!(!d.types_equivalent(&n("timestamptz(0)"), &n("timestamp(0) without time zone")));
+        assert!(!d.types_equivalent(&n("varchar(20)[]"), &LogicalType::Varchar { len: Some(20) }));
     }
 
     #[test]
