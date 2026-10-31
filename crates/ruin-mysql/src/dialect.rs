@@ -350,6 +350,19 @@ impl Dialect for MysqlDialect {
 
     fn hazards(&self, op: &LogicalOp) -> Vec<Hazard> {
         let mut hazards = op.hazards();
+        // MySQL does not refuse a NOT NULL column without a default on a table with rows: it
+        // silently fills them with the type's implicit default.
+        if let LogicalOp::AddColumn { table, column } = op
+            && !column.nullable
+            && column.default.is_none()
+        {
+            hazards.retain(|h| !matches!(h, Hazard::MayFail(_)));
+            hazards.push(Hazard::MayFail(format!(
+                "{table}.{} is NOT NULL without a default: MySQL does not fail, but fills existing rows with \
+                 the type's implicit default ('' or 0) rather than real values",
+                column.name
+            )));
+        }
         if let LogicalOp::AlterColumn { table, from, to } = op
             && !self.types_equivalent(&from.ty, &to.ty)
         {

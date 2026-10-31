@@ -217,16 +217,26 @@ impl OptimizerRule for RecreateDependentViews {
 
     fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
         let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        // Columns retyped or dropped in place: only views that read them need recreating.
+        let mut touched_columns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for op in &ops {
+            match op {
+                // Views care about a column's type, not its nullability or default.
+                LogicalOp::AlterColumn { table, from, to }
+                    if !ctx.dialect.types_equivalent(&from.ty, &to.ty) =>
+                {
+                    touched_columns.entry(table.clone()).or_default().insert(to.name.clone());
+                }
+                LogicalOp::DropColumn { table, column } => {
+                    touched_columns.entry(table.clone()).or_default().insert(column.name.clone());
+                }
+                _ => {}
+            }
+        }
         let mut touched: BTreeSet<String> = ops
             .iter()
             .filter_map(|op| match op {
-                // Views care about a column's type, not its nullability or default.
-                LogicalOp::AlterColumn { table, from, to } => {
-                    (!ctx.dialect.types_equivalent(&from.ty, &to.ty)).then(|| table.clone())
-                }
-                LogicalOp::DropColumn { table, .. } | LogicalOp::RenameColumn { table, .. } => {
-                    Some(table.clone())
-                }
+                LogicalOp::RenameColumn { table, .. } => Some(table.clone()),
                 LogicalOp::RebuildTable { to, .. } => Some(to.name.clone()),
                 LogicalOp::RenameTable { to, .. } => Some(to.clone()),
                 LogicalOp::DropTable { table } => Some(table.name.clone()),
@@ -253,7 +263,14 @@ impl OptimizerRule for RecreateDependentViews {
         loop {
             let mut changed = false;
             for view in ctx.current.views.values() {
-                if dropped.contains(&view.name) || !view.depends_on.iter().any(|d| touched.contains(d)) {
+                let reads_touched_column = view.depends_on.iter().any(|d| {
+                    touched_columns
+                        .get(d)
+                        .is_some_and(|cols| cols.iter().any(|c| crate::views::may_read_column(&view.sql, c)))
+                });
+                if dropped.contains(&view.name)
+                    || !(reads_touched_column || view.depends_on.iter().any(|d| touched.contains(d)))
+                {
                     continue;
                 }
                 ops.push(LogicalOp::DropView { view: view.clone() });
@@ -291,6 +308,7 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
             | LogicalOp::RecreateEnum { .. }
             | LogicalOp::Backfill { .. }
             | LogicalOp::VerifyFilled { .. }
+            | LogicalOp::VerifyEvaluates { .. }
             | LogicalOp::CreateSync { .. }
             | LogicalOp::DropSync { .. }
     )
@@ -364,10 +382,19 @@ impl OptimizerRule for DependencyOrder {
 
 fn phase(op: &LogicalOp) -> u8 {
     match op {
+        // Checks first where nothing forces otherwise, so a failing one stops the plan before
+        // anything changes (MySQL commits each DDL statement on its own).
+        LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => 0,
+        _ => 1 + change_phase(op),
+    }
+}
+
+fn change_phase(op: &LogicalOp) -> u8 {
+    match op {
+        LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => 0,
         LogicalOp::RenameTable { .. }
         | LogicalOp::RenameColumn { .. }
         | LogicalOp::DropView { .. }
-        | LogicalOp::VerifyFilled { .. }
         | LogicalOp::DropSync { .. } => 0,
         LogicalOp::DropForeignKey { .. }
         | LogicalOp::DropIndex { .. }
@@ -385,9 +412,14 @@ fn phase(op: &LogicalOp) -> u8 {
         | LogicalOp::AddCheck { .. }
         | LogicalOp::AddUnique { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
-        LogicalOp::Backfill { .. } | LogicalOp::CreateSync { .. } => 5,
+        LogicalOp::CreateSync { .. } => 5,
         LogicalOp::CreateView { .. } => 7,
-        LogicalOp::DropEnum { .. } => 8,
+        // Backfills come last unless something must follow them (tightening, dropping the
+        // source): they may run outside the transaction, batch by batch, and views recreated
+        // around the plan's DDL should be back before that starts rather than missing until the
+        // backfill ends.
+        LogicalOp::Backfill { .. } => 8,
+        LogicalOp::DropEnum { .. } => 9,
     }
 }
 
@@ -461,7 +493,8 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     }
     if let CreateView { view } = b {
         let after = match a {
-            DropView { .. } => false,
+            // Backfills change rows, not shape: the view can be back before they start.
+            DropView { .. } | Backfill { .. } => false,
             _ => view.depends_on.iter().any(|d| d == a.table_name()),
         };
         if after {
@@ -516,10 +549,13 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     match (a, b) {
         // A verification runs before anything else on its table (so a failure aborts before any
         // change), except renames, which it must see.
-        (VerifyFilled { .. }, RenameTable { .. } | RenameColumn { .. } | VerifyFilled { .. }) => false,
-        (VerifyFilled { .. }, _) => true,
-        (RenameTable { .. } | RenameColumn { .. }, VerifyFilled { .. }) => true,
-        (_, VerifyFilled { .. }) => false,
+        (
+            VerifyFilled { .. } | VerifyEvaluates { .. },
+            RenameTable { .. } | RenameColumn { .. } | VerifyFilled { .. } | VerifyEvaluates { .. },
+        ) => false,
+        (VerifyFilled { .. } | VerifyEvaluates { .. }, _) => true,
+        (RenameTable { .. } | RenameColumn { .. }, VerifyFilled { .. } | VerifyEvaluates { .. }) => true,
+        (_, VerifyFilled { .. } | VerifyEvaluates { .. }) => false,
         // Sync triggers go in once the columns exist (and before backfilling, so rows written
         // meanwhile are covered), and come out before columns they read change or go.
         (AddColumn { .. } | RebuildTable { .. } | CreateTable { .. }, CreateSync { .. }) => true,

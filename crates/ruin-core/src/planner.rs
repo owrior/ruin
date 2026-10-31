@@ -43,6 +43,11 @@ pub struct Plan {
     /// Lifecycle stages the database had when the plan was made.
     #[serde(default)]
     pub recorded_stages: Stages,
+    /// Features whose move to contract this plan does not record, because their drops were
+    /// deferred (`--apply-non-destructive`): they stay at their previous stage until the old
+    /// structures are actually gone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_back: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,6 +67,10 @@ pub struct PlanOptions {
     pub feature_stages: Stages,
     /// Stages the database had recorded when planning; a saved plan is stale if they change.
     pub recorded_stages: Stages,
+    /// Columns that must already exist in the database when their table does: the old columns a
+    /// `replaces` derives without declaring them, as `(feature, table, column)`. A missing one is
+    /// almost certainly a typo, and planning on would add an empty column and drop the real one.
+    pub existing_columns: Vec<(String, String, String)>,
 }
 
 impl PlanOptions {
@@ -117,10 +126,21 @@ pub fn plan(
     crate::views::resolve_dependencies(&mut desired_n);
     // From here on, "current" means current with renames applied.
     let (current_n, renames) = resolve_renames(&current_n, &desired_n)?;
+    for (feature, table, column) in &options.existing_columns {
+        if let Some(have) = current_n.tables.get(table)
+            && !have.columns.contains_key(column)
+        {
+            return Err(Error::Schema(format!(
+                "feature {feature}: {table}.{column} is the column a `replaces` replaces, but the database has \
+                 no such column. Check `replaces {{ column = column.<name> }}` names the existing column"
+            )));
+        }
+    }
 
     let deferred =
         if options.defer_destructive { retain_destructive(&current_n, &mut desired_n) } else { Vec::new() };
 
+    let held_back = held_back_features(&deferred, options);
     let mut logical = diff(&current_n, &desired_n, dialect);
     logical.nodes.splice(0..0, LogicalPlan::from_ops(renames).nodes);
     let key_of = |table: &str| {
@@ -138,6 +158,27 @@ pub fn plan(
             source: b.source.clone(),
             key: key_of(&b.table),
             batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
+        }))
+        .nodes,
+    );
+    // A transform a sync trigger computes is tried on every existing row first: if it fails on
+    // some value, the plan stops before the trigger exists (which would fail the old app's
+    // writes of such values).
+    logical.nodes.extend(
+        LogicalPlan::from_ops(options.backfills.iter().filter_map(|b| {
+            let crate::lifecycle::BackfillSource::Sql(expr) = &b.source else { return None };
+            let synced = desired_n.syncs.values().any(|s| s.table == b.table && s.column == b.column);
+            let have = current_n.tables.get(&b.table)?;
+            let want = desired_n.tables.get(&b.table)?;
+            let reads_existing = crate::views::referenced_columns(expr)
+                .iter()
+                .filter(|c| want.columns.keys().any(|w| w.eq_ignore_ascii_case(c)))
+                .all(|c| have.columns.keys().any(|h| h.eq_ignore_ascii_case(c)));
+            (synced && reads_existing).then(|| LogicalOp::VerifyEvaluates {
+                table: b.table.clone(),
+                column: b.column.clone(),
+                expr: expr.clone(),
+            })
         }))
         .nodes,
     );
@@ -170,9 +211,47 @@ pub fn plan(
         physical,
         deferred,
         expression_sources: expression_sources(&desired_n),
-        feature_stages: options.feature_stages.clone(),
+        feature_stages: options
+            .feature_stages
+            .iter()
+            .map(|(f, s)| match held_back.contains(f) {
+                true => (
+                    f.clone(),
+                    options.recorded_stages.get(f).copied().unwrap_or(crate::lifecycle::Stage::Off),
+                ),
+                false => (f.clone(), *s),
+            })
+            .collect(),
         recorded_stages: options.recorded_stages.clone(),
+        held_back,
     })
+}
+
+/// Lifecycle features moving to contract whose drops (the old structures) were deferred.
+fn held_back_features(deferred: &[Deferred], options: &PlanOptions) -> Vec<String> {
+    use crate::lifecycle::{Element, Stage};
+    let mut held: Vec<String> = options
+        .bindings
+        .iter()
+        .filter(|b| {
+            let to = options.feature_stages.get(&b.feature).copied().unwrap_or(Stage::Off);
+            let from = options.recorded_stages.get(&b.feature).copied().unwrap_or(Stage::Off);
+            to == Stage::Contract && from < Stage::Contract
+        })
+        .filter(|b| {
+            deferred.iter().any(|d| match (d, &b.element) {
+                (Deferred::DropTable { table }, Element::Table { table: t }) => t == table,
+                (Deferred::DropColumn { table, column, .. }, Element::Column { table: t, column: c }) => {
+                    t == table && c == column
+                }
+                _ => false,
+            })
+        })
+        .map(|b| b.feature.clone())
+        .collect();
+    held.sort();
+    held.dedup();
+    held
 }
 
 /// Engines without enum types enforce enum columns with a generated check instead:

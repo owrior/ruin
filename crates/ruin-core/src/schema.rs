@@ -362,6 +362,9 @@ impl Schema {
             {
                 problems.push(format!("view {}: depends on unknown table or view {dep}", view.name));
             }
+            for col in crate::views::unknown_columns(&view.sql, self) {
+                problems.push(format!("view {}: reads {col}, which does not exist", view.name));
+            }
         }
         problems.extend(crate::validate::neutral_problems(self));
         if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }

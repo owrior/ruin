@@ -272,6 +272,7 @@ impl Dialect for SqliteDialect {
             | LogicalOp::RebuildTable { .. }
             | LogicalOp::Backfill { .. }
             | LogicalOp::VerifyFilled { .. }
+            | LogicalOp::VerifyEvaluates { .. }
             | LogicalOp::CreateSync { .. }
             | LogicalOp::DropSync { .. } => true,
             // Never planned: SQLite has no native enums.

@@ -11,10 +11,10 @@ expression: "$crate :: recipe_rename(& mut * db)"
 #2 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1, #0)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
-#3 ~ backfill users.email_address  (after #1, #2, #0)  [email_rename]
-      from email, where email_address is null, 1000 rows at a time
-#4 + create view user_emails  (after #1, #2, #3, #0)
+#3 + create view user_emails  (after #1, #2, #0)
       SELECT id, email FROM users
+#4 ~ backfill users.email_address  (after #1, #2, #0)  [email_rename]
+      from email, where email_address is null, 1000 rows at a time
 
 Plan: 1 to add, 2 to change, 1 to replace, 0 to destroy.
 === contract

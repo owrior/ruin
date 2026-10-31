@@ -145,6 +145,15 @@ pub enum LogicalOp {
         table: String,
         column: String,
     },
+    /// Abort unless `expr` evaluates without error for every row of `table` (run before sync
+    /// triggers that compute it are installed, so a transform that fails on existing data stops
+    /// the plan instead of leaving a trigger that makes the old app's writes fail).
+    VerifyEvaluates {
+        table: String,
+        /// The column the expression fills.
+        column: String,
+        expr: String,
+    },
     RenameTable {
         from: String,
         to: String,
@@ -281,6 +290,7 @@ impl LogicalOp {
             LogicalOp::RenameColumn { table, .. }
             | LogicalOp::Backfill { table, .. }
             | LogicalOp::VerifyFilled { table, .. }
+            | LogicalOp::VerifyEvaluates { table, .. }
             | LogicalOp::AddColumn { table, .. }
             | LogicalOp::DropColumn { table, .. }
             | LogicalOp::AlterColumn { table, .. }
@@ -326,6 +336,18 @@ impl LogicalOp {
             }
             LogicalOp::AddCheck { table, check } => {
                 vec![Hazard::MayFail(format!("{table}: fails if existing rows violate check {}", check.name))]
+            }
+            LogicalOp::CreateSync { sync } => {
+                let transform = |v: Option<&BackfillSource>| matches!(v, Some(BackfillSource::Sql(_)));
+                if transform(sync.source.as_ref()) || transform(sync.reverse.as_ref().map(|r| &r.value)) {
+                    vec![Hazard::MayFail(format!(
+                        "{}: old-app writes fail if the transform errors on a value they write (e.g. a value \
+                         that does not convert); check the expression handles every value",
+                        sync.table
+                    ))]
+                } else {
+                    Vec::new()
+                }
             }
             LogicalOp::AddUnique { table, unique } => vec![Hazard::MayFail(format!(
                 "{table}: fails if existing rows have duplicate ({})",
@@ -405,7 +427,7 @@ impl LogicalOp {
             | LogicalOp::RenameTable { .. }
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::Backfill { .. } => '~',
-            LogicalOp::VerifyFilled { .. } => '?',
+            LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => '?',
             LogicalOp::RebuildTable { .. } | LogicalOp::RecreateEnum { .. } => '±',
         }
     }
@@ -450,6 +472,10 @@ impl LogicalOp {
             LogicalOp::VerifyFilled { table, column } => (
                 format!("verify {table}.{column} has no NULL rows"),
                 vec!["required before it is tightened".into()],
+            ),
+            LogicalOp::VerifyEvaluates { table, column, expr } => (
+                format!("verify {expr} evaluates for every row of {table}"),
+                vec![format!("before installing the trigger that fills {column} with it")],
             ),
             LogicalOp::CreateView { view } => (
                 format!("create view {}", view.name),
@@ -666,7 +692,7 @@ impl LogicalPlan {
         let mut s = Summary { replace: replaced.len(), ..Summary::default() };
         for op in self.ops() {
             if op.replacement_key().is_some_and(|(_, k)| replaced.contains(&k))
-                || matches!(op, LogicalOp::VerifyFilled { .. })
+                || matches!(op, LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. })
             {
                 continue;
             }

@@ -289,12 +289,29 @@ fn print_migrations(plan: &Plan) {
             let in_progress = matches!(to, Stage::Expand | Stage::Migrate);
             (moving || in_progress).then(|| {
                 let stage = if moving { format!("{from} -> {to}") } else { to.to_string() };
-                format!("  {feature}: {stage}\n    next: {}", to.guidance(feature))
+                format!("  {feature}: {stage}\n    next: {}", to.guidance_after(from, feature))
             })
         })
         .collect();
     if !lines.is_empty() {
         println!("Migrations in progress:\n{}\n", lines.join("\n"));
+    }
+    for feature in &plan.held_back {
+        let stage = plan.feature_stages.get(feature).copied().unwrap_or(Stage::Off);
+        println!(
+            "Note: {feature}'s drops are deferred, so it stays recorded at {stage} rather than contract. \
+             Apply with --allow-destructive to finish the move.\n"
+        );
+    }
+}
+
+/// Warnings from loading the schema files: allowed, but probably not what was meant.
+fn print_warnings(loaded: &Loaded) {
+    for warning in &loaded.warnings {
+        println!("Warning: {warning}");
+    }
+    if !loaded.warnings.is_empty() {
+        println!();
     }
 }
 
@@ -319,7 +336,16 @@ fn plan_options(
         bindings: desired.bindings.clone(),
         feature_stages: desired.stages.clone(),
         recorded_stages: recorded,
+        existing_columns: desired.existing_columns.clone(),
     })
+}
+
+/// Whether applying `plan` changes the stages recorded in the database, even with no DDL to run
+/// (e.g. a `tighten` whose column is already relaxed).
+fn moves_stages(plan: &Plan) -> bool {
+    plan.feature_stages
+        .iter()
+        .any(|(feature, stage)| plan.recorded_stages.get(feature).copied().unwrap_or(Stage::Off) != *stage)
 }
 
 /// Engines without transactional DDL (MySQL) can't roll a failed plan back.
@@ -360,9 +386,10 @@ fn failed_checks(db: &mut dyn Database, plan: &Plan) -> Result<Vec<String>> {
     let mut failures = Vec::new();
     for step in &plan.physical.steps {
         if let StepKind::Check { expect, message } = &step.kind {
-            let got = db.query_scalar(&step.sql)?.unwrap_or_default();
-            if got != *expect {
-                failures.push(format!("{message} (found {got})"));
+            match db.query_scalar(&step.sql) {
+                Ok(got) if got.as_deref().unwrap_or_default() == expect => {}
+                Ok(got) => failures.push(format!("{message} (found {})", got.unwrap_or_default())),
+                Err(e) => failures.push(format!("{message} ({e})")),
             }
         }
     }
@@ -391,6 +418,7 @@ fn main() -> Result<()> {
             let options = plan_options(db.as_mut(), &current, &desired, *non_destructive, *allow_skip)?;
             let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
             print_features(&desired.features);
+            print_warnings(&desired);
             print_migrations(&plan);
             print_plan(&plan);
             print_atomicity(db.dialect(), &plan);
@@ -440,6 +468,7 @@ fn main() -> Result<()> {
                 None => {
                     let desired = cli.desired()?;
                     print_features(&desired.features);
+                    print_warnings(&desired);
                     let options =
                         plan_options(db.as_mut(), &current, &desired, *apply_non_destructive, *allow_skip)?;
                     ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?
@@ -464,7 +493,20 @@ fn main() -> Result<()> {
                     list.join("\n")
                 );
             }
+            if plan.is_empty() && !moves_stages(&plan) {
+                return Ok(());
+            }
             if plan.is_empty() {
+                // Nothing to run, but the stage still moves: record it, or the next move would be
+                // checked against the old stage.
+                state::apply(db.as_mut(), &plan)?;
+                let stages: Vec<String> = plan
+                    .feature_stages
+                    .iter()
+                    .filter(|(f, s)| plan.recorded_stages.get(*f).copied().unwrap_or(Stage::Off) != **s)
+                    .map(|(f, s)| format!("{f} = {s}"))
+                    .collect();
+                println!("\nRecorded {} (no schema changes needed).", stages.join(", "));
                 return Ok(());
             }
             // A saved plan was already reviewed when it was written.
@@ -518,6 +560,7 @@ fn main() -> Result<()> {
                 None => desired.schema.validate().map_err(anyhow::Error::msg)?,
             }
             print_features(&desired.features);
+            print_warnings(&desired);
             // Every lifecycle feature must be able to reach contract (e.g. views switchable).
             for (feature, value) in &desired.features {
                 if matches!(value, FeatureValue::Stage(s) if *s < Stage::Contract) {
@@ -654,19 +697,41 @@ impl FeatureTable {
     fn ready_to_finish(&self) -> Vec<String> {
         self.rows
             .iter()
-            .filter(|(_, (lifecycle, values))| {
-                *lifecycle && self.stages(values).all(|s| s == Stage::Contract)
+            .filter(|(name, (lifecycle, values))| {
+                *lifecycle
+                    && self.stages(values).all(|s| s == Stage::Contract)
+                    && self.recorded_contract(name)
             })
             .map(|(name, _)| name.clone())
             .collect()
     }
 
-    fn status(&self, values: &[FeatureValue]) -> &'static str {
+    /// With --live, whether every reachable database has recorded contract for `feature`.
+    fn recorded_contract(&self, feature: &str) -> bool {
+        self.recorded.as_ref().is_none_or(|recorded| {
+            recorded.iter().flatten().all(|stages| stages.get(feature) == Some(&Stage::Contract))
+        })
+    }
+
+    /// Features some database has recorded a stage for that no environment's schema declares.
+    fn undeclared(&self) -> BTreeMap<String, Vec<String>> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (env, stages) in self.envs.iter().zip(self.recorded.iter().flatten()) {
+            for (feature, stage) in stages.iter().flatten() {
+                if !self.rows.contains_key(feature) {
+                    out.entry(feature.clone()).or_default().push(format!("{env}: {stage}"));
+                }
+            }
+        }
+        out
+    }
+
+    fn status(&self, feature: &str, values: &[FeatureValue]) -> &'static str {
         let stages: Vec<Stage> = self.stages(values).collect();
         if stages.is_empty() {
             ""
         } else if stages.iter().all(|s| *s == Stage::Contract) {
-            "ready to finish"
+            if self.recorded_contract(feature) { "ready to finish" } else { "in progress (databases behind)" }
         } else if stages.iter().any(|s| matches!(s, Stage::Expand | Stage::Migrate))
             || stages.windows(2).any(|w| w[0] != w[1])
         {
@@ -700,7 +765,7 @@ impl FeatureTable {
                 }
                 row.push(cell);
             }
-            row.push(match self.status(values) {
+            row.push(match self.status(feature, values) {
                 "" => String::new(),
                 status => format!("<- {status}"),
             });
@@ -713,6 +778,13 @@ impl FeatureTable {
             let line: Vec<String> =
                 row.iter().enumerate().map(|(c, cell)| format!("{cell:<w$}", w = widths[c])).collect();
             println!("{}", line.join("  ").trim_end());
+        }
+        for (feature, envs) in self.undeclared() {
+            println!(
+                "\n{feature} is recorded in a database ({}) but not declared in the schema files. If it was \
+                 finished, the next apply there clears the record; otherwise declare it again.",
+                envs.join(", ")
+            );
         }
     }
 }
@@ -781,8 +853,9 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         .bindings
         .iter()
         .filter_map(|b| match &b.element {
+            // A view `until` the feature is absent at contract: finishing deletes it instead.
             lifecycle::Element::View { view } if b.feature == name => {
-                Some((view.clone(), at_contract.schema.views[view].sql.clone()))
+                at_contract.schema.views.get(view).map(|v| (view.clone(), v.sql.clone()))
             }
             _ => None,
         })

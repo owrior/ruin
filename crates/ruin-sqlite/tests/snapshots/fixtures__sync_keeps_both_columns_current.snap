@@ -12,10 +12,10 @@ expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
 #2 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1, #0)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
-#3 ~ backfill users.email_address  (after #1, #2, #0)  [email_rename]
-      from email, where email_address is null, 1000 rows at a time
-#4 + create view user_emails  (after #1, #2, #3, #0)
+#3 + create view user_emails  (after #1, #2, #0)
       SELECT id, email FROM users
+#4 ~ backfill users.email_address  (after #1, #2, #0)  [email_rename]
+      from email, where email_address is null, 1000 rows at a time
 
 Plan: 1 to add, 2 to change, 1 to replace, 0 to destroy.
 
@@ -41,11 +41,11 @@ CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e_fwd" AFTER UPDATE OF "em
 CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e_rev" AFTER UPDATE OF "email_address" ON "users" WHEN NEW."email_address" IS NOT OLD."email_address" AND NEW."email" IS OLD."email" AND NEW."email_address" IS NOT NEW."email" BEGIN UPDATE "users" SET "email" = "email_address" WHERE "id" = NEW."id"; END;
 
 -- #3
--- (repeated until no rows change)
-UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
+CREATE VIEW "user_emails" AS SELECT id, email FROM users;
 
 -- #4
-CREATE VIEW "user_emails" AS SELECT id, email FROM users;
+-- (repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === contract
 #0 - drop view user_emails  [email_rename]

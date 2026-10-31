@@ -149,8 +149,25 @@ pub trait SqlWriter {
             kind: StepKind::Check {
                 expect: "0".into(),
                 message: format!(
-                    "{table}.{column} still has rows with NULL, so contract cannot make it NOT NULL. Fill them \
-                     (for example, re-run the migrate stage's backfill, or fix rows whose source is NULL) and retry"
+                    "{table}.{column} still has rows with NULL, so it cannot be made NOT NULL (at contract, or \
+                     when rolling back to off). Fill them (for example, re-run the migrate stage's backfill, or \
+                     fix rows whose source is NULL) and retry"
+                ),
+            },
+        }
+    }
+
+    /// Evaluates `expr` over every row, so an expression that fails on existing data (a cast
+    /// that does not convert) fails here, before anything changes. Returns 0 otherwise.
+    fn verify_evaluates(&self, table: &str, column: &str, expr: &str) -> Statement {
+        Statement {
+            sql: format!("SELECT count(({expr})) * 0 FROM {}", self.quote_ident(table)),
+            transactional: true,
+            kind: StepKind::Check {
+                expect: "0".into(),
+                message: format!(
+                    "{table}.{column}'s transform `{expr}` fails on existing rows, so its sync trigger would \
+                     make the old app's writes fail. Fix the data or the expression and retry"
                 ),
             },
         }
@@ -291,6 +308,9 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             return Ok(vec![d.backfill(table, column, source, key, *batch_size)]);
         }
         LogicalOp::VerifyFilled { table, column } => return Ok(vec![d.verify_filled(table, column)]),
+        LogicalOp::VerifyEvaluates { table, column, expr } => {
+            return Ok(vec![d.verify_evaluates(table, column, expr)]);
+        }
         _ => {}
     }
     let sql = match op {
@@ -341,7 +361,9 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::RebuildTable { .. } | LogicalOp::AddEnumValue { .. } | LogicalOp::RecreateEnum { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
-        LogicalOp::Backfill { .. } | LogicalOp::VerifyFilled { .. } => unreachable!("lowered above"),
+        LogicalOp::Backfill { .. } | LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => {
+            unreachable!("lowered above")
+        }
         // Trigger syntax is engine-specific; dialects implement these in lower_op.
         LogicalOp::CreateSync { .. } | LogicalOp::DropSync { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });

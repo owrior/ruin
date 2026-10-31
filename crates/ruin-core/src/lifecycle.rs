@@ -48,12 +48,25 @@ impl Stage {
         }
     }
 
+    /// What to do after moving from `from` to this stage, for plan output.
+    pub fn guidance_after(self, from: Stage, feature: &str) -> String {
+        if self < from {
+            format!(
+                "rolled back from {from}: the new structures are removed and the old ones are back in \
+                 shape; set {feature} = \"expand\" to start again"
+            )
+        } else {
+            self.guidance(feature)
+        }
+    }
+
     /// What to do after reaching this stage, for plan output.
     pub fn guidance(self, feature: &str) -> String {
         match self {
             Stage::Off => format!("set {feature} = \"expand\" to start"),
             Stage::Expand => format!(
-                "deploy the app version that uses the new structures, then set {feature} = \"migrate\" to backfill"
+                "deploy the app version that uses the new structures, then set {feature} = \"migrate\" \
+                 (a catch-up backfill for rows old app instances wrote since)"
             ),
             Stage::Migrate => format!(
                 "once no old app instances remain, set {feature} = \"contract\" (removes the old structures)"
@@ -143,9 +156,19 @@ pub fn sync_name(
         .take(4)
         .map(|b| format!("{b:02x}"))
         .collect();
+    format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
+}
+
+/// `<table>_<column>`, cut to at most 40 bytes on a character boundary, so sync trigger names
+/// stay within identifier limits (63 bytes on Postgres, 64 on MySQL) even for non-ASCII names.
+pub fn sync_stem(table: &str, column: &str) -> String {
     let mut stem = format!("{table}_{column}");
-    stem.truncate(40);
-    format!("_ruin_sync_{stem}_{hash}")
+    let mut end = stem.len().min(40);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    stem.truncate(end);
+    stem
 }
 
 /// Rows per backfill batch unless `from { batch_size = ... }` says otherwise.
@@ -193,6 +216,18 @@ pub fn transitions<'a>(
         }
         let one_step = from.next() == Some(to) || (from == Stage::Expand && to == Stage::Off);
         if !one_step && !allow_skip && !database_empty {
+            if to < from {
+                let why = if from == Stage::Contract {
+                    "the old structures were removed at contract, so going back would recreate them empty"
+                } else {
+                    "rows written since expand may exist only in the new structures, which a rollback drops"
+                };
+                return Err(Error::Schema(format!(
+                    "feature {feature}: cannot move backwards from {from} to {to}. The supported rollback is \
+                     expand -> off (abandoning the migration before migrate); {why}. Set {feature} back to \
+                     \"{from}\", or pass --allow-skip to force it"
+                )));
+            }
             return Err(Error::Schema(format!(
                 "feature {feature}: cannot move from {from} to {to} in one apply. Stages advance one at a \
                  time (off -> expand -> migrate -> contract) so each step stays compatible with the app \
@@ -219,17 +254,24 @@ pub fn due_backfills<'a>(transitions: &[Transition<'_>], backfills: &'a [Backfil
         .collect()
 }
 
-/// Checks to run when features move into `contract`: every column a feature added (`from`) that
-/// is `NOT NULL` in its final shape must already be filled, or tightening it would fail midway.
-/// Only for features coming from expand or later, where those columns exist.
+/// Checks to run when features move into `contract`, or roll back to `off`: every column the
+/// feature binds that is `NOT NULL` in the target shape (at contract the columns it added, at off
+/// the old ones) must already be filled, or tightening it would fail midway. Only for features
+/// coming from expand or migrate, where those columns exist and were relaxed.
 pub fn due_verifications(
     transitions: &[Transition<'_>],
     desired: &crate::schema::Schema,
     bindings: &[Binding],
 ) -> Vec<Verification> {
+    // Moving into contract tightens the columns the feature added; rolling back to off re-tightens
+    // the old ones, which the new app may have left NULL. Either way the columns exist beforehand.
     let contracting: BTreeSet<&str> = transitions
         .iter()
-        .filter(|t| t.from >= Stage::Expand && t.from < Stage::Contract && t.to >= Stage::Contract)
+        .filter(|t| {
+            t.from >= Stage::Expand
+                && t.from < Stage::Contract
+                && (t.to >= Stage::Contract || t.to == Stage::Off)
+        })
         .map(|t| t.feature)
         .collect();
     bindings
@@ -332,9 +374,7 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
 fn introspected_sync_for(op: &LogicalOp, table: &str, column: &str) -> bool {
     match op {
         LogicalOp::DropSync { sync } if sync.column.is_empty() => {
-            let mut stem = format!("{table}_{column}");
-            stem.truncate(40);
-            sync.name.starts_with(&format!("_ruin_sync_{stem}_"))
+            sync.name.starts_with(&format!("_ruin_sync_{}_", sync_stem(table, column)))
         }
         _ => false,
     }
@@ -374,6 +414,54 @@ mod tests {
         let err = transitions(&recorded, &stages(&[("f", Stage::Contract)]), false, false).unwrap_err();
         assert!(err.to_string().contains("cannot move from expand to contract"), "{err}");
         assert!(transitions(&recorded, &stages(&[("f", Stage::Contract)]), false, true).is_ok());
+    }
+
+    #[test]
+    fn backwards_moves_are_not_called_skips() {
+        let recorded = stages(&[("f", Stage::Migrate)]);
+        let err = transitions(&recorded, &stages(&[("f", Stage::Expand)]), false, false).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("cannot move backwards from migrate to expand"), "{err}");
+        assert!(err.contains("expand -> off"), "{err}");
+        let recorded = stages(&[("f", Stage::Contract)]);
+        let err = transitions(&recorded, &stages(&[("f", Stage::Migrate)]), false, false).unwrap_err();
+        assert!(err.to_string().contains("removed at contract"), "{err}");
+        assert!(Stage::Off.guidance_after(Stage::Expand, "f").starts_with("rolled back from expand"));
+    }
+
+    #[test]
+    fn rolling_back_to_off_verifies_the_old_columns() {
+        let mut desired = crate::schema::Schema::default();
+        let mut users = crate::schema::Table::new("users");
+        let mut email = crate::schema::Column::new("email", crate::types::LogicalType::Text);
+        email.nullable = false;
+        users.columns.insert("email".into(), email);
+        desired.tables.insert("users".into(), users);
+        let bindings = [
+            Binding {
+                feature: "f".into(),
+                element: Element::Column { table: "users".into(), column: "email".into() },
+            },
+            Binding {
+                feature: "f".into(),
+                element: Element::Column { table: "users".into(), column: "email_address".into() },
+            },
+        ];
+        let back = [Transition { feature: "f", from: Stage::Expand, to: Stage::Off }];
+        let checks = due_verifications(&back, &desired, &bindings);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].column, "email");
+        // Nothing to check when the columns were never relaxed.
+        let start = [Transition { feature: "f", from: Stage::Off, to: Stage::Expand }];
+        assert!(due_verifications(&start, &desired, &bindings).is_empty());
+    }
+
+    #[test]
+    fn sync_names_cut_on_character_boundaries() {
+        let table = format!("{}é", "a".repeat(39));
+        let name = sync_name(&table, "mail", &BackfillSource::Column("email".into()), None);
+        assert!(name.len() <= 63, "{name}");
+        assert!(name.starts_with(&format!("_ruin_sync_{}_", "a".repeat(39))), "{name}");
     }
 
     #[test]

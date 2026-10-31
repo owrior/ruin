@@ -107,6 +107,17 @@ A constraint inherits the lifecycle of the columns it references: one on `email_
 with it, and one on `email` disappears with it. Check expressions are parsed to find their
 columns. No separate annotation is needed, though constraints accept `from`/`until` too.
 
+A constraint on the old column that has no counterpart on the new one (say `unique` on `email`
+but nothing on `email_address`) would silently vanish at contract, so `ruin plan` and
+`ruin validate` warn about it.
+
+A foreign key *referencing* a column of a copy pair follows the pair rather than the column:
+while both exist it keeps referencing the old column, which is filled (the new one is not
+backfilled yet, so pointing at it would reject existing rows); once the old one is gone, at
+contract, it references the new one. A key written against the old column is likewise moved to
+the new one at contract. This needs a primary key, unique constraint or unique index on the
+column it moves to.
+
 ## Backfill
 
 `backfill` fills the new column where it is NULL:
@@ -131,6 +142,8 @@ WHERE id IN (SELECT id FROM users
   writer anyway, and its table rebuilds need that transaction.
 - Resuming is free. An interrupted apply leaves the stage unrecorded, so the next apply runs the
   backfill again, and it picks up only the rows still NULL.
+- Backfills run after the plan's DDL, views included: a view recreated by the same plan is back
+  before the (possibly long, batch-committed) backfill starts.
 - `apply` reports how many rows were backfilled, and in how many batches.
 
 ## Sync triggers
@@ -170,6 +183,15 @@ Implementation:
   before contract drops the old column.
 - **SQLite rebuilds.** A rebuild drops a table's triggers, so ruin recreates them after any
   rebuild during the migration.
+- **Expressions.** A `sql()` transform (or `reverse`) may qualify columns with the table's own
+  name (`p.price`); inside trigger bodies those become `NEW.price`.
+- **Transforms that can fail.** A trigger computing a transform makes the old app's writes fail
+  whenever the transform errors on a value they write (a cast that does not convert), so plans
+  flag such triggers. Before installing one, the plan evaluates the transform over every
+  existing row (`SELECT count((expr)) * 0 FROM t`), so a transform that fails on existing data
+  stops the plan, up front and before anything changes, instead of failing in the backfill after
+  the trigger is already committed. (MySQL only warns on bad casts in a `SELECT`, so there the
+  check catches less.)
 
 `NOT NULL` stays relaxed even with triggers. Postgres could enforce it from expand, since its
 trigger fills the row before the check, but SQLite's `AFTER` triggers run only after the
@@ -189,7 +211,11 @@ and keeps the view's output names, so its readers are unaffected:
 | contract | `SELECT id, email_address AS email FROM users` | unchanged |
 
 - References are resolved through table aliases and qualified names. An unqualified name that
-  another table in the query also has is left alone.
+  another table in the query also has is ambiguous: switching it is refused (the view would
+  silently read the other table's column), with a request to qualify it.
+- A view selecting `*` from a table whose columns a feature changes gets different output
+  columns at each stage, so plans and `ruin validate` warn about it.
+- Any view reading a column that no table it reads has is an error, lifecycle or not.
 - Views that don't need switching keep their original text.
 - A view reading an absent column with no copy to switch to (say, a `sql()` backfill) is an
   error. `ruin validate` checks that every lifecycle feature can reach contract, so this shows
@@ -221,6 +247,9 @@ column "email_address" {
 - `using = sql("...")` transforms the value (say, a type change). In that case declare the old
   column, since its definition differs. Sync defaults to `"forward"`, or `"bidirectional"` if
   you give `reverse`.
+- A column cannot replace itself, and an old column can be replaced only once. A derived
+  (undeclared) old column must exist in the database whenever its table does; a plan otherwise
+  stops, since the name is almost certainly a typo.
 - Other options: `sync = "bidirectional" | "forward" | "none"`, `batch_size`.
 
 **Add `NOT NULL` to an existing column: `tighten`.**
@@ -260,6 +289,10 @@ NULL` must be 0):
 A failing check usually means rows whose backfill source is NULL, which no backfill can fill.
 Fix the data, then apply again.
 
+Rolling back from expand (or migrate, with `--allow-skip`) to off makes the old columns
+`NOT NULL` again, and the new app may have left them NULL, so the same checks run there, for
+the old columns.
+
 Without `sync`, a row that an old app instance *updates* after it was copied keeps the stale
 copy, because catch-up only fills NULLs. Sync triggers (below) close that gap.
 
@@ -271,10 +304,15 @@ configured stage against that record:
 - Allowed moves are staying put, one step forward, and expand → off (abandoning before anything
   was migrated).
 - Anything else is refused unless `--allow-skip` is given. Empty databases may skip, since there
-  is nothing to migrate.
+  is nothing to migrate. A backwards move other than expand → off is reported as such, with why
+  it is unsafe, rather than as a skip.
+- A move is recorded even when it needs no DDL (say, rolling back a `tighten`, whose column is
+  nullable until contract anyway).
 - Saved plans record the stages they were made against and go stale if those change.
 - Contract's drops are destructive, so plain `apply` refuses them; `--allow-destructive` applies
-  them and `--apply-non-destructive` defers them.
+  them and `--apply-non-destructive` defers them. Deferring them leaves the feature recorded at
+  its previous stage, since the old structures still exist; the next apply with
+  `--allow-destructive` completes the move.
 
 ## Seeing what is in progress
 
@@ -282,7 +320,8 @@ configured stage against that record:
   migrations in progress for that environment, with the next step for each.
 - `ruin features` shows every feature in every environment and flags lifecycle features that are
   *in progress* or *ready to finish*. `--live` also reads each database's recorded stage and
-  shows mismatches.
+  shows mismatches: a feature is only ready to finish once every database has recorded
+  contract, and features a database has recorded but no schema declares are listed.
 
 ```
 FEATURE       KIND       dev       staging           prod
@@ -294,7 +333,8 @@ email_rename  lifecycle  contract  migrate           expand (db: off)  <- in pro
 Once a feature is at contract everywhere, its `until` elements, `from` bindings and declaration
 are dead code. `ruin validate` points this out, and `ruin feature finish <name>` cleans up:
 
-- It deletes elements marked `until` the feature, and the constraints on them.
+- It deletes elements marked `until` the feature, and the constraints on them, including those
+  on an old column `replaces` derived without a declaration.
 - It drops `from` bindings, so those elements become permanent.
 - It removes the feature block and its `ruin.toml` entries.
 - Edits preserve formatting (via `hcl-edit` and `toml_edit`). It shows a diff and asks first.

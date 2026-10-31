@@ -68,6 +68,12 @@ pub struct Loaded {
     pub bindings: Vec<Binding>,
     /// `backfill` declarations on present columns.
     pub backfills: Vec<Backfill>,
+    /// Old columns that `replaces` derives without a declaration, while present, as
+    /// `(feature, table, column)`: they must already exist in the database.
+    pub existing_columns: Vec<(String, String, String)>,
+    /// Things that are allowed but probably not what was meant (e.g. a constraint on a replaced
+    /// column with no counterpart on the new one).
+    pub warnings: Vec<String>,
 }
 
 /// Loads a schema path (a directory of `.hcl` files, or one file) with feature overrides.
@@ -130,6 +136,8 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         bindings: Vec::new(),
         backfills: Vec::new(),
         column_copies: Vec::new(),
+        existing_columns: Vec::new(),
+        warnings: Vec::new(),
     };
     for (file, body) in &bodies {
         for block in body.blocks() {
@@ -162,6 +170,8 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         stages,
         bindings: parser.bindings,
         backfills: parser.backfills,
+        existing_columns: parser.existing_columns,
+        warnings: parser.warnings,
     })
 }
 
@@ -219,6 +229,8 @@ struct Parser<'a> {
     backfills: Vec<Backfill>,
     /// (feature, table, new column, old column) for every `backfill = column.<old>`, at any stage.
     column_copies: Vec<(String, String, String, String)>,
+    existing_columns: Vec<(String, String, String)>,
+    warnings: Vec<String>,
 }
 
 impl Parser<'_> {
@@ -269,10 +281,22 @@ impl Parser<'_> {
             let Some(rep) = column.body.blocks().find(|b| b.identifier.as_str() == "replaces") else {
                 continue;
             };
-            let rctx = format!("{ctx}, column {}, replaces", label(column)?);
+            let new = label(column)?;
+            let rctx = format!("{ctx}, column {new}, replaces");
             let feature = self.features.via(&rep.body, &rctx)?;
             if let Some(old) = attr(&rep.body, "column").and_then(|e| single_ref(e, "column")) {
-                replaced_by.insert(old, feature);
+                if old == new {
+                    return Err(invalid(format!(
+                        "{rctx}: a column cannot replace itself; `column` names the existing column `{new}` takes \
+                         over from"
+                    )));
+                }
+                if replaced_by.insert(old.clone(), feature).is_some() {
+                    return Err(invalid(format!(
+                        "{ctx}: column `{old}` is replaced by more than one column; each old column can be \
+                         replaced once"
+                    )));
+                }
             }
         }
 
@@ -305,6 +329,15 @@ impl Parser<'_> {
             let implicit_until =
                 if kind == "column" { replaced_by.get(&child_name).map(String::as_str) } else { None };
             let presence = self.features.presence(&child.body, &cctx, implicit_until)?;
+            let from_itself = |source: &Option<BackfillSource>| matches!(source, Some(BackfillSource::Column(c)) if *c == child_name);
+            if kind == "column"
+                && (presence.copy_of.as_deref() == Some(child_name.as_str())
+                    || from_itself(&presence.backfill))
+            {
+                return Err(invalid(format!(
+                    "{cctx}: a column cannot be backfilled from itself; name the column its data comes from"
+                )));
+            }
             let element = if kind == "column" {
                 Element::Column { table: name.clone(), column: child_name.clone() }
             } else {
@@ -424,6 +457,7 @@ impl Parser<'_> {
         if !self.admit(&presence, format!("{t}.{old}"), &new.body) {
             return Ok(());
         }
+        self.existing_columns.push((feature.to_string(), t.clone(), old.to_string()));
         let mut col = parse_column(new, ctx)?;
         col.name = old.to_string();
         col.renamed_from.clear();
@@ -439,9 +473,25 @@ impl Parser<'_> {
     /// They stay enforced while present: unique, check and foreign key constraints all accept
     /// NULL, which is how not-yet-backfilled rows look, so only NOT NULL needs relaxing.
     fn inherit_lifecycle(&mut self) {
+        self.warn_unmatched_constraints();
         let absent = &self.lifecycle_absent;
         let column_features = &self.column_features;
+        let copies = &self.column_copies;
+        // Column lists each table can be referenced by (primary key, unique constraints and
+        // indexes), to know whether a foreign key can point at a pair's other column.
+        let keys: BTreeMap<String, Vec<Vec<String>>> = self
+            .schema
+            .tables
+            .values()
+            .map(|t| {
+                let mut keys: Vec<Vec<String>> = t.primary_key.iter().map(|pk| pk.columns.clone()).collect();
+                keys.extend(t.uniques.values().map(|u| u.columns.clone()));
+                keys.extend(t.indexes.values().filter(|i| i.unique).map(|i| i.columns.clone()));
+                (t.name.clone(), keys)
+            })
+            .collect();
         let mut bindings = Vec::new();
+        let mut fk_bindings = Vec::new();
         for table in self.schema.tables.values_mut() {
             let t = table.name.clone();
             let gone = |cols: &[String]| cols.iter().any(|c| absent.contains(&format!("{t}.{c}")));
@@ -468,16 +518,79 @@ impl Parser<'_> {
                 tag(name, &cols);
                 !gone(&cols)
             });
-            table.foreign_keys.retain(|fk| {
+            table.foreign_keys.retain_mut(|fk| {
                 tag(&fk.display_name(&t), &fk.columns);
+                retarget_foreign_key(fk, copies, absent, &keys);
+                let element = Element::Constraint { table: t.clone(), name: fk.display_name(&t) };
+                for c in &fk.ref_columns {
+                    for feature in column_features.get(&format!("{}.{c}", fk.ref_table)).into_iter().flatten()
+                    {
+                        fk_bindings.push(Binding { feature: feature.clone(), element: element.clone() });
+                    }
+                }
                 let target_gone = absent.contains(&fk.ref_table)
                     || fk.ref_columns.iter().any(|c| absent.contains(&format!("{}.{c}", fk.ref_table)));
                 !gone(&fk.columns) && !target_gone
             });
         }
         self.bindings.extend(bindings);
+        self.bindings.extend(fk_bindings);
         self.bindings.sort_by(|a, b| (&a.feature, &a.element).cmp(&(&b.feature, &b.element)));
         self.bindings.dedup();
+    }
+
+    /// Constraints on the old column of a column-copy pair leave with it at contract. Warns about
+    /// those with no counterpart on the new column, which would otherwise vanish silently.
+    fn warn_unmatched_constraints(&mut self) {
+        for table in self.schema.tables.values() {
+            let pairs: Vec<(&String, &String, &String)> = self
+                .column_copies
+                .iter()
+                .filter(|(_, t, _, _)| *t == table.name)
+                .map(|(f, _, new, old)| (f, new, old))
+                .collect();
+            let mut lists: Vec<(&str, String, Vec<String>)> = Vec::new();
+            for i in table.indexes.values() {
+                lists.push(("index", i.name.clone(), i.columns.clone()));
+            }
+            for u in table.uniques.values() {
+                lists.push(("unique", u.name.clone(), u.columns.clone()));
+            }
+            for c in table.checks.values() {
+                lists.push((
+                    "check",
+                    c.name.clone(),
+                    ruin_core::views::referenced_columns(&c.expr).into_iter().collect(),
+                ));
+            }
+            for fk in &table.foreign_keys {
+                lists.push(("foreign_key", fk.display_name(&table.name), fk.columns.clone()));
+            }
+            let sorted = |cols: &[String]| {
+                let mut cols = cols.to_vec();
+                cols.sort();
+                cols
+            };
+            for (kind, name, cols) in &lists {
+                for (feature, new, old) in &pairs {
+                    if !cols.contains(old) || cols.contains(new) {
+                        continue;
+                    }
+                    let mapped: Vec<String> =
+                        cols.iter().map(|c| if c == *old { (*new).clone() } else { c.clone() }).collect();
+                    let matched =
+                        lists.iter().any(|(k, _, other)| k == kind && sorted(other) == sorted(&mapped));
+                    if !matched {
+                        self.warnings.push(format!(
+                            "table {}: {kind} {name} on column {old} is removed with it when {feature} reaches \
+                             contract, and no {kind} on {new} replaces it; declare one on column.{new} if it \
+                             should stay",
+                            table.name
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// Views reading a column that is absent at this stage are switched to its counterpart in a
@@ -504,6 +617,21 @@ impl Parser<'_> {
                 feature_of.insert((table.clone(), gone.clone()), feature.clone());
             }
         }
+        // `*` reads whichever columns exist, so a view's output columns would change between
+        // stages instead of being switched.
+        for view in self.schema.views.values() {
+            let starred = ruin_core::views::wildcard_tables(&view.sql);
+            let mut seen = BTreeSet::new();
+            for (feature, table, new, old) in &self.column_copies {
+                if starred.contains(&table.to_lowercase()) && seen.insert((feature, table)) {
+                    self.warnings.push(format!(
+                        "view {}: selects * from {table}, whose columns change during {feature} ({old} -> {new}), \
+                         so the view's output columns change between stages; list the columns explicitly",
+                        view.name
+                    ));
+                }
+            }
+        }
         for key in self.lifecycle_absent.iter().filter(|k| !k.contains('#')) {
             if let Some((table, column)) = key.split_once('.')
                 && !swaps.iter().any(|s| s.table == table && s.old == column)
@@ -523,6 +651,14 @@ impl Parser<'_> {
             .collect();
         for view in self.schema.views.values_mut() {
             let Some(out) = swap_columns(&view.sql, &swaps, &columns) else { continue };
+            if let Some(swap) = out.ambiguous.first() {
+                return Err(invalid(format!(
+                    "view {}: `{}` is ambiguous: {}.{1} is absent at this stage, and another table the view reads \
+                     also has `{1}`, so the view would silently read that one instead. Qualify the reference \
+                     ({2}.{1}) so ruin can switch it",
+                    view.name, swap.old, swap.table
+                )));
+            }
             if !out.unresolved.is_empty() {
                 return Err(invalid(format!(
                     "view {}: reads {}, which is absent at this stage and has no column-copy replacement to \
@@ -749,6 +885,36 @@ fn parse_column(block: &Block, table_ctx: &str) -> Result<Column> {
     })
 }
 
+/// While both columns of a copy pair exist, a foreign key keeps referencing the old one (the
+/// new one is not backfilled yet, so pointing at it would reject existing rows); once the old one
+/// is gone it references the new one. Only where the other column can be referenced (a primary
+/// key, unique constraint or unique index covers it).
+fn retarget_foreign_key(
+    fk: &mut ForeignKey,
+    copies: &[(String, String, String, String)],
+    absent: &BTreeSet<String>,
+    keys: &BTreeMap<String, Vec<Vec<String>>>,
+) {
+    let gone = |c: &str| absent.contains(&format!("{}.{c}", fk.ref_table));
+    let mut cols = fk.ref_columns.clone();
+    for col in &mut cols {
+        for (_, _, new, old) in copies.iter().filter(|(_, t, _, _)| *t == fk.ref_table) {
+            if *col == *new && !gone(old) {
+                *col = old.clone();
+                break;
+            }
+            if *col == *old && gone(old) && !gone(new) {
+                *col = new.clone();
+                break;
+            }
+        }
+    }
+    let referenceable = keys.get(&fk.ref_table).is_some_and(|k| k.contains(&cols));
+    if cols != fk.ref_columns && referenceable {
+        fk.ref_columns = cols;
+    }
+}
+
 /// The dual-write trigger for a synced column. Column copies sync both ways; a `sql()` backfill
 /// syncs back only with `reverse`, into the one column it reads.
 fn build_sync(
@@ -760,6 +926,13 @@ fn build_sync(
     ctx: &str,
 ) -> Result<ruin_core::SyncTrigger> {
     let cctx = format!("{ctx}, column {column}");
+    // Trigger bodies see the row as NEW, not under the table's name: `p.price` -> `price`.
+    let own = |s: String| ruin_core::views::unqualify_table(&s, &table.name).unwrap_or(s);
+    let source = match source {
+        BackfillSource::Sql(s) => BackfillSource::Sql(own(s)),
+        other => other,
+    };
+    let reverse = reverse.map(own);
     let reverse = match (mode, &source, reverse) {
         (SyncMode::Forward, _, _) => None,
         (SyncMode::Bidirectional, BackfillSource::Column(old), None) => {
@@ -1856,5 +2029,132 @@ table "t" {
         let err = parse_str("table \"t\" {\n  column \"a\" { type = int }\n  column \"a\" { type = int }\n}")
             .unwrap_err();
         assert!(err.to_string().contains("column `a` defined twice"), "{err}");
+    }
+
+    const REPLACED: &str = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "email_address" {
+    type = text
+    replaces {
+      column = column.email
+      via    = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+    #[test]
+    fn replaces_targets_must_make_sense() {
+        let own = REPLACED.replace("column = column.email", "column = column.email_address");
+        let err = parse_str(&own).unwrap_err().to_string();
+        assert!(err.contains("cannot replace itself"), "{err}");
+
+        let twice = REPLACED.replace(
+            "  primary_key",
+            "  column \"mail\" {\n    type = text\n    replaces {\n      column = column.email\n      via    = f\n    }\n  }\n  primary_key",
+        );
+        let err = parse_str(&twice).unwrap_err().to_string();
+        assert!(err.contains("replaced by more than one column"), "{err}");
+
+        let own_backfill = LIFECYCLE.replace("backfill = column.email", "backfill = column.email_address");
+        let err = parse_str(&own_backfill).unwrap_err().to_string();
+        assert!(err.contains("cannot be backfilled from itself"), "{err}");
+
+        // A derived old column must already exist; the planner checks against the database.
+        let loaded = parse_str_with(REPLACED, &flags(&[("f", "expand")])).unwrap();
+        assert_eq!(loaded.existing_columns, [("f".to_string(), "users".to_string(), "email".to_string())]);
+        let loaded = parse_str_with(REPLACED, &flags(&[("f", "contract")])).unwrap();
+        assert!(loaded.existing_columns.is_empty());
+    }
+
+    #[test]
+    fn constraints_left_without_a_counterpart_are_warned_about() {
+        let src = REPLACED.replace(
+            "  primary_key { columns = [column.id] }",
+            "  primary_key { columns = [column.id] }\n  unique \"users_email_key\" { columns = [column.email] }",
+        );
+        let loaded = parse_str_with(&src, &flags(&[("f", "off")])).unwrap();
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+        assert!(
+            loaded.warnings[0].contains("unique users_email_key on column email"),
+            "{:?}",
+            loaded.warnings
+        );
+
+        let matched = src.replace(
+            "  unique \"users_email_key\" { columns = [column.email] }",
+            "  unique \"users_email_key\" { columns = [column.email] }\n  unique \"users_email_address_key\" { columns = [column.email_address] }",
+        );
+        assert!(parse_str_with(&matched, &flags(&[("f", "off")])).unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn views_over_lifecycle_columns_must_be_unambiguous() {
+        let star = format!("{REPLACED}\nview \"v\" {{\n  sql = \"SELECT * FROM users\"\n}}\n");
+        let loaded = parse_str_with(&star, &flags(&[("f", "expand")])).unwrap();
+        assert!(loaded.warnings.iter().any(|w| w.contains("selects * from users")), "{:?}", loaded.warnings);
+
+        let joined = format!(
+            "{REPLACED}\ntable \"contacts\" {{\n  column \"id\" {{ type = int }}\n  column \"email\" {{ type = text }}\n}}\n\
+             view \"v\" {{\n  sql = \"SELECT users.id, email FROM users JOIN contacts ON contacts.id = users.id\"\n}}\n"
+        );
+        let err = parse_str_with(&joined, &flags(&[("f", "contract")])).unwrap_err().to_string();
+        assert!(err.contains("`email` is ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn foreign_keys_reference_the_filled_column_of_a_pair() {
+        let src = r#"
+feature "f" { lifecycle = true }
+table "orgs" {
+  column "id" { type = int }
+  column "slug" {
+    type = text
+    replaces {
+      column = column.code
+      via    = f
+    }
+  }
+  primary_key { columns = [column.id] }
+  unique "orgs_code_key" { columns = [column.code] }
+  unique "orgs_slug_key" { columns = [column.slug] }
+}
+table "users" {
+  column "id" { type = int }
+  column "org_code" { type = text }
+  foreign_key "users_org_fk" {
+    columns    = [column.org_code]
+    references = [table.orgs.column.slug]
+  }
+}
+"#;
+        let target = |stage: &str| {
+            let loaded = parse_str_with(src, &flags(&[("f", stage)])).unwrap();
+            let fk = loaded.schema.tables["users"].foreign_keys.first().cloned().expect("foreign key kept");
+            let labelled = loaded.bindings.iter().any(|b| {
+                b.feature == "f"
+                    && b.element == Element::Constraint { table: "users".into(), name: "users_org_fk".into() }
+            });
+            assert!(labelled, "{stage}: foreign key not labelled with the feature");
+            fk.ref_columns
+        };
+        assert_eq!(target("off"), ["code"]);
+        assert_eq!(target("expand"), ["code"]);
+        assert_eq!(target("migrate"), ["code"]);
+        assert_eq!(target("contract"), ["slug"]);
+    }
+
+    #[test]
+    fn sync_expressions_lose_their_own_table_qualifier() {
+        let src = LIFECYCLE.replace(
+            "backfill = column.email",
+            "backfill = sql(\"lower(users.email)\")\n      sync     = \"forward\"",
+        );
+        let loaded = parse_str_with(&src, &flags(&[("email_rename", "expand")])).unwrap();
+        let sync = loaded.schema.syncs.values().next().unwrap();
+        assert_eq!(sync.source, Some(BackfillSource::Sql("lower(email)".into())));
     }
 }
