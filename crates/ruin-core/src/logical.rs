@@ -80,6 +80,13 @@ pub enum LogicalOp {
         table: String,
         fk: ForeignKey,
     },
+    /// Renames a foreign key in place (engines with `RENAME CONSTRAINT`); `fk` is the key under
+    /// its new name. Elsewhere a renamed key is dropped and added again.
+    RenameForeignKey {
+        table: String,
+        from: String,
+        fk: ForeignKey,
+    },
     AddUnique {
         table: String,
         unique: Unique,
@@ -235,8 +242,31 @@ impl Summary {
 }
 
 impl LogicalOp {
-    /// Identity of the object a drop or create acts on, for pairing them into replacements.
-    /// `Some((true, key))` for creates, `Some((false, key))` for drops.
+    /// Identities of the object a drop or create acts on, for pairing them into replacements:
+    /// `(true, key)` for creates, `(false, key)` for drops. A foreign key has two, its name and
+    /// its columns, so a key dropped and added under a new name is a replacement too.
+    fn replacement_keys(&self) -> Vec<(bool, String)> {
+        let fk_columns = |table: &str, fk: &ForeignKey| {
+            format!("foreign key {table}({}) -> {}", fk.columns.join(", "), fk.ref_table)
+        };
+        match self {
+            LogicalOp::AddForeignKey { table, fk } => {
+                return vec![
+                    (true, format!("foreign key {table}.{}", fk.display_name(table))),
+                    (true, fk_columns(table, fk)),
+                ];
+            }
+            LogicalOp::DropForeignKey { table, fk } => {
+                return vec![
+                    (false, format!("foreign key {table}.{}", fk.display_name(table))),
+                    (false, fk_columns(table, fk)),
+                ];
+            }
+            _ => {}
+        }
+        self.replacement_key().into_iter().collect()
+    }
+
     fn replacement_key(&self) -> Option<(bool, String)> {
         match self {
             LogicalOp::CreateView { view } => Some((true, format!("view {}", view.name))),
@@ -252,12 +282,6 @@ impl LogicalOp {
             }
             LogicalOp::DropIndex { table, index, .. } => {
                 Some((false, format!("index {table}.{}", index.name)))
-            }
-            LogicalOp::AddForeignKey { table, fk } => {
-                Some((true, format!("foreign key {table}.{}", fk.display_name(table))))
-            }
-            LogicalOp::DropForeignKey { table, fk } => {
-                Some((false, format!("foreign key {table}.{}", fk.display_name(table))))
             }
             _ => None,
         }
@@ -309,6 +333,7 @@ impl LogicalOp {
             | LogicalOp::DropIndex { table, .. }
             | LogicalOp::AddForeignKey { table, .. }
             | LogicalOp::DropForeignKey { table, .. }
+            | LogicalOp::RenameForeignKey { table, .. }
             | LogicalOp::AddUnique { table, .. }
             | LogicalOp::DropUnique { table, .. }
             | LogicalOp::AddCheck { table, .. }
@@ -514,6 +539,7 @@ impl LogicalOp {
             | LogicalOp::SetPrimaryKey { .. }
             | LogicalOp::RenameTable { .. }
             | LogicalOp::RenameColumn { .. }
+            | LogicalOp::RenameForeignKey { .. }
             | LogicalOp::Backfill { .. } => '~',
             LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => '?',
             LogicalOp::RebuildTable { .. } | LogicalOp::RecreateEnum { .. } => '±',
@@ -628,7 +654,8 @@ impl LogicalOp {
             }
             LogicalOp::AddForeignKey { table, fk } => (
                 format!(
-                    "add foreign key {table}({}) -> {}({})",
+                    "add foreign key {} on {table}({}) -> {}({})",
+                    fk.display_name(table),
                     fk.columns.join(", "),
                     fk.ref_table,
                     fk.ref_columns.join(", ")
@@ -636,9 +663,17 @@ impl LogicalOp {
                 Vec::new(),
             ),
             LogicalOp::DropForeignKey { table, fk } => (
-                format!("drop foreign key {table}({}) -> {}", fk.columns.join(", "), fk.ref_table),
+                format!(
+                    "drop foreign key {} on {table}({}) -> {}",
+                    fk.display_name(table),
+                    fk.columns.join(", "),
+                    fk.ref_table
+                ),
                 Vec::new(),
             ),
+            LogicalOp::RenameForeignKey { table, from, fk } => {
+                (format!("rename foreign key {from} -> {} on {table}", fk.display_name(table)), Vec::new())
+            }
             LogicalOp::RebuildTable { from, to } => {
                 let mut lines = Vec::new();
                 for col in to.columns.values() {
@@ -663,6 +698,13 @@ impl LogicalOp {
                     ));
                 }
                 for fk in &to.foreign_keys {
+                    if let Some(old) = from.foreign_keys.iter().find(|f| f.same_shape(fk) && !f.same(fk)) {
+                        lines.push(format!(
+                            "~ foreign key {} -> {}",
+                            old.display_name(&from.name),
+                            fk.display_name(&to.name)
+                        ));
+                    }
                     if !from.foreign_keys.iter().any(|f| f.same_shape(fk)) {
                         lines.push(format!(
                             "+ foreign key ({}) -> {}({})",
@@ -772,17 +814,19 @@ impl LogicalPlan {
     pub fn summary(&self) -> Summary {
         let keys = |create: bool| -> std::collections::BTreeSet<String> {
             self.ops()
-                .filter_map(LogicalOp::replacement_key)
+                .flat_map(LogicalOp::replacement_keys)
                 .filter(|(c, _)| *c == create)
                 .map(|(_, k)| k)
                 .collect()
         };
         let replaced: std::collections::BTreeSet<String> =
             keys(true).intersection(&keys(false)).cloned().collect();
+        let is_replaced = |op: &LogicalOp| op.replacement_keys().iter().any(|(_, k)| replaced.contains(k));
 
-        let mut s = Summary { replace: replaced.len(), ..Summary::default() };
+        let replace = self.ops().filter(|op| is_replaced(op) && op.replacement_keys()[0].0).count();
+        let mut s = Summary { replace, ..Summary::default() };
         for op in self.ops() {
-            if op.replacement_key().is_some_and(|(_, k)| replaced.contains(&k))
+            if is_replaced(op)
                 || matches!(op, LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. })
             {
                 continue;

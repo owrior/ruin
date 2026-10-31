@@ -1,0 +1,22 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (rename_foreign_key))"
+---
+#0 ± rebuild table orders
+      ~ foreign key orders_customer_fk -> orders_customer_ref
+      ! table rewrite: orders is recreated and its rows copied
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_orders" (
+  "id" INTEGER NOT NULL,
+  "customer_id" INTEGER,
+  "referrer_id" INTEGER,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "orders_customer_ref" FOREIGN KEY ("customer_id") REFERENCES "customers" ("id") ON DELETE CASCADE,
+  CONSTRAINT "orders_referrer_fk" FOREIGN KEY ("referrer_id") REFERENCES "customers" ("id")
+);
+INSERT INTO "_ruin_new_orders" ("id", "customer_id", "referrer_id") SELECT "id", "customer_id", "referrer_id" FROM "orders";
+DROP TABLE "orders";
+ALTER TABLE "_ruin_new_orders" RENAME TO "orders";

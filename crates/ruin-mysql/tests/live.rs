@@ -300,3 +300,31 @@ fn errors_read_like_mysql() {
     let err = db.execute_script("SELECT * FROM missing").unwrap_err().to_string();
     assert!(err.contains("ERROR 1146 (42S02): Table") && !err.contains("MySqlError"), "{err}");
 }
+
+/// A key MySQL named itself (`<table>_ibfk_<n>`) is a real name: the dump keeps it and plans
+/// clean, and renaming it in the schema drops and re-adds it under the new name.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn foreign_key_renames_apply() {
+    let mut db = fresh_db();
+    db.execute_script(
+        "CREATE TABLE customers (id INT PRIMARY KEY);
+         CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, FOREIGN KEY (customer_id) REFERENCES customers (id));
+         INSERT INTO customers VALUES (1);
+         INSERT INTO orders VALUES (1, 1);",
+    )
+    .unwrap();
+    let (dumped, _) = dump_and_replan(&mut *db);
+    assert!(dumped.contains("foreign_key \"orders_ibfk_1\""), "{dumped}");
+
+    let renamed = ruin_hcl::parse_str(&dumped.replace("orders_ibfk_1", "orders_customer_fk")).unwrap();
+    let plan = apply_converged(&mut *db, &renamed, &PlanOptions::default());
+    assert_eq!(plan.logical.summary().replace, 1, "{}", plan.logical.explain());
+    let names = db
+        .query_scalar(
+            "SELECT GROUP_CONCAT(CONSTRAINT_NAME) FROM information_schema.REFERENTIAL_CONSTRAINTS \
+             WHERE CONSTRAINT_SCHEMA = DATABASE()",
+        )
+        .unwrap();
+    assert_eq!(names.as_deref(), Some("orders_customer_fk"));
+}

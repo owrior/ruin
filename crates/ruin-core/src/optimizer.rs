@@ -107,6 +107,11 @@ impl OptimizerRule for RecreateForeignKeysAroundKeyChanges {
                 if dropped {
                     continue;
                 }
+                // Dropped and added again below, under the new name if it is being renamed.
+                let old_name = fk.display_name(name);
+                ops.retain(|op| {
+                    !matches!(op, LogicalOp::RenameForeignKey { table: t, from, .. } if t == name && *from == old_name)
+                });
                 ops.push(drop);
                 let wanted = ctx
                     .desired
@@ -567,6 +572,7 @@ fn change_phase(op: &LogicalOp) -> u8 {
         LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => 0,
         LogicalOp::RenameTable { .. }
         | LogicalOp::RenameColumn { .. }
+        | LogicalOp::RenameForeignKey { .. }
         | LogicalOp::DropView { .. }
         | LogicalOp::DropSync { .. } => 0,
         LogicalOp::DropForeignKey { .. }

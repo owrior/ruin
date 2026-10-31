@@ -139,6 +139,8 @@ table rewrite, may fail).
   depends on the old name.
 - **On/off features:** `feature "x" { default = false }` plus `enabled = feature.x` on an
   element, for work in progress kept out of some environments.
+- **Foreign key names count:** renaming a `foreign_key` block renames the key (Postgres) or
+  drops and re-adds it (MySQL, SQLite rebuild). A SQLite key declared without a name matches any.
 - **Adopting an existing database:** see below.
 
 ## Adopting an existing database

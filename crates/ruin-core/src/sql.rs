@@ -350,6 +350,12 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::DropIndex { table, index, .. } => vec![d.drop_index(table, index)],
         LogicalOp::AddForeignKey { table, fk } => vec![d.add_foreign_key(table, fk)],
         LogicalOp::DropForeignKey { table, fk } => vec![d.drop_foreign_key(table, fk)],
+        LogicalOp::RenameForeignKey { table, from, fk } => vec![format!(
+            "ALTER TABLE {} RENAME CONSTRAINT {} TO {}",
+            d.quote_ident(table),
+            d.quote_ident(from),
+            d.quote_ident(&fk.display_name(table))
+        )],
         LogicalOp::AddUnique { table, unique } => vec![d.add_unique(table, unique)],
         LogicalOp::DropUnique { table, unique } => vec![d.drop_unique(table, unique)],
         LogicalOp::AddCheck { table, check } => vec![d.add_check(table, check)],

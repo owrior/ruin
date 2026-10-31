@@ -1,10 +1,9 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
-assertion_line: 79
 expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_foreign_keys))"
 ---
-#0 - drop foreign key r(a) -> t
-#1 - drop foreign key user_tags(tag_id) -> tags
+#0 - drop foreign key r_t_fk on r(a) -> t
+#1 - drop foreign key user_tags_tag_fk on user_tags(tag_id) -> tags
 #2 ~ set primary key on t  (after #0)
       (a) -> (a, b)
 #3 ~ alter column tags.id  (after #1)
@@ -15,8 +14,8 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_forei
       ! table rewrite: user_tags.tag_id: changing int to bigint copies the table
 #5 + add unique t_a_key on t (a)
       ! may fail: t: fails if existing rows have duplicate (a)
-#6 + add foreign key r(a) -> t(a)  (after #2, #5)
-#7 + add foreign key user_tags(tag_id) -> tags(id)  (after #3, #4)
+#6 + add foreign key r_t_fk on r(a) -> t(a)  (after #2, #5)
+#7 + add foreign key user_tags_tag_fk on user_tags(tag_id) -> tags(id)  (after #3, #4)
 
 Plan: 1 to add, 3 to change, 2 to replace, 0 to destroy.
 

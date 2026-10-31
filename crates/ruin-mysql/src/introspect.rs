@@ -220,11 +220,13 @@ fn introspect_table(
             primary_key = Some(PrimaryKey { columns });
         } else if unique {
             uniques.insert(index.clone(), Unique { name: index, columns });
-        } else if foreign_keys
-            .iter()
-            .any(|fk| fk.name.as_deref() == Some(index.as_str()) && fk.columns == columns)
-        {
-            // Created implicitly by MySQL to back a foreign key.
+        } else if foreign_keys.iter().any(|fk| {
+            fk.columns == columns
+                && (fk.name.as_deref() == Some(index.as_str()) || fk.columns.first() == Some(&index))
+        }) {
+            // Created implicitly by MySQL to back a foreign key: named after the key, or, for a
+            // key declared without a name, after its first column. MySQL drops such an index by
+            // itself once another one covers the key, so it can't be managed as declared.
         } else {
             indexes.insert(index.clone(), Index { name: index, columns, unique: false });
         }

@@ -345,9 +345,9 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
             Some(unique.name.clone())
         }
         LogicalOp::AddCheck { check, .. } | LogicalOp::DropCheck { check, .. } => Some(check.name.clone()),
-        LogicalOp::AddForeignKey { fk, .. } | LogicalOp::DropForeignKey { fk, .. } => {
-            Some(fk.display_name(table))
-        }
+        LogicalOp::AddForeignKey { fk, .. }
+        | LogicalOp::DropForeignKey { fk, .. }
+        | LogicalOp::RenameForeignKey { fk, .. } => Some(fk.display_name(table)),
         _ => None,
     };
     // Creating, dropping or renaming a table belongs to features bound to the table itself; a

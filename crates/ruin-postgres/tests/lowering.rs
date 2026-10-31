@@ -116,6 +116,11 @@ fn long_enum_name_value_removed() {
     run("long_enum_name_value_removed");
 }
 
+#[test]
+fn rename_foreign_key() {
+    run("rename_foreign_key");
+}
+
 /// `--apply-non-destructive` holds back a type change that would truncate or round values in
 /// place, keeping the old type (and its default), and still makes the safe changes.
 #[test]

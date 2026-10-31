@@ -1,6 +1,6 @@
 use crate::dialect::Dialect;
 use crate::logical::{EnumColumn, LogicalOp, LogicalPlan};
-use crate::schema::{Column, Schema, Table};
+use crate::schema::{Column, ForeignKey, Schema, Table};
 use crate::types::LogicalType;
 
 /// Computes the logical operations that turn `current` into `desired`.
@@ -206,16 +206,58 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
         }
     }
 
+    diff_foreign_keys(have, want, dialect, ops);
+}
+
+/// Foreign keys match by name. A key the database reports without one (SQLite, declared without
+/// `CONSTRAINT <name>`) matches by shape instead, so adopting such a database doesn't churn. A key
+/// whose name alone changed is renamed in place where the engine can, else dropped and added.
+fn diff_foreign_keys(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<LogicalOp>) {
+    let table = &want.name;
+    let mut unmatched: Vec<&ForeignKey> = have.foreign_keys.iter().collect();
+    let mut wanted = Vec::new();
     for fk in &want.foreign_keys {
-        if !have.foreign_keys.iter().any(|f| f.same_shape(fk)) {
-            ops.push(LogicalOp::AddForeignKey { table: table.clone(), fk: fk.clone() });
+        let by_name = unmatched.iter().position(|f| f.name.is_some() && f.name == fk.name);
+        match by_name {
+            Some(i) if unmatched[i].same_shape(fk) => {
+                unmatched.remove(i);
+            }
+            Some(i) => {
+                let old = unmatched.remove(i);
+                ops.push(LogicalOp::DropForeignKey { table: table.clone(), fk: old.clone() });
+                ops.push(LogicalOp::AddForeignKey { table: table.clone(), fk: fk.clone() });
+            }
+            None => wanted.push(fk),
         }
     }
-    for fk in &have.foreign_keys {
-        if !want.foreign_keys.iter().any(|f| f.same_shape(fk)) {
-            ops.push(LogicalOp::DropForeignKey { table: table.clone(), fk: fk.clone() });
+    for fk in wanted {
+        // Prefer an unnamed key of the same shape, which is the same key; then a renamed one.
+        let found = unmatched
+            .iter()
+            .position(|f| f.name.is_none() && f.same_shape(fk))
+            .or_else(|| unmatched.iter().position(|f| f.same_shape(fk) && !want_named(want, f)));
+        match found.map(|i| unmatched.remove(i)) {
+            Some(old) if old.name.is_none() => {}
+            Some(old) if dialect.capabilities().rename_constraint => ops.push(LogicalOp::RenameForeignKey {
+                table: table.clone(),
+                from: old.display_name(table),
+                fk: fk.clone(),
+            }),
+            Some(old) => {
+                ops.push(LogicalOp::DropForeignKey { table: table.clone(), fk: old.clone() });
+                ops.push(LogicalOp::AddForeignKey { table: table.clone(), fk: fk.clone() });
+            }
+            None => ops.push(LogicalOp::AddForeignKey { table: table.clone(), fk: fk.clone() }),
         }
     }
+    for fk in unmatched {
+        ops.push(LogicalOp::DropForeignKey { table: table.clone(), fk: fk.clone() });
+    }
+}
+
+/// Whether the desired table declares a foreign key under `fk`'s name (so `fk` is not renamed).
+fn want_named(want: &Table, fk: &ForeignKey) -> bool {
+    fk.name.is_some() && want.foreign_keys.iter().any(|w| w.name == fk.name)
 }
 
 fn columns_equivalent(a: &Column, b: &Column, dialect: &dyn Dialect) -> bool {

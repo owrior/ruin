@@ -9,7 +9,7 @@ expression: "$crate :: non_destructive_defers_drops(& mut * db)"
       set not null
       default none -> 'untitled'
       ! may fail: posts.title: fails if any row is NULL
-#2 + add foreign key posts(user_id) -> users(id)  (after #0, #1)
+#2 + add foreign key posts_user_fk on posts(user_id) -> users(id)  (after #0, #1)
 
 Plan: 1 to add, 2 to change, 0 to destroy.
 

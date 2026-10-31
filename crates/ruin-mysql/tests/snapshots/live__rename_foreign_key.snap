@@ -1,0 +1,18 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (rename_foreign_key))"
+---
+#0 - drop foreign key orders_customer_fk on orders(customer_id) -> customers
+#1 + add foreign key orders_customer_ref on orders(customer_id) -> customers(id)
+
+Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.
+
+-- #0
+ALTER TABLE `orders` DROP FOREIGN KEY `orders_customer_fk`;
+SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND INDEX_NAME = 'orders_customer_fk') > 0, 'DROP INDEX `orders_customer_fk` ON `orders`', 'DO 0');
+PREPARE ruin_ddl FROM @ruin_ddl;
+EXECUTE ruin_ddl;
+DEALLOCATE PREPARE ruin_ddl;
+
+-- #1
+ALTER TABLE `orders` ADD CONSTRAINT `orders_customer_ref` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE CASCADE;

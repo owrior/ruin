@@ -489,3 +489,32 @@ table "users" {
     db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
     assert_eq!(db.query_scalar("SELECT tagged FROM users").unwrap().as_deref(), Some("a$ruin$"));
 }
+
+/// A key Postgres named itself (`<table>_<column>_fkey`) dumps under that name and plans clean;
+/// renaming it in the schema renames the constraint in place.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn foreign_key_renames_apply() {
+    use ruin_core::PlanOptions;
+    let dumped = adopt(
+        "CREATE TABLE customers (id int PRIMARY KEY);
+         CREATE TABLE orders (id int PRIMARY KEY, customer_id int REFERENCES customers (id));",
+    );
+    assert!(dumped.contains("foreign_key \"orders_customer_id_fkey\""), "{dumped}");
+
+    let mut db = fresh_db();
+    ruin_testkit::apply_converged(&mut *db, &ruin_hcl::parse_str(&dumped).unwrap(), &PlanOptions::default());
+    db.execute_script("INSERT INTO customers VALUES (1); INSERT INTO orders VALUES (1, 1);").unwrap();
+    let renamed =
+        ruin_hcl::parse_str(&dumped.replace("orders_customer_id_fkey", "orders_customer_fk")).unwrap();
+    let plan = ruin_testkit::apply_converged(&mut *db, &renamed, &PlanOptions::default());
+    assert!(
+        plan.physical.to_sql().contains(
+            "ALTER TABLE \"orders\" RENAME CONSTRAINT \"orders_customer_id_fkey\" TO \"orders_customer_fk\""
+        ),
+        "{}",
+        plan.physical.to_sql()
+    );
+    let name = db.query_scalar("SELECT conname FROM pg_constraint WHERE contype = 'f'").unwrap();
+    assert_eq!(name.as_deref(), Some("orders_customer_fk"));
+}

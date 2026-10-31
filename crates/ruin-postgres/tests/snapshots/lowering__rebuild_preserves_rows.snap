@@ -11,7 +11,7 @@ expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sq
       ! may fail: posts.title: fails if any row is NULL
 #2 - drop column posts.legacy
       ! DATA LOSS: drops column posts.legacy
-#3 + add foreign key posts(user_id) -> users(id)  (after #0, #1)
+#3 + add foreign key posts_user_fk on posts(user_id) -> users(id)  (after #0, #1)
 
 Plan: 1 to add, 2 to change, 1 to destroy.
 

@@ -2,7 +2,7 @@
 source: crates/ruin-mysql/tests/lowering.rs
 expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
 ---
-#0 - drop foreign key child(parent_id) -> parent
+#0 - drop foreign key child_parent_fk on child(parent_id) -> parent
 
 Plan: 0 to add, 0 to change, 1 to destroy.
 

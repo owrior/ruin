@@ -1,0 +1,10 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (rename_foreign_key))"
+---
+#0 ~ rename foreign key orders_customer_fk -> orders_customer_ref on orders
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "orders" RENAME CONSTRAINT "orders_customer_fk" TO "orders_customer_ref";

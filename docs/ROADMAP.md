@@ -54,6 +54,11 @@ they are picked up with related work rather than forgotten.
   objects, unless `--allow-empty-schema`.
 - `ruin plan` on a new SQLite project plans from empty without creating the file; a plan saved
   that way applies and creates it.
+- Foreign keys match by name (they used to match by shape only, so a rename planned "No
+  changes"). A renamed key is renamed in place on Postgres (`RENAME CONSTRAINT`), dropped and
+  re-added on MySQL (a replace), and rebuilt on SQLite. A SQLite key declared without a name
+  still matches by shape, whatever the schema calls it. MySQL's implicit index for a key declared
+  without a name (named after its first column) is no longer read as a declared index.
 
 ## E1–E5, expand/migrate/contract
 

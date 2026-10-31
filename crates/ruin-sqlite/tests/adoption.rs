@@ -328,6 +328,62 @@ fn changes_that_would_drop_ignored_objects_are_refused() {
     assert_eq!(indexes.as_deref(), Some("2"));
 }
 
+/// Foreign keys match by name. One SQLite reports without a name (declared without
+/// `CONSTRAINT`) matches whatever the schema calls it, so adoption doesn't churn; renaming a named
+/// one rebuilds the table under the new name.
+#[test]
+fn foreign_key_names_count_unless_the_database_has_none() {
+    let mut db = legacy(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY);
+         CREATE TABLE posts (
+           id INTEGER PRIMARY KEY,
+           a INTEGER REFERENCES users (id),
+           b INTEGER CONSTRAINT posts_b_fk REFERENCES users (id)
+         );
+         INSERT INTO users VALUES (1);
+         INSERT INTO posts VALUES (1, 1, 1);",
+    );
+    let desired = |a: &str, b: &str| {
+        ruin_hcl::parse_str(&format!(
+            r#"
+            table "users" {{
+              column "id" {{ type = int }}
+              primary_key {{ columns = [column.id] }}
+            }}
+            table "posts" {{
+              column "id" {{ type = int }}
+              column "a" {{ type = int }}
+              column "b" {{ type = int }}
+              primary_key {{ columns = [column.id] }}
+              foreign_key "{a}" {{
+                columns    = [column.a]
+                references = [table.users.column.id]
+              }}
+              foreign_key "{b}" {{
+                columns    = [column.b]
+                references = [table.users.column.id]
+              }}
+            }}"#
+        ))
+        .unwrap()
+    };
+    let current = current_state(&mut db).unwrap();
+    let p =
+        plan(&current, &desired("anything", "posts_b_fk"), db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(p.is_empty(), "{}", p.logical.explain());
+
+    let renamed = desired("anything", "posts_b_ref");
+    let p = apply_converged(&mut db, &renamed, &PlanOptions::default());
+    assert!(
+        p.logical.explain().contains("~ foreign key posts_b_fk -> posts_b_ref"),
+        "{}",
+        p.logical.explain()
+    );
+    let names: Vec<_> =
+        current_state(&mut db).unwrap().tables["posts"].foreign_keys.iter().map(|f| f.name.clone()).collect();
+    assert_eq!(names, [Some("anything".into()), Some("posts_b_ref".into())], "the rebuild names both");
+}
+
 const IGNORING: &str = r#"
 ignore {
   tables  = ["audit_*"]

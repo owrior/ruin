@@ -277,6 +277,7 @@ impl Dialect for PostgresDialect {
             concurrent_index: true,
             native_enums: true,
             rename_rewrites_checks: true,
+            rename_constraint: true,
         }
     }
 

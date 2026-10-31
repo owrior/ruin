@@ -2,7 +2,7 @@
 source: crates/ruin-mysql/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (drop_foreign_key))"
 ---
-#0 - drop foreign key child(parent_id) -> parent
+#0 - drop foreign key child_parent_fk on child(parent_id) -> parent
 
 Plan: 0 to add, 0 to change, 1 to destroy.
 

@@ -20,6 +20,9 @@ pub struct Capabilities {
     /// `RENAME COLUMN` rewrites check constraints that mention the column. Where it doesn't
     /// (MySQL refuses the rename), such checks are dropped before and recreated after.
     pub rename_rewrites_checks: bool,
+    /// `ALTER TABLE ... RENAME CONSTRAINT` renames a foreign key in place. Without it a renamed
+    /// foreign key is dropped and added again.
+    pub rename_constraint: bool,
 }
 
 /// Pure translation layer for one SQL engine *at one version*. No I/O happens here, so

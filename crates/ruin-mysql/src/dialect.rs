@@ -313,6 +313,7 @@ impl Dialect for MysqlDialect {
             concurrent_index: false,
             native_enums: false,
             rename_rewrites_checks: false,
+            rename_constraint: false,
         }
     }
 
