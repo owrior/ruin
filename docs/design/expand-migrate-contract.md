@@ -134,15 +134,21 @@ WHERE id IN (SELECT id FROM users
 
 ## Sync triggers
 
-`from { ..., sync = true }` keeps the two columns in step during expand and migrate, whichever
-app version writes:
+`from { ..., sync = "bidirectional" }` keeps the two columns in step during expand and migrate,
+whichever app version writes:
 
 - Inserting without the new column fills it from the source, and inserting without the old
   column fills it back.
 - Updating the source carries over to the new column, so there are no stale copies.
-- Updating the new column independently carries back to the old one.
-- Column copies sync both ways automatically. A `sql()` backfill syncs old → new, and new → old
-  only with `reverse = sql("...")`, which writes the one column the backfill reads.
+- Updating the new column independently carries back to the old one, so anything still reading
+  the old column (old instances, reports, other services, replicas) stays correct.
+
+Two modes:
+
+- `"bidirectional"`: the above. Automatic for column copies. For a `sql()` backfill it needs
+  `reverse = sql("...")`, which writes the one column the backfill reads.
+- `"forward"`: old → new only, and the old column is never written. Use it when the old column is
+  being repurposed rather than replaced, or when the transform can't be reversed.
 
 Implementation:
 
@@ -168,6 +174,27 @@ Implementation:
 trigger fills the row before the check, but SQLite's `AFTER` triggers run only after the
 `NOT NULL` check has already rejected the row. With triggers the data is filled either way.
 Enforcing early on Postgres is a possible later refinement.
+
+## Views switch automatically
+
+A view may be written against either column of a column-copy pair (`backfill = column.email`,
+with `email` marked `until`). ruin rewrites it to read whichever column exists at each stage,
+and keeps the view's output names, so its readers are unaffected:
+
+| Stage | View written as `SELECT id, email FROM users` | View written as `SELECT id, email_address FROM users` |
+|---|---|---|
+| off | unchanged | `SELECT id, email AS email_address FROM users` |
+| expand, migrate | unchanged | unchanged |
+| contract | `SELECT id, email_address AS email FROM users` | unchanged |
+
+- References are resolved through table aliases and qualified names. An unqualified name that
+  another table in the query also has is left alone.
+- Views that don't need switching keep their original text.
+- A view reading an absent column with no copy to switch to (say, a `sql()` backfill) is an
+  error. `ruin validate` checks that every lifecycle feature can reach contract, so this shows
+  up early.
+- `ruin feature finish` writes the switched SQL into the schema file, since afterwards there is
+  no mapping left to apply.
 
 ## Verification before contract
 

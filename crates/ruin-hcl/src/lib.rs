@@ -25,7 +25,7 @@ use std::path::Path;
 
 pub use edit::{FinishReport, finish_feature};
 pub use features::{FeatureDecl, FeatureOverrides, FeatureValue, FeatureValues, parse_flag};
-use features::{Features, Presence};
+use features::{Features, Presence, SyncMode};
 use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
 use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stages};
@@ -124,6 +124,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         column_features: BTreeMap::new(),
         bindings: Vec::new(),
         backfills: Vec::new(),
+        column_copies: Vec::new(),
     };
     for (file, body) in &bodies {
         for block in body.blocks() {
@@ -137,6 +138,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         }
     }
     parser.inherit_lifecycle();
+    parser.switch_views()?;
     parser.check_disabled_references()?;
     parser.check_backfills()?;
 
@@ -171,6 +173,8 @@ struct Parser<'a> {
     column_features: BTreeMap<String, Vec<String>>,
     bindings: Vec<Binding>,
     backfills: Vec<Backfill>,
+    /// (feature, table, new column, old column) for every `backfill = column.<old>`, at any stage.
+    column_copies: Vec<(String, String, String, String)>,
 }
 
 impl Parser<'_> {
@@ -207,7 +211,7 @@ impl Parser<'_> {
 
         let mut table =
             Table { renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?, ..Table::new(&name) };
-        let mut pending_syncs: Vec<(String, BackfillSource, Option<String>)> = Vec::new();
+        let mut pending_syncs: Vec<(String, BackfillSource, SyncMode, Option<String>)> = Vec::new();
 
         for child in block.body.blocks() {
             let kind = child.identifier.as_str();
@@ -240,6 +244,11 @@ impl Parser<'_> {
                 Element::Constraint { table: name.clone(), name: child_name.clone() }
             };
             self.bind(&presence, element);
+            if kind == "column"
+                && let (Some(old), Some(feature)) = (&presence.copy_of, &presence.from_feature)
+            {
+                self.column_copies.push((feature.clone(), name.clone(), child_name.clone(), old.clone()));
+            }
             if kind == "column" && !presence.bound_by.is_empty() {
                 // Recorded even when absent, so constraints on a removed column are labelled too.
                 self.column_features.insert(format!("{name}.{child_name}"), presence.bound_by.clone());
@@ -259,10 +268,13 @@ impl Parser<'_> {
                     if presence.relax_not_null && !col.identity {
                         col.nullable = true;
                     }
-                    if presence.sync
-                        && let Some(source) = &presence.backfill
-                    {
-                        pending_syncs.push((col.name.clone(), source.clone(), presence.reverse.clone()));
+                    if let (Some(mode), Some(source)) = (presence.sync, &presence.backfill) {
+                        pending_syncs.push((
+                            col.name.clone(),
+                            source.clone(),
+                            mode,
+                            presence.reverse.clone(),
+                        ));
                     }
                     if let (Some(source), Some(feature)) = (&presence.backfill, &presence.from_feature) {
                         self.backfills.push(Backfill {
@@ -306,8 +318,8 @@ impl Parser<'_> {
                 other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
             }
         }
-        for (column, source, reverse) in pending_syncs {
-            let sync = build_sync(&table, column, source, reverse, &ctx)?;
+        for (column, source, mode, reverse) in pending_syncs {
+            let sync = build_sync(&table, column, source, mode, reverse, &ctx)?;
             self.schema.syncs.insert(sync.name.clone(), sync);
         }
         self.schema.tables.insert(name, table);
@@ -358,6 +370,72 @@ impl Parser<'_> {
         self.bindings.extend(bindings);
         self.bindings.sort_by(|a, b| (&a.feature, &a.element).cmp(&(&b.feature, &b.element)));
         self.bindings.dedup();
+    }
+
+    /// Views reading a column that is absent at this stage are switched to its counterpart in a
+    /// column-copy pair (old <-> new), keeping their output names. References to an absent column
+    /// with no counterpart are errors: the view would break.
+    fn switch_views(&mut self) -> Result<()> {
+        use ruin_core::views::{ColumnSwap, swap_columns};
+
+        let absent = |table: &str, column: &str| self.lifecycle_absent.contains(&format!("{table}.{column}"));
+        let mut swaps = Vec::new();
+        let mut feature_of = BTreeMap::new();
+        for (feature, table, new, old) in &self.column_copies {
+            let pair = match (absent(table, old), absent(table, new)) {
+                (true, false) => Some((old, new)),
+                (false, true) => Some((new, old)),
+                _ => None,
+            };
+            if let Some((gone, standin)) = pair {
+                swaps.push(ColumnSwap {
+                    table: table.clone(),
+                    old: gone.clone(),
+                    new: Some(standin.clone()),
+                });
+                feature_of.insert((table.clone(), gone.clone()), feature.clone());
+            }
+        }
+        for key in self.lifecycle_absent.iter().filter(|k| !k.contains('#')) {
+            if let Some((table, column)) = key.split_once('.')
+                && !swaps.iter().any(|s| s.table == table && s.old == column)
+            {
+                swaps.push(ColumnSwap { table: table.to_string(), old: column.to_string(), new: None });
+            }
+        }
+        if swaps.is_empty() {
+            return Ok(());
+        }
+
+        let columns: BTreeMap<String, Vec<String>> = self
+            .schema
+            .tables
+            .values()
+            .map(|t| (t.name.clone(), t.columns.keys().cloned().collect()))
+            .collect();
+        for view in self.schema.views.values_mut() {
+            let Some(out) = swap_columns(&view.sql, &swaps, &columns) else { continue };
+            if !out.unresolved.is_empty() {
+                return Err(invalid(format!(
+                    "view {}: reads {}, which is absent at this stage and has no column-copy replacement to \
+                     switch to; update the view",
+                    view.name,
+                    out.unresolved.join(", ")
+                )));
+            }
+            for used in &out.used {
+                if let Some(feature) = feature_of.get(&(used.table.clone(), used.old.clone())) {
+                    self.bindings.push(Binding {
+                        feature: feature.clone(),
+                        element: Element::View { view: view.name.clone() },
+                    });
+                }
+            }
+            view.sql = out.sql;
+        }
+        self.bindings.sort_by(|a, b| (&a.feature, &a.element).cmp(&(&b.feature, &b.element)));
+        self.bindings.dedup();
+        Ok(())
     }
 
     fn check_backfills(&self) -> Result<()> {
@@ -575,17 +653,26 @@ fn build_sync(
     table: &Table,
     column: String,
     source: BackfillSource,
+    mode: SyncMode,
     reverse: Option<String>,
     ctx: &str,
 ) -> Result<ruin_core::SyncTrigger> {
     let cctx = format!("{ctx}, column {column}");
-    let reverse = match (&source, reverse) {
-        (BackfillSource::Column(old), None) => Some((old.clone(), BackfillSource::Column(column.clone()))),
-        (BackfillSource::Column(_), Some(_)) => {
+    let reverse = match (mode, &source, reverse) {
+        (SyncMode::Forward, _, _) => None,
+        (SyncMode::Bidirectional, BackfillSource::Column(old), None) => {
+            Some((old.clone(), BackfillSource::Column(column.clone())))
+        }
+        (SyncMode::Bidirectional, BackfillSource::Column(_), Some(_)) => {
             return Err(invalid(format!("{cctx}: `reverse` is automatic for column backfills; remove it")));
         }
-        (BackfillSource::Sql(_), None) => None,
-        (BackfillSource::Sql(expr), Some(rev)) => {
+        (SyncMode::Bidirectional, BackfillSource::Sql(_), None) => {
+            return Err(invalid(format!(
+                "{cctx}: bidirectional sync of a sql() backfill needs reverse = sql(\"...\") (the old column's value), \
+                 or use sync = \"forward\""
+            )));
+        }
+        (SyncMode::Bidirectional, BackfillSource::Sql(expr), Some(rev)) => {
             let reads: Vec<String> = ruin_core::views::referenced_columns(expr)
                 .into_iter()
                 .filter(|c| table.columns.contains_key(c) && *c != column)
@@ -1261,7 +1348,7 @@ table "users" {
 
     #[test]
     fn sync_builds_two_way_triggers_during_the_migration_only() {
-        let src = synced("sync     = true");
+        let src = synced("sync     = \"bidirectional\"");
         let expand = parse_str_with(&src, &flags(&[("email_rename", "expand")])).unwrap();
         let sync = expand.schema.syncs.values().next().expect("sync trigger at expand");
         assert_eq!((sync.table.as_str(), sync.column.as_str()), ("users", "email_address"));
@@ -1280,26 +1367,70 @@ table "users" {
     fn sync_rules() {
         let at_expand = |src: &str| parse_str_with(src, &flags(&[("email_rename", "expand")]));
 
-        let sql_backfill = LIFECYCLE
-            .replace("backfill = column.email", "backfill = sql(\"lower(email)\")\n      sync     = true");
-        let loaded = at_expand(&sql_backfill).unwrap();
-        assert!(
-            loaded.schema.syncs.values().next().unwrap().reverse.is_none(),
-            "sql() syncs one way by default"
-        );
+        let forward = at_expand(&synced("sync     = \"forward\"")).unwrap();
+        assert!(forward.schema.syncs.values().next().unwrap().reverse.is_none(), "forward never writes back");
 
-        let with_reverse = sql_backfill
-            .replace("sync     = true", "sync     = true\n      reverse  = sql(\"email_address\")");
+        let sql_backfill = LIFECYCLE.replace(
+            "backfill = column.email",
+            "backfill = sql(\"lower(email)\")\n      sync     = \"bidirectional\"",
+        );
+        let err = at_expand(&sql_backfill).unwrap_err().to_string();
+        assert!(err.contains("needs reverse"), "{err}");
+        let with_reverse = sql_backfill.replace(
+            "sync     = \"bidirectional\"",
+            "sync     = \"bidirectional\"\n      reverse  = sql(\"email_address\")",
+        );
         let rev =
             at_expand(&with_reverse).unwrap().schema.syncs.into_values().next().unwrap().reverse.unwrap();
         assert_eq!(rev.column, "email", "reverse writes the column the backfill reads");
 
-        let err = at_expand(&synced("reverse  = sql(\"x\")")).unwrap_err().to_string();
-        assert!(err.contains("only applies with `sync = true`"), "{err}");
-        let err = at_expand(&synced("sync     = true\n      reverse  = sql(\"x\")")).unwrap_err().to_string();
+        let err = at_expand(&synced("sync     = true")).unwrap_err().to_string();
+        assert!(err.contains("must be \"bidirectional\""), "{err}");
+        let err = at_expand(&synced("sync     = \"forward\"\n      reverse  = sql(\"x\")"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only applies with sync = \"bidirectional\""), "{err}");
+        let err = at_expand(&synced("sync     = \"bidirectional\"\n      reverse  = sql(\"x\")"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("automatic for column backfills"), "{err}");
-        let no_backfill = LIFECYCLE.replace("backfill = column.email", "sync     = true");
+        let no_backfill = LIFECYCLE.replace("backfill = column.email", "sync     = \"bidirectional\"");
         let err = at_expand(&no_backfill).unwrap_err().to_string();
         assert!(err.contains("`sync` needs `backfill`"), "{err}");
+    }
+
+    fn with_view(sql: &str) -> String {
+        format!("{LIFECYCLE}\nview \"user_emails\" {{\n  sql = \"{sql}\"\n}}\n")
+    }
+
+    #[test]
+    fn views_switch_to_the_column_that_exists() {
+        let at = |src: &str, stage| parse_str_with(src, &flags(&[("email_rename", stage)])).unwrap();
+
+        // Written against the old column: unchanged until contract, then switched, keeping its
+        // output name.
+        let old = with_view("SELECT id, email FROM users");
+        assert_eq!(at(&old, "migrate").schema.views["user_emails"].sql, "SELECT id, email FROM users");
+        let contract = at(&old, "contract");
+        assert_eq!(contract.schema.views["user_emails"].sql, "SELECT id, email_address AS email FROM users");
+        let view = Element::View { view: "user_emails".into() };
+        assert!(contract.bindings.iter().any(|b| b.feature == "email_rename" && b.element == view));
+
+        // Written against the new column: reads the old one before it exists.
+        let new = with_view("SELECT id, email_address FROM users");
+        assert_eq!(
+            at(&new, "off").schema.views["user_emails"].sql,
+            "SELECT id, email AS email_address FROM users"
+        );
+        assert_eq!(at(&new, "expand").schema.views["user_emails"].sql, "SELECT id, email_address FROM users");
+    }
+
+    #[test]
+    fn views_reading_a_column_with_no_replacement_are_errors() {
+        // A sql() backfill is not a plain copy, so there is nothing to switch to.
+        let src = with_view("SELECT id, email FROM users")
+            .replace("backfill = column.email", "backfill = sql(\"lower(email)\")");
+        let err = parse_str_with(&src, &flags(&[("email_rename", "contract")])).unwrap_err().to_string();
+        assert!(err.contains("view user_emails: reads users.email"), "{err}");
     }
 }

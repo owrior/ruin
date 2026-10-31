@@ -1,5 +1,7 @@
 //! Format-preserving edits to schema files.
 
+use std::collections::BTreeMap;
+
 use hcl_edit::Decorate;
 use hcl_edit::structure::Body;
 
@@ -12,19 +14,30 @@ pub struct FinishReport {
     pub removed: Vec<String>,
     /// Elements whose `from` binding was dropped (the new structures, now permanent).
     pub made_permanent: Vec<String>,
+    /// Views whose SQL was rewritten to read the new columns (ruin switched them at contract;
+    /// after finishing there is no mapping left, so the switch is written into the file).
+    pub switched_views: Vec<String>,
     pub removed_declaration: bool,
 }
 
 impl FinishReport {
     pub fn is_empty(&self) -> bool {
-        self.removed.is_empty() && self.made_permanent.is_empty() && !self.removed_declaration
+        self.removed.is_empty()
+            && self.made_permanent.is_empty()
+            && self.switched_views.is_empty()
+            && !self.removed_declaration
     }
 }
 
 /// Cleans up after a lifecycle feature has reached `contract` everywhere: deletes elements
 /// marked `until` it, drops `from` bindings to it (attribute or block, backfill included), and
-/// removes its `feature` block. Comments and formatting elsewhere are kept.
-pub fn finish_feature(src: &str, feature: &str) -> Result<(String, FinishReport)> {
+/// removes its `feature` block. Views listed in `view_sql` get that SQL (their contract-stage
+/// form). Comments and formatting elsewhere are kept.
+pub fn finish_feature(
+    src: &str,
+    feature: &str,
+    view_sql: &BTreeMap<String, String>,
+) -> Result<(String, FinishReport)> {
     let mut body = hcl_edit::parser::parse_body(src).map_err(|e| Error::Invalid(e.to_string()))?;
     let mut report = FinishReport::default();
 
@@ -39,6 +52,13 @@ pub fn finish_feature(src: &str, feature: &str) -> Result<(String, FinishReport)
             continue;
         }
         let path = format!("{kind} {name}");
+        if kind == "view"
+            && let Some(sql) = view_sql.get(&name)
+            && let Some(mut attr) = block.body.get_attribute_mut("sql")
+        {
+            *attr.value_mut() = heredoc(sql)?;
+            report.switched_views.push(path.clone());
+        }
         if clean(&mut block.body, feature, &path, &mut report) {
             remove.push(i);
         }
@@ -96,6 +116,14 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
     }
     remove_keeping_headers(body, remove);
     false
+}
+
+/// `<<-SQL` heredoc holding `sql`, indented for a top-level block's attribute.
+fn heredoc(sql: &str) -> Result<hcl_edit::expr::Expression> {
+    let lines: String = sql.trim().lines().map(|l| format!("    {}\n", l.trim_end())).collect();
+    let snippet = format!("sql = <<-SQL\n{lines}  SQL\n");
+    let body = hcl_edit::parser::parse_body(&snippet).map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(body.get_attribute("sql").expect("parsed above").value.clone())
 }
 
 /// Columns a constraint block refers to: `columns = [column.a, "b"]`, or the identifiers in a
@@ -205,7 +233,7 @@ table "users" {
 
     #[test]
     fn finishing_removes_old_structures_and_bindings_but_keeps_formatting() {
-        let (out, report) = finish_feature(SRC, "email_rename").unwrap();
+        let (out, report) = finish_feature(SRC, "email_rename", &BTreeMap::new()).unwrap();
         assert_eq!(
             report,
             FinishReport {
@@ -218,6 +246,7 @@ table "users" {
                     "table users, column email_address".into(),
                     "table users, column nickname".into()
                 ],
+                switched_views: vec![],
                 removed_declaration: true,
             }
         );
@@ -240,9 +269,23 @@ table "users" {
 
     #[test]
     fn other_features_are_untouched() {
-        let (out, report) = finish_feature(SRC, "audit").unwrap();
+        let (out, report) = finish_feature(SRC, "audit", &BTreeMap::new()).unwrap();
         assert!(report.removed.is_empty() && report.made_permanent.is_empty());
         assert!(report.removed_declaration);
         assert!(out.contains("email_rename"));
+    }
+
+    #[test]
+    fn finishing_writes_switched_view_sql_into_the_file() {
+        let src = format!("{SRC}\nview \"user_emails\" {{\n  sql = \"SELECT id, email FROM users\"\n}}\n");
+        let views = BTreeMap::from([(
+            "user_emails".to_string(),
+            "SELECT id, email_address AS email FROM users".to_string(),
+        )]);
+        let (out, report) = finish_feature(&src, "email_rename", &views).unwrap();
+        assert_eq!(report.switched_views, ["view user_emails"]);
+        let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+        assert_eq!(schema.views["user_emails"].sql.trim(), "SELECT id, email_address AS email FROM users");
+        assert!(out.contains("sql = <<-SQL"), "{out}");
     }
 }

@@ -442,6 +442,16 @@ fn main() -> Result<()> {
             let desired = cli.desired()?;
             desired.schema.validate().map_err(anyhow::Error::msg)?;
             print_features(&desired.features);
+            // Every lifecycle feature must be able to reach contract (e.g. views switchable).
+            for (feature, value) in &desired.features {
+                if matches!(value, FeatureValue::Stage(s) if *s < Stage::Contract) {
+                    let mut overrides = cli.feature_overrides()?;
+                    overrides.insert(feature.clone(), Stage::Contract.to_string());
+                    if let Err(e) = ruin_hcl::load(&cli.schema_path()?, &overrides) {
+                        bail!("feature {feature} cannot reach contract: {e}");
+                    }
+                }
+            }
             println!("Schema is valid: {} table(s).", desired.schema.tables.len());
             let config = cli.config()?;
             if !config.env.is_empty() {
@@ -661,15 +671,32 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         );
     }
 
+    // Views ruin switches to the new columns at contract: write that SQL into the files.
+    let mut overrides = cli.feature_overrides()?;
+    overrides.insert(name.to_string(), Stage::Contract.to_string());
+    let at_contract = ruin_hcl::load(&cli.schema_path()?, &overrides)?;
+    let view_sql: BTreeMap<String, String> = at_contract
+        .bindings
+        .iter()
+        .filter_map(|b| match &b.element {
+            lifecycle::Element::View { view } if b.feature == name => {
+                Some((view.clone(), at_contract.schema.views[view].sql.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+
     let mut edits: Vec<(PathBuf, String, String)> = Vec::new();
     let mut removed = 0;
     let mut permanent = 0;
+    let mut switched = 0;
     for file in schema_files(&cli.schema_path()?)? {
         let old = std::fs::read_to_string(&file)?;
         let (new, report) =
-            ruin_hcl::finish_feature(&old, name).with_context(|| file.display().to_string())?;
+            ruin_hcl::finish_feature(&old, name, &view_sql).with_context(|| file.display().to_string())?;
         removed += report.removed.len();
         permanent += report.made_permanent.len();
+        switched += report.switched_views.len();
         if new != old {
             edits.push((file, old, new));
         }
@@ -698,7 +725,10 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     for (path, old, new) in &edits {
         print_diff(path, old, new);
     }
-    println!("\nFinishing {name}: removes {removed} old element(s), makes {permanent} permanent.");
+    println!(
+        "\nFinishing {name}: removes {removed} old element(s), makes {permanent} permanent, \
+         switches {switched} view(s) to the new columns."
+    );
     if !yes {
         print!("Write these changes? Only 'yes' will be accepted: ");
         std::io::stdout().flush()?;

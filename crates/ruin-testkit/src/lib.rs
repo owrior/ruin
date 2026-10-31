@@ -288,8 +288,14 @@ pub fn backfill_runs_in_batches(db: &mut dyn Database) {
 /// With `sync = true`, triggers keep both columns current while old and new app versions write,
 /// including updates after the backfill copied a row, and survive a table rebuild mid-migration.
 pub fn sync_keeps_both_columns_current(db: &mut dyn Database) -> String {
-    let schema =
-        LIFECYCLE_RENAME.replace("backfill = column.email", "backfill = column.email\n      sync     = true");
+    // A view still reading the old column: switched to the new one at contract, same output name.
+    let schema = format!(
+        "{}\nview \"user_emails\" {{\n  sql = \"SELECT id, email FROM users\"\n}}\n",
+        LIFECYCLE_RENAME.replace(
+            "backfill = column.email",
+            "backfill = column.email\n      sync     = \"bidirectional\""
+        )
+    );
     let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
     let stage = |db: &mut dyn Database, schema: &str, s| apply_stage(db, schema, "email_rename", s).unwrap();
 
@@ -321,6 +327,7 @@ pub fn sync_keeps_both_columns_current(db: &mut dyn Database) -> String {
     stage(db, &with_check, Stage::Migrate);
     let (contract, _) = stage(db, &with_check, Stage::Contract);
     assert!(current_state(db).unwrap().syncs.is_empty(), "sync triggers left behind after contract");
+    assert_eq!(value(db, "SELECT email FROM user_emails WHERE id = 1").as_deref(), Some("a3@example.com"));
     format!(
         "=== expand\n{}\n\n{}\n=== contract\n{}\n\n{}",
         expand.logical.explain(),
@@ -328,6 +335,24 @@ pub fn sync_keeps_both_columns_current(db: &mut dyn Database) -> String {
         contract.logical.explain(),
         contract.physical.to_sql()
     )
+}
+
+/// With `sync = "forward"`, writes to the old column carry over, but the old column is never
+/// written back.
+pub fn forward_sync_never_writes_back(db: &mut dyn Database) {
+    let schema = LIFECYCLE_RENAME
+        .replace("backfill = column.email", "backfill = column.email\n      sync     = \"forward\"");
+    apply_stage(db, &schema, "email_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@example.com')").unwrap();
+    apply_stage(db, &schema, "email_rename", Stage::Expand).unwrap();
+
+    db.execute_script("UPDATE users SET email = 'a2@example.com' WHERE id = 1").unwrap();
+    assert_eq!(
+        db.query_scalar("SELECT email_address FROM users WHERE id = 1").unwrap().as_deref(),
+        Some("a2@example.com")
+    );
+    db.execute_script("INSERT INTO users (id, email_address) VALUES (2, 'b@example.com')").unwrap();
+    assert_eq!(db.query_scalar("SELECT email FROM users WHERE id = 2").unwrap(), None);
 }
 
 /// Changes made outside ruin show up in the next plan.
@@ -431,6 +456,13 @@ macro_rules! fixture_tests {
         fn sync_keeps_both_columns_current() {
             let mut db = $db;
             ::insta::assert_snapshot!("sync_keeps_both_columns_current", $crate::sync_keeps_both_columns_current(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn forward_sync_never_writes_back() {
+            let mut db = $db;
+            $crate::forward_sync_never_writes_back(&mut *db);
         }
 
         #[test]

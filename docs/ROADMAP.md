@@ -38,7 +38,9 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
 - **E2** (done): batched, resumable backfill (primary key or row id, skipping NULL sources,
   per-batch commits on Postgres), checks before contract tightens columns, and apply reporting
   rows backfilled.
-- **E3** (done): dual-write sync triggers (`from { sync = true }`) for Postgres and SQLite,
+- **E3** (done): dual-write sync triggers (`from { sync = "bidirectional" | "forward" }`) for
+  Postgres and SQLite, plus views switched automatically between old and new columns (output
+  names kept, written into the files by `feature finish`),
   closing E1's stale-copy gap; restored after SQLite rebuilds. `NOT NULL` stays relaxed, since
   SQLite triggers can't fill a row before the check. Early `NOT NULL` on Postgres is a possible
   refinement.

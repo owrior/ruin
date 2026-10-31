@@ -106,10 +106,15 @@ pub(crate) struct Presence {
     pub backfill: Option<BackfillSource>,
     /// `from { batch_size = ... }`: rows per backfill batch.
     pub batch_size: Option<u32>,
-    /// `from { sync = true }`: keep the columns in step with triggers while both app versions run.
-    pub sync: bool,
-    /// `from { reverse = sql("...") }`: value for the old column, for sql() backfills with sync.
+    /// `from { sync = "..." }`: keep the columns in step with triggers while both app versions
+    /// run (only set before contract).
+    pub sync: Option<SyncMode>,
+    /// `from { reverse = sql("...") }`: value for the old column, for sql() backfills with
+    /// bidirectional sync.
     pub reverse: Option<String>,
+    /// `from { backfill = column.x }`: the column this one replaces, at any stage. Views reading
+    /// whichever of the pair is absent are switched to the other.
+    pub copy_of: Option<String>,
     /// `NOT NULL` is relaxed: a column added with `from` before contract (rows are not filled
     /// yet), or one being removed with `until` from expand on (the new app no longer writes it).
     pub relax_not_null: bool,
@@ -118,13 +123,21 @@ pub(crate) struct Presence {
     pub absent_by_lifecycle: bool,
 }
 
+/// `sync = "bidirectional"`: writes to either column fill the other. `"forward"`: only writes to
+/// the old column fill the new one (the old column is never written back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    Bidirectional,
+    Forward,
+}
+
 /// A parsed `from` / `until`.
 struct LifecycleSpec {
     feature: String,
     stage: Stage,
     backfill: Option<BackfillSource>,
     batch_size: Option<u32>,
-    sync: bool,
+    sync: Option<SyncMode>,
     reverse: Option<String>,
 }
 
@@ -288,7 +301,7 @@ impl Features {
                     stage,
                     backfill: None,
                     batch_size: None,
-                    sync: false,
+                    sync: None,
                     reverse: None,
                 }))
             }
@@ -324,19 +337,27 @@ impl Features {
                     }
                 };
                 let sync = match attr(&block.body, "sync") {
-                    None => false,
-                    Some(Expression::Bool(b)) => *b,
-                    Some(_) => return Err(invalid(format!("{bctx}: `sync` must be true or false"))),
+                    None => None,
+                    Some(Expression::String(s)) if s == "bidirectional" => Some(SyncMode::Bidirectional),
+                    Some(Expression::String(s)) if s == "forward" => Some(SyncMode::Forward),
+                    Some(_) => {
+                        return Err(invalid(format!(
+                            "{bctx}: `sync` must be \"bidirectional\" (writes to either column fill the other) \
+                             or \"forward\" (writes to the old column fill the new one)"
+                        )));
+                    }
                 };
-                if sync && backfill.is_none() {
+                if sync.is_some() && backfill.is_none() {
                     return Err(invalid(format!(
                         "{bctx}: `sync` needs `backfill` (what the new column follows)"
                     )));
                 }
                 let reverse = match attr(&block.body, "reverse") {
                     None => None,
-                    Some(_) if !sync => {
-                        return Err(invalid(format!("{bctx}: `reverse` only applies with `sync = true`")));
+                    Some(_) if sync != Some(SyncMode::Bidirectional) => {
+                        return Err(invalid(format!(
+                            "{bctx}: `reverse` only applies with sync = \"bidirectional\""
+                        )));
                     }
                     Some(Expression::FuncCall(call)) if call.name.name.as_str() == "sql" => {
                         match call.args.as_slice() {
@@ -367,10 +388,13 @@ impl Features {
             p.relax_not_null |= current < Stage::Contract;
             p.from_feature = Some(feature.clone());
             // Backfills run on entering expand and migrate; at contract the source may be gone.
+            if let Some(BackfillSource::Column(old)) = &backfill {
+                p.copy_of = Some(old.clone());
+            }
             p.backfill = backfill.filter(|_| current < Stage::Contract);
             p.batch_size = batch_size;
             // Triggers only while both app versions may run.
-            p.sync = sync && current < Stage::Contract;
+            p.sync = sync.filter(|_| current < Stage::Contract);
             p.reverse = reverse;
             p.bound_by.push(feature);
         }

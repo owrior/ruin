@@ -33,7 +33,7 @@ table "users" {
     from {
       feature  = email_rename.expand
       backfill = column.email
-      sync     = true
+      sync     = "bidirectional"
     }
   }
 
