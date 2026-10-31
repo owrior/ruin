@@ -1,0 +1,219 @@
+---
+name: ruin
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature finish.
+---
+
+# ruin
+
+ruin keeps a database in step with schema files. You describe the **desired** schema in HCL;
+`ruin plan` diffs it against the live database and shows the SQL; `ruin apply` runs it. There
+are no migration files: the schema files are the source of truth, and the live database is the
+state.
+
+## Setup
+
+```bash
+cargo install --path crates/ruin-cli      # from the repo; or use target/debug/ruin
+```
+
+A project is a `ruin.toml` plus a directory of `.hcl` files:
+
+```toml
+[env.dev]
+url    = "sqlite://dev.db"           # or postgres://u:p@host/db, mysql://u:p@host/db
+schema = "schema"                     # directory of .hcl files (or one file)
+
+[env.dev.features]
+comments     = true                   # on/off feature
+email_rename = "expand"               # lifecycle feature stage
+
+[env.prod]
+url    = "postgres://..."
+schema = "schema"
+```
+
+Select an environment with `-e prod` (default `dev`), or bypass the config with
+`--url ... --schema ...`.
+
+Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, `verify-ca`,
+`verify-full`, plus `sslrootcert=path`). MySQL URLs take the driver's TLS options
+(`root_cert_path=...`, `danger_accept_invalid_certs=true` for self-signed test servers).
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `ruin plan [-o plan.json] [--non-destructive] [--allow-skip]` | Show changes (and SQL); optionally save the plan. |
+| `ruin apply [plan.json] [--auto-approve] [--allow-destructive \| --apply-non-destructive] [--allow-skip]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. |
+| `ruin drift` | Exit 0 in sync, 2 drift, 1 error. |
+| `ruin dump` | Print the live schema as HCL (to adopt an existing database). |
+| `ruin validate` | Check the schema files, including that every lifecycle feature can reach contract. |
+| `ruin diff FROM TO --dialect postgres@14` | Plan between two schema files offline (`sqlite`, `postgres`, `mysql`, optional `@version`). |
+| `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage. |
+| `ruin feature finish NAME [--yes] [--force] [--check-db]` | Clean up a lifecycle feature once it is at contract everywhere. |
+
+`-F name=value` overrides a feature for one run (`-F comments=off`, `-F email_rename=migrate`).
+
+## Schema syntax
+
+```hcl
+table "users" {
+  column "id" {
+    type     = bigint
+    identity = true                 # auto-increment
+  }
+  column "email" {
+    type = varchar(255)
+    null = false                    # columns are nullable unless null = false
+  }
+  column "status" {
+    type    = enum.user_status
+    default = "active"              # literals; sql("CURRENT_TIMESTAMP") for expressions
+  }
+  column "created_at" {
+    type    = timestamp             # timestamptz for time zones
+    default = sql("CURRENT_TIMESTAMP")
+  }
+
+  primary_key { columns = [column.id] }
+
+  index "users_created_idx" { columns = [column.created_at] }
+  unique "users_email_key" { columns = [column.email] }
+  check "email_has_at" {
+    expr = sql("email LIKE '%@%'")
+  }
+  foreign_key "users_org_fk" {
+    columns    = [column.org_id]
+    references = [table.orgs.column.id]
+    on_delete  = cascade            # no_action, restrict, cascade, set_null, set_default
+  }
+}
+
+enum "user_status" {
+  values = ["active", "suspended"]
+}
+
+view "active_users" {
+  sql = <<-SQL
+    SELECT id, email FROM users WHERE status = 'active'
+  SQL
+}
+```
+
+Types: `smallint int bigint real double decimal(p,s) varchar(n) char(n) text bool bytes date
+time timestamp timestamptz uuid json enum.<name> native("engine_type")`.
+
+Notes per engine:
+
+- SQLite rebuilds tables for most changes, and copies rows across.
+- MySQL can't index `text`, `bytes` or `json`. Use `varchar(n)` for anything indexed, unique or
+  referenced.
+- MySQL commits DDL statement by statement, so a failed apply leaves earlier steps done.
+- Enums are native on Postgres, and a generated `CHECK` elsewhere.
+
+## Everyday changes
+
+Edit the HCL, then `ruin plan`, read it, then `ruin apply`. Plan markers: `+` add, `-` drop,
+`~` change, `±` rebuild or replace, `?` check. Lines starting with `!` are hazards (DATA LOSS,
+table rewrite, may fail).
+
+- **Destructive changes.** Plain `apply` refuses them. `--apply-non-destructive` applies
+  everything else and lists what it deferred; `--allow-destructive` applies all.
+- **Instant rename:** `renamed_from = "old"` on a table or column, for when no running app
+  depends on the old name.
+- **On/off features:** `feature "x" { default = false }` plus `enabled = feature.x` on an
+  element, for work in progress kept out of some environments.
+- **Adopting an existing database:** `ruin dump > schema/schema.hcl`, then `ruin plan` should
+  say "No changes".
+
+## Zero-downtime changes (expand / migrate / contract)
+
+Use these when old and new app versions run at the same time. Declare a lifecycle feature and
+move each environment through `off -> expand -> migrate -> contract`, one stage per apply.
+
+```hcl
+feature "email_rename" { lifecycle = true }
+
+# Shorthand: rename (old column derived; backfill, two-way sync, views switched)
+column "email_address" {
+  type = varchar(255)
+  null = false
+  replaces {
+    column = column.email
+    via    = email_rename
+    # using = sql("lower(email)")   transform; then declare the old column yourself
+  }
+}
+
+# Shorthand: add NOT NULL to an existing column
+column "status" {
+  type = text
+  null = false
+  tighten {
+    via  = status_required
+    fill = "draft"
+  }
+}
+```
+
+The long form, for full control:
+
+```hcl
+column "email" {
+  type  = varchar(255)
+  null  = false
+  until = email_rename                 # removed at contract
+}
+column "email_address" {
+  type = varchar(255)
+  null = false
+  from {
+    feature    = email_rename.expand   # added at expand
+    backfill   = column.email          # or sql("...")
+    sync       = "bidirectional"       # or "forward"; sql() needs reverse = sql("...")
+    batch_size = 1000
+  }
+}
+```
+
+What each stage does:
+
+- **expand:** adds the new structures. `NOT NULL` is relaxed on both columns, because old and
+  new app instances are both writing. Other constraints stay enforced, and they follow their
+  columns' stage. Backfills existing rows and installs sync triggers.
+- **migrate:** a catch-up backfill.
+- **contract:** checks that tightened columns have no NULLs (and refuses otherwise), drops the
+  old structures, and switches views to the new columns, keeping the views' output names.
+  Needs `--allow-destructive`.
+- **finish:** once every environment is at contract, `ruin feature finish email_rename`
+  rewrites the files into the final shape. `ruin plan` then shows no changes.
+
+`ruin features` shows where each environment is. Plans label operations `[feature]` and say
+what to do next.
+
+## Testing ruin itself
+
+- Shared fixtures live in `fixtures/<name>/`:
+  - `from.hcl`, the starting schema;
+  - `seed.sql` (optional), rows inserted after `from` is applied;
+  - `to.hcl`, the target schema;
+  - `check.sql` plus `check.expected` (optional), a query run afterwards and its expected
+    output. `check.<dialect>.sql` overrides it where the SQL differs.
+- Each fixture is applied and must **converge**: a second plan is empty.
+- Register a new fixture in `crates/ruin-testkit/src/lib.rs`, in both `FIXTURES` and
+  `fixture_tests!`. A guard test fails otherwise.
+- Behaviour beyond from/to (lifecycle stages, app writes in between) goes in a testkit function
+  plus an entry in `fixture_tests!`.
+- Commands:
+  - `cargo test --workspace` runs SQLite and offline lowering.
+  - `scripts/test-postgres.sh [14 ... 18]` and `scripts/test-mysql.sh [8.0 8.4]` run live
+    servers in Docker.
+- Snapshots (insta): review the diffs, then accept with `INSTA_UPDATE=always`.
+
+Things worth checking in any scenario:
+
+- **Convergence:** plan, apply, then plan again should show "No changes".
+- **Data survival:** no row or value lost without a `DATA LOSS` hazard.
+- **SQL:** what's shown matches what runs.
+- **Errors:** they name the problem and the fix.
+- **Lifecycle safety:** each stage stays compatible with both app versions.
