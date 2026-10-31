@@ -27,14 +27,17 @@ they are picked up with related work rather than forgotten.
 - Unique constraints, as distinct from unique indexes.
 - Drop-and-recreate pairs count as "replace" in plan summaries.
 
-## Next: E1–E5, expand/migrate/contract
+## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
 
-- **E1**: lifecycle flags, `from`/`until`, per-environment stages, automatic relaxing of
-  constraints until contract.
-- **E2**: `_ruin_state`, batched backfill and verification, `ruin status`.
-- **E3**: dual-write triggers (SQLite, Postgres).
+- **E1** (done): lifecycle features with `from`/`until`, a stage per environment recorded in
+  each database, the one-step rule, `NOT NULL` relaxed until contract with other constraints
+  following their columns, `backfill` at expand and migrate, labelled plans, `ruin features`,
+  and `ruin feature finish`. Example: `examples/rename-column`.
+- **E2** (next): batched, resumable backfill, and verification before contract.
+- **E3**: dual-write triggers (SQLite, Postgres). These close E1's gap, where a row an old app
+  updates after it was copied keeps the stale copy, and remove the need to relax `NOT NULL`.
 - **E4**: recipes (rename, change type, add `NOT NULL`, split table).
   - *Deferred here:* renaming a column used in a check expression can cause a harmless drop
     and re-add of the check on Postgres. Rewrite expression identifiers as part of the rename

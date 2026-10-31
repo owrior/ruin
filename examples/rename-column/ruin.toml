@@ -1,0 +1,22 @@
+# Each environment is at a different stage of the rename.
+
+[env.dev]
+url    = "sqlite://dev.db"
+schema = "schema"
+
+[env.dev.features]
+email_rename = "contract"
+
+[env.staging]
+url    = "sqlite://staging.db"
+schema = "schema"
+
+[env.staging.features]
+email_rename = "migrate"
+
+[env.prod]
+url    = "sqlite://prod.db"
+schema = "schema"
+
+[env.prod.features]
+email_rename = "expand"

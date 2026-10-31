@@ -1,6 +1,8 @@
 # Expand / Migrate / Contract
 
-Status: design, not implemented. Builds on feature flags (`feature` blocks, `enabled = ...`).
+Status: **E1 implemented** (lifecycle features, stage tracking, backfill, `ruin features`,
+`ruin feature finish`). E2–E5 are designed below. A runnable example is in
+[`examples/rename-column`](../../examples/rename-column).
 
 ## Problem
 
@@ -11,9 +13,8 @@ column, change its type, add `NOT NULL`, split a table) breaks one of them.
 Expand/migrate/contract (EMC) splits a breaking change into phases, each compatible with every
 app version running at that moment:
 
-1. **Expand**: add the new structures alongside the old, in a permissive form.
-2. **Migrate**: copy existing data across (backfill) and keep old and new in sync while both
-   app versions run.
+1. **Expand**: add the new structures alongside the old ones.
+2. **Migrate**: copy existing data across (backfill) while both app versions run.
 3. **Contract**: once only the new app runs, remove the old structures and tighten constraints.
 
 ## Prior art
@@ -23,214 +24,174 @@ app version running at that moment:
 - **Reshape**: same idea, archived.
 - Atlas, pgschema, sqldef: no native EMC.
 
-ruin's angle: declarative, works across dialects, and built on the feature flags that already
-exist.
+ruin's angle: declarative, works across dialects, and built on feature flags.
 
-## Core idea: lifecycle flags
+## Lifecycle features
 
-A plain flag is on or off. A lifecycle flag has a **stage** per environment:
+On/off flags are unchanged (`enabled = feature.x`) and remain the tool for simple additions. A
+*lifecycle* feature instead has a stage per environment:
 
 ```
-off → expand → migrate → contract → done
+off → expand → migrate → contract
 ```
-
-Schema elements bind to stages with `from` (present starting at a stage) and `until` (present
-until a stage, i.e. removed when that stage is reached). `enabled` stays as the on/off form.
-
-### Example: rename `users.email` → `users.email_address`
 
 ```hcl
-feature "email_rename" { lifecycle = true }
+feature "email_rename" {
+  lifecycle   = true
+  description = "Rename users.email to email_address"
+}
 
 table "users" {
   column "email" {
     type  = text
     null  = false
-    until = feature.email_rename.contract
+    until = email_rename               # removed at contract (the default for until)
   }
 
   column "email_address" {
     type = text
     null = false
-    from = feature.email_rename.expand
-
-    migrate {
-      backfill = sql("email")          # old → new: backfill + sync from old writers
-      reverse  = sql("email_address")  # new → old: sync from new writers
+    from {
+      feature  = email_rename.expand   # added at expand (the default for from)
+      backfill = column.email          # or sql("lower(email)")
     }
   }
+
+  unique "users_email_key"         { columns = [column.email] }
+  unique "users_email_address_key" { columns = [column.email_address] }
 }
 ```
 
 ```toml
-[env.staging.features]
-email_rename = "contract"
-
 [env.prod.features]
 email_rename = "expand"
 ```
 
-Common changes get shorthand that expands to the long form:
+- `from` / `until` take a reference (`email_rename`, `email_rename.migrate`, or the long form
+  `feature.email_rename.expand`), either as an attribute or as a block. The block form is where
+  `backfill` lives, since it says where the new column's data comes from.
+- They work on tables, columns, indexes, unique constraints, checks, foreign keys, views and enums.
+- Mixing the two kinds is an error: `enabled` on a lifecycle feature, `from`/`until` on an
+  on/off one, or an on/off value (`on`) for a lifecycle feature.
+- Stages can be overridden per run: `-F email_rename=migrate`.
 
-```hcl
-column "email_address" {
-  type         = text
-  null         = false
-  renamed_from = column.email
-  via          = feature.email_rename
-}
+## What each stage looks like
+
+The schema files describe the final shape. ruin derives the shape for each stage.
+
+| Stage    | Old column | New column | Constraints | Runs |
+|----------|------------|------------|-------------|------|
+| off      | as declared | absent | old only | none |
+| expand   | `NOT NULL` relaxed | present, `NOT NULL` relaxed | old and new, enforced | backfill (fills existing rows) |
+| migrate  | same as expand | same as expand | same as expand | backfill again (catches up) |
+| contract | removed | as declared (tightened) | new only | none |
+
+### Why only `NOT NULL` is relaxed
+
+The data copy is not the problem; backfill fills existing rows from the old column. The problem
+is the rollout window. During expand and migrate, old app instances are still running and their
+`INSERT`s don't know the new column exists, so a `NOT NULL` new column would reject them. In
+the same way, the new app stops writing the old column, so its `NOT NULL` would reject the new
+app's inserts. Both are relaxed until contract, once no old instances remain.
+
+Everything else stays enforced from expand. Unique, check and foreign-key constraints all accept
+NULL, which is exactly how a not-yet-backfilled row looks. So new-app writes can't violate them,
+and a backfill that would collide (say `lower(email)` producing duplicates) fails at expand or
+migrate, not at contract.
+
+### Constraints follow their columns
+
+A constraint inherits the lifecycle of the columns it references: one on `email_address` appears
+with it, and one on `email` disappears with it. Check expressions are parsed to find their
+columns. No separate annotation is needed, though constraints accept `from`/`until` too.
+
+## Backfill
+
+`backfill` runs `UPDATE t SET new = <source> WHERE new IS NULL`:
+
+- on **entering expand**, to fill existing rows as soon as the column exists, and
+- on **entering migrate**, to catch up rows that old app instances wrote in the meantime.
+
+**E1 limitation:** a row that an old app instance *updates* after it was copied keeps the stale
+copy, because catch-up only fills NULLs. E3's sync triggers close that gap.
+
+## Stage tracking and transitions
+
+Each database records the stage it has reached per feature in `_ruin_meta`. Plans compare the
+configured stage against that record:
+
+- Allowed moves are staying put, one step forward, and expand → off (abandoning before anything
+  was migrated).
+- Anything else is refused unless `--allow-skip` is given. Empty databases may skip, since there
+  is nothing to migrate.
+- Saved plans record the stages they were made against and go stale if those change.
+- Contract's drops are destructive, so plain `apply` refuses them; `--allow-destructive` applies
+  them and `--apply-non-destructive` defers them.
+
+## Seeing what is in progress
+
+- Plans label each operation with its feature (`[email_rename]`). The plan header lists the
+  migrations in progress for that environment, with the next step for each.
+- `ruin features` shows every feature in every environment and flags lifecycle features that are
+  *in progress* or *ready to finish*. `--live` also reads each database's recorded stage and
+  shows mismatches.
+
+```
+FEATURE       KIND       dev       staging           prod
+email_rename  lifecycle  contract  migrate           expand (db: off)  <- in progress
 ```
 
-Planned recipes: rename column, change column type, add `NOT NULL`, add foreign key, split
-table.
+## Finishing
 
-## What ruin derives per stage
+Once a feature is at contract everywhere, its `until` elements, `from` bindings and declaration
+are dead code. `ruin validate` points this out, and `ruin feature finish <name>` cleans up:
 
-The schema files describe the **final** shape. ruin works out the safe shape for each
-intermediate stage, which is the main value over hand-written migrations.
+- It deletes elements marked `until` the feature, and the constraints on them.
+- It drops `from` bindings, so those elements become permanent.
+- It removes the feature block and its `ruin.toml` entries.
+- Edits preserve formatting (via `hcl-edit` and `toml_edit`). It shows a diff and asks first.
+- It refuses unless every environment is at contract (`--force` overrides). `--check-db` also
+  requires every database to have recorded contract.
 
-| Stage    | Columns in the database                | Extra objects                | Work done at apply             |
-|----------|----------------------------------------|------------------------------|--------------------------------|
-| off      | old only                               | none                         | none                           |
-| expand   | old + new; new is **relaxed**          | sync triggers, both directions | none                         |
-| migrate  | same as expand                         | sync triggers                | batched backfill, verification |
-| contract | new only, **tightened**                | triggers dropped             | constraint validation          |
-| done     | the flag and `from`/`until` are removed from the code; the diff is empty | none | none |
+Afterwards, `ruin plan` in each environment shows no changes.
 
-### Relaxation rules (automatic)
+## Still to build
 
-An element introduced by a lifecycle flag stays in its most permissive form until contract:
+### E2: batched backfill and verification
 
-| Final form          | Before contract                         | At contract                                                 |
-|---------------------|-----------------------------------------|-------------------------------------------------------------|
-| `NOT NULL`          | nullable                                | Postgres: `CHECK (c IS NOT NULL) NOT VALID` → `VALIDATE` → `SET NOT NULL` (short lock); SQLite: rebuild |
-| foreign key         | Postgres: `NOT VALID`; SQLite: left out | `VALIDATE CONSTRAINT` / rebuild                             |
-| `CHECK`             | `NOT VALID`                             | `VALIDATE`                                                  |
-| unique index        | not created (backfill may still collide)| `CREATE UNIQUE INDEX CONCURRENTLY` after verification       |
+- Backfill in batches, each in its own transaction (`UPDATE ... WHERE id IN (SELECT ... LIMIT n)`
+  until no rows change), so it can be resumed and large tables aren't locked.
+- A verification query derived from the backfill (`count(*) WHERE new IS NULL` must be 0), run
+  before migrate → contract both at plan time and inside the apply.
+- Physical step kinds: `Sql`, `Batched`, `Check`.
 
-Elements being removed are relaxed as well. If an `until` column is `NOT NULL` with no default
-and no `reverse` expression, the new app's inserts would fail. ruin rejects that at validate
-time ("provide `reverse` or a default"), so the EMC hazard is caught before anything deploys.
+### E3: dual-write triggers
 
-## Dual writes (sync triggers)
+Generated from `backfill` (old → new) plus an optional `reverse` (new → old), so writes from
+either app version reach both columns. Each direction fires only when its source column changed,
+so the two triggers don't keep updating each other. Lowered per dialect:
 
-While both app versions run, writes to either column must reach the other. ruin generates
-triggers from `backfill` (old→new) and `reverse` (new→old). Each direction fires only when its
-source column is the one that changed, which prevents the two triggers from updating each other
-in a loop.
+- **Postgres**: a `BEFORE` trigger function sets the incoming row's column.
+- **MySQL**: `BEFORE` triggers can set the incoming row too.
+- **SQLite**: `BEFORE` triggers cannot modify the row, so use `AFTER ... UPDATE` with a `WHEN`
+  guard.
 
-The dialects differ, so this is a logical op `CreateSyncTrigger { table, target, expr }`
-lowered per dialect:
+With triggers in place, `NOT NULL` need not be relaxed: every insert gets a value.
 
-- **Postgres**: a `BEFORE INSERT OR UPDATE` trigger function that sets the target column on the
-  incoming row.
-- **MySQL**: `BEFORE` triggers can set the incoming row's columns the same way.
-- **SQLite**: `BEFORE` triggers cannot modify the incoming row. Use
-  `AFTER INSERT/UPDATE OF col ... UPDATE` with a `WHEN` guard instead (`recursive_triggers` is
-  off by default).
+### E4: recipes
 
-New capability flag: `before_trigger_can_modify_row`.
+Shorthand for common changes, expanding to the long form above: rename a column, change a type,
+add `NOT NULL`, split a table. The rename recipe should also rewrite identifiers in check
+expressions that mention the renamed column.
 
-## Backfill and verification
+### E5: versioned view schemas (optional, Postgres only)
 
-The logical op `Backfill { table, column, expr, batch_size }` is not a single statement. It
-needs a new physical step kind that the driver runs in a loop, one transaction per batch:
-
-```sql
-UPDATE users SET email_address = email
-WHERE id IN (SELECT id FROM users WHERE email_address IS NULL LIMIT 1000)
--- repeat until 0 rows affected
-```
-
-The `WHERE ... IS NULL` filter makes each batch idempotent, so an interrupted backfill can simply
-be re-run. ruin derives a verification query from the backfill:
-
-```sql
-SELECT count(*) FROM users WHERE email_address IS NULL   -- must be 0
-```
-
-Moving from migrate to contract requires verification to pass. It is checked at plan time and
-checked again inside the apply transaction, before any constraint is tightened.
-
-Physical plan change: `Step` gains a kind: `Sql` (today), `Batched { sql }` and
-`Check { sql, expect }`. Non-transactional steps (`CONCURRENTLY`) use the existing
-`transactional: false`.
-
-## State table
-
-Introspection can't tell which stage a database is in or whether its backfill finished, so ruin
-records that in the target database itself:
-
-```sql
-CREATE TABLE _ruin_state (
-  feature    TEXT PRIMARY KEY,
-  stage      TEXT NOT NULL,
-  progress   TEXT,            -- JSON: backfill checkpoints, verification results
-  updated_at TIMESTAMP NOT NULL
-);
-```
-
-- It is written in the same transaction as the apply.
-- It is included in the plan fingerprint, so a saved plan goes stale when the stage changes.
-- It is also the natural home for the `_ruin_meta` expression hashes, which solve default and
-  check-expression normalization without a shadow database.
-
-## Transition rules
-
-- An environment advances one stage at a time: off → expand → migrate → contract. Skipping is
-  refused, except with `--allow-skip`, intended for dev databases and empty tables.
-- migrate → contract requires verification to pass.
-- Going backwards:
-  - expand → off is allowed. It drops the new structures, so the destructive gate applies.
-  - Once contract has dropped the old structures it is permanent. Undoing it means starting a
-    new forward change.
-- The contract stage's drops are destructive, so plain `apply` refuses them and
-  `--apply-non-destructive` defers them. The rules don't change for EMC.
-
-## Coordinating with app deploys
-
-ruin cannot know when app versions are deployed. A suggested pipeline:
-
-1. **PR 1** adds the new column with a lifecycle flag. Set prod to `expand`, run `ruin apply`,
-   then deploy app v2, which reads and writes the new column. The triggers keep the old column
-   correct for v1 instances.
-2. Set prod to `migrate`, then `ruin apply` runs the backfill and verification.
-3. Once no v1 instance remains, set prod to `contract`, then
-   `ruin apply --allow-destructive`.
-4. **PR 2**, cleanup: delete the `until` elements, the `from` annotations and the flag. The diff
-   is empty because the database already matches.
-
-`ruin status` should show each flag's stage for every environment, with verification results,
-so CI can gate stage changes.
-
-Later, Postgres-only option: pgroll-style versioned view schemas, so app versions don't need to
-know about both columns at all.
-
-## Engine changes
-
-| Area     | Change                                                                       |
-|----------|------------------------------------------------------------------------------|
-| ruin-hcl | lifecycle flags, `from`/`until`, `migrate {}` block, recipe expansion          |
-| ruin-core| a **transition** layer: (final schema, stage) → stage target schema + extra ops. `Schema` stays a pure target. |
-| logical  | `CreateSyncTrigger`, `DropSyncTrigger`, `Backfill`, `Verify`, `ValidateConstraint` |
-| physical | step kinds `Sql`, `Batched`, `Check`                                         |
-| dialect  | lower triggers and `NOT VALID`; capability flags for both                    |
-| Database | `read_state()`; state written inside `execute`                               |
-
-## Phased build
-
-1. **E1**: lifecycle flags, `from`/`until`, per-environment stages, `NOT NULL`/foreign key
-   relaxation. Enough for additive changes.
-2. **E2**: `_ruin_state`, backfill and verification, batched steps, `ruin status`.
-3. **E3**: dual-write triggers for SQLite and Postgres.
-4. **E4**: recipes (rename, change type, add `NOT NULL`, split table).
-5. **E5** (optional, Postgres): versioned view schemas.
+pgroll-style: each app version connects with a `search_path` pointing at a view schema that
+shows its own shape, so apps don't need to know about both columns.
 
 ## Open questions
 
-- Should reaching contract count as approval for drops of that flag's own elements (scoped
-  destructive approval), instead of a global `--allow-destructive`?
-- How should two lifecycle flags touching the same column interact? Probably reject it.
-- Splitting a table needs a backfill of the `INSERT ... SELECT` form, not just `UPDATE`.
-- SQLite contract steps rebuild the table, which is fine at SQLite scale but worth surfacing in
-  the plan.
+- Should reaching contract count as approval for that feature's own drops, instead of needing
+  `--allow-destructive`?
+- How should two lifecycle features touching the same column interact? Probably reject it.
+- Splitting a table needs an `INSERT ... SELECT` backfill.

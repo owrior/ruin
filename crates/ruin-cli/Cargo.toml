@@ -13,6 +13,7 @@ ruin-hcl.workspace = true
 ruin-sqlite = { workspace = true, optional = true }
 ruin-postgres = { workspace = true, optional = true }
 anyhow.workspace = true
+indexmap.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

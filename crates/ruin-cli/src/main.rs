@@ -124,8 +124,9 @@ enum FeatureAction {
 
 #[derive(Debug, Default, Deserialize)]
 struct Config {
+    /// In file order, which is usually promotion order (dev, staging, prod).
     #[serde(default)]
-    env: BTreeMap<String, EnvConfig>,
+    env: indexmap::IndexMap<String, EnvConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,7 +160,7 @@ impl Cli {
             .with_context(|| format!("reading {}", self.config.display()))?;
         let mut config: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", self.config.display()))?;
-        Ok(config.env.remove(&self.env))
+        Ok(config.env.shift_remove(&self.env))
     }
 
     fn url(&self) -> Result<String> {

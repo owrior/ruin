@@ -31,5 +31,5 @@ sha2 = "0.11"
 similar = "3"
 sqlparser = { version = "0.63", features = ["visitor"] }
 thiserror = "2"
-toml = "1"
+toml = { version = "1", features = ["preserve_order"] }
 toml_edit = "0.25"
