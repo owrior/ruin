@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use registry::connect;
-use ruin_core::{Dialect, Hazard, Plan, PlanOptions, state};
-use ruin_hcl::{FeatureValues, Loaded};
+use ruin_core::lifecycle::{self, Stage};
+use ruin_core::{Database, Dialect, Hazard, Plan, PlanOptions, Schema, state};
+use ruin_hcl::{FeatureOverrides, FeatureValue, FeatureValues, Loaded};
 use serde::Deserialize;
 
 /// Declarative, Terraform-style schema management for SQL databases.
@@ -27,8 +28,8 @@ struct Cli {
     #[arg(long, short, global = true)]
     schema: Option<PathBuf>,
 
-    /// Set a feature flag, overriding ruin.toml: `--feature billing_v2=on`. Repeatable.
-    #[arg(long = "feature", short = 'F', global = true, value_name = "NAME=on|off")]
+    /// Set a feature, overriding ruin.toml: `-F billing_v2=on`, `-F email_rename=migrate`. Repeatable.
+    #[arg(long = "feature", short = 'F', global = true, value_name = "NAME=VALUE")]
     features: Vec<String>,
 
     /// Config file.
@@ -49,6 +50,9 @@ enum Command {
         /// Leave destructive changes out of the plan.
         #[arg(long)]
         non_destructive: bool,
+        /// Allow lifecycle features to move more than one stage at once.
+        #[arg(long)]
+        allow_skip: bool,
     },
     /// Apply a saved plan, or plan and apply in one go.
     ///
@@ -66,6 +70,9 @@ enum Command {
         /// Apply only the non-destructive changes; defer the rest.
         #[arg(long)]
         apply_non_destructive: bool,
+        /// Allow lifecycle features to move more than one stage at once.
+        #[arg(long)]
+        allow_skip: bool,
     },
     /// Print the live database schema as HCL.
     Dump,
@@ -97,7 +104,7 @@ struct EnvConfig {
     #[serde(default = "default_schema_dir")]
     schema: PathBuf,
     #[serde(default)]
-    features: FeatureValues,
+    features: BTreeMap<String, toml::Value>,
 }
 
 fn default_schema_dir() -> PathBuf {
@@ -136,8 +143,9 @@ impl Cli {
     }
 
     /// Flag overrides: the environment's `[env.X.features]`, then `--feature` on top.
-    fn feature_overrides(&self) -> Result<FeatureValues> {
-        let mut values = self.env_config()?.map(|e| e.features).unwrap_or_default();
+    fn feature_overrides(&self) -> Result<FeatureOverrides> {
+        let configured = self.env_config()?.map(|e| e.features).unwrap_or_default();
+        let mut values = config_feature_values(&configured, &self.env)?;
         for flag in &self.features {
             let (name, value) = ruin_hcl::parse_flag(flag)?;
             values.insert(name, value);
@@ -154,13 +162,69 @@ impl Cli {
     }
 }
 
+/// `[env.X.features]` values: booleans for on/off features, strings (stage names) for lifecycle.
+fn config_feature_values(configured: &BTreeMap<String, toml::Value>, env: &str) -> Result<FeatureOverrides> {
+    configured
+        .iter()
+        .map(|(name, value)| match value {
+            toml::Value::Boolean(b) => Ok((name.clone(), if *b { "on" } else { "off" }.to_string())),
+            toml::Value::String(s) => Ok((name.clone(), s.clone())),
+            other => bail!("[env.{env}.features] {name}: expected true/false or a stage name, got {other}"),
+        })
+        .collect()
+}
+
 fn print_features(features: &FeatureValues) {
-    if features.is_empty() {
-        return;
+    let flags: Vec<_> = features
+        .iter()
+        .filter(|(_, v)| matches!(v, FeatureValue::Flag(_)))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    if !flags.is_empty() {
+        println!("Features: {}\n", flags.join(", "));
     }
-    let list: Vec<_> =
-        features.iter().map(|(k, v)| format!("{k}={}", if *v { "on" } else { "off" })).collect();
-    println!("Features: {}\n", list.join(", "));
+}
+
+/// Lifecycle features this plan moves, or that are mid-migration, with what to do next.
+fn print_migrations(plan: &Plan) {
+    let lines: Vec<String> = plan
+        .feature_stages
+        .iter()
+        .filter_map(|(feature, &to)| {
+            let from = plan.recorded_stages.get(feature).copied().unwrap_or(Stage::Off);
+            let moving = from != to;
+            let in_progress = matches!(to, Stage::Expand | Stage::Migrate);
+            (moving || in_progress).then(|| {
+                let stage = if moving { format!("{from} -> {to}") } else { to.to_string() };
+                format!("  {feature}: {stage}\n    next: {}", to.guidance(feature))
+            })
+        })
+        .collect();
+    if !lines.is_empty() {
+        println!("Migrations in progress:\n{}\n", lines.join("\n"));
+    }
+}
+
+/// Planning inputs for lifecycle features: enforces the one-step rule against the stages the
+/// database recorded, and picks the backfills the transitions trigger.
+fn plan_options(
+    db: &mut dyn Database,
+    current: &Schema,
+    desired: &Loaded,
+    defer_destructive: bool,
+    allow_skip: bool,
+) -> Result<PlanOptions> {
+    let recorded = state::read_feature_stages(db)?;
+    let transitions =
+        lifecycle::transitions(&recorded, &desired.stages, current.tables.is_empty(), allow_skip)?;
+    let backfills = lifecycle::due_backfills(&transitions, &desired.backfills).into_iter().cloned().collect();
+    Ok(PlanOptions {
+        defer_destructive,
+        backfills,
+        bindings: desired.bindings.clone(),
+        feature_stages: desired.stages.clone(),
+        recorded_stages: recorded,
+    })
 }
 
 fn print_plan(plan: &Plan) {
@@ -199,13 +263,14 @@ fn confirm() -> Result<bool> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
-        Command::Plan { out, non_destructive } => {
+        Command::Plan { out, non_destructive, allow_skip } => {
             let desired = cli.desired()?;
             let mut db = connect(&cli.url()?)?;
             let current = state::current_state(db.as_mut())?;
-            let options = PlanOptions { defer_destructive: *non_destructive };
+            let options = plan_options(db.as_mut(), &current, &desired, *non_destructive, *allow_skip)?;
             let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
             print_features(&desired.features);
+            print_migrations(&plan);
             print_plan(&plan);
             if plan.is_destructive() {
                 println!(
@@ -219,7 +284,13 @@ fn main() -> Result<()> {
             }
         }
 
-        Command::Apply { plan: plan_file, auto_approve, allow_destructive, apply_non_destructive } => {
+        Command::Apply {
+            plan: plan_file,
+            auto_approve,
+            allow_destructive,
+            apply_non_destructive,
+            allow_skip,
+        } => {
             let mut db = connect(&cli.url()?)?;
             let current = state::current_state(db.as_mut())?;
             let plan = match plan_file {
@@ -232,15 +303,18 @@ fn main() -> Result<()> {
                     }
                     let plan = load_plan(path, db.dialect())?;
                     plan.verify_against(&current)?;
+                    plan.verify_stages(&state::read_feature_stages(db.as_mut())?)?;
                     plan
                 }
                 None => {
                     let desired = cli.desired()?;
                     print_features(&desired.features);
-                    let options = PlanOptions { defer_destructive: *apply_non_destructive };
+                    let options =
+                        plan_options(db.as_mut(), &current, &desired, *apply_non_destructive, *allow_skip)?;
                     ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?
                 }
             };
+            print_migrations(&plan);
             print_plan(&plan);
 
             let destructive = destructive_hazards(&plan);
@@ -278,7 +352,8 @@ fn main() -> Result<()> {
             let desired = cli.desired()?;
             let mut db = connect(&cli.url()?)?;
             let current = state::current_state(db.as_mut())?;
-            let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &PlanOptions::default())?;
+            let options = plan_options(db.as_mut(), &current, &desired, false, true)?;
+            let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
             print_features(&desired.features);
             if plan.is_empty() {
                 println!("No drift. The database matches the schema.");
@@ -300,7 +375,8 @@ fn main() -> Result<()> {
             let from = cli.load(from)?;
             let to = cli.load(to)?;
             let dialect = registry::dialect(dialect)?;
-            let plan = ruin_core::plan(&from.schema, &to.schema, dialect.as_ref(), &PlanOptions::default())?;
+            let options = PlanOptions { bindings: to.bindings.clone(), ..PlanOptions::default() };
+            let plan = ruin_core::plan(&from.schema, &to.schema, dialect.as_ref(), &options)?;
             print_features(&to.features);
             print_plan(&plan);
         }

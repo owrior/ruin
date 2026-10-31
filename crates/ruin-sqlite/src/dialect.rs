@@ -246,7 +246,8 @@ impl Dialect for SqliteDialect {
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::DropView { .. }
-            | LogicalOp::RebuildTable { .. } => true,
+            | LogicalOp::RebuildTable { .. }
+            | LogicalOp::Backfill { .. } => true,
             // Never planned: SQLite has no native enums.
             LogicalOp::CreateEnum { .. }
             | LogicalOp::DropEnum { .. }

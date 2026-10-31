@@ -1,0 +1,329 @@
+//! Expand / migrate / contract.
+//!
+//! A *lifecycle* feature moves each environment through stages. Schema elements bind to stages
+//! with `from` (present from a stage on) and `until` (present until a stage is reached), so the
+//! schema files describe the final shape while each environment gets the shape for its stage.
+//! The front end resolves presence and relaxation; this module holds the shared vocabulary, the
+//! stage-transition rules, and which backfills a transition triggers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::logical::LogicalOp;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Off,
+    /// New structures exist alongside old ones; `NOT NULL` is relaxed on both.
+    Expand,
+    /// As expand, and backfills have run.
+    Migrate,
+    /// Old structures are gone; new ones are tightened.
+    Contract,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 4] = [Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Off => "off",
+            Stage::Expand => "expand",
+            Stage::Migrate => "migrate",
+            Stage::Contract => "contract",
+        }
+    }
+
+    pub fn next(self) -> Option<Stage> {
+        match self {
+            Stage::Off => Some(Stage::Expand),
+            Stage::Expand => Some(Stage::Migrate),
+            Stage::Migrate => Some(Stage::Contract),
+            Stage::Contract => None,
+        }
+    }
+
+    /// What to do after reaching this stage, for plan output.
+    pub fn guidance(self, feature: &str) -> String {
+        match self {
+            Stage::Off => format!("set {feature} = \"expand\" to start"),
+            Stage::Expand => format!(
+                "deploy the app version that uses the new structures, then set {feature} = \"migrate\" to backfill"
+            ),
+            Stage::Migrate => format!(
+                "once no old app instances remain, set {feature} = \"contract\" (removes the old structures)"
+            ),
+            Stage::Contract => {
+                format!(
+                    "done here; once every environment is at contract, run `ruin feature finish {feature}`"
+                )
+            }
+        }
+    }
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Stage {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Stage::ALL
+            .into_iter()
+            .find(|stage| stage.as_str().eq_ignore_ascii_case(s))
+            .ok_or_else(|| format!("unknown stage `{s}` (off, expand, migrate, contract)"))
+    }
+}
+
+/// Stage per lifecycle feature.
+pub type Stages = BTreeMap<String, Stage>;
+
+/// A schema element whose presence or shape a lifecycle feature controls.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Element {
+    Table {
+        table: String,
+    },
+    Column {
+        table: String,
+        column: String,
+    },
+    /// An index, unique constraint, check or foreign key, by name.
+    Constraint {
+        table: String,
+        name: String,
+    },
+    View {
+        view: String,
+    },
+    Enum {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub feature: String,
+    pub element: Element,
+}
+
+/// Where a new column's data comes from when its feature reaches `migrate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum BackfillSource {
+    /// Copy another column of the same table.
+    Column(String),
+    /// Any SQL expression over the row.
+    Sql(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backfill {
+    pub feature: String,
+    pub table: String,
+    pub column: String,
+    pub source: BackfillSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transition<'a> {
+    pub feature: &'a str,
+    pub from: Stage,
+    pub to: Stage,
+}
+
+/// Checks each feature's move from its recorded stage to its target. Allowed: staying put, one
+/// step forward, and expand → off (abandoning before anything was migrated). Anything else needs
+/// `allow_skip`, except on an empty database, where there is nothing to migrate.
+pub fn transitions<'a>(
+    recorded: &Stages,
+    target: &'a Stages,
+    database_empty: bool,
+    allow_skip: bool,
+) -> Result<Vec<Transition<'a>>> {
+    let mut out = Vec::new();
+    for (feature, &to) in target {
+        let from = recorded.get(feature).copied().unwrap_or(Stage::Off);
+        if from == to {
+            continue;
+        }
+        let one_step = from.next() == Some(to) || (from == Stage::Expand && to == Stage::Off);
+        if !one_step && !allow_skip && !database_empty {
+            return Err(Error::Schema(format!(
+                "feature {feature}: cannot move from {from} to {to} in one apply. Stages advance one at a \
+                 time (off -> expand -> migrate -> contract) so each step stays compatible with the app \
+                 versions running; pass --allow-skip to override"
+            )));
+        }
+        out.push(Transition { feature, from, to });
+    }
+    Ok(out)
+}
+
+/// Backfills to run for these transitions: on entering `expand` (fill existing rows as soon as
+/// the column exists) and on entering `migrate` (catch up rows old app instances wrote since).
+/// Each runs at most once per plan.
+pub fn due_backfills<'a>(transitions: &[Transition<'_>], backfills: &'a [Backfill]) -> Vec<&'a Backfill> {
+    let crosses = |t: &Transition<'_>, stage: Stage| t.from < stage && t.to >= stage;
+    backfills
+        .iter()
+        .filter(|b| {
+            transitions
+                .iter()
+                .any(|t| t.feature == b.feature && (crosses(t, Stage::Expand) || crosses(t, Stage::Migrate)))
+        })
+        .collect()
+}
+
+/// The feature(s) an operation belongs to, from the bindings of the elements it touches. Table-
+/// level operations (create, drop, rebuild) pick up every binding on their table.
+pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
+    let table = op.table_name();
+    let column: Option<&str> = match op {
+        LogicalOp::AddColumn { column, .. } | LogicalOp::DropColumn { column, .. } => Some(&column.name),
+        LogicalOp::AlterColumn { to, .. } => Some(&to.name),
+        LogicalOp::RenameColumn { to, .. } => Some(to),
+        LogicalOp::Backfill { column, .. } => Some(column),
+        _ => None,
+    };
+    let constraint: Option<String> = match op {
+        LogicalOp::CreateIndex { index, .. } | LogicalOp::DropIndex { index, .. } => Some(index.name.clone()),
+        LogicalOp::AddUnique { unique, .. } | LogicalOp::DropUnique { unique, .. } => {
+            Some(unique.name.clone())
+        }
+        LogicalOp::AddCheck { check, .. } | LogicalOp::DropCheck { check, .. } => Some(check.name.clone()),
+        LogicalOp::AddForeignKey { fk, .. } | LogicalOp::DropForeignKey { fk, .. } => {
+            Some(fk.display_name(table))
+        }
+        _ => None,
+    };
+    // Creating, dropping or renaming a table belongs to features bound to the table itself; a
+    // rebuild also to those bound to the columns and constraints it actually changes.
+    let changed: Option<(BTreeSet<&str>, BTreeSet<String>)> = match op {
+        LogicalOp::RebuildTable { from, to } => {
+            let columns = from
+                .columns
+                .keys()
+                .chain(to.columns.keys())
+                .filter(|c| from.columns.get(*c) != to.columns.get(*c))
+                .map(String::as_str)
+                .collect();
+            let constraints = constraint_defs(from)
+                .into_iter()
+                .chain(constraint_defs(to))
+                .filter(|(name, def)| {
+                    constraint_defs(from).get(name) != Some(def) || constraint_defs(to).get(name) != Some(def)
+                })
+                .map(|(name, _)| name)
+                .collect();
+            Some((columns, constraints))
+        }
+        _ => None,
+    };
+    let is_view = matches!(op, LogicalOp::CreateView { .. } | LogicalOp::DropView { .. });
+    let is_enum = matches!(
+        op,
+        LogicalOp::CreateEnum { .. }
+            | LogicalOp::DropEnum { .. }
+            | LogicalOp::AddEnumValue { .. }
+            | LogicalOp::RecreateEnum { .. }
+    );
+
+    let features: BTreeSet<&str> = bindings
+        .iter()
+        .filter(|b| match &b.element {
+            Element::Table { table: t } => !is_view && !is_enum && t == table,
+            Element::Column { table: t, column: c } => {
+                t == table
+                    && (column == Some(c.as_str())
+                        || changed.as_ref().is_some_and(|(cols, _)| cols.contains(c.as_str())))
+            }
+            Element::Constraint { table: t, name } => {
+                t == table
+                    && (constraint.as_deref() == Some(name.as_str())
+                        || changed.as_ref().is_some_and(|(_, cons)| cons.contains(name)))
+            }
+            Element::View { view } => is_view && view == table,
+            Element::Enum { name } => is_enum && name == table,
+        })
+        .map(|b| b.feature.as_str())
+        .collect();
+    (!features.is_empty()).then(|| features.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+/// Each constraint of a table by name, with a comparable rendering of its definition.
+fn constraint_defs(table: &crate::schema::Table) -> BTreeMap<String, String> {
+    let mut defs = BTreeMap::new();
+    for (name, i) in &table.indexes {
+        defs.insert(name.clone(), format!("{i:?}"));
+    }
+    for (name, u) in &table.uniques {
+        defs.insert(name.clone(), format!("{u:?}"));
+    }
+    for (name, c) in &table.checks {
+        defs.insert(name.clone(), format!("{c:?}"));
+    }
+    for fk in &table.foreign_keys {
+        defs.insert(fk.display_name(&table.name), format!("{fk:?}"));
+    }
+    defs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stages(pairs: &[(&str, Stage)]) -> Stages {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    #[test]
+    fn one_step_at_a_time() {
+        let recorded = stages(&[("f", Stage::Expand)]);
+        assert!(transitions(&recorded, &stages(&[("f", Stage::Migrate)]), false, false).is_ok());
+        assert!(transitions(&recorded, &stages(&[("f", Stage::Off)]), false, false).is_ok());
+        let err = transitions(&recorded, &stages(&[("f", Stage::Contract)]), false, false).unwrap_err();
+        assert!(err.to_string().contains("cannot move from expand to contract"), "{err}");
+        assert!(transitions(&recorded, &stages(&[("f", Stage::Contract)]), false, true).is_ok());
+    }
+
+    #[test]
+    fn unrecorded_features_start_off_and_empty_databases_may_skip() {
+        let target = stages(&[("f", Stage::Contract)]);
+        assert!(transitions(&Stages::new(), &target, false, false).is_err());
+        assert!(transitions(&Stages::new(), &target, true, false).is_ok());
+    }
+
+    #[test]
+    fn backfills_run_when_crossing_into_expand_or_migrate() {
+        let fill = Backfill {
+            feature: "f".into(),
+            table: "t".into(),
+            column: "new".into(),
+            source: BackfillSource::Column("old".into()),
+        };
+        let backfills = [fill];
+        let start = [Transition { feature: "f", from: Stage::Off, to: Stage::Expand }];
+        assert_eq!(due_backfills(&start, &backfills).len(), 1);
+        let catch_up = [Transition { feature: "f", from: Stage::Expand, to: Stage::Migrate }];
+        assert_eq!(due_backfills(&catch_up, &backfills).len(), 1);
+        let later = [Transition { feature: "f", from: Stage::Migrate, to: Stage::Contract }];
+        assert!(due_backfills(&later, &backfills).is_empty());
+    }
+
+    #[test]
+    fn parses_stage_names() {
+        assert_eq!("Migrate".parse::<Stage>(), Ok(Stage::Migrate));
+        assert!("done".parse::<Stage>().is_err());
+    }
+}

@@ -1,0 +1,76 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: lifecycle_rename(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      email text not null
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "users" (
+  "id" INTEGER NOT NULL,
+  "email" TEXT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_email_key" UNIQUE ("email")
+);
+
+=== expand
+#0 ± rebuild table users  [email_rename]
+      ~ email: drop not null
+      + email_address text
+      + unique users_email_address_key (email_address)
+      ! table rewrite: users is recreated and its rows copied
+#1 ~ backfill users.email_address  (after #0)  [email_rename]
+      from email, where email_address is null
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_users" (
+  "id" INTEGER NOT NULL,
+  "email" TEXT,
+  "email_address" TEXT,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_email_address_key" UNIQUE ("email_address"),
+  CONSTRAINT "users_email_key" UNIQUE ("email")
+);
+INSERT INTO "_ruin_new_users" ("id", "email") SELECT "id", "email" FROM "users";
+DROP TABLE "users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+
+-- #1
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL;
+
+=== migrate
+#0 ~ backfill users.email_address  [email_rename]
+      from email, where email_address is null
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL;
+
+=== contract
+#0 ± rebuild table users  [email_rename]
+      ~ email_address: set not null
+      - email
+      - unique users_email_key
+      ! table rewrite: users is recreated and its rows copied
+      ! DATA LOSS: drops column users.email
+      ! may fail: users.email_address: fails if any row is NULL
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_users" (
+  "id" INTEGER NOT NULL,
+  "email_address" TEXT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_email_address_key" UNIQUE ("email_address")
+);
+INSERT INTO "_ruin_new_users" ("id", "email_address") SELECT "id", "email_address" FROM "users";
+DROP TABLE "users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";

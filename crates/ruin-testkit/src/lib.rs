@@ -13,7 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
-use ruin_core::state::{apply, current_state};
+use ruin_core::lifecycle::{self, Stage};
+use ruin_core::state::{apply, current_state, read_feature_stages};
 use ruin_core::{Database, LogicalOp, Plan, PlanOptions, Schema, plan};
 
 /// Every fixture directory, sorted. [`fixture_tests!`] generates one test per entry and checks
@@ -141,6 +142,105 @@ pub fn generated_columns_are_refused(db: &mut dyn Database) {
     assert!(err.contains("gen.b is a generated column"), "{err}");
 }
 
+/// Schema for the expand/migrate/contract walkthrough: rename `users.email` to `email_address`.
+pub const LIFECYCLE_RENAME: &str = r#"
+feature "email_rename" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  column "email" {
+    type  = text
+    null  = false
+    until = email_rename
+  }
+  column "email_address" {
+    type = text
+    null = false
+    from {
+      feature  = email_rename.expand
+      backfill = column.email
+    }
+  }
+
+  primary_key { columns = [column.id] }
+
+  unique "users_email_key" { columns = [column.email] }
+  unique "users_email_address_key" { columns = [column.email_address] }
+}
+"#;
+
+/// Plans and applies `schema` at a lifecycle stage the way the CLI does: transitions checked
+/// against the stages recorded in the database, due backfills included.
+pub fn apply_stage(
+    db: &mut dyn Database,
+    schema: &str,
+    feature: &str,
+    stage: Stage,
+) -> ruin_core::Result<Plan> {
+    let overrides = [(feature.to_string(), stage.to_string())].into_iter().collect();
+    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
+    let current = current_state(db)?;
+    let recorded = read_feature_stages(db)?;
+    let transitions = lifecycle::transitions(&recorded, &loaded.stages, current.tables.is_empty(), false)?;
+    let options = PlanOptions {
+        backfills: lifecycle::due_backfills(&transitions, &loaded.backfills).into_iter().cloned().collect(),
+        bindings: loaded.bindings.clone(),
+        feature_stages: loaded.stages.clone(),
+        recorded_stages: recorded,
+        ..PlanOptions::default()
+    };
+    let plan = plan(&current, &loaded.schema, db.dialect(), &options)?;
+    apply(db, &plan).unwrap_or_else(|e| panic!("{stage}: {e}\n\n{}", plan.physical.to_sql()));
+
+    // Converged: replanning at the same stage (no transition, no backfill) is empty.
+    let replan = ruin_core::plan(&current_state(db)?, &loaded.schema, db.dialect(), &PlanOptions::default())?;
+    assert!(replan.is_empty(), "{stage} did not converge:\n{}", replan.logical.explain());
+    assert_eq!(read_feature_stages(db)?.get(feature), Some(&stage), "stage not recorded");
+    Ok(plan)
+}
+
+/// Walks a column rename through every stage while simulating old and new app versions writing
+/// in between, and returns every stage's plan as snapshot text.
+pub fn lifecycle_rename(db: &mut dyn Database) -> String {
+    let mut out = String::new();
+    let mut step = |db: &mut dyn Database, stage: Stage| {
+        let plan = apply_stage(db, LIFECYCLE_RENAME, "email_rename", stage).unwrap();
+        out.push_str(&format!("=== {stage}\n{}\n\n{}\n", plan.logical.explain(), plan.physical.to_sql()));
+    };
+
+    step(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@example.com')").unwrap();
+
+    // Skipping straight to migrate is refused on a database with data.
+    let err = apply_stage(db, LIFECYCLE_RENAME, "email_rename", Stage::Migrate).unwrap_err().to_string();
+    assert!(err.contains("cannot move from off to migrate"), "{err}");
+
+    step(db, Stage::Expand);
+    // The expand backfill filled existing rows.
+    assert_eq!(
+        db.query_scalar("SELECT email_address FROM users WHERE id = 1").unwrap().as_deref(),
+        Some("a@example.com")
+    );
+    // An old app instance writes only the old column; a new one only the new column. Both work
+    // because NOT NULL is relaxed on both columns until contract.
+    db.execute_script("INSERT INTO users (id, email) VALUES (2, 'b@example.com')").unwrap();
+    db.execute_script("INSERT INTO users (id, email_address) VALUES (3, 'c@example.com')").unwrap();
+    // The new column's unique constraint is already enforced.
+    assert!(db.execute_script("INSERT INTO users (id, email_address) VALUES (4, 'c@example.com')").is_err());
+
+    step(db, Stage::Migrate);
+    // The migrate backfill caught up the old app's row.
+    assert_eq!(
+        db.query_scalar("SELECT email_address FROM users WHERE id = 2").unwrap().as_deref(),
+        Some("b@example.com")
+    );
+
+    step(db, Stage::Contract);
+    let filled = db.query_scalar("SELECT count(*) FROM users WHERE email_address IS NOT NULL").unwrap();
+    assert_eq!(filled.as_deref(), Some("3"));
+    out
+}
+
 /// Changes made outside ruin show up in the next plan.
 pub fn drift_is_detected(db: &mut dyn Database) {
     let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
@@ -214,6 +314,13 @@ macro_rules! fixture_tests {
         fn drift_is_detected() {
             let mut db = $db;
             $crate::drift_is_detected(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn lifecycle_rename() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("lifecycle_rename", $crate::lifecycle_rename(&mut *db));
         }
 
         #[test]

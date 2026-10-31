@@ -22,10 +22,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use features::Features;
-pub use features::{FeatureDecl, FeatureValues, parse_flag};
+pub use features::{FeatureDecl, FeatureOverrides, FeatureValue, FeatureValues, parse_flag};
+use features::{Features, Presence};
 use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
+use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stages};
 use ruin_core::schema::{
     Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
 };
@@ -54,10 +55,16 @@ pub struct Loaded {
     /// Effective value of every declared feature.
     pub features: FeatureValues,
     pub feature_decls: BTreeMap<String, FeatureDecl>,
+    /// Effective stage of every lifecycle feature.
+    pub stages: Stages,
+    /// Elements controlled by lifecycle features, whether present at this stage or not.
+    pub bindings: Vec<Binding>,
+    /// `backfill` declarations on present columns.
+    pub backfills: Vec<Backfill>,
 }
 
 /// Loads a schema path (a directory of `.hcl` files, or one file) with feature overrides.
-pub fn load(path: &Path, overrides: &FeatureValues) -> Result<Loaded> {
+pub fn load(path: &Path, overrides: &FeatureOverrides) -> Result<Loaded> {
     let files = if path.is_dir() {
         let io = |source| Error::Io { path: path.display().to_string(), source };
         let mut files: Vec<_> = std::fs::read_dir(path)
@@ -82,18 +89,18 @@ pub fn load(path: &Path, overrides: &FeatureValues) -> Result<Loaded> {
 
 /// Parses a schema path with every feature at its default.
 pub fn parse_path(path: &Path) -> Result<Schema> {
-    Ok(load(path, &FeatureValues::new())?.schema)
+    Ok(load(path, &FeatureOverrides::new())?.schema)
 }
 
 pub fn parse_str(src: &str) -> Result<Schema> {
-    Ok(parse_str_with(src, &FeatureValues::new())?.schema)
+    Ok(parse_str_with(src, &FeatureOverrides::new())?.schema)
 }
 
-pub fn parse_str_with(src: &str, overrides: &FeatureValues) -> Result<Loaded> {
+pub fn parse_str_with(src: &str, overrides: &FeatureOverrides) -> Result<Loaded> {
     load_sources(&[("<input>".to_string(), src.to_string())], overrides)
 }
 
-fn load_sources(sources: &[(String, String)], overrides: &FeatureValues) -> Result<Loaded> {
+fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> Result<Loaded> {
     let mut bodies = Vec::new();
     for (file, src) in sources {
         let body = hcl::parse(src).map_err(|source| Error::Parse { file: file.clone(), source })?;
@@ -107,7 +114,15 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureValues) -> Resu
     let features = Features::collect(bodies.iter().map(|(f, b)| (*f, b)), overrides)?;
 
     // Pass 2: tables, with disabled elements left out.
-    let mut parser = Parser { features: &features, schema: Schema::default(), disabled: BTreeMap::new() };
+    let mut parser = Parser {
+        features: &features,
+        schema: Schema::default(),
+        disabled: BTreeMap::new(),
+        lifecycle_absent: BTreeSet::new(),
+        column_features: BTreeMap::new(),
+        bindings: Vec::new(),
+        backfills: Vec::new(),
+    };
     for (file, body) in &bodies {
         for block in body.blocks() {
             match block.identifier.as_str() {
@@ -119,12 +134,25 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureValues) -> Resu
             }
         }
     }
+    parser.inherit_lifecycle();
     parser.check_disabled_references()?;
+    parser.check_backfills()?;
 
+    let stages = features
+        .values
+        .iter()
+        .filter_map(|(name, v)| match v {
+            FeatureValue::Stage(s) => Some((name.clone(), *s)),
+            FeatureValue::Flag(_) => None,
+        })
+        .collect();
     Ok(Loaded {
         schema: parser.schema,
         features: features.values.clone(),
         feature_decls: features.decls.clone(),
+        stages,
+        bindings: parser.bindings,
+        backfills: parser.backfills,
     })
 }
 
@@ -134,15 +162,41 @@ struct Parser<'a> {
     /// Elements switched off by flags (`table` or `table.column`), with the reason. Used to explain
     /// references to them, which would otherwise surface as baffling "unknown column" errors.
     disabled: BTreeMap<String, String>,
+    /// Elements absent at the current lifecycle stage (`table` or `table.column`). Constraints
+    /// referencing them follow them out instead of erroring.
+    lifecycle_absent: BTreeSet<String>,
+    /// Lifecycle features binding each column (`table.column`), inherited by its constraints.
+    column_features: BTreeMap<String, Vec<String>>,
+    bindings: Vec<Binding>,
+    backfills: Vec<Backfill>,
 }
 
 impl Parser<'_> {
+    fn bind(&mut self, presence: &Presence, element: Element) {
+        for feature in &presence.bound_by {
+            self.bindings.push(Binding { feature: feature.clone(), element: element.clone() });
+        }
+    }
+
+    /// Records why an element is absent; returns whether it is present.
+    fn admit(&mut self, presence: &Presence, key: String, body: &Body) -> bool {
+        if !presence.present {
+            if presence.absent_by_lifecycle {
+                self.lifecycle_absent.insert(key);
+            } else {
+                self.disabled.insert(key, self.features.reason(body));
+            }
+        }
+        presence.present
+    }
+
     fn table(&mut self, block: &Block, file: &str) -> Result<()> {
         let name = label(block)?;
         let ctx = format!("table {name}");
-        check_attrs(&block.body, &ctx, &["enabled", "renamed_from"])?;
-        if !self.features.enabled(&block.body, &ctx)? {
-            self.disabled.insert(name, self.features.reason(&block.body));
+        check_attrs(&block.body, &ctx, &["enabled", "from", "until", "renamed_from"])?;
+        let presence = self.features.presence(&block.body, &ctx)?;
+        self.bind(&presence, Element::Table { table: name.clone() });
+        if !self.admit(&presence, name.clone(), &block.body) {
             return Ok(());
         }
         if self.schema.tables.contains_key(&name) {
@@ -154,46 +208,83 @@ impl Parser<'_> {
 
         for child in block.body.blocks() {
             let kind = child.identifier.as_str();
-            if kind != "primary_key" && !self.features.enabled(&child.body, &ctx)? {
-                if kind == "column" {
-                    let col = label(child)?;
-                    self.disabled.insert(format!("{name}.{col}"), self.features.reason(&child.body));
+            if kind == "from" || kind == "until" {
+                continue; // the table's own lifecycle, handled by presence()
+            }
+            if kind == "primary_key" {
+                if table.primary_key.is_some() {
+                    return Err(invalid(format!("{ctx}: more than one primary_key")));
                 }
+                check_attrs(&child.body, &ctx, &["columns"])?;
+                table.primary_key = Some(PrimaryKey { columns: column_list(&child.body, &ctx)? });
                 continue;
             }
+            if kind == "dialect" {
+                return Err(invalid(format!("{ctx}: `dialect` blocks are not supported yet")));
+            }
+
+            let child_name = label(child)?;
+            let cctx = format!("{ctx}, {kind} {child_name}");
+            if let Some(nested) =
+                child.body.blocks().find(|b| !matches!(b.identifier.as_str(), "from" | "until"))
+            {
+                return Err(invalid(format!("{cctx}: unexpected block `{}`", nested.identifier.as_str())));
+            }
+            let presence = self.features.presence(&child.body, &cctx)?;
+            let element = if kind == "column" {
+                Element::Column { table: name.clone(), column: child_name.clone() }
+            } else {
+                Element::Constraint { table: name.clone(), name: child_name.clone() }
+            };
+            self.bind(&presence, element);
+            if kind == "column" && !presence.bound_by.is_empty() {
+                // Recorded even when absent, so constraints on a removed column are labelled too.
+                self.column_features.insert(format!("{name}.{child_name}"), presence.bound_by.clone());
+            }
+            let key = if kind == "column" {
+                format!("{name}.{child_name}")
+            } else {
+                format!("{name}#{child_name}")
+            };
+            if !self.admit(&presence, key, &child.body) {
+                continue;
+            }
+
             match kind {
                 "column" => {
-                    let col = parse_column(child, &ctx)?;
+                    let mut col = parse_column(child, &ctx)?;
+                    if presence.relax_not_null && !col.identity {
+                        col.nullable = true;
+                    }
+                    if let (Some(source), Some(feature)) = (&presence.backfill, &presence.from_feature) {
+                        self.backfills.push(Backfill {
+                            feature: feature.clone(),
+                            table: name.clone(),
+                            column: col.name.clone(),
+                            source: source.clone(),
+                        });
+                    }
                     if table.columns.insert(col.name.clone(), col).is_some() {
                         return Err(invalid(format!("{ctx}: duplicate column")));
                     }
                 }
-                "primary_key" => {
-                    if table.primary_key.is_some() {
-                        return Err(invalid(format!("{ctx}: more than one primary_key")));
-                    }
-                    check_attrs(&child.body, &ctx, &["columns"])?;
-                    table.primary_key = Some(PrimaryKey { columns: column_list(&child.body, &ctx)? });
-                }
                 "index" => {
-                    let index_name = label(child)?;
-                    let ictx = format!("{ctx}, index {index_name}");
-                    check_attrs(&child.body, &ictx, &["columns", "unique", "enabled"])?;
+                    let ictx = format!("{ctx}, index {child_name}");
+                    check_attrs(&child.body, &ictx, &["columns", "unique", "enabled", "from", "until"])?;
                     let index = Index {
-                        name: index_name.clone(),
+                        name: child_name.clone(),
                         columns: column_list(&child.body, &ictx)?,
                         unique: bool_attr(&child.body, "unique", false, &ictx)?,
                     };
-                    table.indexes.insert(index_name, index);
+                    table.indexes.insert(child_name, index);
                 }
                 "foreign_key" => table.foreign_keys.push(parse_foreign_key(child, &ctx)?),
                 "unique" => {
-                    let unique_name = label(child)?;
-                    let uctx = format!("{ctx}, unique {unique_name}");
-                    check_attrs(&child.body, &uctx, &["columns", "enabled"])?;
+                    let uctx = format!("{ctx}, unique {child_name}");
+                    check_attrs(&child.body, &uctx, &["columns", "enabled", "from", "until"])?;
                     let unique =
-                        Unique { name: unique_name.clone(), columns: column_list(&child.body, &uctx)? };
-                    if table.uniques.insert(unique_name, unique).is_some() {
+                        Unique { name: child_name.clone(), columns: column_list(&child.body, &uctx)? };
+                    if table.uniques.insert(child_name, unique).is_some() {
                         return Err(invalid(format!("{ctx}: duplicate unique")));
                     }
                 }
@@ -203,7 +294,6 @@ impl Parser<'_> {
                         return Err(invalid(format!("{ctx}: duplicate check")));
                     }
                 }
-                "dialect" => return Err(invalid(format!("{ctx}: `dialect` blocks are not supported yet"))),
                 other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
             }
         }
@@ -211,13 +301,75 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Constraints follow the lifecycle of the columns they reference: those on a column absent
+    /// at this stage leave with it, and those on a lifecycle column are labelled with its feature.
+    /// They stay enforced while present: unique, check and foreign key constraints all accept
+    /// NULL, which is how not-yet-backfilled rows look, so only NOT NULL needs relaxing.
+    fn inherit_lifecycle(&mut self) {
+        let absent = &self.lifecycle_absent;
+        let column_features = &self.column_features;
+        let mut bindings = Vec::new();
+        for table in self.schema.tables.values_mut() {
+            let t = table.name.clone();
+            let gone = |cols: &[String]| cols.iter().any(|c| absent.contains(&format!("{t}.{c}")));
+            let mut tag = |name: &str, cols: &[String]| {
+                let element = Element::Constraint { table: t.clone(), name: name.to_string() };
+                for c in cols {
+                    for feature in column_features.get(&format!("{t}.{c}")).into_iter().flatten() {
+                        bindings.push(Binding { feature: feature.clone(), element: element.clone() });
+                    }
+                }
+            };
+
+            table.indexes.retain(|name, index| {
+                tag(name, &index.columns);
+                !gone(&index.columns)
+            });
+            table.uniques.retain(|name, unique| {
+                tag(name, &unique.columns);
+                !gone(&unique.columns)
+            });
+            table.checks.retain(|name, check| {
+                let cols: Vec<String> =
+                    ruin_core::views::referenced_columns(&check.expr).into_iter().collect();
+                tag(name, &cols);
+                !gone(&cols)
+            });
+            table.foreign_keys.retain(|fk| {
+                tag(&fk.display_name(&t), &fk.columns);
+                let target_gone = absent.contains(&fk.ref_table)
+                    || fk.ref_columns.iter().any(|c| absent.contains(&format!("{}.{c}", fk.ref_table)));
+                !gone(&fk.columns) && !target_gone
+            });
+        }
+        self.bindings.extend(bindings);
+        self.bindings.sort_by(|a, b| (&a.feature, &a.element).cmp(&(&b.feature, &b.element)));
+        self.bindings.dedup();
+    }
+
+    fn check_backfills(&self) -> Result<()> {
+        for b in &self.backfills {
+            if let BackfillSource::Column(source) = &b.source {
+                let table = &self.schema.tables[&b.table];
+                if !table.columns.contains_key(source) {
+                    return Err(invalid(format!(
+                        "table {}, column {}: backfill source column `{source}` does not exist at this stage",
+                        b.table, b.column
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `enum "post_status" { values = ["draft", "published"] }`
     fn enumeration(&mut self, block: &Block, file: &str) -> Result<()> {
         let name = label(block)?;
         let ctx = format!("enum {name}");
-        check_attrs(&block.body, &ctx, &["values", "enabled"])?;
-        if !self.features.enabled(&block.body, &ctx)? {
-            self.disabled.insert(name, self.features.reason(&block.body));
+        check_attrs(&block.body, &ctx, &["values", "enabled", "from", "until"])?;
+        let presence = self.features.presence(&block.body, &ctx)?;
+        self.bind(&presence, Element::Enum { name: name.clone() });
+        if !self.admit(&presence, name.clone(), &block.body) {
             return Ok(());
         }
         let values = match attr(&block.body, "values") {
@@ -233,9 +385,10 @@ impl Parser<'_> {
     fn view(&mut self, block: &Block, file: &str) -> Result<()> {
         let name = label(block)?;
         let ctx = format!("view {name}");
-        check_attrs(&block.body, &ctx, &["sql", "depends_on", "enabled"])?;
-        if !self.features.enabled(&block.body, &ctx)? {
-            self.disabled.insert(name, self.features.reason(&block.body));
+        check_attrs(&block.body, &ctx, &["sql", "depends_on", "enabled", "from", "until"])?;
+        let presence = self.features.presence(&block.body, &ctx)?;
+        self.bind(&presence, Element::View { view: name.clone() });
+        if !self.admit(&presence, name.clone(), &block.body) {
             return Ok(());
         }
         if self.schema.views.contains_key(&name) {
@@ -379,7 +532,11 @@ fn bool_attr(body: &Body, key: &str, default: bool, ctx: &str) -> Result<bool> {
 fn parse_column(block: &Block, table_ctx: &str) -> Result<Column> {
     let name = label(block)?;
     let ctx = format!("{table_ctx}, column {name}");
-    check_attrs(&block.body, &ctx, &["type", "null", "default", "identity", "enabled", "renamed_from"])?;
+    check_attrs(
+        &block.body,
+        &ctx,
+        &["type", "null", "default", "identity", "enabled", "renamed_from", "from", "until"],
+    )?;
 
     let ty = match attr(&block.body, "type") {
         Some(expr) => parse_type(expr).map_err(|e| invalid(format!("{ctx}: {e}")))?,
@@ -397,6 +554,24 @@ fn parse_column(block: &Block, table_ctx: &str) -> Result<Column> {
         renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?,
         ..Column::new(name, ty)
     })
+}
+
+/// `column.<name>` or `sql("...")`.
+fn backfill_source(expr: &Expression, ctx: &str) -> Result<BackfillSource> {
+    let err = || invalid(format!("{ctx}: `backfill` must be column.<name> or sql(\"...\")"));
+    match expr {
+        Expression::Traversal(t) => match (&t.expr, t.operators.as_slice()) {
+            (Expression::Variable(v), [TraversalOperator::GetAttr(col)]) if v.as_str() == "column" => {
+                Ok(BackfillSource::Column(col.as_str().to_string()))
+            }
+            _ => Err(err()),
+        },
+        Expression::FuncCall(call) if call.name.name.as_str() == "sql" => match call.args.as_slice() {
+            [Expression::String(s)] => Ok(BackfillSource::Sql(s.clone())),
+            _ => Err(err()),
+        },
+        _ => Err(err()),
+    }
 }
 
 /// Accepts `bigint`, `varchar(255)`, `decimal(10, 2)`, `native("citext")`, or a quoted
@@ -540,7 +715,7 @@ fn parse_action(body: &Body, key: &str, ctx: &str) -> Result<ReferentialAction> 
 fn parse_check(block: &Block, table_ctx: &str) -> Result<Check> {
     let name = label(block)?;
     let ctx = format!("{table_ctx}, check {name}");
-    check_attrs(&block.body, &ctx, &["expr", "enabled"])?;
+    check_attrs(&block.body, &ctx, &["expr", "enabled", "from", "until"])?;
     let expr = match attr(&block.body, "expr") {
         Some(Expression::String(s)) => s.clone(),
         Some(Expression::FuncCall(call)) if call.name.name.as_str() == "sql" => match call.args.as_slice() {
@@ -556,7 +731,11 @@ fn parse_check(block: &Block, table_ctx: &str) -> Result<Check> {
 fn parse_foreign_key(block: &Block, table_ctx: &str) -> Result<ForeignKey> {
     let name = label(block)?;
     let ctx = format!("{table_ctx}, foreign_key {name}");
-    check_attrs(&block.body, &ctx, &["columns", "references", "on_delete", "on_update", "enabled"])?;
+    check_attrs(
+        &block.body,
+        &ctx,
+        &["columns", "references", "on_delete", "on_update", "enabled", "from", "until"],
+    )?;
     let (ref_table, ref_columns) = reference_list(&block.body, &ctx)?;
     Ok(ForeignKey {
         name: Some(name),
@@ -844,25 +1023,26 @@ table "invoices" {
 }
 "#;
 
-    fn flags(pairs: &[(&str, bool)]) -> FeatureValues {
-        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    fn flags(pairs: &[(&str, &str)]) -> FeatureOverrides {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
     #[test]
     fn flags_default_off() {
-        let loaded = parse_str_with(FLAGGED, &FeatureValues::new()).unwrap();
+        let loaded = parse_str_with(FLAGGED, &FeatureOverrides::new()).unwrap();
         let users = &loaded.schema.tables["users"];
         assert!(!loaded.schema.tables.contains_key("invoices"));
         assert!(users.columns.contains_key("legacy_plan"));
         assert!(!users.columns.contains_key("plan_tier"));
         assert!(!users.columns.contains_key("audited_at"));
         assert!(users.indexes.is_empty());
-        assert_eq!(loaded.features, flags(&[("audit", true), ("billing_v2", false)]));
+        assert_eq!(loaded.features["audit"], FeatureValue::Flag(true));
+        assert_eq!(loaded.features["billing_v2"], FeatureValue::Flag(false));
     }
 
     #[test]
     fn flags_override_on() {
-        let loaded = parse_str_with(FLAGGED, &flags(&[("billing_v2", true)])).unwrap();
+        let loaded = parse_str_with(FLAGGED, &flags(&[("billing_v2", "on")])).unwrap();
         let users = &loaded.schema.tables["users"];
         assert!(loaded.schema.tables.contains_key("invoices"));
         assert!(users.columns.contains_key("plan_tier"));
@@ -873,7 +1053,7 @@ table "invoices" {
 
     #[test]
     fn unknown_flags_are_errors() {
-        let err = parse_str_with(FLAGGED, &flags(&[("nope", true)])).unwrap_err();
+        let err = parse_str_with(FLAGGED, &flags(&[("nope", "on")])).unwrap_err();
         assert!(err.to_string().contains("unknown feature `nope`"), "{err}");
 
         let src = "table \"t\" {\n  enabled = feature.missing\n  column \"a\" { type = int }\n}";
@@ -905,9 +1085,113 @@ table "payments" {
 
     #[test]
     fn parses_cli_flags() {
-        assert_eq!(parse_flag("billing_v2=on").unwrap(), ("billing_v2".into(), true));
-        assert_eq!(parse_flag("x=false").unwrap(), ("x".into(), false));
+        assert_eq!(parse_flag("billing_v2=on").unwrap(), ("billing_v2".into(), "on".into()));
+        assert_eq!(parse_flag("email_rename=migrate").unwrap(), ("email_rename".into(), "migrate".into()));
         assert!(parse_flag("x").is_err());
-        assert!(parse_flag("x=maybe").is_err());
+        let err = parse_str_with(FLAGGED, &flags(&[("billing_v2", "maybe")])).unwrap_err();
+        assert!(err.to_string().contains("expected on or off"), "{err}");
+    }
+
+    const LIFECYCLE: &str = r#"
+feature "email_rename" { lifecycle = true }
+feature "audit" { default = true }
+
+table "users" {
+  column "id" { type = int }
+  column "email" {
+    type  = text
+    null  = false
+    until = email_rename
+  }
+  column "email_address" {
+    type = text
+    null = false
+    from {
+      feature  = email_rename.expand
+      backfill = column.email
+    }
+  }
+
+  primary_key { columns = [column.id] }
+
+  unique "users_email_key" { columns = [column.email] }
+  unique "users_email_address_key" { columns = [column.email_address] }
+  check "email_address_has_at" {
+    expr = sql("email_address LIKE '%@%'")
+  }
+}
+"#;
+
+    fn at(stage: &str) -> Loaded {
+        parse_str_with(LIFECYCLE, &flags(&[("email_rename", stage)]))
+            .unwrap_or_else(|e| panic!("{stage}: {e}"))
+    }
+
+    #[test]
+    fn lifecycle_off_has_only_the_old_shape() {
+        let loaded = at("off");
+        let users = &loaded.schema.tables["users"];
+        assert!(!users.columns["email"].nullable);
+        assert!(!users.columns.contains_key("email_address"));
+        assert!(users.uniques.contains_key("users_email_key"));
+        // Constraints on a column absent at this stage follow it out.
+        assert!(!users.uniques.contains_key("users_email_address_key"));
+        assert!(!users.checks.contains_key("email_address_has_at"));
+        assert!(loaded.backfills.is_empty());
+        assert_eq!(loaded.stages["email_rename"], ruin_core::lifecycle::Stage::Off);
+    }
+
+    #[test]
+    fn lifecycle_expand_has_both_with_not_null_relaxed_and_constraints_enforced() {
+        let loaded = at("expand");
+        let users = &loaded.schema.tables["users"];
+        assert!(users.columns["email"].nullable, "old column relaxed: the new app stops writing it");
+        assert!(users.columns["email_address"].nullable, "new column relaxed: rows are not filled yet");
+        assert!(users.uniques.contains_key("users_email_key"));
+        assert!(users.uniques.contains_key("users_email_address_key"));
+        assert!(users.checks.contains_key("email_address_has_at"));
+        assert_eq!(
+            loaded.backfills,
+            [Backfill {
+                feature: "email_rename".into(),
+                table: "users".into(),
+                column: "email_address".into(),
+                source: BackfillSource::Column("email".into()),
+            }]
+        );
+        let constraint =
+            Element::Constraint { table: "users".into(), name: "users_email_address_key".into() };
+        assert!(loaded.bindings.iter().any(|b| b.feature == "email_rename" && b.element == constraint));
+    }
+
+    #[test]
+    fn lifecycle_contract_has_only_the_new_shape_tightened() {
+        let loaded = at("contract");
+        let users = &loaded.schema.tables["users"];
+        assert!(!users.columns.contains_key("email"));
+        assert!(!users.uniques.contains_key("users_email_key"));
+        assert!(!users.columns["email_address"].nullable);
+        assert!(users.uniques.contains_key("users_email_address_key"));
+        // The removed column is still bound, so its drop can be labelled.
+        let column = Element::Column { table: "users".into(), column: "email".into() };
+        assert!(loaded.bindings.iter().any(|b| b.element == column));
+    }
+
+    #[test]
+    fn plain_flags_and_lifecycle_flags_do_not_mix() {
+        let lifecycle_with_enabled =
+            LIFECYCLE.replace("until = email_rename", "enabled = feature.email_rename");
+        let err = parse_str(&lifecycle_with_enabled).unwrap_err().to_string();
+        assert!(err.contains("is a lifecycle feature"), "{err}");
+
+        let flag_with_from = LIFECYCLE.replace("until = email_rename", "until = audit");
+        let err = parse_str(&flag_with_from).unwrap_err().to_string();
+        assert!(err.contains("is an on/off feature"), "{err}");
+
+        let err = parse_str_with(LIFECYCLE, &flags(&[("email_rename", "on")])).unwrap_err().to_string();
+        assert!(err.contains("lifecycle feature"), "{err}");
+
+        let bad_stage = LIFECYCLE.replace("until = email_rename", "until = email_rename.off");
+        assert!(parse_str(&bad_stage).is_err());
     }
 }

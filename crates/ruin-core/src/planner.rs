@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::dialect::Dialect;
 use crate::diff::diff;
 use crate::error::{Error, Result};
+use crate::lifecycle::{Backfill, Binding, Stages, label};
 use crate::logical::{Hazard, LogicalPlan};
 use crate::optimizer::{OptContext, optimize};
 use crate::physical::PhysicalPlan;
@@ -35,6 +36,12 @@ pub struct Plan {
     /// later reads can recognise the engine's rewritten form (see `state`).
     #[serde(default)]
     pub expression_sources: ExpressionSources,
+    /// Lifecycle stages this plan moves the database to.
+    #[serde(default)]
+    pub feature_stages: Stages,
+    /// Lifecycle stages the database had when the plan was made.
+    #[serde(default)]
+    pub recorded_stages: Stages,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -42,11 +49,20 @@ pub struct PlanOptions {
     /// Leave out operations that delete data: the plan keeps the doomed tables and columns and
     /// does everything else. Whether a destructive plan may *run* is the caller's policy.
     pub defer_destructive: bool,
+    /// Backfills to run in this plan: those of lifecycle features crossing into `migrate`
+    /// (see `lifecycle::due_backfills`).
+    pub backfills: Vec<Backfill>,
+    /// Which lifecycle feature controls which elements, for labelling operations.
+    pub bindings: Vec<Binding>,
+    /// Target stage of each lifecycle feature, recorded in the database on apply.
+    pub feature_stages: Stages,
+    /// Stages the database had recorded when planning; a saved plan is stale if they change.
+    pub recorded_stages: Stages,
 }
 
 impl PlanOptions {
     pub fn non_destructive() -> Self {
-        PlanOptions { defer_destructive: true }
+        PlanOptions { defer_destructive: true, ..PlanOptions::default() }
     }
 }
 
@@ -96,10 +112,19 @@ pub fn plan(
 
     let mut logical = diff(&current_n, &desired_n, dialect);
     logical.nodes.splice(0..0, LogicalPlan::from_ops(renames).nodes);
+    logical.nodes.extend(
+        LogicalPlan::from_ops(options.backfills.iter().map(|b| crate::logical::LogicalOp::Backfill {
+            table: b.table.clone(),
+            column: b.column.clone(),
+            source: b.source.clone(),
+        }))
+        .nodes,
+    );
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
     for node in &mut logical.nodes {
         node.hazards = dialect.hazards(&node.op);
+        node.feature = label(&node.op, &options.bindings);
     }
     if options.defer_destructive && logical.hazards().iter().any(Hazard::is_destructive) {
         return Err(Error::Schema("internal: destructive operation survived retention".into()));
@@ -115,6 +140,8 @@ pub fn plan(
         physical,
         deferred,
         expression_sources: expression_sources(desired),
+        feature_stages: options.feature_stages.clone(),
+        recorded_stages: options.recorded_stages.clone(),
     })
 }
 
@@ -167,6 +194,18 @@ impl Plan {
 
     pub fn is_destructive(&self) -> bool {
         self.hazards().iter().any(Hazard::is_destructive)
+    }
+
+    /// Fails if the database's recorded lifecycle stages changed since this plan was made.
+    pub fn verify_stages(&self, recorded: &Stages) -> Result<()> {
+        if *recorded == self.recorded_stages {
+            Ok(())
+        } else {
+            Err(Error::Schema(
+                "plan is stale: lifecycle stages recorded in the database changed since the plan was made"
+                    .into(),
+            ))
+        }
     }
 
     /// Fails if the database has changed since this plan was made.

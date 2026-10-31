@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialect::Database;
 use crate::error::{Error, Result};
+use crate::lifecycle::Stages;
 use crate::planner::Plan;
 use crate::schema::Schema;
 
@@ -27,6 +28,7 @@ pub const META_DDL: &str =
     "CREATE TABLE IF NOT EXISTS _ruin_meta (key VARCHAR(255) PRIMARY KEY, value TEXT NOT NULL)";
 
 const EXPRESSIONS_KEY: &str = "expressions";
+const FEATURES_KEY: &str = "features";
 
 /// Expressions as written in HCL: column defaults keyed by `table.column`, checks keyed by
 /// `table.check_name`, view queries keyed by view name.
@@ -141,6 +143,15 @@ pub fn read_expression_meta(db: &mut dyn Database) -> Result<ExpressionMeta> {
     }
 }
 
+/// The lifecycle stage each feature has reached in this database (absent means `off`).
+pub fn read_feature_stages(db: &mut dyn Database) -> Result<Stages> {
+    match db.read_meta(FEATURES_KEY)? {
+        None => Ok(Stages::new()),
+        Some(json) => serde_json::from_str(&json)
+            .map_err(|e| Error::Database(format!("corrupt {META_TABLE}.{FEATURES_KEY}: {e}"))),
+    }
+}
+
 /// The live schema as ruin compares it: introspected, then reconciled with recorded expressions.
 pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     let mut schema = db.introspect()?;
@@ -158,7 +169,9 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<()> {
     let introspected = db.introspect()?;
     let meta = record(&plan.expression_sources, &introspected);
     let json = serde_json::to_string(&meta).expect("meta serializes");
-    db.write_meta(EXPRESSIONS_KEY, &json)
+    db.write_meta(EXPRESSIONS_KEY, &json)?;
+    let stages = serde_json::to_string(&plan.feature_stages).expect("stages serialize");
+    db.write_meta(FEATURES_KEY, &stages)
 }
 
 #[cfg(test)]

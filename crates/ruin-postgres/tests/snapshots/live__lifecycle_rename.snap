@@ -1,0 +1,70 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: lifecycle_rename(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      email text not null
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "users" (
+  "id" integer NOT NULL,
+  "email" text NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_email_key" UNIQUE ("email")
+);
+
+=== expand
+#0 + add column users.email_address  [email_rename]
+      email_address text
+#1 ~ backfill users.email_address  (after #0)  [email_rename]
+      from email, where email_address is null
+#2 ~ alter column users.email  (after #1)  [email_rename]
+      drop not null
+#3 + add unique users_email_address_key on users (email_address)  (after #2, #0)  [email_rename]
+      ! may fail: users: fails if existing rows have duplicate (email_address)
+
+Plan: 2 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "users" ADD COLUMN "email_address" text;
+
+-- #1
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL;
+
+-- #2
+ALTER TABLE "users" ALTER COLUMN "email" DROP NOT NULL;
+
+-- #3
+ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE ("email_address");
+
+=== migrate
+#0 ~ backfill users.email_address  [email_rename]
+      from email, where email_address is null
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL;
+
+=== contract
+#0 - drop unique users_email_key on users  [email_rename]
+#1 ~ alter column users.email_address  (after #0)  [email_rename]
+      set not null
+      ! may fail: users.email_address: fails if any row is NULL
+#2 - drop column users.email  (after #0)  [email_rename]
+      ! DATA LOSS: drops column users.email
+
+Plan: 0 to add, 1 to change, 2 to destroy.
+
+-- #0
+ALTER TABLE "users" DROP CONSTRAINT "users_email_key";
+
+-- #1
+ALTER TABLE "users" ALTER COLUMN "email_address" SET NOT NULL;
+
+-- #2
+ALTER TABLE "users" DROP COLUMN "email";

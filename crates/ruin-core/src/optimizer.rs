@@ -158,6 +158,7 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
             | LogicalOp::DropEnum { .. }
             | LogicalOp::AddEnumValue { .. }
             | LogicalOp::RecreateEnum { .. }
+            | LogicalOp::Backfill { .. }
     )
 }
 
@@ -220,6 +221,7 @@ impl OptimizerRule for DependencyOrder {
                 op: slots[i].take().expect("each op placed once"),
                 deps: before[i].iter().map(|a| position[a]).collect(),
                 hazards: Vec::new(),
+                feature: None,
             })
             .collect();
         Ok(LogicalPlan { nodes })
@@ -245,6 +247,7 @@ fn phase(op: &LogicalOp) -> u8 {
         | LogicalOp::AddCheck { .. }
         | LogicalOp::AddUnique { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
+        LogicalOp::Backfill { .. } => 5,
         LogicalOp::CreateView { .. } => 7,
         LogicalOp::DropEnum { .. } => 8,
     }
@@ -373,6 +376,10 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     }
 
     match (a, b) {
+        // A backfill runs once its column exists, before the column is tightened and before
+        // its source column is dropped.
+        (AddColumn { .. } | RebuildTable { .. } | CreateTable { .. }, Backfill { .. }) => true,
+        (Backfill { .. }, AlterColumn { .. } | DropColumn { .. }) => true,
         // Renames come first: everything else already uses the new names. A table rename
         // precedes column renames on it; column renames are independent of each other.
         (RenameTable { .. }, _) => true,

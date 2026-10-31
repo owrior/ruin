@@ -1,6 +1,9 @@
 //! Schema feature flags.
 //!
+//! Two kinds:
+//!
 //! ```hcl
+//! # On/off: gate elements with `enabled`.
 //! feature "billing_v2" {
 //!   default     = false
 //!   description = "New invoicing tables"
@@ -8,7 +11,23 @@
 //!
 //! table "invoices" {
 //!   enabled = feature.billing_v2
-//!   ...
+//! }
+//!
+//! # Lifecycle (expand / migrate / contract): bind elements to stages with `from` / `until`.
+//! feature "email_rename" { lifecycle = true }
+//!
+//! table "users" {
+//!   column "email" {
+//!     ...
+//!     until = email_rename            # stage defaults to contract
+//!   }
+//!   column "email_address" {
+//!     ...
+//!     from {
+//!       feature  = email_rename.expand
+//!       backfill = column.email       # or sql("...")
+//!     }
+//!   }
 //! }
 //! ```
 //!
@@ -16,20 +35,81 @@
 //! resolved while parsing, so the rest of ruin only ever sees the resulting schema.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use hcl::expr::{BinaryOperator, Operation, UnaryOperator};
 use hcl::{Body, Expression, TraversalOperator};
+use ruin_core::lifecycle::{BackfillSource, Stage};
 
-use crate::{Error, Result, attr, check_attrs, invalid, label};
+use crate::{Error, Result, attr, backfill_source, check_attrs, invalid, label};
 
-/// Flag values by name, as given in `ruin.toml` or on the command line.
-pub type FeatureValues = BTreeMap<String, bool>;
+/// Flag settings by name as given in `ruin.toml` or on the command line, unparsed: `off` means
+/// different things for the two kinds, so values are interpreted against the declaration.
+pub type FeatureOverrides = BTreeMap<String, String>;
+
+/// Effective value of every declared feature.
+pub type FeatureValues = BTreeMap<String, FeatureValue>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureValue {
+    Flag(bool),
+    Stage(Stage),
+}
+
+impl fmt::Display for FeatureValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FeatureValue::Flag(true) => f.write_str("on"),
+            FeatureValue::Flag(false) => f.write_str("off"),
+            FeatureValue::Stage(stage) => write!(f, "{stage}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureDecl {
     pub name: String,
-    pub default: bool,
+    pub default: FeatureValue,
     pub description: Option<String>,
+}
+
+impl FeatureDecl {
+    pub fn is_lifecycle(&self) -> bool {
+        matches!(self.default, FeatureValue::Stage(_))
+    }
+
+    fn parse_value(&self, raw: &str) -> Result<FeatureValue> {
+        let raw = raw.trim();
+        if self.is_lifecycle() {
+            return raw
+                .parse::<Stage>()
+                .map(FeatureValue::Stage)
+                .map_err(|e| invalid(format!("feature `{}` is a lifecycle feature: {e}", self.name)));
+        }
+        match raw.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => Ok(FeatureValue::Flag(true)),
+            "off" | "false" | "0" | "no" => Ok(FeatureValue::Flag(false)),
+            other => Err(invalid(format!("feature `{}`: expected on or off, got `{other}`", self.name))),
+        }
+    }
+}
+
+/// Whether an element is present, and how lifecycle features shape it.
+#[derive(Debug, Default)]
+pub(crate) struct Presence {
+    pub present: bool,
+    /// Lifecycle features binding this element (via `from` and/or `until`).
+    pub bound_by: Vec<String>,
+    /// The feature named by `from`, if any (backfills belong to it).
+    pub from_feature: Option<String>,
+    /// `from { backfill = ... }`: where a new column's data comes from.
+    pub backfill: Option<BackfillSource>,
+    /// `NOT NULL` is relaxed: a column added with `from` before contract (rows are not filled
+    /// yet), or one being removed with `until` from expand on (the new app no longer writes it).
+    pub relax_not_null: bool,
+    /// Absent because of a lifecycle stage (not an on/off flag). References to such elements are
+    /// dropped along with them rather than reported as errors.
+    pub absent_by_lifecycle: bool,
 }
 
 #[derive(Debug, Default)]
@@ -42,18 +122,30 @@ impl Features {
     /// Collects `feature` blocks from every file, then layers `overrides` on top of defaults.
     pub fn collect<'a>(
         bodies: impl IntoIterator<Item = (&'a str, &'a Body)>,
-        overrides: &FeatureValues,
+        overrides: &FeatureOverrides,
     ) -> Result<Self> {
         let mut decls = BTreeMap::new();
         for (file, body) in bodies {
             for block in body.blocks().filter(|b| b.identifier.as_str() == "feature") {
                 let name = label(block)?;
                 let ctx = format!("{file}: feature {name}");
-                check_attrs(&block.body, &ctx, &["default", "description"])?;
-                let default = match attr(&block.body, "default") {
+                check_attrs(&block.body, &ctx, &["default", "description", "lifecycle"])?;
+                let lifecycle = match attr(&block.body, "lifecycle") {
                     None => false,
                     Some(Expression::Bool(b)) => *b,
-                    Some(_) => return Err(invalid(format!("{ctx}: `default` must be true or false"))),
+                    Some(_) => return Err(invalid(format!("{ctx}: `lifecycle` must be true or false"))),
+                };
+                let default = match (lifecycle, attr(&block.body, "default")) {
+                    (false, None) => FeatureValue::Flag(false),
+                    (false, Some(Expression::Bool(b))) => FeatureValue::Flag(*b),
+                    (true, None) => FeatureValue::Stage(Stage::Off),
+                    (true, Some(Expression::String(s))) => {
+                        FeatureValue::Stage(s.parse().map_err(|e| invalid(format!("{ctx}: {e}")))?)
+                    }
+                    (false, Some(_)) => {
+                        return Err(invalid(format!("{ctx}: `default` must be true or false")));
+                    }
+                    (true, Some(_)) => return Err(invalid(format!("{ctx}: `default` must be a stage name"))),
                 };
                 let description = match attr(&block.body, "description") {
                     None => None,
@@ -68,30 +160,37 @@ impl Features {
         }
 
         let mut values: FeatureValues = decls.values().map(|d| (d.name.clone(), d.default)).collect();
-        for (name, value) in overrides {
-            match values.get_mut(name) {
-                Some(slot) => *slot = *value,
-                None => {
-                    return Err(invalid(format!(
-                        "unknown feature `{name}` (not declared in any schema file)"
-                    )));
-                }
-            }
+        for (name, raw) in overrides {
+            let Some(decl) = decls.get(name) else {
+                return Err(invalid(format!("unknown feature `{name}` (not declared in any schema file)")));
+            };
+            values.insert(name.clone(), decl.parse_value(raw)?);
         }
         Ok(Features { decls, values })
     }
 
-    /// Evaluates an `enabled` expression.
+    fn stage(&self, name: &str) -> Option<Stage> {
+        match self.values.get(name) {
+            Some(FeatureValue::Stage(s)) => Some(*s),
+            _ => None,
+        }
+    }
+
+    /// Evaluates an `enabled` expression (on/off features only).
     pub fn eval(&self, expr: &Expression, ctx: &str) -> Result<bool> {
         match expr {
             Expression::Bool(b) => Ok(*b),
             Expression::Parenthesis(inner) => self.eval(inner, ctx),
             Expression::Traversal(t) => match (&t.expr, t.operators.as_slice()) {
                 (Expression::Variable(v), [TraversalOperator::GetAttr(name)]) if v.as_str() == "feature" => {
-                    self.values
-                        .get(name.as_str())
-                        .copied()
-                        .ok_or_else(|| invalid(format!("{ctx}: unknown feature `{}`", name.as_str())))
+                    match self.values.get(name.as_str()) {
+                        Some(FeatureValue::Flag(on)) => Ok(*on),
+                        Some(FeatureValue::Stage(_)) => Err(invalid(format!(
+                            "{ctx}: `{}` is a lifecycle feature; use from = feature.{0}.<stage> or until = ...",
+                            name.as_str()
+                        ))),
+                        None => Err(invalid(format!("{ctx}: unknown feature `{}`", name.as_str()))),
+                    }
                 }
                 _ => Err(invalid(format!("{ctx}: expected feature.<name>"))),
             },
@@ -109,9 +208,109 @@ impl Features {
         }
     }
 
-    /// `enabled` for a block body; absent means enabled.
-    pub fn enabled(&self, body: &Body, ctx: &str) -> Result<bool> {
-        attr(body, "enabled").map_or(Ok(true), |e| self.eval(e, ctx))
+    /// A lifecycle feature reference: `name`, `name.stage`, `feature.name` or `feature.name.stage`.
+    /// The stage defaults to `default` (expand for `from`, contract for `until`).
+    fn stage_ref(&self, expr: &Expression, default: Stage, ctx: &str) -> Result<(String, Stage)> {
+        let err = || invalid(format!("{ctx}: expected <feature> or <feature>.<expand|migrate|contract>"));
+        let (root, path): (&str, Vec<&str>) = match expr {
+            Expression::Variable(v) => (v.as_str(), Vec::new()),
+            Expression::Traversal(t) => {
+                let Expression::Variable(v) = &t.expr else { return Err(err()) };
+                let path = t
+                    .operators
+                    .iter()
+                    .map(|op| match op {
+                        TraversalOperator::GetAttr(id) => Ok(id.as_str()),
+                        _ => Err(err()),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (v.as_str(), path)
+            }
+            _ => return Err(err()),
+        };
+        let (name, stage) = match (root, path.as_slice()) {
+            ("feature", [name]) => (*name, None),
+            ("feature", [name, stage]) => (*name, Some(*stage)),
+            (name, []) => (name, None),
+            (name, [stage]) => (name, Some(*stage)),
+            _ => return Err(err()),
+        };
+        match self.values.get(name) {
+            Some(FeatureValue::Stage(_)) => {}
+            Some(FeatureValue::Flag(_)) => {
+                return Err(invalid(format!(
+                    "{ctx}: `{name}` is an on/off feature; use enabled = feature.{name}, or declare it with lifecycle = true"
+                )));
+            }
+            None => return Err(invalid(format!("{ctx}: unknown feature `{name}`"))),
+        }
+        let stage = match stage {
+            None => default,
+            Some(s) => s.parse::<Stage>().ok().filter(|s| *s != Stage::Off).ok_or_else(err)?,
+        };
+        Ok((name.to_string(), stage))
+    }
+
+    /// `key = <ref>` or `key { feature = <ref> [backfill = ...] }`.
+    fn lifecycle_spec(
+        &self,
+        body: &Body,
+        key: &str,
+        default: Stage,
+        ctx: &str,
+    ) -> Result<Option<(String, Stage, Option<BackfillSource>)>> {
+        let attr_form = attr(body, key);
+        let block_form = body.blocks().find(|b| b.identifier.as_str() == key);
+        match (attr_form, block_form) {
+            (Some(_), Some(_)) => {
+                Err(invalid(format!("{ctx}: `{key}` given both as an attribute and a block")))
+            }
+            (Some(expr), None) => {
+                let (feature, stage) = self.stage_ref(expr, default, &format!("{ctx}, {key}"))?;
+                Ok(Some((feature, stage, None)))
+            }
+            (None, Some(block)) => {
+                let bctx = format!("{ctx}, {key}");
+                let allowed: &[&str] = if key == "from" { &["feature", "backfill"] } else { &["feature"] };
+                check_attrs(&block.body, &bctx, allowed)?;
+                let Some(expr) = attr(&block.body, "feature") else {
+                    return Err(invalid(format!("{bctx}: missing `feature`")));
+                };
+                let (feature, stage) = self.stage_ref(expr, default, &bctx)?;
+                let backfill =
+                    attr(&block.body, "backfill").map(|e| backfill_source(e, &bctx)).transpose()?;
+                Ok(Some((feature, stage, backfill)))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Resolves `enabled`, `from` and `until` for an element.
+    pub fn presence(&self, body: &Body, ctx: &str) -> Result<Presence> {
+        let enabled = attr(body, "enabled").map_or(Ok(true), |e| self.eval(e, ctx))?;
+        let mut p = Presence { present: enabled, ..Presence::default() };
+        if let Some((feature, at, backfill)) = self.lifecycle_spec(body, "from", Stage::Expand, ctx)? {
+            let current = self.stage(&feature).unwrap_or(Stage::Off);
+            if current < at {
+                p.present = false;
+                p.absent_by_lifecycle = enabled;
+            }
+            p.relax_not_null |= current < Stage::Contract;
+            p.from_feature = Some(feature.clone());
+            // Backfills run on entering expand and migrate; at contract the source may be gone.
+            p.backfill = backfill.filter(|_| current < Stage::Contract);
+            p.bound_by.push(feature);
+        }
+        if let Some((feature, at, _)) = self.lifecycle_spec(body, "until", Stage::Contract, ctx)? {
+            let current = self.stage(&feature).unwrap_or(Stage::Off);
+            if current >= at {
+                p.present = false;
+                p.absent_by_lifecycle = enabled;
+            }
+            p.relax_not_null |= current >= Stage::Expand;
+            p.bound_by.push(feature);
+        }
+        Ok(p)
     }
 
     /// Human-readable reason an element is disabled, e.g. `billing_v2=off`.
@@ -125,9 +324,7 @@ impl Features {
         }
         names
             .iter()
-            .map(|n| {
-                format!("{n}={}", if self.values.get(n).copied().unwrap_or(false) { "on" } else { "off" })
-            })
+            .map(|n| format!("{n}={}", self.values.get(n).map_or("off".to_string(), ToString::to_string)))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -152,14 +349,10 @@ fn referenced(expr: &Expression, out: &mut Vec<String>) {
     }
 }
 
-/// Parses a `name=on` / `name=off` command-line flag.
-pub fn parse_flag(s: &str) -> Result<(String, bool)> {
-    let (name, value) =
-        s.split_once('=').ok_or_else(|| Error::Invalid(format!("expected name=on|off, got `{s}`")))?;
-    let value = match value.trim().to_ascii_lowercase().as_str() {
-        "on" | "true" | "1" | "yes" => true,
-        "off" | "false" | "0" | "no" => false,
-        other => return Err(Error::Invalid(format!("feature `{name}`: expected on or off, got `{other}`"))),
-    };
-    Ok((name.trim().to_string(), value))
+/// Parses a `name=value` command-line flag: `billing_v2=on`, `email_rename=migrate`.
+pub fn parse_flag(s: &str) -> Result<(String, String)> {
+    let (name, value) = s
+        .split_once('=')
+        .ok_or_else(|| Error::Invalid(format!("expected name=value (on, off or a stage), got `{s}`")))?;
+    Ok((name.trim().to_string(), value.trim().to_string()))
 }

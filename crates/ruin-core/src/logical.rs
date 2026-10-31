@@ -2,6 +2,7 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
+use crate::lifecycle::BackfillSource;
 use crate::schema::{Check, Column, Enum, ForeignKey, Index, PrimaryKey, Table, Unique, View};
 use crate::types::LogicalType;
 
@@ -23,6 +24,9 @@ pub struct Node {
     /// Risks of this operation on the target dialect and version, filled in by the planner.
     #[serde(default)]
     pub hazards: Vec<Hazard>,
+    /// Lifecycle feature(s) this operation belongs to, for plan output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -112,6 +116,12 @@ pub enum LogicalOp {
     },
     DropView {
         view: View,
+    },
+    /// Fill a new column for rows that do not have a value yet (`WHERE column IS NULL`).
+    Backfill {
+        table: String,
+        column: String,
+        source: BackfillSource,
     },
     RenameTable {
         from: String,
@@ -242,6 +252,7 @@ impl LogicalOp {
             LogicalOp::AddEnumValue { name, .. } => name,
             LogicalOp::RecreateEnum { to, .. } => &to.name,
             LogicalOp::RenameColumn { table, .. }
+            | LogicalOp::Backfill { table, .. }
             | LogicalOp::AddColumn { table, .. }
             | LogicalOp::DropColumn { table, .. }
             | LogicalOp::AlterColumn { table, .. }
@@ -362,7 +373,8 @@ impl LogicalOp {
             LogicalOp::AlterColumn { .. }
             | LogicalOp::SetPrimaryKey { .. }
             | LogicalOp::RenameTable { .. }
-            | LogicalOp::RenameColumn { .. } => '~',
+            | LogicalOp::RenameColumn { .. }
+            | LogicalOp::Backfill { .. } => '~',
             LogicalOp::RebuildTable { .. } | LogicalOp::RecreateEnum { .. } => '±',
         }
     }
@@ -375,6 +387,13 @@ impl LogicalOp {
             }
             LogicalOp::DropTable { table } => (format!("drop table {}", table.name), Vec::new()),
             LogicalOp::RenameTable { from, to } => (format!("rename table {from} -> {to}"), Vec::new()),
+            LogicalOp::Backfill { table, column, source } => (
+                format!("backfill {table}.{column}"),
+                vec![match source {
+                    BackfillSource::Column(c) => format!("from {c}, where {column} is null"),
+                    BackfillSource::Sql(s) => format!("= {s}, where {column} is null"),
+                }],
+            ),
             LogicalOp::CreateView { view } => (
                 format!("create view {}", view.name),
                 view.sql.trim().lines().map(str::trim).map(String::from).collect(),
@@ -557,7 +576,10 @@ fn pk_text(pk: &Option<PrimaryKey>) -> String {
 impl LogicalPlan {
     pub fn from_ops(ops: impl IntoIterator<Item = LogicalOp>) -> Self {
         LogicalPlan {
-            nodes: ops.into_iter().map(|op| Node { op, deps: Vec::new(), hazards: Vec::new() }).collect(),
+            nodes: ops
+                .into_iter()
+                .map(|op| Node { op, deps: Vec::new(), hazards: Vec::new(), feature: None })
+                .collect(),
         }
     }
 
@@ -609,7 +631,8 @@ impl LogicalPlan {
                 let ids: Vec<_> = node.deps.iter().map(|d| format!("#{d}")).collect();
                 format!("  (after {})", ids.join(", "))
             };
-            writeln!(out, "#{i} {} {head}{deps}", node.op.symbol()).unwrap();
+            let feature = node.feature.as_ref().map(|f| format!("  [{f}]")).unwrap_or_default();
+            writeln!(out, "#{i} {} {head}{deps}{feature}", node.op.symbol()).unwrap();
             for line in details {
                 writeln!(out, "      {line}").unwrap();
             }

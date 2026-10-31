@@ -7,6 +7,7 @@
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
+use crate::lifecycle::BackfillSource;
 use crate::logical::LogicalOp;
 use crate::physical::Statement;
 use crate::schema::{Check, Column, Enum, ForeignKey, Index, ReferentialAction, Table, Unique, View};
@@ -93,6 +94,15 @@ pub trait SqlWriter {
 
     fn drop_table(&self, table: &str) -> String {
         format!("DROP TABLE {}", self.quote_ident(table))
+    }
+
+    fn backfill(&self, table: &str, column: &str, source: &BackfillSource) -> String {
+        let value = match source {
+            BackfillSource::Column(c) => self.quote_ident(c),
+            BackfillSource::Sql(s) => s.clone(),
+        };
+        let col = self.quote_ident(column);
+        format!("UPDATE {} SET {col} = {value} WHERE {col} IS NULL", self.quote_ident(table))
     }
 
     fn rename_table(&self, from: &str, to: &str) -> String {
@@ -229,6 +239,7 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::CreateTable { table } => vec![d.create_table(table, &table.name)?],
         LogicalOp::DropTable { table } => vec![d.drop_table(&table.name)],
         LogicalOp::RenameTable { from, to } => vec![d.rename_table(from, to)],
+        LogicalOp::Backfill { table, column, source } => vec![d.backfill(table, column, source)],
         LogicalOp::RenameColumn { table, from, to } => vec![d.rename_column(table, from, to)],
         LogicalOp::AddColumn { table, column } => vec![d.add_column(table, column)],
         LogicalOp::DropColumn { table, column } => vec![d.drop_column(table, &column.name)],
