@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use registry::connect;
 use ruin_core::lifecycle::{self, Stage};
-use ruin_core::{Database, Dialect, Hazard, Plan, PlanOptions, Schema, state};
+use ruin_core::{Database, Dialect, Hazard, Plan, PlanOptions, Schema, StepKind, state};
 use ruin_hcl::{FeatureOverrides, FeatureValue, FeatureValues, Loaded};
 use serde::Deserialize;
 
@@ -258,9 +258,11 @@ fn plan_options(
     let transitions =
         lifecycle::transitions(&recorded, &desired.stages, current.tables.is_empty(), allow_skip)?;
     let backfills = lifecycle::due_backfills(&transitions, &desired.backfills).into_iter().cloned().collect();
+    let verifications = lifecycle::due_verifications(&transitions, &desired.schema, &desired.bindings);
     Ok(PlanOptions {
         defer_destructive,
         backfills,
+        verifications,
         bindings: desired.bindings.clone(),
         feature_stages: desired.stages.clone(),
         recorded_stages: recorded,
@@ -288,6 +290,21 @@ fn print_plan(plan: &Plan) {
     }
 }
 
+/// Runs the plan's checks (e.g. "column has no NULL rows" before contract) against the
+/// database now, returning the failures. Apply runs them again inside the plan.
+fn failed_checks(db: &mut dyn Database, plan: &Plan) -> Result<Vec<String>> {
+    let mut failures = Vec::new();
+    for step in &plan.physical.steps {
+        if let StepKind::Check { expect, message } = &step.kind {
+            let got = db.query_scalar(&step.sql)?.unwrap_or_default();
+            if got != *expect {
+                failures.push(format!("{message} (found {got})"));
+            }
+        }
+    }
+    Ok(failures)
+}
+
 fn destructive_hazards(plan: &Plan) -> Vec<Hazard> {
     plan.hazards().into_iter().filter(Hazard::is_destructive).collect()
 }
@@ -312,6 +329,15 @@ fn main() -> Result<()> {
             print_features(&desired.features);
             print_migrations(&plan);
             print_plan(&plan);
+            let failures = failed_checks(db.as_mut(), &plan)?;
+            if !failures.is_empty() {
+                println!(
+                    "\nThese checks fail against the database now, so `ruin apply` would stop before changing anything:"
+                );
+                for f in &failures {
+                    println!("  - {f}");
+                }
+            }
             if plan.is_destructive() {
                 println!(
                     "\nThis plan deletes data. `ruin apply` will refuse it unless given \
@@ -357,6 +383,11 @@ fn main() -> Result<()> {
             print_migrations(&plan);
             print_plan(&plan);
 
+            let failures = failed_checks(db.as_mut(), &plan)?;
+            if !failures.is_empty() {
+                bail!("refusing to apply: checks fail:\n  - {}", failures.join("\n  - "));
+            }
+
             let destructive = destructive_hazards(&plan);
             if !destructive.is_empty() && !allow_destructive {
                 let list: Vec<_> = destructive.iter().map(|h| format!("  - {h}")).collect();
@@ -375,11 +406,14 @@ fn main() -> Result<()> {
                 println!("Apply cancelled.");
                 return Ok(());
             }
-            state::apply(db.as_mut(), &plan)?;
+            let report = state::apply(db.as_mut(), &plan)?;
             let s = plan.logical.summary();
             println!("\nApply complete! {}.", s.describe("added", "changed", "replaced", "destroyed"));
             if !plan.deferred.is_empty() {
                 println!("{} destructive change(s) deferred.", plan.deferred.len());
+            }
+            if report.rows > 0 {
+                println!("Backfilled {} row(s) in {} batch(es).", report.rows, report.batches);
             }
         }
 

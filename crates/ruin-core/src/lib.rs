@@ -33,7 +33,7 @@ pub use dialect::{Capabilities, Database, Dialect};
 pub use driver::Driver;
 pub use error::{Error, Result};
 pub use logical::{Hazard, LogicalOp, LogicalPlan, NodeId};
-pub use physical::{PhysicalPlan, Statement, Step};
+pub use physical::{ExecReport, PhysicalPlan, Statement, Step, StepKind};
 pub use planner::{Deferred, Plan, PlanOptions, plan};
 pub use schema::{
     Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,

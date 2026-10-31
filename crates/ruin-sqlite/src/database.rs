@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version, state};
+use ruin_core::{
+    Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema, StepKind, Version, state,
+};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -14,6 +16,16 @@ pub struct SqliteDatabase {
 
 fn db_err(e: rusqlite::Error) -> Error {
     Error::Database(e.to_string())
+}
+
+fn value_text(value: Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Integer(i) => Some(i.to_string()),
+        Value::Real(f) => Some(f.to_string()),
+        Value::Text(s) => Some(s),
+        Value::Blob(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+    }
 }
 
 impl SqliteDatabase {
@@ -57,7 +69,9 @@ impl Database for SqliteDatabase {
 
     /// Runs the whole plan in one transaction with foreign key enforcement suspended, as SQLite's
     /// table-rebuild procedure requires, then verifies referential integrity before committing.
-    fn execute(&mut self, plan: &PhysicalPlan) -> Result<()> {
+    /// Batched steps also run inside the plan's transaction: SQLite has a single writer either
+    /// way, and table rebuilds need the whole plan in one transaction.
+    fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport> {
         let fk_enabled: bool =
             self.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).map_err(db_err)?;
         // Must be set outside a transaction to take effect.
@@ -65,10 +79,30 @@ impl Database for SqliteDatabase {
 
         let result = (|| {
             let tx = self.conn.transaction().map_err(db_err)?;
+            let mut report = ExecReport::default();
             for step in &plan.steps {
-                tx.execute_batch(&step.sql).map_err(|e| {
+                let fail = |e: rusqlite::Error| {
                     Error::Database(format!("{e}\n  while running step #{}: {}", step.node, step.sql))
-                })?;
+                };
+                match &step.kind {
+                    StepKind::Exec => tx.execute_batch(&step.sql).map_err(fail)?,
+                    StepKind::Batched => loop {
+                        let changed = tx.execute(&step.sql, []).map_err(fail)? as u64;
+                        if changed == 0 {
+                            break;
+                        }
+                        report.batches += 1;
+                        report.rows += changed;
+                    },
+                    StepKind::Check { expect, message } => {
+                        let got: Option<Value> =
+                            tx.query_row(&step.sql, [], |r| r.get(0)).optional().map_err(fail)?;
+                        let got = got.and_then(value_text).unwrap_or_default();
+                        if got != *expect {
+                            return Err(Error::Database(format!("{message} (check returned {got})")));
+                        }
+                    }
+                }
             }
             let violations: i64 = tx
                 .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
@@ -78,7 +112,8 @@ impl Database for SqliteDatabase {
                     "plan would leave {violations} foreign key violation(s); rolled back"
                 )));
             }
-            tx.commit().map_err(db_err)
+            tx.commit().map_err(db_err)?;
+            Ok(report)
         })();
 
         let restore = if fk_enabled { "PRAGMA foreign_keys = ON" } else { "PRAGMA foreign_keys = OFF" };
@@ -122,12 +157,6 @@ impl Database for SqliteDatabase {
 
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         let value: Option<Value> = self.conn.query_row(sql, [], |r| r.get(0)).optional().map_err(db_err)?;
-        Ok(match value {
-            None | Some(Value::Null) => None,
-            Some(Value::Integer(i)) => Some(i.to_string()),
-            Some(Value::Real(f)) => Some(f.to_string()),
-            Some(Value::Text(s)) => Some(s),
-            Some(Value::Blob(b)) => Some(String::from_utf8_lossy(&b).into_owned()),
-        })
+        Ok(value.and_then(value_text))
     }
 }

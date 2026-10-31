@@ -264,6 +264,7 @@ impl Parser<'_> {
                             table: name.clone(),
                             column: col.name.clone(),
                             source: source.clone(),
+                            batch_size: presence.batch_size,
                         });
                     }
                     if table.columns.insert(col.name.clone(), col).is_some() {
@@ -1159,6 +1160,7 @@ table "users" {
                 table: "users".into(),
                 column: "email_address".into(),
                 source: BackfillSource::Column("email".into()),
+                batch_size: None,
             }]
         );
         let constraint =

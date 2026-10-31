@@ -1,5 +1,7 @@
-use postgres::{Client, SimpleQueryMessage};
-use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version, state};
+use postgres::{Client, GenericClient, SimpleQueryMessage};
+use ruin_core::{
+    Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema, Step, StepKind, Version, state,
+};
 
 use crate::dialect::PostgresDialect;
 use crate::introspect::introspect;
@@ -35,6 +37,41 @@ pub(crate) fn pg_err(e: postgres::Error) -> Error {
     }
 }
 
+fn run_step(client: &mut impl GenericClient, step: &Step, report: &mut ExecReport) -> Result<()> {
+    let fail = |e: postgres::Error| {
+        let Error::Database(msg) = pg_err(e) else { unreachable!() };
+        Error::Database(format!("{msg}\n  while running step #{}: {}", step.node, step.sql))
+    };
+    match &step.kind {
+        StepKind::Exec => client.batch_execute(&step.sql).map_err(fail),
+        StepKind::Batched => loop {
+            // Outside a transaction each execution commits on its own.
+            let changed = client.execute(step.sql.as_str(), &[]).map_err(fail)?;
+            if changed == 0 {
+                return Ok(());
+            }
+            report.batches += 1;
+            report.rows += changed;
+        },
+        StepKind::Check { expect, message } => {
+            let got = client
+                .simple_query(&step.sql)
+                .map_err(fail)?
+                .into_iter()
+                .find_map(|m| match m {
+                    SimpleQueryMessage::Row(row) => Some(row.get(0).unwrap_or_default().to_string()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if got == *expect {
+                Ok(())
+            } else {
+                Err(Error::Database(format!("{message} (check returned {got})")))
+            }
+        }
+    }
+}
+
 impl PostgresDatabase {
     /// Connects and builds the dialect for the server's reported version.
     pub fn connect(url: &str) -> Result<Self> {
@@ -61,26 +98,24 @@ impl Database for PostgresDatabase {
     }
 
     /// Runs consecutive transactional steps in one transaction each run; a non-transactional
-    /// step (e.g. `CREATE INDEX CONCURRENTLY`) commits what came before and runs on its own.
-    fn execute(&mut self, plan: &PhysicalPlan) -> Result<()> {
+    /// step (e.g. `CREATE INDEX CONCURRENTLY`, or a batched backfill whose batches commit one at a
+    /// time) commits what came before and runs on its own.
+    fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport> {
+        let mut report = ExecReport::default();
         let mut steps = plan.steps.iter().peekable();
         while let Some(step) = steps.next() {
-            let fail = |e: postgres::Error, sql: &str, node| {
-                let Error::Database(msg) = pg_err(e) else { unreachable!() };
-                Error::Database(format!("{msg}\n  while running step #{node}: {sql}"))
-            };
             if !step.transactional {
-                self.client.batch_execute(&step.sql).map_err(|e| fail(e, &step.sql, step.node))?;
+                run_step(&mut self.client, step, &mut report)?;
                 continue;
             }
             let mut tx = self.client.transaction().map_err(pg_err)?;
-            tx.batch_execute(&step.sql).map_err(|e| fail(e, &step.sql, step.node))?;
+            run_step(&mut tx, step, &mut report)?;
             while let Some(next) = steps.next_if(|s| s.transactional) {
-                tx.batch_execute(&next.sql).map_err(|e| fail(e, &next.sql, next.node))?;
+                run_step(&mut tx, next, &mut report)?;
             }
             tx.commit().map_err(pg_err)?;
         }
-        Ok(())
+        Ok(report)
     }
 
     fn execute_script(&mut self, sql: &str) -> Result<()> {

@@ -9,7 +9,7 @@ use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::lifecycle::BackfillSource;
 use crate::logical::LogicalOp;
-use crate::physical::Statement;
+use crate::physical::{Statement, StepKind};
 use crate::schema::{Check, Column, Enum, ForeignKey, Index, ReferentialAction, Table, Unique, View};
 use crate::types::LogicalType;
 
@@ -96,13 +96,64 @@ pub trait SqlWriter {
         format!("DROP TABLE {}", self.quote_ident(table))
     }
 
-    fn backfill(&self, table: &str, column: &str, source: &BackfillSource) -> String {
+    /// Identifies a row when a table has no primary key, for batching (`rowid`, `ctid`).
+    fn row_locator(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Fills `column` from `source` for rows where it is NULL. With a key, one batch of at most
+    /// `batch_size` rows per execution (the driver repeats it until no rows change); rows whose
+    /// source is NULL are skipped, so the loop terminates.
+    fn backfill(
+        &self,
+        table: &str,
+        column: &str,
+        source: &BackfillSource,
+        key: &[String],
+        batch_size: u32,
+    ) -> Statement {
         let value = match source {
             BackfillSource::Column(c) => self.quote_ident(c),
-            BackfillSource::Sql(s) => s.clone(),
+            BackfillSource::Sql(s) => format!("({s})"),
         };
         let col = self.quote_ident(column);
-        format!("UPDATE {} SET {col} = {value} WHERE {col} IS NULL", self.quote_ident(table))
+        let t = self.quote_ident(table);
+        let pending = format!("{col} IS NULL AND {value} IS NOT NULL");
+        let key: Vec<String> = if key.is_empty() {
+            self.row_locator().map(|l| vec![l.to_string()]).unwrap_or_default()
+        } else {
+            key.iter().map(|k| self.quote_ident(k)).collect()
+        };
+        if key.is_empty() {
+            return Statement::non_transactional(format!("UPDATE {t} SET {col} = {value} WHERE {pending}"));
+        }
+        let cols = key.join(", ");
+        let target = if key.len() == 1 { cols.clone() } else { format!("({cols})") };
+        Statement {
+            sql: format!(
+                "UPDATE {t} SET {col} = {value} WHERE {target} IN (SELECT {cols} FROM {t} WHERE {pending} LIMIT {batch_size})"
+            ),
+            transactional: false,
+            kind: StepKind::Batched,
+        }
+    }
+
+    fn verify_filled(&self, table: &str, column: &str) -> Statement {
+        Statement {
+            sql: format!(
+                "SELECT count(*) FROM {} WHERE {} IS NULL",
+                self.quote_ident(table),
+                self.quote_ident(column)
+            ),
+            transactional: true,
+            kind: StepKind::Check {
+                expect: "0".into(),
+                message: format!(
+                    "{table}.{column} still has rows with NULL, so contract cannot make it NOT NULL. Fill them \
+                     (for example, re-run the migrate stage's backfill, or fix rows whose source is NULL) and retry"
+                ),
+            },
+        }
     }
 
     fn rename_table(&self, from: &str, to: &str) -> String {
@@ -235,11 +286,17 @@ pub trait SqlWriter {
 /// alterations have no standard form; dialects that need them handle them before delegating
 /// here.
 pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<Statement>> {
+    match op {
+        LogicalOp::Backfill { table, column, source, key, batch_size } => {
+            return Ok(vec![d.backfill(table, column, source, key, *batch_size)]);
+        }
+        LogicalOp::VerifyFilled { table, column } => return Ok(vec![d.verify_filled(table, column)]),
+        _ => {}
+    }
     let sql = match op {
         LogicalOp::CreateTable { table } => vec![d.create_table(table, &table.name)?],
         LogicalOp::DropTable { table } => vec![d.drop_table(&table.name)],
         LogicalOp::RenameTable { from, to } => vec![d.rename_table(from, to)],
-        LogicalOp::Backfill { table, column, source } => vec![d.backfill(table, column, source)],
         LogicalOp::RenameColumn { table, from, to } => vec![d.rename_column(table, from, to)],
         LogicalOp::AddColumn { table, column } => vec![d.add_column(table, column)],
         LogicalOp::DropColumn { table, column } => vec![d.drop_column(table, &column.name)],
@@ -284,6 +341,7 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::RebuildTable { .. } | LogicalOp::AddEnumValue { .. } | LogicalOp::RecreateEnum { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
+        LogicalOp::Backfill { .. } | LogicalOp::VerifyFilled { .. } => unreachable!("lowered above"),
     };
     Ok(sql.into_iter().map(Statement::from).collect())
 }

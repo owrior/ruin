@@ -150,6 +150,11 @@ impl SqlWriter for SqliteDialect {
         }
     }
 
+    /// Every ordinary table has a rowid; WITHOUT ROWID tables always have a primary key.
+    fn row_locator(&self) -> Option<&'static str> {
+        Some("rowid")
+    }
+
     /// Expression defaults must be parenthesised; literals and the time keywords must not be.
     fn default_clause(&self, expr: &str) -> String {
         if is_constant_default(expr) || is_time_keyword(expr) {
@@ -247,7 +252,8 @@ impl Dialect for SqliteDialect {
             | LogicalOp::CreateView { .. }
             | LogicalOp::DropView { .. }
             | LogicalOp::RebuildTable { .. }
-            | LogicalOp::Backfill { .. } => true,
+            | LogicalOp::Backfill { .. }
+            | LogicalOp::VerifyFilled { .. } => true,
             // Never planned: SQLite has no native enums.
             LogicalOp::CreateEnum { .. }
             | LogicalOp::DropEnum { .. }
@@ -275,7 +281,13 @@ impl Dialect for SqliteDialect {
 
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
         let LogicalOp::RebuildTable { from, to } = op else {
-            return lower_standard(self, op);
+            let mut stmts = lower_standard(self, op)?;
+            // Everything, batches included, runs in the plan's single transaction (see
+            // SqliteDatabase::execute), so say so.
+            for stmt in &mut stmts {
+                stmt.transactional = true;
+            }
+            return Ok(stmts);
         };
         // https://www.sqlite.org/lang_altertable.html#otheralter
         let tmp = format!("{REBUILD_PREFIX}{}", to.name);

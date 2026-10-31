@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 use crate::dialect::Dialect;
 use crate::diff::diff;
 use crate::error::{Error, Result};
-use crate::lifecycle::{Backfill, Binding, Stages, label};
+use crate::lifecycle::{Backfill, Binding, DEFAULT_BATCH_SIZE, Stages, Verification, label};
+use crate::logical::LogicalOp;
 use crate::logical::{Hazard, LogicalPlan};
 use crate::optimizer::{OptContext, optimize};
 use crate::physical::PhysicalPlan;
@@ -52,6 +53,9 @@ pub struct PlanOptions {
     /// Backfills to run in this plan: those of lifecycle features crossing into `migrate`
     /// (see `lifecycle::due_backfills`).
     pub backfills: Vec<Backfill>,
+    /// Columns to check are filled before contract tightens them (see
+    /// `lifecycle::due_verifications`).
+    pub verifications: Vec<Verification>,
     /// Which lifecycle feature controls which elements, for labelling operations.
     pub bindings: Vec<Binding>,
     /// Target stage of each lifecycle feature, recorded in the database on apply.
@@ -112,12 +116,31 @@ pub fn plan(
 
     let mut logical = diff(&current_n, &desired_n, dialect);
     logical.nodes.splice(0..0, LogicalPlan::from_ops(renames).nodes);
+    let key_of = |table: &str| {
+        desired_n
+            .tables
+            .get(table)
+            .and_then(|t| t.primary_key.as_ref())
+            .map(|pk| pk.columns.clone())
+            .unwrap_or_default()
+    };
     logical.nodes.extend(
-        LogicalPlan::from_ops(options.backfills.iter().map(|b| crate::logical::LogicalOp::Backfill {
+        LogicalPlan::from_ops(options.backfills.iter().map(|b| LogicalOp::Backfill {
             table: b.table.clone(),
             column: b.column.clone(),
             source: b.source.clone(),
+            key: key_of(&b.table),
+            batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
         }))
+        .nodes,
+    );
+    logical.nodes.extend(
+        LogicalPlan::from_ops(
+            options
+                .verifications
+                .iter()
+                .map(|v| LogicalOp::VerifyFilled { table: v.table.clone(), column: v.column.clone() }),
+        )
         .nodes,
     );
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };

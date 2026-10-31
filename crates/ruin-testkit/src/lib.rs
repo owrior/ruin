@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use ruin_core::lifecycle::{self, Stage};
 use ruin_core::state::{apply, current_state, read_feature_stages};
-use ruin_core::{Database, LogicalOp, Plan, PlanOptions, Schema, plan};
+use ruin_core::{Database, ExecReport, LogicalOp, Plan, PlanOptions, Schema, plan};
 
 /// Every fixture directory, sorted. [`fixture_tests!`] generates one test per entry and checks
 /// this list against the directory, so a new fixture cannot be silently skipped.
@@ -176,7 +176,7 @@ pub fn apply_stage(
     schema: &str,
     feature: &str,
     stage: Stage,
-) -> ruin_core::Result<Plan> {
+) -> ruin_core::Result<(Plan, ExecReport)> {
     let overrides = [(feature.to_string(), stage.to_string())].into_iter().collect();
     let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
     let current = current_state(db)?;
@@ -184,19 +184,20 @@ pub fn apply_stage(
     let transitions = lifecycle::transitions(&recorded, &loaded.stages, current.tables.is_empty(), false)?;
     let options = PlanOptions {
         backfills: lifecycle::due_backfills(&transitions, &loaded.backfills).into_iter().cloned().collect(),
+        verifications: lifecycle::due_verifications(&transitions, &loaded.schema, &loaded.bindings),
         bindings: loaded.bindings.clone(),
         feature_stages: loaded.stages.clone(),
         recorded_stages: recorded,
         ..PlanOptions::default()
     };
     let plan = plan(&current, &loaded.schema, db.dialect(), &options)?;
-    apply(db, &plan).unwrap_or_else(|e| panic!("{stage}: {e}\n\n{}", plan.physical.to_sql()));
+    let report = apply(db, &plan)?;
 
     // Converged: replanning at the same stage (no transition, no backfill) is empty.
     let replan = ruin_core::plan(&current_state(db)?, &loaded.schema, db.dialect(), &PlanOptions::default())?;
     assert!(replan.is_empty(), "{stage} did not converge:\n{}", replan.logical.explain());
     assert_eq!(read_feature_stages(db)?.get(feature), Some(&stage), "stage not recorded");
-    Ok(plan)
+    Ok((plan, report))
 }
 
 /// Walks a column rename through every stage while simulating old and new app versions writing
@@ -204,7 +205,7 @@ pub fn apply_stage(
 pub fn lifecycle_rename(db: &mut dyn Database) -> String {
     let mut out = String::new();
     let mut step = |db: &mut dyn Database, stage: Stage| {
-        let plan = apply_stage(db, LIFECYCLE_RENAME, "email_rename", stage).unwrap();
+        let (plan, _) = apply_stage(db, LIFECYCLE_RENAME, "email_rename", stage).unwrap();
         out.push_str(&format!("=== {stage}\n{}\n\n{}\n", plan.logical.explain(), plan.physical.to_sql()));
     };
 
@@ -239,6 +240,49 @@ pub fn lifecycle_rename(db: &mut dyn Database) -> String {
     let filled = db.query_scalar("SELECT count(*) FROM users WHERE email_address IS NOT NULL").unwrap();
     assert_eq!(filled.as_deref(), Some("3"));
     out
+}
+
+/// Contract refuses to run while a column it would tighten still has NULL rows (here: a row
+/// whose backfill source is NULL, so no backfill can fill it), leaving the database untouched.
+pub fn contract_verification_blocks_unfilled_rows(db: &mut dyn Database) {
+    let stage = |db: &mut dyn Database, s| apply_stage(db, LIFECYCLE_RENAME, "email_rename", s);
+    stage(db, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@example.com')").unwrap();
+    stage(db, Stage::Expand).unwrap();
+    // Neither column has a value: nothing to backfill from. The batch loop must still end.
+    db.execute_script("INSERT INTO users (id) VALUES (2)").unwrap();
+    stage(db, Stage::Migrate).unwrap();
+
+    let err = stage(db, Stage::Contract).unwrap_err().to_string();
+    assert!(err.contains("users.email_address still has rows with NULL"), "{err}");
+    // Nothing changed: the old column is still there and the stage is still migrate.
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM users WHERE email IS NULL").unwrap().as_deref(),
+        Some("1")
+    );
+    assert_eq!(read_feature_stages(db).unwrap().get("email_rename"), Some(&Stage::Migrate));
+
+    db.execute_script("UPDATE users SET email_address = 'fixed@example.com' WHERE id = 2").unwrap();
+    stage(db, Stage::Contract).unwrap();
+}
+
+/// Backfills run in batches of `batch_size` rows until none are left.
+pub fn backfill_runs_in_batches(db: &mut dyn Database) {
+    let schema = LIFECYCLE_RENAME
+        .replace("backfill = column.email", "backfill   = column.email\n      batch_size = 100");
+    apply_stage(db, &schema, "email_rename", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id, email) \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250) \
+         SELECT i, 'user' || i || '@example.com' FROM n",
+    )
+    .unwrap();
+
+    let (plan, report) = apply_stage(db, &schema, "email_rename", Stage::Expand).unwrap();
+    assert!(plan.physical.to_sql().contains("LIMIT 100"), "{}", plan.physical.to_sql());
+    assert_eq!(report, ExecReport { rows: 250, batches: 3 });
+    let filled = db.query_scalar("SELECT count(*) FROM users WHERE email_address = email").unwrap();
+    assert_eq!(filled.as_deref(), Some("250"));
 }
 
 /// Changes made outside ruin show up in the next plan.
@@ -321,6 +365,20 @@ macro_rules! fixture_tests {
         fn lifecycle_rename() {
             let mut db = $db;
             ::insta::assert_snapshot!("lifecycle_rename", $crate::lifecycle_rename(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn contract_verification_blocks_unfilled_rows() {
+            let mut db = $db;
+            $crate::contract_verification_blocks_unfilled_rows(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn backfill_runs_in_batches() {
+            let mut db = $db;
+            $crate::backfill_runs_in_batches(&mut *db);
         }
 
         #[test]

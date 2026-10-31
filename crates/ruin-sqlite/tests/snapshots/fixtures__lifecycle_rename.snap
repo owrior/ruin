@@ -24,7 +24,7 @@ CREATE TABLE "users" (
       + unique users_email_address_key (email_address)
       ! table rewrite: users is recreated and its rows copied
 #1 ~ backfill users.email_address  (after #0)  [email_rename]
-      from email, where email_address is null
+      from email, where email_address is null, 1000 rows at a time
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 
@@ -42,19 +42,23 @@ DROP TABLE "users";
 ALTER TABLE "_ruin_new_users" RENAME TO "users";
 
 -- #1
-UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL;
+-- (repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === migrate
 #0 ~ backfill users.email_address  [email_rename]
-      from email, where email_address is null
+      from email, where email_address is null, 1000 rows at a time
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 
 -- #0
-UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL;
+-- (repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === contract
-#0 ± rebuild table users  [email_rename]
+#0 ? verify users.email_address has no NULL rows  [email_rename]
+      required before it is tightened
+#1 ± rebuild table users  (after #0)  [email_rename]
       ~ email_address: set not null
       - email
       - unique users_email_key
@@ -65,6 +69,10 @@ UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL;
 Plan: 0 to add, 1 to change, 0 to destroy.
 
 -- #0
+-- (check: must return 0)
+SELECT count(*) FROM "users" WHERE "email_address" IS NULL;
+
+-- #1
 CREATE TABLE "_ruin_new_users" (
   "id" INTEGER NOT NULL,
   "email_address" TEXT NOT NULL,

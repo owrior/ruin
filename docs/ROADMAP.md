@@ -35,8 +35,10 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
   each database, the one-step rule, `NOT NULL` relaxed until contract with other constraints
   following their columns, `backfill` at expand and migrate, labelled plans, `ruin features`,
   and `ruin feature finish`. Example: `examples/rename-column`.
-- **E2** (next): batched, resumable backfill, and verification before contract.
-- **E3**: dual-write triggers (SQLite, Postgres). These close E1's gap, where a row an old app
+- **E2** (done): batched, resumable backfill (primary key or row id, skipping NULL sources,
+  per-batch commits on Postgres), checks before contract tightens columns, and apply reporting
+  rows backfilled.
+- **E3** (next): dual-write triggers (SQLite, Postgres). These close E1's gap, where a row an old app
   updates after it was copied keeps the stale copy, and remove the need to relax `NOT NULL`.
 - **E4**: recipes (rename, change type, add `NOT NULL`, split table).
   - *Deferred here:* renaming a column used in a check expression can cause a harmless drop

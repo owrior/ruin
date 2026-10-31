@@ -117,11 +117,20 @@ pub enum LogicalOp {
     DropView {
         view: View,
     },
-    /// Fill a new column for rows that do not have a value yet (`WHERE column IS NULL`).
+    /// Fill a new column for rows that do not have a value yet (`WHERE column IS NULL`), in
+    /// batches of `batch_size` rows located by `key` (primary key columns; empty means the
+    /// dialect's row locator, or one unbatched statement).
     Backfill {
         table: String,
         column: String,
         source: BackfillSource,
+        key: Vec<String>,
+        batch_size: u32,
+    },
+    /// Abort unless `column` has no NULL rows (run before a contract tightens it).
+    VerifyFilled {
+        table: String,
+        column: String,
     },
     RenameTable {
         from: String,
@@ -253,6 +262,7 @@ impl LogicalOp {
             LogicalOp::RecreateEnum { to, .. } => &to.name,
             LogicalOp::RenameColumn { table, .. }
             | LogicalOp::Backfill { table, .. }
+            | LogicalOp::VerifyFilled { table, .. }
             | LogicalOp::AddColumn { table, .. }
             | LogicalOp::DropColumn { table, .. }
             | LogicalOp::AlterColumn { table, .. }
@@ -375,6 +385,7 @@ impl LogicalOp {
             | LogicalOp::RenameTable { .. }
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::Backfill { .. } => '~',
+            LogicalOp::VerifyFilled { .. } => '?',
             LogicalOp::RebuildTable { .. } | LogicalOp::RecreateEnum { .. } => '±',
         }
     }
@@ -387,12 +398,20 @@ impl LogicalOp {
             }
             LogicalOp::DropTable { table } => (format!("drop table {}", table.name), Vec::new()),
             LogicalOp::RenameTable { from, to } => (format!("rename table {from} -> {to}"), Vec::new()),
-            LogicalOp::Backfill { table, column, source } => (
+            LogicalOp::Backfill { table, column, source, batch_size, .. } => (
                 format!("backfill {table}.{column}"),
                 vec![match source {
-                    BackfillSource::Column(c) => format!("from {c}, where {column} is null"),
-                    BackfillSource::Sql(s) => format!("= {s}, where {column} is null"),
+                    BackfillSource::Column(c) => {
+                        format!("from {c}, where {column} is null, {batch_size} rows at a time")
+                    }
+                    BackfillSource::Sql(s) => {
+                        format!("= {s}, where {column} is null, {batch_size} rows at a time")
+                    }
                 }],
+            ),
+            LogicalOp::VerifyFilled { table, column } => (
+                format!("verify {table}.{column} has no NULL rows"),
+                vec!["required before it is tightened".into()],
             ),
             LogicalOp::CreateView { view } => (
                 format!("create view {}", view.name),
@@ -608,7 +627,9 @@ impl LogicalPlan {
 
         let mut s = Summary { replace: replaced.len(), ..Summary::default() };
         for op in self.ops() {
-            if op.replacement_key().is_some_and(|(_, k)| replaced.contains(&k)) {
+            if op.replacement_key().is_some_and(|(_, k)| replaced.contains(&k))
+                || matches!(op, LogicalOp::VerifyFilled { .. })
+            {
                 continue;
             }
             match op.symbol() {

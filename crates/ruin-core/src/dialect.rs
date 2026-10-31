@@ -1,6 +1,6 @@
 use crate::error::Result;
 use crate::logical::{Hazard, LogicalOp, LogicalPlan};
-use crate::physical::{PhysicalPlan, Statement, Step};
+use crate::physical::{ExecReport, PhysicalPlan, Statement, Step};
 use crate::schema::Schema;
 use crate::sql::{SqlWriter, lower_standard};
 use crate::types::LogicalType;
@@ -76,7 +76,12 @@ pub trait Dialect: SqlWriter {
         let mut steps = Vec::new();
         for (id, node) in plan.nodes.iter().enumerate() {
             for stmt in self.lower_op(&node.op)? {
-                steps.push(Step { node: id, sql: stmt.sql, transactional: stmt.transactional });
+                steps.push(Step {
+                    node: id,
+                    sql: stmt.sql,
+                    transactional: stmt.transactional,
+                    kind: stmt.kind,
+                });
             }
         }
         Ok(PhysicalPlan { dialect: self.name().into(), steps })
@@ -90,7 +95,9 @@ pub trait Database {
 
     fn introspect(&mut self) -> Result<Schema>;
 
-    fn execute(&mut self, plan: &PhysicalPlan) -> Result<()>;
+    /// Runs a plan's steps in order, honouring each step's kind (batched steps repeat until they
+    /// change no rows; checks abort if their query returns something unexpected).
+    fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport>;
 
     /// Runs raw SQL outside any plan (data fixes, test seeding).
     fn execute_script(&mut self, sql: &str) -> Result<()>;

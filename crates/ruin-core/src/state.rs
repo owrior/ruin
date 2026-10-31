@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::dialect::Database;
 use crate::error::{Error, Result};
 use crate::lifecycle::Stages;
+use crate::physical::ExecReport;
 use crate::planner::Plan;
 use crate::schema::Schema;
 
@@ -160,18 +161,20 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     Ok(schema)
 }
 
-/// Executes a plan, then records how the engine rendered the plan's expressions.
+/// Executes a plan, then records how the engine rendered the plan's expressions and the
+/// lifecycle stages it moved to.
 ///
 /// The record is written after the DDL commits. If writing it fails, the schema change has still
 /// happened; the next plan may show cosmetic default changes, and applying them re-records.
-pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<()> {
-    db.execute(&plan.physical)?;
+pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
+    let report = db.execute(&plan.physical)?;
     let introspected = db.introspect()?;
     let meta = record(&plan.expression_sources, &introspected);
     let json = serde_json::to_string(&meta).expect("meta serializes");
     db.write_meta(EXPRESSIONS_KEY, &json)?;
     let stages = serde_json::to_string(&plan.feature_stages).expect("stages serialize");
-    db.write_meta(FEATURES_KEY, &stages)
+    db.write_meta(FEATURES_KEY, &stages)?;
+    Ok(report)
 }
 
 #[cfg(test)]

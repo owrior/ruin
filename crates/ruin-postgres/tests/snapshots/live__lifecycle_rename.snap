@@ -21,7 +21,7 @@ CREATE TABLE "users" (
 #0 + add column users.email_address  [email_rename]
       email_address text
 #1 ~ backfill users.email_address  (after #0)  [email_rename]
-      from email, where email_address is null
+      from email, where email_address is null, 1000 rows at a time
 #2 ~ alter column users.email  (after #1)  [email_rename]
       drop not null
 #3 + add unique users_email_address_key on users (email_address)  (after #2, #0)  [email_rename]
@@ -33,7 +33,9 @@ Plan: 2 to add, 2 to change, 0 to destroy.
 ALTER TABLE "users" ADD COLUMN "email_address" text;
 
 -- #1
-UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL;
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 -- #2
 ALTER TABLE "users" ALTER COLUMN "email" DROP NOT NULL;
@@ -43,28 +45,36 @@ ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE ("email_addr
 
 === migrate
 #0 ~ backfill users.email_address  [email_rename]
-      from email, where email_address is null
+      from email, where email_address is null, 1000 rows at a time
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 
 -- #0
-UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL;
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === contract
-#0 - drop unique users_email_key on users  [email_rename]
-#1 ~ alter column users.email_address  (after #0)  [email_rename]
+#0 ? verify users.email_address has no NULL rows  [email_rename]
+      required before it is tightened
+#1 - drop unique users_email_key on users  (after #0)  [email_rename]
+#2 ~ alter column users.email_address  (after #1, #0)  [email_rename]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
-#2 - drop column users.email  (after #0)  [email_rename]
+#3 - drop column users.email  (after #1, #0)  [email_rename]
       ! DATA LOSS: drops column users.email
 
 Plan: 0 to add, 1 to change, 2 to destroy.
 
 -- #0
-ALTER TABLE "users" DROP CONSTRAINT "users_email_key";
+-- (check: must return 0)
+SELECT count(*) FROM "users" WHERE "email_address" IS NULL;
 
 -- #1
-ALTER TABLE "users" ALTER COLUMN "email_address" SET NOT NULL;
+ALTER TABLE "users" DROP CONSTRAINT "users_email_key";
 
 -- #2
+ALTER TABLE "users" ALTER COLUMN "email_address" SET NOT NULL;
+
+-- #3
 ALTER TABLE "users" DROP COLUMN "email";

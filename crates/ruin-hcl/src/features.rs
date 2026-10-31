@@ -104,12 +104,22 @@ pub(crate) struct Presence {
     pub from_feature: Option<String>,
     /// `from { backfill = ... }`: where a new column's data comes from.
     pub backfill: Option<BackfillSource>,
+    /// `from { batch_size = ... }`: rows per backfill batch.
+    pub batch_size: Option<u32>,
     /// `NOT NULL` is relaxed: a column added with `from` before contract (rows are not filled
     /// yet), or one being removed with `until` from expand on (the new app no longer writes it).
     pub relax_not_null: bool,
     /// Absent because of a lifecycle stage (not an on/off flag). References to such elements are
     /// dropped along with them rather than reported as errors.
     pub absent_by_lifecycle: bool,
+}
+
+/// A parsed `from` / `until`.
+struct LifecycleSpec {
+    feature: String,
+    stage: Stage,
+    backfill: Option<BackfillSource>,
+    batch_size: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -258,7 +268,7 @@ impl Features {
         key: &str,
         default: Stage,
         ctx: &str,
-    ) -> Result<Option<(String, Stage, Option<BackfillSource>)>> {
+    ) -> Result<Option<LifecycleSpec>> {
         let attr_form = attr(body, key);
         let block_form = body.blocks().find(|b| b.identifier.as_str() == key);
         match (attr_form, block_form) {
@@ -267,11 +277,12 @@ impl Features {
             }
             (Some(expr), None) => {
                 let (feature, stage) = self.stage_ref(expr, default, &format!("{ctx}, {key}"))?;
-                Ok(Some((feature, stage, None)))
+                Ok(Some(LifecycleSpec { feature, stage, backfill: None, batch_size: None }))
             }
             (None, Some(block)) => {
                 let bctx = format!("{ctx}, {key}");
-                let allowed: &[&str] = if key == "from" { &["feature", "backfill"] } else { &["feature"] };
+                let allowed: &[&str] =
+                    if key == "from" { &["feature", "backfill", "batch_size"] } else { &["feature"] };
                 check_attrs(&block.body, &bctx, allowed)?;
                 let Some(expr) = attr(&block.body, "feature") else {
                     return Err(invalid(format!("{bctx}: missing `feature`")));
@@ -279,7 +290,24 @@ impl Features {
                 let (feature, stage) = self.stage_ref(expr, default, &bctx)?;
                 let backfill =
                     attr(&block.body, "backfill").map(|e| backfill_source(e, &bctx)).transpose()?;
-                Ok(Some((feature, stage, backfill)))
+                let batch_size = match attr(&block.body, "batch_size") {
+                    None => None,
+                    Some(_) if backfill.is_none() => {
+                        return Err(invalid(format!("{bctx}: `batch_size` only applies with `backfill`")));
+                    }
+                    Some(Expression::Number(n)) => match n.as_u64() {
+                        Some(v) if v > 0 => Some(v as u32),
+                        _ => {
+                            return Err(invalid(format!(
+                                "{bctx}: `batch_size` must be a positive whole number"
+                            )));
+                        }
+                    },
+                    Some(_) => {
+                        return Err(invalid(format!("{bctx}: `batch_size` must be a positive whole number")));
+                    }
+                };
+                Ok(Some(LifecycleSpec { feature, stage, backfill, batch_size }))
             }
             (None, None) => Ok(None),
         }
@@ -289,7 +317,9 @@ impl Features {
     pub fn presence(&self, body: &Body, ctx: &str) -> Result<Presence> {
         let enabled = attr(body, "enabled").map_or(Ok(true), |e| self.eval(e, ctx))?;
         let mut p = Presence { present: enabled, ..Presence::default() };
-        if let Some((feature, at, backfill)) = self.lifecycle_spec(body, "from", Stage::Expand, ctx)? {
+        if let Some(LifecycleSpec { feature, stage: at, backfill, batch_size }) =
+            self.lifecycle_spec(body, "from", Stage::Expand, ctx)?
+        {
             let current = self.stage(&feature).unwrap_or(Stage::Off);
             if current < at {
                 p.present = false;
@@ -299,9 +329,12 @@ impl Features {
             p.from_feature = Some(feature.clone());
             // Backfills run on entering expand and migrate; at contract the source may be gone.
             p.backfill = backfill.filter(|_| current < Stage::Contract);
+            p.batch_size = batch_size;
             p.bound_by.push(feature);
         }
-        if let Some((feature, at, _)) = self.lifecycle_spec(body, "until", Stage::Contract, ctx)? {
+        if let Some(LifecycleSpec { feature, stage: at, .. }) =
+            self.lifecycle_spec(body, "until", Stage::Contract, ctx)?
+        {
             let current = self.stage(&feature).unwrap_or(Stage::Off);
             if current >= at {
                 p.present = false;

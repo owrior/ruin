@@ -127,12 +127,25 @@ pub enum BackfillSource {
     Sql(String),
 }
 
+/// Rows per backfill batch unless `from { batch_size = ... }` says otherwise.
+pub const DEFAULT_BATCH_SIZE: u32 = 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backfill {
     pub feature: String,
     pub table: String,
     pub column: String,
     pub source: BackfillSource,
+    #[serde(default)]
+    pub batch_size: Option<u32>,
+}
+
+/// A column that must have no NULL rows before its feature's contract tightens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verification {
+    pub feature: String,
+    pub table: String,
+    pub column: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +198,36 @@ pub fn due_backfills<'a>(transitions: &[Transition<'_>], backfills: &'a [Backfil
         .collect()
 }
 
+/// Checks to run when features move into `contract`: every column a feature added (`from`) that
+/// is `NOT NULL` in its final shape must already be filled, or tightening it would fail midway.
+/// Only for features coming from expand or later, where those columns exist.
+pub fn due_verifications(
+    transitions: &[Transition<'_>],
+    desired: &crate::schema::Schema,
+    bindings: &[Binding],
+) -> Vec<Verification> {
+    let contracting: BTreeSet<&str> = transitions
+        .iter()
+        .filter(|t| t.from >= Stage::Expand && t.from < Stage::Contract && t.to >= Stage::Contract)
+        .map(|t| t.feature)
+        .collect();
+    bindings
+        .iter()
+        .filter(|b| contracting.contains(b.feature.as_str()))
+        .filter_map(|b| match &b.element {
+            Element::Column { table, column } => {
+                let col = desired.tables.get(table)?.columns.get(column)?;
+                (!col.nullable).then(|| Verification {
+                    feature: b.feature.clone(),
+                    table: table.clone(),
+                    column: column.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The feature(s) an operation belongs to, from the bindings of the elements it touches. Table-
 /// level operations (create, drop, rebuild) pick up every binding on their table.
 pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
@@ -193,7 +236,7 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
         LogicalOp::AddColumn { column, .. } | LogicalOp::DropColumn { column, .. } => Some(&column.name),
         LogicalOp::AlterColumn { to, .. } => Some(&to.name),
         LogicalOp::RenameColumn { to, .. } => Some(to),
-        LogicalOp::Backfill { column, .. } => Some(column),
+        LogicalOp::Backfill { column, .. } | LogicalOp::VerifyFilled { column, .. } => Some(column),
         _ => None,
     };
     let constraint: Option<String> = match op {
@@ -311,6 +354,7 @@ mod tests {
             table: "t".into(),
             column: "new".into(),
             source: BackfillSource::Column("old".into()),
+            batch_size: None,
         };
         let backfills = [fill];
         let start = [Transition { feature: "f", from: Stage::Off, to: Stage::Expand }];

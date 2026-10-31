@@ -113,6 +113,11 @@ impl SqlWriter for PostgresDialect {
         }
     }
 
+    /// The physical row address, for batching tables without a primary key.
+    fn row_locator(&self) -> Option<&'static str> {
+        Some("ctid")
+    }
+
     /// Postgres needs an explicit cast when there is no implicit one (e.g. `text` → `integer`).
     fn alter_column_type(&self, table: &str, col: &Column) -> String {
         let ty = self.render_type(&col.ty);

@@ -1,7 +1,8 @@
 # Expand / Migrate / Contract
 
-Status: **E1 implemented** (lifecycle features, stage tracking, backfill, `ruin features`,
-`ruin feature finish`). E2–E5 are designed below. A runnable example is in
+Status: **E1 and E2 implemented**: lifecycle features, stage tracking, batched backfill,
+verification before contract, `ruin features` and `ruin feature finish`. E3–E5 are designed
+below. A runnable example is in
 [`examples/rename-column`](../../examples/rename-column).
 
 ## Problem
@@ -107,10 +108,43 @@ columns. No separate annotation is needed, though constraints accept `from`/`unt
 
 ## Backfill
 
-`backfill` runs `UPDATE t SET new = <source> WHERE new IS NULL`:
+`backfill` fills the new column where it is NULL:
 
 - on **entering expand**, to fill existing rows as soon as the column exists, and
 - on **entering migrate**, to catch up rows that old app instances wrote in the meantime.
+
+It runs in **batches**, by default 1000 rows; set this with `from { batch_size = 5000 }`:
+
+```sql
+UPDATE users SET email_address = email
+WHERE id IN (SELECT id FROM users
+             WHERE email_address IS NULL AND email IS NOT NULL LIMIT 1000)
+-- repeated until it changes no rows
+```
+
+- Batches pick rows by primary key. Without one, they fall back to the database's own row id
+  (`rowid` on SQLite, `ctid` on Postgres).
+- Rows whose source is NULL are skipped, so the loop always ends.
+- On Postgres each batch commits on its own, so a large table isn't locked for the whole
+  backfill. SQLite runs the whole plan, batches included, in one transaction: it has a single
+  writer anyway, and its table rebuilds need that transaction.
+- Resuming is free. An interrupted apply leaves the stage unrecorded, so the next apply runs the
+  backfill again, and it picks up only the rows still NULL.
+- `apply` reports how many rows were backfilled, and in how many batches.
+
+## Verification before contract
+
+Moving to contract tightens every column the feature added that is `NOT NULL` in its final
+shape. Before that, ruin checks each one has no NULL rows (`SELECT count(*) ... WHERE col IS
+NULL` must be 0):
+
+- `ruin plan` runs the checks against the database and warns if they fail.
+- `ruin apply` refuses up front if they fail.
+- The checks are also the plan's first steps, in the same transaction as the changes, so a
+  failure there aborts before anything changes and the stage stays at migrate.
+
+A failing check usually means rows whose backfill source is NULL, which no backfill can fill.
+Fix the data, then apply again.
 
 **E1 limitation:** a row that an old app instance *updates* after it was copied keeps the stale
 copy, because catch-up only fills NULLs. E3's sync triggers close that gap.
@@ -156,14 +190,6 @@ are dead code. `ruin validate` points this out, and `ruin feature finish <name>`
 Afterwards, `ruin plan` in each environment shows no changes.
 
 ## Still to build
-
-### E2: batched backfill and verification
-
-- Backfill in batches, each in its own transaction (`UPDATE ... WHERE id IN (SELECT ... LIMIT n)`
-  until no rows change), so it can be resumed and large tables aren't locked.
-- A verification query derived from the backfill (`count(*) WHERE new IS NULL` must be 0), run
-  before migrate → contract both at plan time and inside the apply.
-- Physical step kinds: `Sql`, `Batched`, `Check`.
 
 ### E3: dual-write triggers
 

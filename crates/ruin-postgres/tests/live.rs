@@ -29,7 +29,7 @@ impl Database for TempDb {
         self.db.introspect()
     }
 
-    fn execute(&mut self, plan: &PhysicalPlan) -> Result<()> {
+    fn execute(&mut self, plan: &PhysicalPlan) -> Result<ruin_core::ExecReport> {
         self.db.execute(plan)
     }
 

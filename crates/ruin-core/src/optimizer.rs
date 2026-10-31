@@ -159,6 +159,7 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
             | LogicalOp::AddEnumValue { .. }
             | LogicalOp::RecreateEnum { .. }
             | LogicalOp::Backfill { .. }
+            | LogicalOp::VerifyFilled { .. }
     )
 }
 
@@ -230,7 +231,10 @@ impl OptimizerRule for DependencyOrder {
 
 fn phase(op: &LogicalOp) -> u8 {
     match op {
-        LogicalOp::RenameTable { .. } | LogicalOp::RenameColumn { .. } | LogicalOp::DropView { .. } => 0,
+        LogicalOp::RenameTable { .. }
+        | LogicalOp::RenameColumn { .. }
+        | LogicalOp::DropView { .. }
+        | LogicalOp::VerifyFilled { .. } => 0,
         LogicalOp::DropForeignKey { .. }
         | LogicalOp::DropIndex { .. }
         | LogicalOp::DropCheck { .. }
@@ -376,6 +380,12 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     }
 
     match (a, b) {
+        // A verification runs before anything else on its table (so a failure aborts before any
+        // change), except renames, which it must see.
+        (VerifyFilled { .. }, RenameTable { .. } | RenameColumn { .. } | VerifyFilled { .. }) => false,
+        (VerifyFilled { .. }, _) => true,
+        (RenameTable { .. } | RenameColumn { .. }, VerifyFilled { .. }) => true,
+        (_, VerifyFilled { .. }) => false,
         // A backfill runs once its column exists, before the column is tightened and before
         // its source column is dropped.
         (AddColumn { .. } | RebuildTable { .. } | CreateTable { .. }, Backfill { .. }) => true,
