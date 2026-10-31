@@ -186,16 +186,17 @@ table "users" {
 }
 "#;
 
-/// Plans and applies `schema` at a lifecycle stage the way the CLI does: transitions checked
-/// against the stages recorded in the database, due backfills included.
-pub fn apply_stage(
+/// Plans `schema` at a lifecycle stage the way the CLI does: transitions checked against the
+/// stages recorded in the database, due backfills included. Returns the plan and the schema it
+/// targets.
+pub fn plan_stage(
     db: &mut dyn Database,
     schema: &str,
     feature: &str,
     stage: Stage,
-) -> ruin_core::Result<(Plan, ExecReport)> {
+) -> ruin_core::Result<(Plan, Schema)> {
     let overrides = [(feature.to_string(), stage.to_string())].into_iter().collect();
-    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
+    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stage}: {e}"));
     let current = current_state(db)?;
     let recorded = read_feature_stages(db)?;
     let transitions = lifecycle::transitions(&recorded, &loaded.stages, current.tables.is_empty(), false)?;
@@ -205,13 +206,25 @@ pub fn apply_stage(
         bindings: loaded.bindings.clone(),
         feature_stages: loaded.stages.clone(),
         recorded_stages: recorded,
+        existing_columns: loaded.existing_columns.clone(),
         ..PlanOptions::default()
     };
     let plan = plan(&current, &loaded.schema, db.dialect(), &options)?;
+    Ok((plan, loaded.schema))
+}
+
+/// Plans (see [`plan_stage`]) and applies `schema` at a lifecycle stage, and checks it converged.
+pub fn apply_stage(
+    db: &mut dyn Database,
+    schema: &str,
+    feature: &str,
+    stage: Stage,
+) -> ruin_core::Result<(Plan, ExecReport)> {
+    let (plan, desired) = plan_stage(db, schema, feature, stage)?;
     let report = apply(db, &plan)?;
 
     // Converged: replanning at the same stage (no transition, no backfill) is empty.
-    let replan = ruin_core::plan(&current_state(db)?, &loaded.schema, db.dialect(), &PlanOptions::default())?;
+    let replan = ruin_core::plan(&current_state(db)?, &desired, db.dialect(), &PlanOptions::default())?;
     assert!(replan.is_empty(), "{stage} did not converge:\n{}", replan.logical.explain());
     assert_eq!(read_feature_stages(db)?.get(feature), Some(&stage), "stage not recorded");
     Ok((plan, report))
@@ -641,6 +654,47 @@ pub fn rollback_verifies_old_columns(db: &mut dyn Database) {
     stage(db, Stage::Off).unwrap();
 }
 
+/// `--allow-destructive=<feature>` approves only that feature's data loss: at contract, a plan
+/// that drops the feature's old column and, alongside, an unrelated column (in one table rebuild
+/// on SQLite) reports the two separately, and approving the feature leaves the other unapproved.
+pub fn destructive_approval_is_per_feature(db: &mut dyn Database) {
+    let with_legacy = RECIPE_RENAME.replace(
+        "  column \"id\" { type = int }",
+        "  column \"id\" { type = int }\n  column \"legacy\" { type = text }",
+    );
+    for stage in [Stage::Off, Stage::Expand, Stage::Migrate] {
+        apply_stage(db, &with_legacy, "email_rename", stage).unwrap();
+    }
+    db.execute_script("INSERT INTO users (id, email_address, legacy) VALUES (1, 'a@example.com', 'x')")
+        .unwrap();
+
+    let (plan, _) = plan_stage(db, RECIPE_RENAME, "email_rename", Stage::Contract).unwrap();
+    let changes: Vec<String> = plan.destructive_changes().iter().map(ToString::to_string).collect();
+    let mut sorted = changes.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        ["DATA LOSS: drops column users.email  [email_rename]", "DATA LOSS: drops column users.legacy"],
+        "{}",
+        plan.logical.explain()
+    );
+    let unapproved = plan.unapproved_destructive(&["email_rename".to_string()]);
+    assert_eq!(unapproved.len(), 1);
+    assert_eq!(unapproved[0].hazard.to_string(), "DATA LOSS: drops column users.legacy");
+    assert!(plan.unapproved_destructive(&["other".to_string()]).len() == 2);
+
+    // A saved plan keeps what it needs to attribute its changes.
+    let saved: Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+    assert_eq!(saved.unapproved_destructive(&["email_rename".to_string()]), unapproved);
+
+    // Without the unrelated drop, approving the feature covers the whole contract.
+    let (plan, _) = plan_stage(db, &with_legacy, "email_rename", Stage::Contract).unwrap();
+    assert!(plan.is_destructive());
+    assert!(plan.unapproved_destructive(&["email_rename".to_string()]).is_empty());
+    apply_stage(db, &with_legacy, "email_rename", Stage::Contract).unwrap();
+    assert_eq!(db.query_scalar("SELECT legacy FROM users WHERE id = 1").unwrap().as_deref(), Some("x"));
+}
+
 fn load_str(src: &str) -> Schema {
     ruin_hcl::parse_str(src).unwrap()
 }
@@ -820,6 +874,13 @@ macro_rules! fixture_tests {
         fn rollback_verifies_old_columns() {
             let mut db = $db;
             $crate::rollback_verifies_old_columns(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn destructive_approval_is_per_feature() {
+            let mut db = $db;
+            $crate::destructive_approval_is_per_feature(&mut *db);
         }
 
         #[test]

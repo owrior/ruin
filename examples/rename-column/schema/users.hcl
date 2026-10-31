@@ -8,7 +8,8 @@
 #   migrate   catch-up backfill (a safety net; the triggers already cover new writes)
 #   contract  `email` is dropped and `email_address` becomes NOT NULL
 #
-# Try: ruin features, ruin plan -e staging, ruin plan -F email_rename=migrate
+# Try: ruin features, ruin plan -e staging, ruin plan -F email_rename=migrate,
+# ruin feature advance email_rename -e prod (writes the next stage into ruin.toml and applies it)
 
 feature "email_rename" {
   lifecycle   = true

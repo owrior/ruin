@@ -60,6 +60,11 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
   not its nullability. Example: `examples/shorthands`.
   - *Deferred:* splitting a table, which needs an `INSERT ... SELECT` backfill and cross-table
     sync triggers.
+- **Usability** (done): one keyword names the feature everywhere (`from { feature = ... }`,
+  `replaces`/`tighten { feature = ... }`, `until = ...`), each with a single form;
+  `ruin feature set` / `ruin feature advance` write the stage into ruin.toml and apply it
+  (restoring the file if the apply fails or is declined); `--allow-destructive=<feature>`
+  approves only that feature's data loss.
 - **E5** (optional, Postgres only): versioned view schemas.
 
 ## M4: MySQL and Postgres extras

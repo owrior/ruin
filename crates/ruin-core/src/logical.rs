@@ -316,6 +316,29 @@ impl LogicalOp {
         }
     }
 
+    /// What each data-loss hazard of [`LogicalOp::hazards`] deletes, in the same order: a table
+    /// (`column` is `None`) or a column. Used to tie each deletion to the lifecycle feature it
+    /// belongs to, so approval can be given per feature.
+    pub fn data_loss_subjects(&self) -> Vec<(String, Option<String>)> {
+        match self {
+            LogicalOp::DropTable { table } => vec![(table.name.clone(), None)],
+            LogicalOp::DropColumn { table, column } => vec![(table.clone(), Some(column.name.clone()))],
+            LogicalOp::AlterColumn { table, from, to } => {
+                match crate::casts::classify_cast(&from.ty, &to.ty) {
+                    crate::casts::CastSafety::Lossy(_) => vec![(table.clone(), Some(to.name.clone()))],
+                    _ => Vec::new(),
+                }
+            }
+            LogicalOp::RebuildTable { from, to } => from
+                .columns
+                .values()
+                .filter(|c| !to.columns.contains_key(&c.name))
+                .map(|c| (to.name.clone(), Some(c.name.clone())))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Dialect-independent risks. Dialects extend these via `Dialect::hazards`.
     pub fn hazards(&self) -> Vec<Hazard> {
         match self {

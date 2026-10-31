@@ -48,28 +48,30 @@ impl Stage {
         }
     }
 
-    /// What to do after moving from `from` to this stage, for plan output.
-    pub fn guidance_after(self, from: Stage, feature: &str) -> String {
+    /// What to do after moving from `from` to this stage, for plan output. `env_flag` is the
+    /// ` -e <env>` to put in the suggested commands (empty for the default environment).
+    pub fn guidance_after(self, from: Stage, feature: &str, env_flag: &str) -> String {
         if self < from {
             format!(
                 "rolled back from {from}: the new structures are removed and the old ones are back in \
-                 shape; set {feature} = \"expand\" to start again"
+                 shape; `ruin feature set {feature} expand{env_flag}` starts again"
             )
         } else {
-            self.guidance(feature)
+            self.guidance(feature, env_flag)
         }
     }
 
-    /// What to do after reaching this stage, for plan output.
-    pub fn guidance(self, feature: &str) -> String {
+    /// What to do after reaching this stage, for plan output (see [`Stage::guidance_after`]).
+    pub fn guidance(self, feature: &str, env_flag: &str) -> String {
         match self {
-            Stage::Off => format!("set {feature} = \"expand\" to start"),
+            Stage::Off => format!("`ruin feature advance {feature}{env_flag}` starts it (expand)"),
             Stage::Expand => format!(
-                "deploy the app version that uses the new structures, then set {feature} = \"migrate\" \
-                 (a catch-up backfill for rows old app instances wrote since)"
+                "deploy the app version that uses the new structures, then `ruin feature advance \
+                 {feature}{env_flag}` (migrate: a catch-up backfill for rows old app instances wrote since)"
             ),
             Stage::Migrate => format!(
-                "once no old app instances remain, set {feature} = \"contract\" (removes the old structures)"
+                "once no old app instances remain, `ruin feature advance {feature}{env_flag} \
+                 --allow-destructive={feature}` (contract: removes the old structures)"
             ),
             Stage::Contract => {
                 format!(
@@ -426,7 +428,7 @@ mod tests {
         let recorded = stages(&[("f", Stage::Contract)]);
         let err = transitions(&recorded, &stages(&[("f", Stage::Migrate)]), false, false).unwrap_err();
         assert!(err.to_string().contains("removed at contract"), "{err}");
-        assert!(Stage::Off.guidance_after(Stage::Expand, "f").starts_with("rolled back from expand"));
+        assert!(Stage::Off.guidance_after(Stage::Expand, "f", "").starts_with("rolled back from expand"));
     }
 
     #[test]

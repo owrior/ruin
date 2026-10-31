@@ -168,3 +168,159 @@ table "t" {
     let out = ok(&dir, &["features", "--live"]);
     assert!(out.contains("ready to finish"), "{out}");
 }
+
+/// Runs `ruin` with `input` on stdin.
+fn ruin_with_input(dir: &Path, args: &[&str], input: &str) -> Output {
+    use std::io::Write as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ruin"))
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn read(path: PathBuf) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+const RENAME: &str = r#"feature "er" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "legacy" { type = text }
+  column "email_address" {
+    type = varchar(255)
+    null = false
+    replaces {
+      column  = column.email
+      feature = er
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+/// ruin.toml with comments and no features table yet, to check edits keep the rest as written.
+const COMMENTED_TOML: &str = "# Environments, in promotion order.\n[env.dev]\nurl    = \"sqlite://dev.db\" # local\nschema = \"schema\"\n\n[env.prod]\nurl = \"sqlite://prod.db\"\n";
+
+#[test]
+fn feature_advance_writes_the_stage_and_applies_it() {
+    let dir = project("advance", COMMENTED_TOML, RENAME);
+    ok(&dir, &["apply", "--auto-approve"]);
+
+    let out = ok(&dir, &["feature", "advance", "er", "--auto-approve"]);
+    assert!(out.contains("dev's database is at off; advancing to expand"), "{out}");
+    assert!(out.contains("Apply complete!"), "{out}");
+    let toml = read(dir.join("ruin.toml"));
+    assert!(
+        toml.starts_with(
+            "# Environments, in promotion order.\n[env.dev]\nurl    = \"sqlite://dev.db\" # local\n"
+        ),
+        "{toml}"
+    );
+    assert!(toml.contains("[env.dev.features]\ner = \"expand\""), "{toml}");
+    assert!(!toml.contains("[env.prod.features]"), "{toml}");
+    // The plan shows the stage as applied, and suggests the next command.
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}");
+    assert!(out.contains("`ruin feature advance er`"), "{out}");
+
+    ok(&dir, &["feature", "advance", "er", "--auto-approve"]);
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("`ruin feature advance er --allow-destructive=er`"), "{out}");
+
+    // Contract deletes data: refused without approval, with a hint at the scoped flag, and the
+    // stage in ruin.toml put back.
+    let out = ruin(&dir, &["feature", "advance", "er", "--auto-approve"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("`ruin feature advance er --allow-destructive=er`"), "{err}");
+    assert!(read(dir.join("ruin.toml")).contains("er = \"migrate\""));
+
+    // The unrelated `legacy` column is kept, so er's approval covers the whole plan.
+    let out = ok(&dir, &["feature", "advance", "er", "--auto-approve", "--allow-destructive=er"]);
+    assert!(out.contains("Apply complete!"), "{out}");
+    assert!(read(dir.join("ruin.toml")).contains("er = \"contract\""));
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+
+    let out = ruin(&dir, &["feature", "advance", "er"]);
+    assert!(stderr(&out).contains("already at contract"), "{}", stderr(&out));
+}
+
+#[test]
+fn feature_set_restores_ruin_toml_when_the_apply_fails_or_is_declined() {
+    let dir = project("set-restore", COMMENTED_TOML, RENAME);
+    ok(&dir, &["apply", "--auto-approve"]);
+
+    // Skipping a stage fails: ruin.toml is left exactly as it was.
+    let out = ruin(&dir, &["feature", "set", "er", "migrate", "--auto-approve"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("cannot move from off to migrate"), "{}", stderr(&out));
+    assert_eq!(read(dir.join("ruin.toml")), COMMENTED_TOML);
+
+    // Declining the confirmation restores it too.
+    let out = ruin_with_input(&dir, &["feature", "set", "er", "expand"], "no\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Apply cancelled"));
+    assert_eq!(read(dir.join("ruin.toml")), COMMENTED_TOML);
+
+    // Accepted: written and applied; another environment with -e.
+    let out = ruin_with_input(&dir, &["feature", "set", "er", "expand"], "yes\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(read(dir.join("ruin.toml")).contains("er = \"expand\""));
+    let out = ok(&dir, &["-e", "prod", "feature", "set", "er", "expand", "--auto-approve"]);
+    assert!(out.contains("Set er = \"expand\" in [env.prod.features]"), "{out}");
+
+    // Moving backwards past expand follows the rollback rules.
+    ok(&dir, &["feature", "set", "er", "migrate", "--auto-approve"]);
+    let out = ruin(&dir, &["feature", "set", "er", "off", "--auto-approve"]);
+    assert!(stderr(&out).contains("cannot move backwards from migrate to off"), "{}", stderr(&out));
+    assert!(read(dir.join("ruin.toml")).contains("er = \"migrate\""));
+
+    let out = ruin(&dir, &["feature", "set", "er", "later", "--auto-approve"]);
+    assert!(stderr(&out).contains("unknown stage `later`"), "{}", stderr(&out));
+    let out = ruin(&dir, &["feature", "set", "nope", "expand"]);
+    assert!(stderr(&out).contains("unknown feature `nope`"), "{}", stderr(&out));
+}
+
+#[test]
+fn allow_destructive_can_be_scoped_to_a_feature() {
+    let dir = project("scoped-destructive", &sqlite_toml("off").replace("f = ", "er = "), RENAME);
+    ok(&dir, &["apply", "--auto-approve"]);
+    for stage in ["expand", "migrate"] {
+        ok(&dir, &["-F", &format!("er={stage}"), "apply", "--auto-approve"]);
+    }
+    // Contract drops er's old column; the same plan also drops `legacy`, which no feature owns.
+    std::fs::write(dir.join("schema/s.hcl"), RENAME.replace("  column \"legacy\" { type = text }\n", ""))
+        .unwrap();
+    std::fs::write(dir.join("ruin.toml"), sqlite_toml("contract").replace("f = ", "er = ")).unwrap();
+
+    let out = ruin(&dir, &["apply", "--auto-approve", "--allow-destructive=er"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("approves only changes belonging to er"), "{err}");
+    assert!(err.contains("drops column users.legacy"), "{err}");
+    assert!(!err.contains("drops column users.email"), "er's own drop is approved: {err}");
+
+    let out = ruin(&dir, &["apply", "--auto-approve", "--allow-destructive=typo"]);
+    assert!(stderr(&out).contains("no lifecycle feature `typo`"), "{}", stderr(&out));
+
+    let out = ruin(&dir, &["apply", "--auto-approve"]);
+    let err = stderr(&out);
+    assert!(err.contains("drops column users.email  [er]"), "{err}");
+    assert!(err.contains("The ones marked [er] can be approved on their own"), "{err}");
+
+    // Repeated or comma-separated names; bare approves everything.
+    let out = ruin(&dir, &["apply", "--auto-approve", "--allow-destructive=er,er", "--allow-destructive=er"]);
+    assert!(!out.status.success());
+    ok(&dir, &["apply", "--auto-approve", "--allow-destructive"]);
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+}

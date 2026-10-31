@@ -315,14 +315,33 @@ configured stage against that record:
   nullable until contract anyway).
 - Saved plans record the stages they were made against and go stale if those change.
 - Contract's drops are destructive, so plain `apply` refuses them; `--allow-destructive` applies
-  them and `--apply-non-destructive` defers them. Deferring them leaves the feature recorded at
+  them and `--apply-non-destructive` defers them. `--allow-destructive=email_rename` approves
+  only the data loss that belongs to that feature (repeatable, or comma-separated): each
+  dropped table or column is attributed to the features bound to it, one by one, so a SQLite
+  rebuild that drops the feature's old column and an unrelated one still refuses the unrelated
+  drop, naming it. Deferring them leaves the feature recorded at
   its previous stage, since the old structures still exist; the next apply with
   `--allow-destructive` completes the move.
+
+## Moving a stage
+
+`ruin feature advance email_rename [-e prod]` reads the stage the environment's database has
+recorded, writes the next one into `[env.prod.features]` of `ruin.toml` (keeping its formatting),
+and then runs the same flow as `ruin apply`: the plan, the confirmation (`--auto-approve` skips
+it), the destructive-change gate (`--allow-destructive[=feature]`, `--apply-non-destructive`).
+Going from the database's record rather than the file means a move that was deferred or never
+applied is not skipped. It refuses at contract, pointing at `ruin feature finish`.
+
+`ruin feature set email_rename <stage>` writes a given stage instead, so it can also roll back;
+backwards moves follow the rules above, with the same messages. Either way, if the apply fails or
+is declined, `ruin.toml` is put back as it was, so the file never claims a stage the database
+did not reach.
 
 ## Seeing what is in progress
 
 - Plans label each operation with its feature (`[email_rename]`). The plan header lists the
-  migrations in progress for that environment, with the next step for each.
+  migrations in progress for that environment, with the next step for each as a command
+  (`ruin feature advance email_rename -e prod`).
 - `ruin features` shows every feature in every environment and flags lifecycle features that are
   *in progress* or *ready to finish*. `--live` also reads each database's recorded stage and
   shows mismatches: a feature is only ready to finish once every database has recorded
@@ -363,7 +382,7 @@ shows its own shape, so apps don't need to know about both columns.
 
 ## Open questions
 
-- Should reaching contract count as approval for that feature's own drops, instead of needing
-  `--allow-destructive`?
+- Should reaching contract count as approval for that feature's own drops? For now the approval
+  is explicit but can be scoped: `--allow-destructive=<feature>`.
 - How should two lifecycle features touching the same column interact? Probably reject it.
 - Splitting a table needs an `INSERT ... SELECT` backfill.

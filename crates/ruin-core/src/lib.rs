@@ -36,7 +36,7 @@ pub use driver::Driver;
 pub use error::{Error, Result};
 pub use logical::{Hazard, LogicalOp, LogicalPlan, NodeId};
 pub use physical::{ExecReport, PhysicalPlan, Statement, Step, StepKind};
-pub use planner::{Deferred, Plan, PlanOptions, plan};
+pub use planner::{Deferred, DestructiveChange, Plan, PlanOptions, plan};
 pub use schema::{
     Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, SyncReverse, SyncTrigger,
     Table, Unique, View,

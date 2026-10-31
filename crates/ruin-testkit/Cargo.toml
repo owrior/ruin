@@ -7,3 +7,4 @@ publish = false
 [dependencies]
 ruin-core.workspace = true
 ruin-hcl.workspace = true
+serde_json.workspace = true
