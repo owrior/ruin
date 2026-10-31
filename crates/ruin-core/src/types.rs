@@ -35,6 +35,11 @@ pub enum LogicalType {
     },
     Uuid,
     Json,
+    /// A named enumerated type declared in the schema (`Schema::enums`). Engines without native
+    /// enums store it as text.
+    Enum {
+        name: String,
+    },
     /// Escape hatch for types ruin does not model; compared verbatim (case-insensitively).
     Native(String),
 }
@@ -64,6 +69,7 @@ impl fmt::Display for LogicalType {
             LogicalType::Timestamp { tz: true } => f.write_str("timestamptz"),
             LogicalType::Uuid => f.write_str("uuid"),
             LogicalType::Json => f.write_str("json"),
+            LogicalType::Enum { name } => write!(f, "enum.{name}"),
             LogicalType::Native(s) => write!(f, "native({s:?})"),
         }
     }

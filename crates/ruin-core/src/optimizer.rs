@@ -102,6 +102,10 @@ impl OptimizerRule for RecreateDependentViews {
                 LogicalOp::DropView { view } => Some(view.name.clone()),
                 _ => None,
             })
+            .chain(ops.iter().flat_map(|op| match op {
+                LogicalOp::RecreateEnum { columns, .. } => columns.iter().map(|c| c.table.clone()).collect(),
+                _ => Vec::new(),
+            }))
             .collect();
         let view_names = |ops: &[LogicalOp], create: bool| -> BTreeSet<String> {
             ops.iter()
@@ -150,6 +154,10 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::DropView { .. }
+            | LogicalOp::CreateEnum { .. }
+            | LogicalOp::DropEnum { .. }
+            | LogicalOp::AddEnumValue { .. }
+            | LogicalOp::RecreateEnum { .. }
     )
 }
 
@@ -222,13 +230,17 @@ fn phase(op: &LogicalOp) -> u8 {
     match op {
         LogicalOp::RenameTable { .. } | LogicalOp::RenameColumn { .. } | LogicalOp::DropView { .. } => 0,
         LogicalOp::DropForeignKey { .. } | LogicalOp::DropIndex { .. } | LogicalOp::DropCheck { .. } => 0,
-        LogicalOp::CreateTable { .. } => 1,
+        LogicalOp::CreateTable { .. }
+        | LogicalOp::CreateEnum { .. }
+        | LogicalOp::AddEnumValue { .. }
+        | LogicalOp::RecreateEnum { .. } => 1,
         LogicalOp::RebuildTable { .. } => 2,
         LogicalOp::AddColumn { .. } | LogicalOp::AlterColumn { .. } | LogicalOp::SetPrimaryKey { .. } => 3,
         LogicalOp::DropColumn { .. } => 4,
         LogicalOp::CreateIndex { .. } | LogicalOp::AddForeignKey { .. } | LogicalOp::AddCheck { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
         LogicalOp::CreateView { .. } => 7,
+        LogicalOp::DropEnum { .. } => 8,
     }
 }
 
@@ -263,6 +275,30 @@ fn released_references(op: &LogicalOp) -> Vec<&str> {
 /// Whether `a` must run before `b`.
 fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     use LogicalOp::*;
+
+    // Enum types exist before columns use them and are dropped after the last use goes.
+    if let CreateEnum { r#enum: e } = a
+        && b.enums_used().contains(&e.name.as_str())
+    {
+        return true;
+    }
+    if let AddEnumValue { name, .. } | RecreateEnum { to: crate::schema::Enum { name, .. }, .. } = a
+        && b.enums_used().contains(&name.as_str())
+    {
+        return true;
+    }
+    if let DropEnum { r#enum: e } = b
+        && a.enums_released().contains(&e.name.as_str())
+    {
+        return true;
+    }
+    // Values are inserted in order: each one may be placed after the previous.
+    if let (AddEnumValue { name: n1, value, .. }, AddEnumValue { name: n2, after: Some(prev), .. }) = (a, b)
+        && n1 == n2
+        && value == prev
+    {
+        return true;
+    }
 
     // A view is dropped before anything it reads changes (and before views it reads are
     // dropped), and created after everything it reads is in place.

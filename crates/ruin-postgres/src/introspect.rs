@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use indexmap::IndexMap;
 use postgres::Client;
 use ruin_core::schema::{
-    Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
+    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
 };
-use ruin_core::{Dialect, Error, Result};
+use ruin_core::{Dialect, Error, LogicalType, Result};
 
 use crate::database::pg_err;
 use crate::dialect::PostgresDialect;
@@ -85,6 +85,15 @@ JOIN pg_class rt ON rt.oid = c.confrelid
 WHERE c.conrelid = $1 AND c.contype = 'f'
 ORDER BY c.conname";
 
+const ENUMS: &str = r"
+SELECT t.typname::text, array_agg(e.enumlabel::text ORDER BY e.enumsortorder)
+FROM pg_type t
+JOIN pg_enum e ON e.enumtypid = t.oid
+JOIN pg_namespace n ON n.oid = t.typnamespace
+WHERE n.nspname = current_schema()
+GROUP BY t.typname
+ORDER BY 1";
+
 const VIEWS: &str = r"
 SELECT c.relname::text, pg_get_viewdef(c.oid)
 FROM pg_class c
@@ -114,6 +123,19 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
     for (oid, name) in tables {
         let table = introspect_table(client, dialect, oid, &name)?;
         schema.tables.insert(name, table);
+    }
+    for row in client.query(ENUMS, &[]).map_err(pg_err)? {
+        let name: String = row.get(0);
+        schema.enums.insert(name.clone(), Enum { name, values: row.get(1) });
+    }
+    // format_type reports enum columns by type name, which the alias table does not know.
+    for col in schema.tables.values_mut().flat_map(|t| t.columns.values_mut()) {
+        if let LogicalType::Native(name) = &col.ty {
+            let bare = name.trim_matches('"');
+            if schema.enums.contains_key(bare) {
+                col.ty = LogicalType::Enum { name: bare.to_string() };
+            }
+        }
     }
     for row in client.query(VIEWS, &[]).map_err(pg_err)? {
         let name: String = row.get(0);

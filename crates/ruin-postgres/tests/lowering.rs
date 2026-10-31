@@ -65,3 +65,13 @@ fn check_constraints() {
 fn views() {
     run("views");
 }
+
+#[test]
+fn enums_add_values() {
+    run("enums_add_values");
+}
+
+#[test]
+fn enum_value_removed() {
+    run("enum_value_removed");
+}

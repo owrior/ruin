@@ -17,6 +17,15 @@ pub struct Schema {
     pub tables: BTreeMap<String, Table>,
     #[serde(default)]
     pub views: BTreeMap<String, View>,
+    #[serde(default)]
+    pub enums: BTreeMap<String, Enum>,
+}
+
+/// A named enumerated type. Value order is significant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enum {
+    pub name: String,
+    pub values: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +249,27 @@ impl Schema {
                 if fk.columns.len() != fk.ref_columns.len() {
                     problems.push(format!("{}: foreign key column count mismatch", table.name));
                 }
+            }
+        }
+        for table in self.tables.values() {
+            for col in table.columns.values() {
+                if let LogicalType::Enum { name } = &col.ty
+                    && !self.enums.contains_key(name)
+                {
+                    problems.push(format!("{}.{}: unknown enum {name}", table.name, col.name));
+                }
+            }
+        }
+        for e in self.enums.values() {
+            if self.tables.contains_key(&e.name) || self.views.contains_key(&e.name) {
+                problems.push(format!("enum {} has the same name as a table or view", e.name));
+            }
+            if e.values.is_empty() {
+                problems.push(format!("enum {} has no values", e.name));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for v in e.values.iter().filter(|v| !seen.insert(*v)) {
+                problems.push(format!("enum {}: duplicate value {v:?}", e.name));
             }
         }
         for view in self.views.values() {

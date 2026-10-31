@@ -13,6 +13,9 @@ pub struct Capabilities {
     pub transactional_ddl: bool,
     /// Index builds can avoid blocking writes (`CREATE INDEX CONCURRENTLY`).
     pub concurrent_index: bool,
+    /// Named enum types (`CREATE TYPE ... AS ENUM`). Without them, enum columns are stored as text
+    /// and no enum operations are planned.
+    pub native_enums: bool,
 }
 
 /// Pure translation layer for one SQL engine *at one version*. No I/O happens here, so

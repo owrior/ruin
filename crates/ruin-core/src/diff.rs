@@ -1,6 +1,7 @@
 use crate::dialect::Dialect;
-use crate::logical::{LogicalOp, LogicalPlan};
+use crate::logical::{EnumColumn, LogicalOp, LogicalPlan};
 use crate::schema::{Column, Schema, Table};
+use crate::types::LogicalType;
 
 /// Computes the logical operations that turn `current` into `desired`.
 ///
@@ -8,6 +9,10 @@ use crate::schema::{Column, Schema, Table};
 /// at a time. Ordering and dialect-driven rewrites happen in the optimizer.
 pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> LogicalPlan {
     let mut ops = Vec::new();
+
+    if dialect.capabilities().native_enums {
+        diff_enums(current, desired, &mut ops);
+    }
 
     for (name, want) in &desired.tables {
         match current.tables.get(name) {
@@ -46,6 +51,58 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
     }
 
     LogicalPlan::from_ops(ops)
+}
+
+fn diff_enums(current: &Schema, desired: &Schema, ops: &mut Vec<LogicalOp>) {
+    for want in desired.enums.values() {
+        let Some(have) = current.enums.get(&want.name) else {
+            ops.push(LogicalOp::CreateEnum { r#enum: want.clone() });
+            continue;
+        };
+        if have.values == want.values {
+            continue;
+        }
+        // Pure additions keep the existing values in order: insert each new value in place.
+        let kept: Vec<&String> = want.values.iter().filter(|v| have.values.contains(v)).collect();
+        let only_added =
+            kept.len() == have.values.len() && kept.iter().zip(&have.values).all(|(a, b)| *a == b);
+        if only_added {
+            for (i, value) in want.values.iter().enumerate() {
+                if !have.values.contains(value) {
+                    let after = i.checked_sub(1).map(|p| want.values[p].clone());
+                    let before = if after.is_none() { have.values.first().cloned() } else { None };
+                    ops.push(LogicalOp::AddEnumValue {
+                        name: want.name.clone(),
+                        value: value.clone(),
+                        after,
+                        before,
+                    });
+                }
+            }
+        } else {
+            let columns = current
+                .tables
+                .values()
+                .flat_map(|t| t.columns.values().map(move |c| (t, c)))
+                .filter(|(_, c)| matches!(&c.ty, LogicalType::Enum { name } if *name == want.name))
+                .map(|(t, c)| EnumColumn {
+                    table: t.name.clone(),
+                    column: c.name.clone(),
+                    default: desired
+                        .tables
+                        .get(&t.name)
+                        .and_then(|dt| dt.columns.get(&c.name))
+                        .and_then(|dc| dc.default.clone()),
+                })
+                .collect();
+            ops.push(LogicalOp::RecreateEnum { from: have.clone(), to: want.clone(), columns });
+        }
+    }
+    for have in current.enums.values() {
+        if !desired.enums.contains_key(&have.name) {
+            ops.push(LogicalOp::DropEnum { r#enum: have.clone() });
+        }
+    }
 }
 
 fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<LogicalOp>) {

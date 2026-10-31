@@ -9,7 +9,7 @@ use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::logical::LogicalOp;
 use crate::physical::Statement;
-use crate::schema::{Check, Column, ForeignKey, Index, ReferentialAction, Table, View};
+use crate::schema::{Check, Column, Enum, ForeignKey, Index, ReferentialAction, Table, View};
 use crate::types::LogicalType;
 
 pub trait SqlWriter {
@@ -168,6 +168,19 @@ pub trait SqlWriter {
         format!("ALTER TABLE {} ADD {}", self.quote_ident(table), self.foreign_key_clause(table, fk))
     }
 
+    fn quote_literal(&self, value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+
+    fn create_enum(&self, e: &Enum) -> String {
+        let values: Vec<String> = e.values.iter().map(|v| self.quote_literal(v)).collect();
+        format!("CREATE TYPE {} AS ENUM ({})", self.quote_ident(&e.name), values.join(", "))
+    }
+
+    fn drop_enum(&self, e: &Enum) -> String {
+        format!("DROP TYPE {}", self.quote_ident(&e.name))
+    }
+
     fn create_view(&self, view: &View) -> String {
         format!("CREATE VIEW {} AS {}", self.quote_ident(&view.name), view.sql.trim().trim_end_matches(';'))
     }
@@ -193,8 +206,9 @@ pub trait SqlWriter {
     }
 }
 
-/// Lowers one logical operation using the dialect's [`SqlWriter`]. `RebuildTable` has no
-/// standard form; dialects that need it handle it before delegating here.
+/// Lowers one logical operation using the dialect's [`SqlWriter`]. `RebuildTable` and enum
+/// alterations have no standard form; dialects that need them handle them before delegating
+/// here.
 pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<Statement>> {
     let sql = match op {
         LogicalOp::CreateTable { table } => vec![d.create_table(table, &table.name)?],
@@ -235,9 +249,11 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::DropForeignKey { table, fk } => vec![d.drop_foreign_key(table, fk)],
         LogicalOp::AddCheck { table, check } => vec![d.add_check(table, check)],
         LogicalOp::CreateView { view } => vec![d.create_view(view)],
+        LogicalOp::CreateEnum { r#enum } => vec![d.create_enum(r#enum)],
+        LogicalOp::DropEnum { r#enum } => vec![d.drop_enum(r#enum)],
         LogicalOp::DropView { view } => vec![d.drop_view(view)],
         LogicalOp::DropCheck { table, check } => vec![d.drop_check(table, check)],
-        LogicalOp::RebuildTable { .. } => {
+        LogicalOp::RebuildTable { .. } | LogicalOp::AddEnumValue { .. } | LogicalOp::RecreateEnum { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
     };

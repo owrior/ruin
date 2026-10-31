@@ -144,6 +144,8 @@ impl SqlWriter for SqliteDialect {
             LogicalType::Timestamp { tz: true } => "TIMESTAMPTZ".into(),
             LogicalType::Uuid => "UUID".into(),
             LogicalType::Json => "JSON".into(),
+            // No enum type: stored as text (and not enforced).
+            LogicalType::Enum { .. } => "TEXT".into(),
             LogicalType::Native(s) => s.clone(),
         }
     }
@@ -208,7 +210,7 @@ impl Dialect for SqliteDialect {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities { transactional_ddl: true, concurrent_index: false }
+        Capabilities { transactional_ddl: true, concurrent_index: false, native_enums: false }
     }
 
     fn parse_native_type(&self, native: &str) -> LogicalType {
@@ -242,6 +244,11 @@ impl Dialect for SqliteDialect {
             | LogicalOp::CreateView { .. }
             | LogicalOp::DropView { .. }
             | LogicalOp::RebuildTable { .. } => true,
+            // Never planned: SQLite has no native enums.
+            LogicalOp::CreateEnum { .. }
+            | LogicalOp::DropEnum { .. }
+            | LogicalOp::AddEnumValue { .. }
+            | LogicalOp::RecreateEnum { .. } => true,
             // https://www.sqlite.org/lang_altertable.html#altertabaddcol
             LogicalOp::AddColumn { column, .. } => {
                 !column.identity

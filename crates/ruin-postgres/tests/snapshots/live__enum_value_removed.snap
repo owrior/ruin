@@ -1,0 +1,19 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_removed))"
+---
+#0 ± recreate enum post_status
+      (draft, published, archived) -> (draft, published)
+      converts posts.status
+      ! may fail: enum post_status: rows still using "archived" fail to convert
+      ! table rewrite: posts.status is converted to the new enum
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TYPE "post_status" RENAME TO "post_status__ruin_old";
+CREATE TYPE "post_status" AS ENUM ('draft', 'published');
+ALTER TABLE "posts" ALTER COLUMN "status" DROP DEFAULT;
+ALTER TABLE "posts" ALTER COLUMN "status" TYPE "post_status" USING "status"::text::"post_status";
+ALTER TABLE "posts" ALTER COLUMN "status" SET DEFAULT 'draft';
+DROP TYPE "post_status__ruin_old";

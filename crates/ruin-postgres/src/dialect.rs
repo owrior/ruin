@@ -1,5 +1,7 @@
 use ruin_core::logical::{Hazard, LogicalOp};
+use ruin_core::physical::Statement;
 use ruin_core::schema::{Column, Schema};
+use ruin_core::sql::lower_standard;
 use ruin_core::sql::{SqlWriter, strip_wrapping_parens};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
 use ruin_core::version::{FeatureTable, Version};
@@ -106,6 +108,7 @@ impl SqlWriter for PostgresDialect {
             LogicalType::Timestamp { tz: true } => "timestamptz".into(),
             LogicalType::Uuid => "uuid".into(),
             LogicalType::Json => "json".into(),
+            LogicalType::Enum { name } => self.quote_ident(name),
             LogicalType::Native(s) => s.clone(),
         }
     }
@@ -131,7 +134,7 @@ impl Dialect for PostgresDialect {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities { transactional_ddl: true, concurrent_index: true }
+        Capabilities { transactional_ddl: true, concurrent_index: true, native_enums: true }
     }
 
     fn parse_native_type(&self, native: &str) -> LogicalType {
@@ -173,6 +176,53 @@ impl Dialect for PostgresDialect {
 
     fn supports_in_place(&self, op: &LogicalOp, _current: &Schema) -> bool {
         !matches!(op, LogicalOp::RebuildTable { .. })
+    }
+
+    fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
+        match op {
+            // ADD VALUE cannot be used by later statements in the same transaction (and before 12
+            // could not run in one at all), so it runs on its own.
+            LogicalOp::AddEnumValue { name, value, after, before } => {
+                let position = match (after, before) {
+                    (Some(prev), _) => format!(" AFTER {}", self.quote_literal(prev)),
+                    (None, Some(next)) => format!(" BEFORE {}", self.quote_literal(next)),
+                    (None, None) => String::new(),
+                };
+                let sql = format!(
+                    "ALTER TYPE {} ADD VALUE {}{position}",
+                    self.quote_ident(name),
+                    self.quote_literal(value)
+                );
+                Ok(vec![Statement::non_transactional(sql)])
+            }
+            LogicalOp::RecreateEnum { from, to, columns } => {
+                let old = format!("{}__ruin_old", to.name);
+                let mut sql = vec![
+                    format!(
+                        "ALTER TYPE {} RENAME TO {}",
+                        self.quote_ident(&from.name),
+                        self.quote_ident(&old)
+                    ),
+                    self.create_enum(to),
+                ];
+                let ty = self.quote_ident(&to.name);
+                for c in columns {
+                    // Typed defaults block the conversion; drop and restore them around it.
+                    sql.push(self.set_column_default(&c.table, &c.column, None));
+                    sql.push(format!(
+                        "{} TYPE {ty} USING {}::text::{ty}",
+                        self.alter_column(&c.table, &c.column),
+                        self.quote_ident(&c.column)
+                    ));
+                    if let Some(d) = &c.default {
+                        sql.push(self.set_column_default(&c.table, &c.column, Some(d)));
+                    }
+                }
+                sql.push(format!("DROP TYPE {}", self.quote_ident(&old)));
+                Ok(sql.into_iter().map(Statement::from).collect())
+            }
+            _ => lower_standard(self, op),
+        }
     }
 
     fn hazards(&self, op: &LogicalOp) -> Vec<Hazard> {

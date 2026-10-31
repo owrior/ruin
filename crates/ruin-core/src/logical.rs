@@ -2,7 +2,8 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{Check, Column, ForeignKey, Index, PrimaryKey, Table, View};
+use crate::schema::{Check, Column, Enum, ForeignKey, Index, PrimaryKey, Table, View};
+use crate::types::LogicalType;
 
 pub type NodeId = usize;
 
@@ -75,6 +76,27 @@ pub enum LogicalOp {
         table: String,
         check: Check,
     },
+    CreateEnum {
+        r#enum: Enum,
+    },
+    DropEnum {
+        r#enum: Enum,
+    },
+    /// Insert one value `after` the previous value, or `before` the first existing one when it
+    /// becomes the new first value.
+    AddEnumValue {
+        name: String,
+        value: String,
+        after: Option<String>,
+        before: Option<String>,
+    },
+    /// Replace an enum whose values were removed or reordered, converting every column that uses
+    /// it (via text).
+    RecreateEnum {
+        from: Enum,
+        to: Enum,
+        columns: Vec<EnumColumn>,
+    },
     CreateView {
         view: View,
     },
@@ -96,6 +118,14 @@ pub enum LogicalOp {
         from: Table,
         to: Table,
     },
+}
+
+/// A column converted by `RecreateEnum`, with the default to restore afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumColumn {
+    pub table: String,
+    pub column: String,
+    pub default: Option<String>,
 }
 
 /// Risk attached to an operation, shown in the plan and gated at apply time.
@@ -135,12 +165,39 @@ pub struct Summary {
 }
 
 impl LogicalOp {
+    /// Enum types this operation needs to exist.
+    pub fn enums_used(&self) -> Vec<&str> {
+        let cols: Vec<&Column> = match self {
+            LogicalOp::CreateTable { table } => table.columns.values().collect(),
+            LogicalOp::RebuildTable { to, .. } => to.columns.values().collect(),
+            LogicalOp::AddColumn { column, .. } => vec![column],
+            LogicalOp::AlterColumn { to, .. } => vec![to],
+            _ => Vec::new(),
+        };
+        cols.into_iter().filter_map(enum_name).collect()
+    }
+
+    /// Enum types this operation stops using.
+    pub fn enums_released(&self) -> Vec<&str> {
+        let cols: Vec<&Column> = match self {
+            LogicalOp::DropTable { table } => table.columns.values().collect(),
+            LogicalOp::RebuildTable { from, .. } => from.columns.values().collect(),
+            LogicalOp::DropColumn { column, .. } => vec![column],
+            LogicalOp::AlterColumn { from, .. } => vec![from],
+            _ => Vec::new(),
+        };
+        cols.into_iter().filter_map(enum_name).collect()
+    }
+
     pub fn table_name(&self) -> &str {
         match self {
             LogicalOp::CreateTable { table } | LogicalOp::DropTable { table } => &table.name,
             LogicalOp::RebuildTable { to, .. } => &to.name,
             LogicalOp::RenameTable { to, .. } => to,
             LogicalOp::CreateView { view } | LogicalOp::DropView { view } => &view.name,
+            LogicalOp::CreateEnum { r#enum } | LogicalOp::DropEnum { r#enum } => &r#enum.name,
+            LogicalOp::AddEnumValue { name, .. } => name,
+            LogicalOp::RecreateEnum { to, .. } => &to.name,
             LogicalOp::RenameColumn { table, .. }
             | LogicalOp::AddColumn { table, .. }
             | LogicalOp::DropColumn { table, .. }
@@ -186,6 +243,24 @@ impl LogicalOp {
             LogicalOp::AddCheck { table, check } => {
                 vec![Hazard::MayFail(format!("{table}: fails if existing rows violate check {}", check.name))]
             }
+            LogicalOp::RecreateEnum { from, to, columns } => {
+                let removed: Vec<&String> = from.values.iter().filter(|v| !to.values.contains(v)).collect();
+                let mut hazards = Vec::new();
+                if !removed.is_empty() {
+                    hazards.push(Hazard::MayFail(format!(
+                        "enum {}: rows still using {} fail to convert",
+                        to.name,
+                        removed.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(", ")
+                    )));
+                }
+                for c in columns {
+                    hazards.push(Hazard::TableRewrite(format!(
+                        "{}.{} is converted to the new enum",
+                        c.table, c.column
+                    )));
+                }
+                hazards
+            }
             LogicalOp::RebuildTable { from, to } => {
                 let mut hazards =
                     vec![Hazard::TableRewrite(format!("{} is recreated and its rows copied", to.name))];
@@ -223,18 +298,21 @@ impl LogicalOp {
             | LogicalOp::CreateIndex { .. }
             | LogicalOp::AddForeignKey { .. }
             | LogicalOp::AddCheck { .. }
-            | LogicalOp::CreateView { .. } => '+',
+            | LogicalOp::CreateView { .. }
+            | LogicalOp::CreateEnum { .. }
+            | LogicalOp::AddEnumValue { .. } => '+',
             LogicalOp::DropTable { .. }
             | LogicalOp::DropColumn { .. }
             | LogicalOp::DropIndex { .. }
             | LogicalOp::DropForeignKey { .. }
             | LogicalOp::DropCheck { .. }
-            | LogicalOp::DropView { .. } => '-',
+            | LogicalOp::DropView { .. }
+            | LogicalOp::DropEnum { .. } => '-',
             LogicalOp::AlterColumn { .. }
             | LogicalOp::SetPrimaryKey { .. }
             | LogicalOp::RenameTable { .. }
             | LogicalOp::RenameColumn { .. } => '~',
-            LogicalOp::RebuildTable { .. } => '±',
+            LogicalOp::RebuildTable { .. } | LogicalOp::RecreateEnum { .. } => '±',
         }
     }
 
@@ -251,6 +329,23 @@ impl LogicalOp {
                 view.sql.trim().lines().map(str::trim).map(String::from).collect(),
             ),
             LogicalOp::DropView { view } => (format!("drop view {}", view.name), Vec::new()),
+            LogicalOp::CreateEnum { r#enum } => {
+                (format!("create enum {}", r#enum.name), vec![format!("({})", r#enum.values.join(", "))])
+            }
+            LogicalOp::DropEnum { r#enum } => (format!("drop enum {}", r#enum.name), Vec::new()),
+            LogicalOp::AddEnumValue { name, value, after, before } => (
+                format!("add value {value:?} to enum {name}"),
+                vec![match (after, before) {
+                    (Some(prev), _) => format!("after {prev:?}"),
+                    (None, Some(next)) => format!("before {next:?}"),
+                    (None, None) => String::new(),
+                }],
+            ),
+            LogicalOp::RecreateEnum { from, to, columns } => {
+                let mut lines = vec![format!("({}) -> ({})", from.values.join(", "), to.values.join(", "))];
+                lines.extend(columns.iter().map(|c| format!("converts {}.{}", c.table, c.column)));
+                (format!("recreate enum {}", to.name), lines)
+            }
             LogicalOp::AddCheck { table, check } => {
                 (format!("add check {} on {table}", check.name), vec![check.expr.clone()])
             }
@@ -344,6 +439,13 @@ impl LogicalOp {
                 (format!("rebuild table {}", to.name), lines)
             }
         }
+    }
+}
+
+fn enum_name(c: &Column) -> Option<&str> {
+    match &c.ty {
+        LogicalType::Enum { name } => Some(name),
+        _ => None,
     }
 }
 

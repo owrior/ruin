@@ -1,0 +1,11 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (enums_add_values))"
+---
+#0 + add column posts.visibility
+      visibility enum.visibility not null default 'public'
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "posts" ADD COLUMN "visibility" TEXT NOT NULL DEFAULT 'public';

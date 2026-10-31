@@ -1,0 +1,28 @@
+---
+source: crates/ruin-postgres/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + add value "idea" to enum post_status
+      before "draft"
+#1 + add value "review" to enum post_status
+      after "draft"
+#2 + create enum visibility
+      (public, private)
+#3 + add column posts.visibility  (after #2)
+      visibility enum.visibility not null default 'public'
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+-- (runs outside transaction)
+ALTER TYPE "post_status" ADD VALUE 'idea' BEFORE 'draft';
+
+-- #1
+-- (runs outside transaction)
+ALTER TYPE "post_status" ADD VALUE 'review' AFTER 'draft';
+
+-- #2
+CREATE TYPE "visibility" AS ENUM ('public', 'private');
+
+-- #3
+ALTER TABLE "posts" ADD COLUMN "visibility" "visibility" NOT NULL DEFAULT 'public';

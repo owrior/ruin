@@ -27,7 +27,7 @@ pub use features::{FeatureDecl, FeatureValues, parse_flag};
 use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
 use ruin_core::schema::{
-    Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
+    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, View,
 };
 use ruin_core::types::{LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
 
@@ -114,6 +114,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureValues) -> Resu
                 "feature" => {}
                 "table" => parser.table(block, file)?,
                 "view" => parser.view(block, file)?,
+                "enum" => parser.enumeration(block, file)?,
                 other => return Err(invalid(format!("{file}: unknown block `{other}`"))),
             }
         }
@@ -197,6 +198,25 @@ impl Parser<'_> {
             }
         }
         self.schema.tables.insert(name, table);
+        Ok(())
+    }
+
+    /// `enum "post_status" { values = ["draft", "published"] }`
+    fn enumeration(&mut self, block: &Block, file: &str) -> Result<()> {
+        let name = label(block)?;
+        let ctx = format!("enum {name}");
+        check_attrs(&block.body, &ctx, &["values", "enabled"])?;
+        if !self.features.enabled(&block.body, &ctx)? {
+            self.disabled.insert(name, self.features.reason(&block.body));
+            return Ok(());
+        }
+        let values = match attr(&block.body, "values") {
+            Some(Expression::Array(_)) => string_list_attr(&block.body, "values", &ctx)?,
+            _ => return Err(invalid(format!("{ctx}: `values` must be a list of strings"))),
+        };
+        if self.schema.enums.insert(name.clone(), Enum { name: name.clone(), values }).is_some() {
+            return Err(invalid(format!("{file}: enum `{name}` defined twice")));
+        }
         Ok(())
     }
 
@@ -374,6 +394,12 @@ fn parse_type(expr: &Expression) -> Result<LogicalType, String> {
     };
     match expr {
         Expression::Variable(v) => neutral(v.as_str(), &[]),
+        Expression::Traversal(t) => match (&t.expr, t.operators.as_slice()) {
+            (Expression::Variable(v), [TraversalOperator::GetAttr(name)]) if v.as_str() == "enum" => {
+                Ok(LogicalType::Enum { name: name.as_str().to_string() })
+            }
+            _ => Err("expected enum.<name>".into()),
+        },
         Expression::String(s) => {
             let (base, args) = split_type_name(s);
             neutral(&base, &args)
@@ -534,6 +560,10 @@ fn parse_foreign_key(block: &Block, table_ctx: &str) -> Result<ForeignKey> {
 /// Renders a schema as HCL that [`parse_str`] reads back to the same schema.
 pub fn to_hcl(schema: &Schema) -> String {
     let mut out = String::new();
+    for e in schema.enums.values() {
+        let values: Vec<String> = e.values.iter().map(|v| format!("{v:?}")).collect();
+        writeln!(out, "enum {:?} {{\n  values = [{}]\n}}\n", e.name, values.join(", ")).unwrap();
+    }
     for (i, table) in schema.tables.values().enumerate() {
         if i > 0 {
             out.push('\n');
@@ -679,6 +709,10 @@ table "posts" {
   column "id"      { type = bigint }
   column "user_id" { type = bigint }
   column "meta"    { type = native("citext") }
+  column "status" {
+    type    = enum.post_status
+    default = "draft"
+  }
 
   primary_key { columns = [column.id] }
 
@@ -691,6 +725,10 @@ table "posts" {
   check "posts_id_positive" {
     expr = sql("id > 0")
   }
+}
+
+enum "post_status" {
+  values = ["draft", "published"]
 }
 
 view "user_posts" {
@@ -722,6 +760,8 @@ view "user_posts" {
         assert_eq!(fk.ref_columns, vec!["id"]);
         assert_eq!(fk.on_delete, ReferentialAction::Cascade);
         assert_eq!(posts.checks["posts_id_positive"].expr, "id > 0");
+        assert_eq!(posts.columns["status"].ty, LogicalType::Enum { name: "post_status".into() });
+        assert_eq!(schema.enums["post_status"].values, ["draft", "published"]);
         let view = &schema.views["user_posts"];
         assert_eq!(view.sql, "SELECT u.email, p.id\nFROM users u\nJOIN posts p ON p.user_id = u.id\n");
         assert_eq!(view.depends_on, ["users", "posts"]);
