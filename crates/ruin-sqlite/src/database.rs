@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version};
-use rusqlite::Connection;
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::dialect::SqliteDialect;
 use crate::introspect::introspect;
@@ -83,5 +84,20 @@ impl Database for SqliteDatabase {
         let restore = if fk_enabled { "PRAGMA foreign_keys = ON" } else { "PRAGMA foreign_keys = OFF" };
         self.conn.execute_batch(restore).map_err(db_err)?;
         result
+    }
+
+    fn execute_script(&mut self, sql: &str) -> Result<()> {
+        self.conn.execute_batch(sql).map_err(db_err)
+    }
+
+    fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
+        let value: Option<Value> = self.conn.query_row(sql, [], |r| r.get(0)).optional().map_err(db_err)?;
+        Ok(match value {
+            None | Some(Value::Null) => None,
+            Some(Value::Integer(i)) => Some(i.to_string()),
+            Some(Value::Real(f)) => Some(f.to_string()),
+            Some(Value::Text(s)) => Some(s),
+            Some(Value::Blob(b)) => Some(String::from_utf8_lossy(&b).into_owned()),
+        })
     }
 }

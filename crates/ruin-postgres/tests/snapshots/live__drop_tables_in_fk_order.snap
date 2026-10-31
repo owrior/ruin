@@ -1,0 +1,16 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (drop_tables_in_fk_order))"
+---
+#0 - drop table posts
+      ! DATA LOSS: drops table posts and all its rows
+#1 - drop table users  (after #0)
+      ! DATA LOSS: drops table users and all its rows
+
+Plan: 0 to add, 0 to change, 2 to destroy.
+
+-- #0
+DROP TABLE "posts";
+
+-- #1
+DROP TABLE "users";

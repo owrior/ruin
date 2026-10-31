@@ -10,4 +10,5 @@ rusqlite.workspace = true
 
 [dev-dependencies]
 ruin-hcl.workspace = true
+ruin-testkit.workspace = true
 insta.workspace = true

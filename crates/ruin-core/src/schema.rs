@@ -113,9 +113,13 @@ impl ReferentialAction {
 }
 
 impl Schema {
-    /// Applies invariants every engine enforces, so both diff sides agree on them.
+    /// Applies invariants every engine enforces, so both diff sides agree on them: primary key
+    /// and identity columns are never nullable.
     pub fn normalize(&mut self) {
         for table in self.tables.values_mut() {
+            for col in table.columns.values_mut().filter(|c| c.identity) {
+                col.nullable = false;
+            }
             if let Some(pk) = &table.primary_key {
                 for name in &pk.columns {
                     if let Some(col) = table.columns.get_mut(name) {

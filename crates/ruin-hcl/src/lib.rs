@@ -445,10 +445,12 @@ pub fn to_hcl(schema: &Schema) -> String {
             out.push('\n');
         }
         writeln!(out, "table {:?} {{", table.name).unwrap();
+        let in_pk = |c: &str| table.primary_key.as_ref().is_some_and(|pk| pk.columns.iter().any(|p| p == c));
         for col in table.columns.values() {
             writeln!(out, "  column {:?} {{", col.name).unwrap();
             writeln!(out, "    type = {}", col.ty).unwrap();
-            if !col.nullable {
+            // Identity and primary key columns are implicitly NOT NULL.
+            if !col.nullable && !col.identity && !in_pk(&col.name) {
                 out.push_str("    null = false\n");
             }
             if let Some(d) = &col.default {

@@ -78,4 +78,11 @@ pub trait Database {
     fn introspect(&mut self) -> Result<Schema>;
 
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<()>;
+
+    /// Runs raw SQL outside any plan (data fixes, test seeding).
+    fn execute_script(&mut self, sql: &str) -> Result<()>;
+
+    /// First column of the first row as text, or `None` for NULL / no rows. Used for checks
+    /// such as backfill verification.
+    fn query_scalar(&mut self, sql: &str) -> Result<Option<String>>;
 }

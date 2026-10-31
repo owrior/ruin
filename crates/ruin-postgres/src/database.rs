@@ -1,0 +1,91 @@
+use postgres::{Client, NoTls, SimpleQueryMessage};
+use ruin_core::{Database, Dialect, Error, PhysicalPlan, Result, Schema, Version};
+
+use crate::dialect::PostgresDialect;
+use crate::introspect::introspect;
+
+// TODO: TLS (`sslmode=require`) via postgres-native-tls or rustls.
+
+pub struct PostgresDatabase {
+    client: Client,
+    dialect: PostgresDialect,
+}
+
+/// Postgres errors render as a bare "db error"; surface the server's message, detail and hint.
+pub(crate) fn pg_err(e: postgres::Error) -> Error {
+    match e.as_db_error() {
+        Some(db) => {
+            let mut msg = format!("{}: {}", db.severity(), db.message());
+            if let Some(detail) = db.detail() {
+                msg.push_str(&format!("\n  detail: {detail}"));
+            }
+            if let Some(hint) = db.hint() {
+                msg.push_str(&format!("\n  hint: {hint}"));
+            }
+            Error::Database(msg)
+        }
+        None => Error::Database(e.to_string()),
+    }
+}
+
+impl PostgresDatabase {
+    /// Connects and builds the dialect for the server's reported version.
+    pub fn connect(url: &str) -> Result<Self> {
+        let mut client = Client::connect(url, NoTls).map_err(pg_err)?;
+        let reported: String = client.query_one("SHOW server_version", &[]).map_err(pg_err)?.get(0);
+        let version = Version::parse(&reported)
+            .ok_or_else(|| Error::Database(format!("unrecognised postgres version `{reported}`")))?;
+        Ok(PostgresDatabase { client, dialect: PostgresDialect::new(version)? })
+    }
+
+    pub fn client(&mut self) -> &mut Client {
+        &mut self.client
+    }
+}
+
+impl Database for PostgresDatabase {
+    fn dialect(&self) -> &dyn Dialect {
+        &self.dialect
+    }
+
+    fn introspect(&mut self) -> Result<Schema> {
+        introspect(&mut self.client, &self.dialect)
+    }
+
+    /// Runs consecutive transactional steps in one transaction each run; a non-transactional
+    /// step (e.g. `CREATE INDEX CONCURRENTLY`) commits what came before and runs on its own.
+    fn execute(&mut self, plan: &PhysicalPlan) -> Result<()> {
+        let mut steps = plan.steps.iter().peekable();
+        while let Some(step) = steps.next() {
+            let fail = |e: postgres::Error, sql: &str, node| {
+                let Error::Database(msg) = pg_err(e) else { unreachable!() };
+                Error::Database(format!("{msg}\n  while running step #{node}: {sql}"))
+            };
+            if !step.transactional {
+                self.client.batch_execute(&step.sql).map_err(|e| fail(e, &step.sql, step.node))?;
+                continue;
+            }
+            let mut tx = self.client.transaction().map_err(pg_err)?;
+            tx.batch_execute(&step.sql).map_err(|e| fail(e, &step.sql, step.node))?;
+            while let Some(next) = steps.next_if(|s| s.transactional) {
+                tx.batch_execute(&next.sql).map_err(|e| fail(e, &next.sql, next.node))?;
+            }
+            tx.commit().map_err(pg_err)?;
+        }
+        Ok(())
+    }
+
+    fn execute_script(&mut self, sql: &str) -> Result<()> {
+        self.client.batch_execute(sql).map_err(pg_err)
+    }
+
+    fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
+        // The simple protocol returns every value as text, whatever its type.
+        for message in self.client.simple_query(sql).map_err(pg_err)? {
+            if let SimpleQueryMessage::Row(row) = message {
+                return Ok(row.get(0).map(str::to_string));
+            }
+        }
+        Ok(None)
+    }
+}

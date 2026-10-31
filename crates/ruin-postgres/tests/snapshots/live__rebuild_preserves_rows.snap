@@ -1,0 +1,29 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (rebuild_preserves_rows))"
+---
+#0 ~ alter column posts.user_id
+      set not null
+      ! may fail: posts.user_id: fails if any row is NULL
+#1 ~ alter column posts.title
+      set not null
+      default none -> 'untitled'
+      ! may fail: posts.title: fails if any row is NULL
+#2 - drop column posts.legacy
+      ! DATA LOSS: drops column posts.legacy
+#3 + add foreign key posts(user_id) -> users(id)  (after #0, #1)
+
+Plan: 1 to add, 2 to change, 1 to destroy.
+
+-- #0
+ALTER TABLE "posts" ALTER COLUMN "user_id" SET NOT NULL;
+
+-- #1
+ALTER TABLE "posts" ALTER COLUMN "title" SET DEFAULT 'untitled';
+ALTER TABLE "posts" ALTER COLUMN "title" SET NOT NULL;
+
+-- #2
+ALTER TABLE "posts" DROP COLUMN "legacy";
+
+-- #3
+ALTER TABLE "posts" ADD CONSTRAINT "posts_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id");

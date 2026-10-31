@@ -1,0 +1,9 @@
+[package]
+name = "ruin-testkit"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+ruin-core.workspace = true
+ruin-hcl.workspace = true

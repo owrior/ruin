@@ -1,0 +1,153 @@
+//! Reads the connection's `current_schema()` from `pg_catalog`.
+//!
+//! Not modelled yet, and therefore ignored: check constraints, unique constraints (as opposed to
+//! unique indexes), generated columns, and tables in other schemas. Expression and partial
+//! indexes are rejected rather than mis-read.
+
+use std::collections::BTreeMap;
+
+use indexmap::IndexMap;
+use postgres::Client;
+use ruin_core::schema::{Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table};
+use ruin_core::{Dialect, Error, Result};
+
+use crate::database::pg_err;
+use crate::dialect::PostgresDialect;
+
+const TABLES: &str = r"
+SELECT c.oid, c.relname::text
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = current_schema()
+  AND c.relkind IN ('r', 'p')
+  AND NOT c.relispartition
+  AND c.relname NOT LIKE '\_ruin\_%'
+ORDER BY c.relname";
+
+const COLUMNS: &str = r"
+SELECT a.attname::text,
+       format_type(a.atttypid, a.atttypmod),
+       a.attnotnull,
+       pg_get_expr(d.adbin, d.adrelid),
+       a.attidentity <> ''
+FROM pg_attribute a
+LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+ORDER BY a.attnum";
+
+const PRIMARY_KEY: &str = r"
+SELECT a.attname::text
+FROM pg_constraint c
+CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+WHERE c.conrelid = $1 AND c.contype = 'p'
+ORDER BY k.ord";
+
+/// Plain indexes only: those backing constraints are reported through the constraint.
+const INDEXES: &str = r"
+SELECT i.relname::text,
+       ix.indisunique,
+       array(
+         SELECT a.attname::text
+         FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+         JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+         ORDER BY k.ord
+       ),
+       ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL
+FROM pg_index ix
+JOIN pg_class i ON i.oid = ix.indexrelid
+WHERE ix.indrelid = $1
+  AND NOT ix.indisprimary
+  AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = ix.indexrelid)
+ORDER BY 1";
+
+const FOREIGN_KEYS: &str = r"
+SELECT c.conname::text,
+       rt.relname::text,
+       array(
+         SELECT a.attname::text
+         FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+         ORDER BY k.ord
+       ),
+       array(
+         SELECT a.attname::text
+         FROM unnest(c.confkey) WITH ORDINALITY AS k(attnum, ord)
+         JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum
+         ORDER BY k.ord
+       ),
+       c.confdeltype::text,
+       c.confupdtype::text
+FROM pg_constraint c
+JOIN pg_class rt ON rt.oid = c.confrelid
+WHERE c.conrelid = $1 AND c.contype = 'f'
+ORDER BY c.conname";
+
+pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Schema> {
+    let tables: Vec<(u32, String)> =
+        client.query(TABLES, &[]).map_err(pg_err)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+
+    let mut schema = Schema::default();
+    for (oid, name) in tables {
+        let table = introspect_table(client, dialect, oid, &name)?;
+        schema.tables.insert(name, table);
+    }
+    Ok(schema)
+}
+
+fn introspect_table(client: &mut Client, dialect: &PostgresDialect, oid: u32, name: &str) -> Result<Table> {
+    let mut columns = IndexMap::new();
+    for row in client.query(COLUMNS, &[&oid]).map_err(pg_err)? {
+        let col: String = row.get(0);
+        let ty: String = row.get(1);
+        let not_null: bool = row.get(2);
+        columns.insert(
+            col.clone(),
+            Column {
+                name: col,
+                ty: dialect.parse_native_type(&ty),
+                nullable: !not_null,
+                default: row.get(3),
+                identity: row.get(4),
+            },
+        );
+    }
+
+    let pk_columns: Vec<String> =
+        client.query(PRIMARY_KEY, &[&oid]).map_err(pg_err)?.iter().map(|r| r.get(0)).collect();
+    let primary_key = (!pk_columns.is_empty()).then_some(PrimaryKey { columns: pk_columns });
+
+    let mut indexes = BTreeMap::new();
+    for row in client.query(INDEXES, &[&oid]).map_err(pg_err)? {
+        let index_name: String = row.get(0);
+        if row.get::<_, bool>(3) {
+            return Err(Error::Database(format!(
+                "{name}: index {index_name} uses expressions or a WHERE clause, which ruin does not model yet"
+            )));
+        }
+        indexes
+            .insert(index_name.clone(), Index { name: index_name, unique: row.get(1), columns: row.get(2) });
+    }
+
+    let mut foreign_keys = Vec::new();
+    for row in client.query(FOREIGN_KEYS, &[&oid]).map_err(pg_err)? {
+        let action = |code: String| match code.as_str() {
+            "a" => Ok(ReferentialAction::NoAction),
+            "r" => Ok(ReferentialAction::Restrict),
+            "c" => Ok(ReferentialAction::Cascade),
+            "n" => Ok(ReferentialAction::SetNull),
+            "d" => Ok(ReferentialAction::SetDefault),
+            other => Err(Error::Database(format!("unknown referential action code `{other}`"))),
+        };
+        foreign_keys.push(ForeignKey {
+            name: Some(row.get(0)),
+            ref_table: row.get(1),
+            columns: row.get(2),
+            ref_columns: row.get(3),
+            on_delete: action(row.get(4))?,
+            on_update: action(row.get(5))?,
+        });
+    }
+
+    Ok(Table { name: name.to_string(), columns, primary_key, indexes, foreign_keys })
+}
