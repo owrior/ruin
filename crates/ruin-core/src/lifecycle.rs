@@ -173,6 +173,40 @@ pub fn sync_stem(table: &str, column: &str) -> String {
     stem
 }
 
+/// Longest name [`carried_name`] produces: Postgres' 63-byte identifier limit, which is also
+/// within MySQL's 64 characters.
+pub const MAX_CARRIED_NAME_BYTES: usize = 63;
+
+/// Name for a constraint `replaces` carries from column `old` to column `new`: `name` with the
+/// last `_`-delimited occurrence of `old` replaced by `new` (`users_email_key` ->
+/// `users_email_address_key`), or `<name>_<new>` when `old` does not appear as a whole word.
+/// Deterministic, so every environment and stage agrees. A result that is too long, or that
+/// `taken` says is in use (compare case-insensitively), is cut and given a hash suffix of the
+/// original name and the new column, within [`MAX_CARRIED_NAME_BYTES`].
+pub fn carried_name(name: &str, old: &str, new: &str, taken: impl Fn(&str) -> bool) -> String {
+    let word_at = |i: usize| {
+        let before = i == 0 || name.as_bytes()[i - 1] == b'_';
+        let end = i + old.len();
+        let after = end == name.len() || name.as_bytes()[end] == b'_';
+        before && after
+    };
+    let candidate = match name.match_indices(old).map(|(i, _)| i).filter(|&i| word_at(i)).last() {
+        Some(i) if !old.is_empty() => format!("{}{new}{}", &name[..i], &name[i + old.len()..]),
+        _ => format!("{name}_{new}"),
+    };
+    if candidate.len() <= MAX_CARRIED_NAME_BYTES && !taken(&candidate) {
+        return candidate;
+    }
+    use sha2::{Digest, Sha256};
+    let hash: String =
+        Sha256::digest(format!("{name}\0{new}")).iter().take(4).map(|b| format!("{b:02x}")).collect();
+    let mut cut = (MAX_CARRIED_NAME_BYTES - hash.len() - 1).min(candidate.len());
+    while !candidate.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}_{hash}", &candidate[..cut])
+}
+
 /// Rows per backfill batch unless `from { batch_size = ... }` says otherwise.
 pub const DEFAULT_BATCH_SIZE: u32 = 1000;
 
@@ -456,6 +490,28 @@ mod tests {
         // Nothing to check when the columns were never relaxed.
         let start = [Transition { feature: "f", from: Stage::Off, to: Stage::Expand }];
         assert!(due_verifications(&start, &desired, &bindings).is_empty());
+    }
+
+    #[test]
+    fn carried_names_replace_the_old_column_as_a_word() {
+        let free = |_: &str| false;
+        assert_eq!(
+            carried_name("users_email_key", "email", "email_address", free),
+            "users_email_address_key"
+        );
+        assert_eq!(carried_name("email_has_at", "email", "email_address", free), "email_address_has_at");
+        // The last whole-word occurrence; parts of other words are left alone.
+        assert_eq!(carried_name("email_to_email", "email", "mail", free), "email_to_mail");
+        assert_eq!(carried_name("users_emails_idx", "email", "mail", free), "users_emails_idx_mail");
+        assert_eq!(carried_name("uq", "code", "slug", free), "uq_slug");
+
+        // Too long, or taken: cut on a character boundary, with a stable hash suffix.
+        let long = format!("{}_é_code", "x".repeat(50));
+        let name = carried_name(&long, "code", "a_much_longer_column_name", free);
+        assert!(name.len() <= MAX_CARRIED_NAME_BYTES, "{name}");
+        assert_eq!(name, carried_name(&long, "code", "a_much_longer_column_name", free));
+        let taken = carried_name("t_code_key", "code", "slug", |n| n.eq_ignore_ascii_case("T_SLUG_KEY"));
+        assert!(taken.starts_with("t_slug_key_") && taken.len() == "t_slug_key_".len() + 8, "{taken}");
     }
 
     #[test]

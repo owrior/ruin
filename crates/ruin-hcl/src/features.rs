@@ -393,7 +393,11 @@ impl Features {
             return Ok(None);
         };
         let rctx = format!("{ctx}, replaces");
-        check_attrs(&block.body, &rctx, &["column", "feature", "using", "reverse", "sync", "batch_size"])?;
+        check_attrs(
+            &block.body,
+            &rctx,
+            &["column", "feature", "using", "reverse", "sync", "batch_size", "carry_constraints"],
+        )?;
         let Some(old) = attr(&block.body, "column").and_then(|e| single_ref(e, "column")) else {
             return Err(invalid(format!("{rctx}: `column` must be column.<name>")));
         };

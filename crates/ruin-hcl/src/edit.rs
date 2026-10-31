@@ -1,11 +1,60 @@
 //! Format-preserving edits to schema files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hcl_edit::Decorate;
 use hcl_edit::structure::Body;
 
-use crate::{Error, Result, single_ref};
+use crate::{Error, Loaded, Result, single_ref};
+
+/// What finishing a feature writes besides removing its bindings, worked out from the schema at
+/// contract (see [`finish_inputs`]).
+#[derive(Debug, Default, Clone)]
+pub struct FinishInputs {
+    /// Views to rewrite with this SQL: their contract-stage form, switched to the new columns.
+    pub view_sql: BTreeMap<String, String>,
+    /// Constraints `replaces` carried to new columns. Finishing writes them into their tables,
+    /// in place of the constraint each was carried from, since afterwards nothing derives them.
+    pub carried: Vec<crate::CarriedConstraint>,
+    /// Columns the feature removes, as `(table, column)`.
+    pub removed_columns: BTreeSet<(String, String)>,
+    /// Every foreign key at contract, by `(table, name)`, with its `references` as HCL. A foreign
+    /// key referencing a removed column is rewritten to this, or deleted if it is not here (it
+    /// was dropped at contract, having nowhere to move to).
+    pub foreign_keys: BTreeMap<(String, String), String>,
+}
+
+/// [`FinishInputs`] for `feature`, from the schema files loaded with it at contract.
+pub fn finish_inputs(at_contract: &Loaded, feature: &str) -> FinishInputs {
+    use ruin_core::lifecycle::Element;
+    let schema = &at_contract.schema;
+    let mut inputs = FinishInputs::default();
+    for binding in at_contract.bindings.iter().filter(|b| b.feature == feature) {
+        match &binding.element {
+            // A view `until` the feature is absent at contract: finishing deletes it instead.
+            Element::View { view } => {
+                if let Some(v) = schema.views.get(view) {
+                    inputs.view_sql.insert(view.clone(), v.sql.clone());
+                }
+            }
+            Element::Column { table, column }
+                if schema.tables.get(table).is_some_and(|t| !t.columns.contains_key(column)) =>
+            {
+                inputs.removed_columns.insert((table.clone(), column.clone()));
+            }
+            _ => {}
+        }
+    }
+    inputs.carried = at_contract.carried.iter().filter(|c| c.feature == feature).cloned().collect();
+    for table in schema.tables.values() {
+        for fk in &table.foreign_keys {
+            inputs
+                .foreign_keys
+                .insert((table.name.clone(), fk.display_name(&table.name)), crate::references_hcl(fk));
+        }
+    }
+    inputs
+}
 
 /// What [`finish_feature`] changed in one file.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -17,6 +66,10 @@ pub struct FinishReport {
     /// Views whose SQL was rewritten to read the new columns (ruin switched them at contract;
     /// after finishing there is no mapping left, so the switch is written into the file).
     pub switched_views: Vec<String>,
+    /// Constraints `replaces` carried to the new columns, now written out.
+    pub carried: Vec<String>,
+    /// Foreign keys whose `references` moved from a removed column to its replacement.
+    pub retargeted: Vec<String>,
     pub removed_declaration: bool,
 }
 
@@ -25,19 +78,19 @@ impl FinishReport {
         self.removed.is_empty()
             && self.made_permanent.is_empty()
             && self.switched_views.is_empty()
+            && self.carried.is_empty()
+            && self.retargeted.is_empty()
             && !self.removed_declaration
     }
 }
 
 /// Cleans up after a lifecycle feature has reached `contract` everywhere: deletes elements
-/// marked `until` it, drops `from` bindings to it (attribute or block, backfill included), and
-/// removes its `feature` block. Views listed in `view_sql` get that SQL (their contract-stage
-/// form). Comments and formatting elsewhere are kept.
-pub fn finish_feature(
-    src: &str,
-    feature: &str,
-    view_sql: &BTreeMap<String, String>,
-) -> Result<(String, FinishReport)> {
+/// marked `until` it, drops `from` bindings to it (backfill included) and its shorthand blocks,
+/// and removes its `feature` block. From `inputs`: views get their contract-stage SQL, constraints
+/// `replaces` carried are written into their tables, and foreign keys referencing a removed
+/// column reference its replacement (or are deleted, as at contract). Comments and formatting
+/// elsewhere are kept.
+pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result<(String, FinishReport)> {
     let mut body = hcl_edit::parser::parse_body(src).map_err(|e| Error::Invalid(e.to_string()))?;
     let mut report = FinishReport::default();
 
@@ -52,8 +105,13 @@ pub fn finish_feature(
             continue;
         }
         let path = format!("{kind} {name}");
+        if kind == "table" {
+            let carried: Vec<&crate::CarriedConstraint> =
+                inputs.carried.iter().filter(|c| c.table == name).collect();
+            write_carried(&mut block.body, &carried, &path, &mut report)?;
+        }
         if kind == "view"
-            && let Some(sql) = view_sql.get(&name)
+            && let Some(sql) = inputs.view_sql.get(&name)
             && let Some(mut attr) = block.body.get_attribute_mut("sql")
         {
             *attr.value_mut() = heredoc(sql)?;
@@ -61,6 +119,10 @@ pub fn finish_feature(
         }
         if clean(&mut block.body, feature, &path, &mut report) {
             remove.push(i);
+            continue;
+        }
+        if kind == "table" {
+            follow_references(&mut block.body, &name, inputs, &path, &mut report)?;
         }
     }
     remove_keeping_headers(&mut body, remove);
@@ -146,6 +208,88 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
     }
     remove_keeping_headers(body, remove);
     false
+}
+
+/// Foreign keys in a table referencing a column the feature removed: rewritten to what they
+/// reference at contract, or deleted if they were dropped then.
+fn follow_references(
+    body: &mut Body,
+    table: &str,
+    inputs: &FinishInputs,
+    path: &str,
+    report: &mut FinishReport,
+) -> Result<()> {
+    let mut remove = Vec::new();
+    for (i, mut structure) in body.iter_mut().enumerate() {
+        let Some(child) = structure.as_block_mut() else { continue };
+        if child.ident.as_str() != "foreign_key" {
+            continue;
+        }
+        let Some(name) = child.labels.first().map(|l| l.as_str().to_string()) else { continue };
+        let parsed: hcl::Body = child.body.clone().into();
+        let Ok((ref_table, ref_columns)) = crate::reference_list(&parsed, "") else { continue };
+        if !ref_columns.iter().any(|c| inputs.removed_columns.contains(&(ref_table.clone(), c.clone()))) {
+            continue;
+        }
+        let child_path = format!("{path}, foreign_key {name}");
+        match inputs.foreign_keys.get(&(table.to_string(), name.clone())) {
+            Some(references) => {
+                let snippet = format!("references = {references}\n");
+                let parsed =
+                    hcl_edit::parser::parse_body(&snippet).map_err(|e| Error::Invalid(e.to_string()))?;
+                let value = parsed.get_attribute("references").expect("parsed above").value.clone();
+                if let Some(mut attr) = child.body.get_attribute_mut("references") {
+                    let decor = attr.value.decor().clone();
+                    *attr.value_mut() = value;
+                    *attr.value_mut().decor_mut() = decor;
+                }
+                report.retargeted.push(child_path);
+            }
+            None => {
+                report.removed.push(child_path);
+                remove.push(i);
+            }
+        }
+    }
+    remove_keeping_headers(body, remove);
+    Ok(())
+}
+
+/// Writes carried constraints into a table body, each in the place of the constraint it was
+/// carried from (keeping that one's leading comment; the old one goes with its column), or at the
+/// end if that one is not found.
+fn write_carried(
+    body: &mut Body,
+    carried: &[&crate::CarriedConstraint],
+    path: &str,
+    report: &mut FinishReport,
+) -> Result<()> {
+    for c in carried {
+        let parsed = hcl_edit::parser::parse_body(&format!("\n{}", c.hcl))
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let Some(mut block) = parsed.into_iter().next() else { continue };
+        let source = body.iter().position(|s| {
+            s.as_block().is_some_and(|b| {
+                b.ident.as_str() == c.kind && b.labels.first().is_some_and(|l| l.as_str() == c.source)
+            })
+        });
+        match source {
+            Some(i) => {
+                // Insert before the source: it still names the old column, and is removed with it.
+                let prefix = body.iter().nth(i).and_then(|s| s.decor().prefix().map(|p| p.to_string()));
+                let prefix = prefix.unwrap_or_default();
+                let indent = prefix.rsplit('\n').next().unwrap_or_default().to_string();
+                block.decor_mut().set_prefix(prefix.clone());
+                if let Some(mut next) = body.iter_mut().nth(i) {
+                    next.decor_mut().set_prefix(indent);
+                }
+                body.insert(i, block);
+            }
+            None => body.push(block),
+        }
+        report.carried.push(format!("{path}, {} {}", c.kind, c.name));
+    }
+    Ok(())
 }
 
 /// `<<-SQL` heredoc holding `sql`, indented for a top-level block's attribute.
@@ -285,7 +429,7 @@ table "users" {
 
     #[test]
     fn finishing_removes_old_structures_and_bindings_but_keeps_formatting() {
-        let (out, report) = finish_feature(SRC, "email_rename", &BTreeMap::new()).unwrap();
+        let (out, report) = finish_feature(SRC, "email_rename", &FinishInputs::default()).unwrap();
         assert_eq!(
             report,
             FinishReport {
@@ -299,6 +443,8 @@ table "users" {
                     "table users, column nickname".into()
                 ],
                 switched_views: vec![],
+                carried: vec![],
+                retargeted: vec![],
                 removed_declaration: true,
             }
         );
@@ -321,7 +467,7 @@ table "users" {
 
     #[test]
     fn other_features_are_untouched() {
-        let (out, report) = finish_feature(SRC, "audit", &BTreeMap::new()).unwrap();
+        let (out, report) = finish_feature(SRC, "audit", &FinishInputs::default()).unwrap();
         assert!(report.removed.is_empty() && report.made_permanent.is_empty());
         assert!(report.removed_declaration);
         assert!(out.contains("email_rename"));
@@ -334,7 +480,9 @@ table "users" {
             "user_emails".to_string(),
             "SELECT id, email_address AS email FROM users".to_string(),
         )]);
-        let (out, report) = finish_feature(&src, "email_rename", &views).unwrap();
+        let (out, report) =
+            finish_feature(&src, "email_rename", &FinishInputs { view_sql: views, ..Default::default() })
+                .unwrap();
         assert_eq!(report.switched_views, ["view user_emails"]);
         let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
         assert_eq!(schema.views["user_emails"].sql.trim(), "SELECT id, email_address AS email FROM users");
@@ -374,12 +522,12 @@ table "users" {
   unique "users_email_key" { columns = [column.email] }
 }
 "#;
-        let (out, report) = finish_feature(src, "email_rename", &BTreeMap::new()).unwrap();
+        let (out, report) = finish_feature(src, "email_rename", &FinishInputs::default()).unwrap();
         assert_eq!(report.removed, ["table users, column email", "table users, unique users_email_key"]);
         assert!(!out.contains("replaces") && !out.contains("column \"email\""), "{out}");
         assert!(out.contains("tighten"), "other features untouched");
 
-        let (out, _) = finish_feature(&out, "status_required", &BTreeMap::new()).unwrap();
+        let (out, _) = finish_feature(&out, "status_required", &FinishInputs::default()).unwrap();
         assert!(!out.contains("tighten"), "{out}");
         let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
         assert!(!schema.tables["users"].columns["status"].nullable);
@@ -402,7 +550,7 @@ table "t" {
   index "by old" { columns = [column["old name"]] }
 }
 "#;
-        let (out, report) = finish_feature(src, "r", &BTreeMap::new()).unwrap();
+        let (out, report) = finish_feature(src, "r", &FinishInputs::default()).unwrap();
         assert_eq!(report.removed, ["table t, column old name", "table t, index by old"]);
         crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
     }

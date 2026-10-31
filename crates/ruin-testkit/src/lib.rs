@@ -695,6 +695,118 @@ pub fn destructive_approval_is_per_feature(db: &mut dyn Database) {
     assert_eq!(db.query_scalar("SELECT legacy FROM users WHERE id = 1").unwrap().as_deref(), Some("x"));
 }
 
+/// `replaces` carries the old column's constraints to the new one: a unique constraint, a
+/// composite index, a check (rewritten) and a foreign key on it get equivalents on the new column
+/// from expand, enforced alongside the old ones; a foreign key referencing the old column moves to
+/// the new one at contract, through the carried unique key.
+pub const CARRIED_CONSTRAINTS: &str = r#"
+feature "er" { lifecycle = true }
+
+table "allowed" {
+  column "addr" { type = varchar(255) }
+  primary_key { columns = [column.addr] }
+}
+
+table "users" {
+  column "id" { type = int }
+  column "team" { type = varchar(20) }
+  column "email_address" {
+    type = varchar(255)
+    null = false
+    replaces {
+      column  = column.email
+      feature = er
+    }
+  }
+  primary_key { columns = [column.id] }
+
+  unique "users_email_key" { columns = [column.email] }
+  index "users_team_email_idx" { columns = [column.team, column.email] }
+  check "email_has_at" { expr = sql("email LIKE '%@%'") }
+  foreign_key "users_email_fk" {
+    columns    = [column.email]
+    references = [table.allowed.column.addr]
+  }
+}
+
+table "invites" {
+  column "id" { type = int }
+  column "user_email" { type = varchar(255) }
+  primary_key { columns = [column.id] }
+  foreign_key "invites_user_fk" {
+    columns    = [column.user_email]
+    references = [table.users.column.email]
+  }
+}
+"#;
+
+pub fn replaces_carries_constraints(db: &mut dyn Database) -> String {
+    let schema = CARRIED_CONSTRAINTS;
+    let constraints = |db: &mut dyn Database| -> Vec<String> {
+        let users = current_state(db).unwrap().tables["users"].clone();
+        let mut names: Vec<String> = users
+            .indexes
+            .keys()
+            .chain(users.uniques.keys())
+            .chain(users.checks.keys())
+            .cloned()
+            .chain(users.foreign_keys.iter().map(|fk| fk.display_name("users")))
+            .filter(|n| !n.contains("_enum"))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let fails = |db: &mut dyn Database, sql: &str| {
+        assert!(db.execute_script(sql).is_err(), "accepted: {sql}");
+    };
+
+    apply_stage(db, schema, "er", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO allowed (addr) VALUES ('a@x'), ('b@x'), ('c@x'), ('d@x')").unwrap();
+    db.execute_script("INSERT INTO users (id, team, email) VALUES (1, 't', 'a@x')").unwrap();
+    db.execute_script("INSERT INTO invites (id, user_email) VALUES (1, 'a@x')").unwrap();
+
+    let (expand, _) = apply_stage(db, schema, "er", Stage::Expand).unwrap();
+    let have = constraints(db);
+    for carried in [
+        "email_address_has_at",
+        "users_email_address_fk",
+        "users_email_address_key",
+        "users_team_email_address_idx",
+    ] {
+        assert!(have.iter().any(|n| n == carried), "{carried} missing at expand: {have:?}");
+    }
+    assert!(have.iter().any(|n| n == "users_email_key"), "old constraints stay until contract: {have:?}");
+    // A new app instance writing only the new column is held to the carried constraints.
+    db.execute_script("INSERT INTO users (id, team, email_address) VALUES (2, 't', 'b@x')").unwrap();
+    assert_eq!(db.query_scalar("SELECT email FROM users WHERE id = 2").unwrap().as_deref(), Some("b@x"));
+
+    apply_stage(db, schema, "er", Stage::Migrate).unwrap();
+    let (contract, _) = apply_stage(db, schema, "er", Stage::Contract).unwrap();
+    let have = constraints(db);
+    assert_eq!(
+        have,
+        [
+            "email_address_has_at",
+            "users_email_address_fk",
+            "users_email_address_key",
+            "users_team_email_address_idx"
+        ],
+        "only the carried constraints remain"
+    );
+    let invites = current_state(db).unwrap().tables["invites"].clone();
+    assert_eq!(invites.foreign_keys[0].ref_columns, ["email_address"]);
+
+    // Every carried constraint is enforced on the new column.
+    fails(db, "INSERT INTO users (id, team, email_address) VALUES (3, 't', 'a@x')"); // unique
+    fails(db, "INSERT INTO users (id, team, email_address) VALUES (3, 't', 'no-at')"); // check
+    fails(db, "INSERT INTO users (id, team, email_address) VALUES (3, 't', 'z@x')"); // foreign key
+    fails(db, "INSERT INTO invites (id, user_email) VALUES (2, 'nobody@x')"); // moved foreign key
+    db.execute_script("INSERT INTO users (id, team, email_address) VALUES (3, 't', 'c@x')").unwrap();
+    db.execute_script("INSERT INTO invites (id, user_email) VALUES (2, 'c@x')").unwrap();
+    format!("=== expand\n{}\n=== contract\n{}", expand.logical.explain(), contract.logical.explain())
+}
+
 fn load_str(src: &str) -> Schema {
     ruin_hcl::parse_str(src).unwrap()
 }
@@ -874,6 +986,13 @@ macro_rules! fixture_tests {
         fn rollback_verifies_old_columns() {
             let mut db = $db;
             $crate::rollback_verifies_old_columns(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn replaces_carries_constraints() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("replaces_carries_constraints", $crate::replaces_carries_constraints(&mut *db));
         }
 
         #[test]

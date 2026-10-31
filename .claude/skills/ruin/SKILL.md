@@ -145,7 +145,8 @@ move each environment through `off -> expand -> migrate -> contract`, one stage 
 ```hcl
 feature "email_rename" { lifecycle = true }
 
-# Shorthand: rename (old column derived; backfill, two-way sync, views switched)
+# Shorthand: rename (old column derived; backfill, two-way sync, views switched,
+# constraints carried over)
 column "email_address" {
   type = varchar(255)
   null = false
@@ -153,6 +154,7 @@ column "email_address" {
     column  = column.email
     feature = email_rename
     # using = sql("lower(email)")   transform; then declare the old column yourself
+    # carry_constraints = false     don't give the new column the old one's constraints
   }
 }
 
@@ -197,7 +199,17 @@ What each stage does:
   old structures, and switches views to the new columns, keeping the views' output names.
   Needs `--allow-destructive=email_rename` (approves only this feature's drops).
 - **finish:** once every environment is at contract, `ruin feature finish email_rename`
-  rewrites the files into the final shape. `ruin plan` then shows no changes.
+  rewrites the files into the final shape (carried constraints and moved foreign keys written
+  out). `ruin plan` then shows no changes.
+
+`replaces` carries the old column's constraints over: each unique constraint, index, check
+(expression rewritten) and foreign key on `email` gets an equivalent on `email_address`, present
+from expand, named by swapping the column name inside the constraint's name
+(`users_email_key` -> `users_email_address_key`, else `<name>_<new column>`; cut with a hash
+past 63 bytes). Keep declaring the old column's constraints as they are: the old ones go at
+contract. Foreign keys in other tables referencing `email` move to `email_address` at contract.
+One declared already on the new column is not duplicated. `carry_constraints = false` opts out,
+and plans then warn about each constraint that would vanish.
 
 `ruin features` shows where each environment is. Plans label operations `[feature]` and say
 what to do next.

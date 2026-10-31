@@ -763,6 +763,9 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
             DropIndex { .. } | DropForeignKey { .. } | DropCheck { .. } | DropUnique { .. },
             DropColumn { .. } | AlterColumn { .. } | SetPrimaryKey { .. },
         ) => true,
+        // A foreign key may rely on an index of its table over its columns (MySQL refuses to drop
+        // that index while the key exists): drop the key first.
+        (DropForeignKey { .. }, DropIndex { .. } | DropUnique { .. }) => true,
         // Replacing a unique constraint with the same name.
         (DropUnique { unique: old, .. }, AddUnique { unique: new, .. }) => old.name == new.name,
         (AddColumn { .. } | AlterColumn { .. }, AddUnique { .. }) => true,

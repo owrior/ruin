@@ -1,0 +1,41 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: replaces_carries_constraints(& mut * db)"
+---
+=== expand
+#0 ± rebuild table users  [er]
+      ~ email: drop not null
+      + email_address varchar(255)
+      + foreign key (email_address) -> allowed(addr)
+      + unique users_email_address_key (email_address)
+      + check email_address_has_at: email_address LIKE '%@%'
+      ! table rewrite: users is recreated and its rows copied
+      ! may fail: users: fails if existing rows have duplicate (email_address)
+      ! may fail: users: fails if existing rows violate foreign key (email_address) -> allowed
+#1 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [er]
+      writes to email fill email_address
+      writes to email_address fill email
+#2 ~ backfill users.email_address  (after #0, #1)  [er]
+      from email, where email_address is null, 1000 rows at a time
+
+Plan: 1 to add, 2 to change, 0 to destroy.
+=== contract
+#0 ? verify users.email_address has no NULL rows  [er]
+      required before it is tightened
+#1 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [er]
+#2 ± rebuild table users  (after #1, #0)  [er]
+      ~ email_address: set not null
+      - email
+      - unique users_email_key
+      - check email_has_at
+      - foreign key (email) -> allowed
+      ! table rewrite: users is recreated and its rows copied
+      ! DATA LOSS: drops column users.email
+      ! may fail: users.email_address: fails if any row is NULL
+#3 ± rebuild table invites  (after #2)  [er]
+      + foreign key (user_email) -> users(email_address)
+      - foreign key (user_email) -> users
+      ! table rewrite: invites is recreated and its rows copied
+      ! may fail: invites: fails if existing rows violate foreign key (user_email) -> users
+
+Plan: 0 to add, 2 to change, 1 to destroy.

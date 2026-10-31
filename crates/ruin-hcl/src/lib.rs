@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-pub use edit::{FinishReport, finish_feature};
+pub use edit::{FinishInputs, FinishReport, finish_feature, finish_inputs};
 pub use features::{FeatureDecl, FeatureOverrides, FeatureValue, FeatureValues, parse_flag};
 use features::{Features, Presence, SyncMode};
 use hcl::eval::{Context, Evaluate};
@@ -74,6 +74,23 @@ pub struct Loaded {
     /// Things that are allowed but probably not what was meant (e.g. a constraint on a replaced
     /// column with no counterpart on the new one).
     pub warnings: Vec<String>,
+    /// Constraints `replaces` carries from old columns to new ones, at every stage (whether
+    /// present at this one or not), for `feature finish` to write into the files.
+    pub carried: Vec<CarriedConstraint>,
+}
+
+/// A constraint that `replaces` carried from the old column to the new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedConstraint {
+    pub feature: String,
+    pub table: String,
+    /// `index`, `unique`, `check` or `foreign_key`.
+    pub kind: &'static str,
+    pub name: String,
+    /// The old column's constraint it was carried from (same kind, same table).
+    pub source: String,
+    /// The constraint as an HCL block, indented for a table body.
+    pub hcl: String,
 }
 
 /// Loads a schema path (a directory of `.hcl` files, or one file) with feature overrides.
@@ -138,6 +155,10 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         column_copies: Vec::new(),
         existing_columns: Vec::new(),
         warnings: Vec::new(),
+        replacements: Vec::new(),
+        constraint_sources: BTreeMap::new(),
+        constraint_names: BTreeMap::new(),
+        carried: Vec::new(),
     };
     for (file, body) in &bodies {
         for block in body.blocks() {
@@ -150,6 +171,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
             }
         }
     }
+    parser.carry_constraints();
     parser.inherit_lifecycle();
     parser.switch_views()?;
     parser.check_disabled_references()?;
@@ -172,6 +194,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         backfills: parser.backfills,
         existing_columns: parser.existing_columns,
         warnings: parser.warnings,
+        carried: parser.carried,
     })
 }
 
@@ -231,6 +254,167 @@ struct Parser<'a> {
     column_copies: Vec<(String, String, String, String)>,
     existing_columns: Vec<(String, String, String)>,
     warnings: Vec<String>,
+    /// Every `replaces` of a present table, at any stage.
+    replacements: Vec<Replacement>,
+    /// Every constraint declared on each table and not switched off by a flag, whether present
+    /// at this stage or not: what `replaces` carries over.
+    constraint_sources: BTreeMap<String, Vec<TableConstraint>>,
+    /// Every constraint name declared on each table, whatever its flags or stage, so carried
+    /// names are the same in every environment.
+    constraint_names: BTreeMap<String, BTreeSet<String>>,
+    carried: Vec<CarriedConstraint>,
+}
+
+/// `column "new" { replaces { column = column.old, feature = f } }` on `table`.
+#[derive(Debug, Clone)]
+struct Replacement {
+    feature: String,
+    table: String,
+    new: String,
+    old: String,
+    /// `carry_constraints` (default true): constraints on the old column get an equivalent on the
+    /// new one.
+    carry: bool,
+    /// A plain copy (no `using`): the values are the same, so foreign keys referencing the old
+    /// column can move to the new one.
+    copy: bool,
+}
+
+/// An index, unique constraint, check or foreign key of a table.
+#[derive(Debug, Clone)]
+enum TableConstraint {
+    Index(Index),
+    Unique(Unique),
+    Check(Check),
+    ForeignKey(ForeignKey),
+}
+
+impl TableConstraint {
+    fn kind(&self) -> &'static str {
+        match self {
+            TableConstraint::Index(_) => "index",
+            TableConstraint::Unique(_) => "unique",
+            TableConstraint::Check(_) => "check",
+            TableConstraint::ForeignKey(_) => "foreign_key",
+        }
+    }
+
+    fn name(&self, table: &str) -> String {
+        match self {
+            TableConstraint::Index(i) => i.name.clone(),
+            TableConstraint::Unique(u) => u.name.clone(),
+            TableConstraint::Check(c) => c.name.clone(),
+            TableConstraint::ForeignKey(fk) => fk.display_name(table),
+        }
+    }
+
+    fn set_name(&mut self, name: String) {
+        match self {
+            TableConstraint::Index(i) => i.name = name,
+            TableConstraint::Unique(u) => u.name = name,
+            TableConstraint::Check(c) => c.name = name,
+            TableConstraint::ForeignKey(fk) => fk.name = Some(name),
+        }
+    }
+
+    /// The table's columns it uses (a check's are those its expression mentions).
+    fn columns(&self) -> Vec<String> {
+        match self {
+            TableConstraint::Index(i) => i.columns.clone(),
+            TableConstraint::Unique(u) => u.columns.clone(),
+            TableConstraint::Check(c) => ruin_core::views::referenced_columns(&c.expr).into_iter().collect(),
+            TableConstraint::ForeignKey(fk) => fk.columns.clone(),
+        }
+    }
+
+    /// Columns whose values it keeps unique, if it does.
+    fn unique_key(&self) -> Option<&[String]> {
+        match self {
+            TableConstraint::Index(i) if i.unique => Some(&i.columns),
+            TableConstraint::Unique(u) => Some(&u.columns),
+            _ => None,
+        }
+    }
+
+    /// The same constraint on `new` instead of `old` (same name for now). `None` for a check
+    /// whose expression cannot be parsed to rewrite.
+    fn moved(&self, old: &str, new: &str) -> Option<TableConstraint> {
+        let swap = |cols: &[String]| {
+            cols.iter().map(|c| if c == old { new.to_string() } else { c.clone() }).collect()
+        };
+        Some(match self {
+            TableConstraint::Index(i) => {
+                TableConstraint::Index(Index { columns: swap(&i.columns), ..i.clone() })
+            }
+            TableConstraint::Unique(u) => {
+                TableConstraint::Unique(Unique { columns: swap(&u.columns), ..u.clone() })
+            }
+            TableConstraint::Check(c) => TableConstraint::Check(Check {
+                expr: ruin_core::views::rename_column_in_expr(&c.expr, old, new)?,
+                ..c.clone()
+            }),
+            TableConstraint::ForeignKey(fk) => {
+                TableConstraint::ForeignKey(ForeignKey { columns: swap(&fk.columns), ..fk.clone() })
+            }
+        })
+    }
+
+    /// Whether `other` does the same job (names aside): the same uniqueness, index, check or
+    /// reference.
+    fn equivalent(&self, other: &TableConstraint) -> bool {
+        let sorted = |cols: &[String]| {
+            let mut cols = cols.to_vec();
+            cols.sort();
+            cols
+        };
+        if let (Some(a), Some(b)) = (self.unique_key(), other.unique_key()) {
+            return sorted(a) == sorted(b);
+        }
+        match (self, other) {
+            (TableConstraint::Index(a), TableConstraint::Index(b)) => {
+                !a.unique && !b.unique && a.columns == b.columns
+            }
+            (TableConstraint::Check(a), TableConstraint::Check(b)) => {
+                let canonical =
+                    |e: &str| ruin_core::views::canonical_expr(e).unwrap_or_else(|| e.to_string());
+                canonical(&a.expr) == canonical(&b.expr)
+            }
+            (TableConstraint::ForeignKey(a), TableConstraint::ForeignKey(b)) => {
+                a.columns == b.columns && a.ref_table == b.ref_table && a.ref_columns == b.ref_columns
+            }
+            _ => false,
+        }
+    }
+
+    fn hcl(&self, table: &str) -> String {
+        match self {
+            TableConstraint::Index(i) => index_hcl(i),
+            TableConstraint::Unique(u) => unique_hcl(u),
+            TableConstraint::Check(c) => check_hcl(c),
+            TableConstraint::ForeignKey(fk) => foreign_key_hcl(table, fk),
+        }
+    }
+
+    /// Adds it to `table`; `ctx` names the table in errors.
+    fn insert_into(self, table: &mut Table, ctx: &str) -> Result<()> {
+        match self {
+            TableConstraint::Index(index) => {
+                table.indexes.insert(index.name.clone(), index);
+            }
+            TableConstraint::Unique(unique) => {
+                if table.uniques.insert(unique.name.clone(), unique).is_some() {
+                    return Err(invalid(format!("{ctx}: duplicate unique")));
+                }
+            }
+            TableConstraint::Check(check) => {
+                if table.checks.insert(check.name.clone(), check).is_some() {
+                    return Err(invalid(format!("{ctx}: duplicate check")));
+                }
+            }
+            TableConstraint::ForeignKey(fk) => table.foreign_keys.push(fk),
+        }
+        Ok(())
+    }
 }
 
 impl Parser<'_> {
@@ -291,12 +475,20 @@ impl Parser<'_> {
                          over from"
                     )));
                 }
-                if replaced_by.insert(old.clone(), feature).is_some() {
+                if replaced_by.insert(old.clone(), feature.clone()).is_some() {
                     return Err(invalid(format!(
                         "{ctx}: column `{old}` is replaced by more than one column; each old column can be \
                          replaced once"
                     )));
                 }
+                self.replacements.push(Replacement {
+                    feature,
+                    table: name.clone(),
+                    new,
+                    old,
+                    carry: bool_attr(&rep.body, "carry_constraints", true, &rctx)?,
+                    copy: attr(&rep.body, "using").is_none(),
+                });
             }
         }
 
@@ -365,7 +557,26 @@ impl Parser<'_> {
             } else {
                 format!("{name}#{child_name}")
             };
+            // Constraints are read whether present at this stage or not: `replaces` carries them
+            // over at every stage alike.
+            let constraint = match kind {
+                "column" => None,
+                _ => {
+                    self.constraint_names.entry(name.clone()).or_default().insert(child_name.clone());
+                    if !presence.present && !presence.absent_by_lifecycle {
+                        None // switched off by a flag
+                    } else {
+                        let c = parse_constraint(child, kind, &child_name, &ctx)?;
+                        self.constraint_sources.entry(name.clone()).or_default().push(c.clone());
+                        Some(c)
+                    }
+                }
+            };
             if !self.admit(&presence, key, &child.body) {
+                continue;
+            }
+            if let Some(constraint) = constraint {
+                constraint.insert_into(&mut table, &ctx)?;
                 continue;
             }
 
@@ -394,32 +605,6 @@ impl Parser<'_> {
                     }
                     if table.columns.insert(col.name.clone(), col).is_some() {
                         return Err(invalid(format!("{ctx}: column `{child_name}` defined twice")));
-                    }
-                }
-                "index" => {
-                    let ictx = format!("{ctx}, index {child_name}");
-                    check_attrs(&child.body, &ictx, &["columns", "unique", "enabled", "from", "until"])?;
-                    let index = Index {
-                        name: child_name.clone(),
-                        columns: column_list(&child.body, &ictx)?,
-                        unique: bool_attr(&child.body, "unique", false, &ictx)?,
-                    };
-                    table.indexes.insert(child_name, index);
-                }
-                "foreign_key" => table.foreign_keys.push(parse_foreign_key(child, &ctx)?),
-                "unique" => {
-                    let uctx = format!("{ctx}, unique {child_name}");
-                    check_attrs(&child.body, &uctx, &["columns", "enabled", "from", "until"])?;
-                    let unique =
-                        Unique { name: child_name.clone(), columns: column_list(&child.body, &uctx)? };
-                    if table.uniques.insert(child_name, unique).is_some() {
-                        return Err(invalid(format!("{ctx}: duplicate unique")));
-                    }
-                }
-                "check" => {
-                    let check = parse_check(child, &ctx)?;
-                    if table.checks.insert(check.name.clone(), check).is_some() {
-                        return Err(invalid(format!("{ctx}: duplicate check")));
                     }
                 }
                 other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
@@ -466,6 +651,72 @@ impl Parser<'_> {
         }
         table.columns.insert(col.name.clone(), col);
         Ok(())
+    }
+
+    /// `replaces` carries the old column's constraints to the new one (unless
+    /// `carry_constraints = false`): each unique constraint, index, check (its expression
+    /// rewritten) and foreign key using the old column gets an equivalent using the new column,
+    /// unless one is declared already. They follow the new column's lifecycle like any other
+    /// constraint on it (see [`Parser::inherit_lifecycle`]); the old ones leave with the old
+    /// column. Names come from [`ruin_core::lifecycle::carried_name`]. Foreign keys *referencing*
+    /// the old column move to the new one at contract (see [`retarget_foreign_key`]), which the
+    /// carried unique key makes possible.
+    fn carry_constraints(&mut self) {
+        for r in self.replacements.clone() {
+            if !r.carry || self.disabled.contains_key(&format!("{}.{}", r.table, r.new)) {
+                continue;
+            }
+            let sources = self.constraint_sources.get(&r.table).cloned().unwrap_or_default();
+            let mut names: BTreeSet<String> =
+                self.constraint_names.get(&r.table).into_iter().flatten().map(|n| n.to_lowercase()).collect();
+            let mut carried: Vec<(String, TableConstraint)> = Vec::new();
+            for source in &sources {
+                let cols = source.columns();
+                if !cols.contains(&r.old) || cols.contains(&r.new) {
+                    continue;
+                }
+                let source_name = source.name(&r.table);
+                let Some(mut moved) = source.moved(&r.old, &r.new) else {
+                    self.warnings.push(format!(
+                        "table {}: {} {source_name} on column {} cannot be carried to {} (its expression could \
+                         not be parsed to rewrite); declare one on column.{} if it should stay",
+                        r.table,
+                        source.kind(),
+                        r.old,
+                        r.new,
+                        r.new
+                    ));
+                    continue;
+                };
+                if sources.iter().chain(carried.iter().map(|(_, c)| c)).any(|other| other.equivalent(&moved))
+                {
+                    continue; // declared already
+                }
+                let name = ruin_core::lifecycle::carried_name(&source_name, &r.old, &r.new, |n| {
+                    names.contains(&n.to_lowercase())
+                });
+                names.insert(name.to_lowercase());
+                moved.set_name(name);
+                carried.push((source_name, moved));
+            }
+            for (source, c) in carried {
+                self.carried.push(CarriedConstraint {
+                    feature: r.feature.clone(),
+                    table: r.table.clone(),
+                    kind: c.kind(),
+                    name: c.name(&r.table),
+                    source,
+                    hcl: c.hcl(&r.table),
+                });
+                // Declared as far as later passes are concerned (another `replaces` on the same
+                // table, unique keys a foreign key can move to).
+                self.constraint_sources.entry(r.table.clone()).or_default().push(c.clone());
+                if let Some(table) = self.schema.tables.get_mut(&r.table) {
+                    let ctx = format!("table {}", r.table);
+                    c.insert_into(table, &ctx).expect("carried names are free");
+                }
+            }
+        }
     }
 
     /// Constraints follow the lifecycle of the columns they reference: those on a column absent
@@ -542,11 +793,14 @@ impl Parser<'_> {
     /// Constraints on the old column of a column-copy pair leave with it at contract. Warns about
     /// those with no counterpart on the new column, which would otherwise vanish silently.
     fn warn_unmatched_constraints(&mut self) {
+        let carrying = |table: &str, old: &str| {
+            self.replacements.iter().any(|r| r.carry && r.table == table && r.old == old)
+        };
         for table in self.schema.tables.values() {
             let pairs: Vec<(&String, &String, &String)> = self
                 .column_copies
                 .iter()
-                .filter(|(_, t, _, _)| *t == table.name)
+                .filter(|(_, t, _, old)| *t == table.name && !carrying(t, old))
                 .map(|(f, _, new, old)| (f, new, old))
                 .collect();
             let mut lists: Vec<(&str, String, Vec<String>)> = Vec::new();
@@ -591,6 +845,64 @@ impl Parser<'_> {
                 }
             }
         }
+        self.warn_stranded_references();
+    }
+
+    /// A foreign key referencing an old column moves to the new one at contract only if the
+    /// values are the same (a plain copy) and a unique key covers the new column; otherwise it is
+    /// dropped then. Warns about those.
+    fn warn_stranded_references(&mut self) {
+        let mut pairs: Vec<(String, String, String, String, bool)> = self
+            .column_copies
+            .iter()
+            .map(|(f, t, new, old)| (f.clone(), t.clone(), new.clone(), old.clone(), true))
+            .collect();
+        for r in self.replacements.iter().filter(|r| !r.copy) {
+            pairs.push((r.feature.clone(), r.table.clone(), r.new.clone(), r.old.clone(), false));
+        }
+        let mut warnings = Vec::new();
+        for (feature, target, new, old, copy) in &pairs {
+            // Unique keys the target table has at contract: declared at any stage, or carried.
+            let mut keys: Vec<Vec<String>> = self
+                .constraint_sources
+                .get(target)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.unique_key().map(<[String]>::to_vec))
+                .collect();
+            if let Some(pk) = self.schema.tables.get(target).and_then(|t| t.primary_key.as_ref()) {
+                keys.push(pk.columns.clone());
+            }
+            for table in self.schema.tables.values() {
+                for fk in table
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| fk.ref_table == *target && fk.ref_columns.contains(old))
+                {
+                    let moved: Vec<String> = fk
+                        .ref_columns
+                        .iter()
+                        .map(|c| if c == old { new.clone() } else { c.clone() })
+                        .collect();
+                    let why = if !copy {
+                        format!("its values change (`using`), so the foreign key cannot follow it to {new}")
+                    } else if !keys.contains(&moved) {
+                        format!(
+                            "{new} has no unique key for the foreign key to move to; declare unique on column.{new}"
+                        )
+                    } else {
+                        continue;
+                    };
+                    warnings.push(format!(
+                        "table {}: foreign_key {} references {target}.{old}, which is removed when {feature} \
+                         reaches contract, and is dropped with it: {why}",
+                        table.name,
+                        fk.display_name(&table.name)
+                    ));
+                }
+            }
+        }
+        self.warnings.extend(warnings);
     }
 
     /// Views reading a column that is absent at this stage are switched to its counterpart in a
@@ -1092,7 +1404,7 @@ fn column_list(body: &Body, ctx: &str) -> Result<Vec<String>> {
 }
 
 /// `references = [table.users.column.id]` or `references = ["users.id"]`.
-fn reference_list(body: &Body, ctx: &str) -> Result<(String, Vec<String>)> {
+pub(crate) fn reference_list(body: &Body, ctx: &str) -> Result<(String, Vec<String>)> {
     let Some(Expression::Array(items)) = attr(body, "references") else {
         return Err(invalid(format!("{ctx}: `references` must be a list")));
     };
@@ -1144,6 +1456,32 @@ fn parse_action(body: &Body, key: &str, ctx: &str) -> Result<ReferentialAction> 
             "{ctx}: unknown action `{other}` (no_action, restrict, cascade, set_null, set_default)"
         ))),
     }
+}
+
+/// An `index`, `unique`, `check` or `foreign_key` block of a table.
+fn parse_constraint(block: &Block, kind: &str, name: &str, table_ctx: &str) -> Result<TableConstraint> {
+    Ok(match kind {
+        "index" => {
+            let ictx = format!("{table_ctx}, index {name}");
+            check_attrs(&block.body, &ictx, &["columns", "unique", "enabled", "from", "until"])?;
+            TableConstraint::Index(Index {
+                name: name.to_string(),
+                columns: column_list(&block.body, &ictx)?,
+                unique: bool_attr(&block.body, "unique", false, &ictx)?,
+            })
+        }
+        "unique" => {
+            let uctx = format!("{table_ctx}, unique {name}");
+            check_attrs(&block.body, &uctx, &["columns", "enabled", "from", "until"])?;
+            TableConstraint::Unique(Unique {
+                name: name.to_string(),
+                columns: column_list(&block.body, &uctx)?,
+            })
+        }
+        "check" => TableConstraint::Check(parse_check(block, table_ctx)?),
+        "foreign_key" => TableConstraint::ForeignKey(parse_foreign_key(block, table_ctx)?),
+        other => return Err(invalid(format!("{table_ctx}: unknown block `{other}`"))),
+    })
 }
 
 /// `check "name" { expr = sql("balance >= 0") }`; a plain string works too.
@@ -1220,44 +1558,16 @@ pub fn to_hcl(schema: &Schema) -> String {
         if let Some(pk) = &table.primary_key {
             writeln!(out, "\n  primary_key {{\n    columns = {}\n  }}", column_refs(&pk.columns)).unwrap();
         }
-        for index in table.indexes.values() {
-            writeln!(out, "\n  index {} {{", quote(&index.name)).unwrap();
-            writeln!(out, "    columns = {}", column_refs(&index.columns)).unwrap();
-            if index.unique {
-                out.push_str("    unique  = true\n");
-            }
-            out.push_str("  }\n");
-        }
-        for unique in table.uniques.values() {
-            writeln!(
-                out,
-                "\n  unique {} {{\n    columns = {}\n  }}",
-                quote(&unique.name),
-                column_refs(&unique.columns)
-            )
-            .unwrap();
-        }
-        for check in table.checks.values() {
-            writeln!(
-                out,
-                "\n  check {} {{\n    expr = sql({})\n  }}",
-                quote(&check.name),
-                quote(&check.expr)
-            )
-            .unwrap();
-        }
-        for fk in &table.foreign_keys {
-            writeln!(out, "\n  foreign_key {} {{", quote(&fk.display_name(&table.name))).unwrap();
-            writeln!(out, "    columns    = {}", column_refs(&fk.columns)).unwrap();
-            let refs: Vec<_> =
-                fk.ref_columns.iter().map(|c| name_ref("table", &[&fk.ref_table, "column", c])).collect();
-            writeln!(out, "    references = [{}]", refs.join(", ")).unwrap();
-            for (key, action) in [("on_delete", fk.on_delete), ("on_update", fk.on_update)] {
-                if action != ReferentialAction::NoAction {
-                    writeln!(out, "    {key:<10} = {}", action_word(action)).unwrap();
-                }
-            }
-            out.push_str("  }\n");
+        let blocks = table
+            .indexes
+            .values()
+            .map(index_hcl)
+            .chain(table.uniques.values().map(unique_hcl))
+            .chain(table.checks.values().map(check_hcl))
+            .chain(table.foreign_keys.iter().map(|fk| foreign_key_hcl(&table.name, fk)));
+        for block in blocks {
+            out.push('\n');
+            out.push_str(&block);
         }
         out.push_str("}\n");
     }
@@ -1282,6 +1592,45 @@ pub fn to_hcl(schema: &Schema) -> String {
         out.push_str("}\n");
     }
     out
+}
+
+/// `index "name" { ... }`, indented for a table body.
+fn index_hcl(index: &Index) -> String {
+    let mut out =
+        format!("  index {} {{\n    columns = {}\n", quote(&index.name), column_refs(&index.columns));
+    if index.unique {
+        out.push_str("    unique  = true\n");
+    }
+    out.push_str("  }\n");
+    out
+}
+
+fn unique_hcl(unique: &Unique) -> String {
+    format!("  unique {} {{\n    columns = {}\n  }}\n", quote(&unique.name), column_refs(&unique.columns))
+}
+
+fn check_hcl(check: &Check) -> String {
+    format!("  check {} {{\n    expr = sql({})\n  }}\n", quote(&check.name), quote(&check.expr))
+}
+
+fn foreign_key_hcl(table: &str, fk: &ForeignKey) -> String {
+    let mut out = format!("  foreign_key {} {{\n", quote(&fk.display_name(table)));
+    writeln!(out, "    columns    = {}", column_refs(&fk.columns)).unwrap();
+    writeln!(out, "    references = {}", references_hcl(fk)).unwrap();
+    for (key, action) in [("on_delete", fk.on_delete), ("on_update", fk.on_update)] {
+        if action != ReferentialAction::NoAction {
+            writeln!(out, "    {key:<10} = {}", action_word(action)).unwrap();
+        }
+    }
+    out.push_str("  }\n");
+    out
+}
+
+/// `[table.orgs.column.id]`: what a foreign key references.
+pub(crate) fn references_hcl(fk: &ForeignKey) -> String {
+    let refs: Vec<_> =
+        fk.ref_columns.iter().map(|c| name_ref("table", &[&fk.ref_table, "column", c])).collect();
+    format!("[{}]", refs.join(", "))
 }
 
 /// An HCL quoted string holding exactly `s`: escapes, plus `$${` and `%%{` so template
@@ -2089,10 +2438,13 @@ table "users" {
 
     #[test]
     fn constraints_left_without_a_counterpart_are_warned_about() {
-        let src = REPLACED.replace(
-            "  primary_key { columns = [column.id] }",
-            "  primary_key { columns = [column.id] }\n  unique \"users_email_key\" { columns = [column.email] }",
-        );
+        // Only when `replaces` does not carry them over.
+        let src = REPLACED
+            .replace(
+                "  primary_key { columns = [column.id] }",
+                "  primary_key { columns = [column.id] }\n  unique \"users_email_key\" { columns = [column.email] }",
+            )
+            .replace("feature = f\n", "feature = f\n      carry_constraints = false\n");
         let loaded = parse_str_with(&src, &flags(&[("f", "off")])).unwrap();
         assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
         assert!(
@@ -2100,12 +2452,166 @@ table "users" {
             "{:?}",
             loaded.warnings
         );
+        assert!(loaded.carried.is_empty());
 
         let matched = src.replace(
             "  unique \"users_email_key\" { columns = [column.email] }",
             "  unique \"users_email_key\" { columns = [column.email] }\n  unique \"users_email_address_key\" { columns = [column.email_address] }",
         );
         assert!(parse_str_with(&matched, &flags(&[("f", "off")])).unwrap().warnings.is_empty());
+
+        let carried = src.replace("      carry_constraints = false\n", "");
+        assert!(parse_str_with(&carried, &flags(&[("f", "off")])).unwrap().warnings.is_empty());
+    }
+
+    const CARRY: &str = r#"
+feature "f" { lifecycle = true }
+table "allowed" {
+  column "addr" { type = text }
+  primary_key { columns = [column.addr] }
+}
+table "users" {
+  column "id" { type = int }
+  column "team" { type = text }
+  column "email_address" {
+    type = text
+    null = false
+    replaces {
+      column  = column.email
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+  unique "users_email_key" { columns = [column.email] }
+  index "users_team_email_idx" { columns = [column.team, column.email] }
+  index "by_email" {
+    columns = [column.email]
+    unique  = true
+  }
+  check "email_has_at" { expr = sql("email LIKE '%@%'") }
+  check "teams_differ" { expr = sql("team <> email") }
+  foreign_key "users_email_fk" {
+    columns    = [column.email]
+    references = [table.allowed.column.addr]
+  }
+}
+table "invites" {
+  column "id" { type = int }
+  column "user_email" { type = text }
+  primary_key { columns = [column.id] }
+  foreign_key "invites_user_fk" {
+    columns    = [column.user_email]
+    references = [table.users.column.email]
+  }
+}
+"#;
+
+    #[test]
+    fn replaces_carries_constraints_to_the_new_column() {
+        let at =
+            |stage: &str| parse_str_with(CARRY, &flags(&[("f", stage)])).unwrap_or_else(|e| panic!("{e}"));
+
+        let off = at("off");
+        assert!(off.warnings.is_empty(), "{:?}", off.warnings);
+        let users = &off.schema.tables["users"];
+        assert!(users.uniques.contains_key("users_email_key"));
+        assert!(!users.uniques.contains_key("users_email_address_key"), "absent with the new column");
+        // The carried constraints are known at every stage, for `feature finish`.
+        let mut names: Vec<(&str, &str)> = off.carried.iter().map(|c| (c.kind, c.name.as_str())).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                ("check", "email_address_has_at"),
+                ("check", "teams_differ_email_address"),
+                ("foreign_key", "users_email_address_fk"),
+                ("index", "users_team_email_address_idx"),
+                ("unique", "users_email_address_key"),
+            ],
+            "the unique index duplicates the unique constraint once carried: carried once"
+        );
+        assert_eq!(off.carried, at("contract").carried);
+
+        // Expand: old and new constraints side by side, both enforced, labelled with the feature.
+        let expand = at("expand");
+        let users = &expand.schema.tables["users"];
+        assert_eq!(users.uniques["users_email_address_key"].columns, ["email_address"]);
+        assert!(users.uniques.contains_key("users_email_key"));
+        assert_eq!(users.indexes["users_team_email_address_idx"].columns, ["team", "email_address"]);
+        assert_eq!(users.checks["email_address_has_at"].expr, "email_address LIKE '%@%'");
+        assert_eq!(users.checks["teams_differ_email_address"].expr, "team <> email_address");
+        let fk = users
+            .foreign_keys
+            .iter()
+            .find(|fk| fk.name.as_deref() == Some("users_email_address_fk"))
+            .unwrap();
+        assert_eq!(
+            (fk.columns.as_slice(), fk.ref_table.as_str()),
+            (["email_address".to_string()].as_slice(), "allowed")
+        );
+        let labelled = Element::Constraint { table: "users".into(), name: "users_email_address_key".into() };
+        assert!(expand.bindings.iter().any(|b| b.feature == "f" && b.element == labelled));
+        // A foreign key referencing the old column keeps it while it is filled.
+        assert_eq!(expand.schema.tables["invites"].foreign_keys[0].ref_columns, ["email"]);
+
+        // Contract: only the carried ones, and the referencing key moved to the new column.
+        let contract = at("contract");
+        let users = &contract.schema.tables["users"];
+        let mut uniques: Vec<&String> = users.uniques.keys().collect();
+        uniques.sort();
+        assert_eq!(uniques, ["users_email_address_key"]);
+        assert!(!users.indexes.contains_key("by_email") && !users.checks.contains_key("email_has_at"));
+        assert_eq!(users.foreign_keys.len(), 1);
+        assert_eq!(contract.schema.tables["invites"].foreign_keys[0].ref_columns, ["email_address"]);
+    }
+
+    #[test]
+    fn carried_constraints_respect_declared_ones_and_name_limits() {
+        // Declared already: not carried again.
+        let declared = CARRY.replace(
+            "  unique \"users_email_key\" { columns = [column.email] }",
+            "  unique \"users_email_key\" { columns = [column.email] }\n  unique \"uq_new\" { columns = [column.email_address] }",
+        );
+        let loaded = parse_str_with(&declared, &flags(&[("f", "expand")])).unwrap();
+        assert!(!loaded.carried.iter().any(|c| c.kind == "unique"), "{:?}", loaded.carried);
+        assert!(!loaded.schema.tables["users"].uniques.contains_key("users_email_address_key"));
+
+        // A long name is cut, with a hash, within the identifier limit.
+        let long = format!("users_email_{}", "x".repeat(50));
+        let src = CARRY.replace("users_email_key", &long);
+        let loaded = parse_str_with(&src, &flags(&[("f", "expand")])).unwrap();
+        let unique = loaded.carried.iter().find(|c| c.kind == "unique").unwrap();
+        assert!(
+            unique.name.len() <= 63 && unique.name.starts_with("users_email_address_x"),
+            "{}",
+            unique.name
+        );
+        let check = ruin_core::validate::rule_problems(
+            &loaded.schema,
+            &ruin_core::validate::Rules { max_identifier_bytes: Some(63), ..Default::default() },
+            "postgres",
+        );
+        assert!(check.is_empty(), "{check:?}");
+
+        // A carried name that clashes with a declared one (at any stage) gets a hash.
+        let clash = CARRY.replace("\"by_email\"", "\"users_email_address_key\"");
+        let loaded = parse_str_with(&clash, &flags(&[("f", "contract")])).unwrap();
+        let unique = loaded.carried.iter().find(|c| c.kind == "unique").unwrap();
+        assert!(unique.name.starts_with("users_email_address_key_"), "{}", unique.name);
+    }
+
+    #[test]
+    fn foreign_keys_that_cannot_follow_are_warned_about() {
+        let src = CARRY.replace("feature = f\n", "feature = f\n      carry_constraints = false\n");
+        let loaded = parse_str_with(&src, &flags(&[("f", "expand")])).unwrap();
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("foreign_key invites_user_fk references users.email")
+                && w.contains("no unique key")),
+            "{:?}",
+            loaded.warnings
+        );
+        let contract = parse_str_with(&src, &flags(&[("f", "contract")])).unwrap();
+        assert!(contract.schema.tables["invites"].foreign_keys.is_empty());
     }
 
     #[test]

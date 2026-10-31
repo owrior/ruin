@@ -1077,33 +1077,28 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         );
     }
 
-    // Views ruin switches to the new columns at contract: write that SQL into the files.
+    // What ruin derives at contract (switched views, carried constraints, moved foreign keys)
+    // is written into the files, since afterwards there is no feature left to derive it from.
     let mut overrides = cli.feature_overrides()?;
     overrides.insert(name.to_string(), Stage::Contract.to_string());
     let at_contract = ruin_hcl::load(&cli.schema_path()?, &overrides)?;
-    let view_sql: BTreeMap<String, String> = at_contract
-        .bindings
-        .iter()
-        .filter_map(|b| match &b.element {
-            // A view `until` the feature is absent at contract: finishing deletes it instead.
-            lifecycle::Element::View { view } if b.feature == name => {
-                at_contract.schema.views.get(view).map(|v| (view.clone(), v.sql.clone()))
-            }
-            _ => None,
-        })
-        .collect();
+    let inputs = ruin_hcl::finish_inputs(&at_contract, name);
 
     let mut edits: Vec<(PathBuf, String, String)> = Vec::new();
     let mut removed = 0;
     let mut permanent = 0;
     let mut switched = 0;
+    let mut carried = 0;
+    let mut retargeted = 0;
     for file in schema_files(&cli.schema_path()?)? {
         let old = std::fs::read_to_string(&file)?;
         let (new, report) =
-            ruin_hcl::finish_feature(&old, name, &view_sql).with_context(|| file.display().to_string())?;
+            ruin_hcl::finish_feature(&old, name, &inputs).with_context(|| file.display().to_string())?;
         removed += report.removed.len();
         permanent += report.made_permanent.len();
         switched += report.switched_views.len();
+        carried += report.carried.len();
+        retargeted += report.retargeted.len();
         if new != old {
             edits.push((file, old, new));
         }
@@ -1134,7 +1129,8 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     }
     println!(
         "\nFinishing {name}: removes {removed} old element(s), makes {permanent} permanent, \
-         switches {switched} view(s) to the new columns."
+         switches {switched} view(s) to the new columns, writes out {carried} carried constraint(s), \
+         moves {retargeted} foreign key(s) to the new columns."
     );
     if !yes {
         print!("Write these changes? Only 'yes' will be accepted: ");

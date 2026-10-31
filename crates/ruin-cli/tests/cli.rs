@@ -57,12 +57,7 @@ view "old_v" {
     assert!(!schema.contains("old_v") && !schema.contains("feature"), "{schema}");
 }
 
-#[test]
-fn finish_removes_constraints_on_a_derived_old_column() {
-    let dir = project(
-        "finish-derived",
-        &sqlite_toml("contract"),
-        r#"feature "f" { lifecycle = true }
+const CARRIED: &str = r#"feature "f" { lifecycle = true }
 table "users" {
   column "id" { type = int }
   column "email_address" {
@@ -73,17 +68,64 @@ table "users" {
     }
   }
   primary_key { columns = [column.id] }
+  # Uniqueness of addresses.
   unique "users_email_key" { columns = [column.email] }
   check "email_has_at" { expr = sql("email LIKE '%@%'") }
 }
-"#,
+table "invites" {
+  column "id" { type = int }
+  column "user_email" { type = varchar(255) }
+  primary_key { columns = [column.id] }
+  foreign_key "invites_user_fk" {
+    columns    = [column.user_email]
+    references = [table.users.column.email]
+    on_delete  = cascade
+  }
+}
+"#;
+
+#[test]
+fn finish_writes_out_carried_constraints_and_moved_foreign_keys() {
+    let dir = project("finish-carried", &sqlite_toml("off"), CARRIED);
+    ok(&dir, &["apply", "--auto-approve"]);
+    for _ in 0..3 {
+        ok(&dir, &["feature", "advance", "f", "--auto-approve", "--allow-destructive=f"]);
+    }
+    let out = ok(&dir, &["validate"]);
+    assert!(!out.contains("Warning"), "constraints are carried, not lost: {out}");
+
+    let out = ok(&dir, &["feature", "finish", "f", "--yes"]);
+    assert!(out.contains("writes out 2 carried constraint(s), moves 1 foreign key(s)"), "{out}");
+    let schema = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    assert!(!schema.contains("users_email_key") && !schema.contains("\"email_has_at\""), "{schema}");
+    assert!(!schema.contains("replaces") && !schema.contains("feature"), "{schema}");
+    assert!(
+        schema
+            .contains("  unique \"users_email_address_key\" {\n    columns = [column.email_address]\n  }\n"),
+        "{schema}"
     );
+    assert!(schema.contains("expr = sql(\"email_address LIKE '%@%'\")"), "{schema}");
+    assert!(
+        schema.contains("references = [table.users.column.email_address]\n    on_delete  = cascade"),
+        "{schema}"
+    );
+    // The file is in its final form: nothing left to change in the database.
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}\n{schema}");
+}
+
+#[test]
+fn carry_constraints_false_warns_and_finish_removes_them() {
+    let schema = CARRIED.replace("feature = f\n", "feature = f\n      carry_constraints = false\n");
+    let dir = project("finish-uncarried", &sqlite_toml("contract"), &schema);
     // Constraints on the old column with no counterpart on the new one vanish at contract.
     let out = ok(&dir, &["validate"]);
     assert!(out.contains("Warning: table users: unique users_email_key on column email"), "{out}");
+    assert!(out.contains("foreign_key invites_user_fk references users.email"), "{out}");
     ok(&dir, &["feature", "finish", "f", "--yes"]);
     let schema = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
     assert!(!schema.contains("users_email_key") && !schema.contains("email_has_at"), "{schema}");
+    assert!(!schema.contains("invites_user_fk"), "dropped at contract, so gone from the file: {schema}");
     ok(&dir, &["validate"]);
 }
 
