@@ -1,0 +1,248 @@
+//! Format-preserving edits to schema files.
+
+use hcl_edit::Decorate;
+use hcl_edit::structure::Body;
+
+use crate::{Error, Result};
+
+/// What [`finish_feature`] changed in one file.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FinishReport {
+    /// Elements deleted because they were `until` the feature (the old structures).
+    pub removed: Vec<String>,
+    /// Elements whose `from` binding was dropped (the new structures, now permanent).
+    pub made_permanent: Vec<String>,
+    pub removed_declaration: bool,
+}
+
+impl FinishReport {
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty() && self.made_permanent.is_empty() && !self.removed_declaration
+    }
+}
+
+/// Cleans up after a lifecycle feature has reached `contract` everywhere: deletes elements
+/// marked `until` it, drops `from` bindings to it (attribute or block, backfill included), and
+/// removes its `feature` block. Comments and formatting elsewhere are kept.
+pub fn finish_feature(src: &str, feature: &str) -> Result<(String, FinishReport)> {
+    let mut body = hcl_edit::parser::parse_body(src).map_err(|e| Error::Invalid(e.to_string()))?;
+    let mut report = FinishReport::default();
+
+    let mut remove = Vec::new();
+    for (i, mut structure) in body.iter_mut().enumerate() {
+        let Some(block) = structure.as_block_mut() else { continue };
+        let kind = block.ident.as_str().to_string();
+        let name = block.labels.first().map(|l| l.as_str().to_string()).unwrap_or_default();
+        if kind == "feature" && name == feature {
+            report.removed_declaration = true;
+            remove.push(i);
+            continue;
+        }
+        let path = format!("{kind} {name}");
+        if clean(&mut block.body, feature, &path, &mut report) {
+            remove.push(i);
+        }
+    }
+    remove_keeping_headers(&mut body, remove);
+    // Don't leave the file starting with a blank line where a removed block was.
+    if let Some(mut first) = body.iter_mut().next() {
+        let prefix = first.decor().prefix().map(|p| p.to_string()).unwrap_or_default();
+        first.decor_mut().set_prefix(prefix.trim_start_matches('\n').to_string());
+    }
+    Ok((body.to_string(), report))
+}
+
+/// Cleans one element's body; returns true if the element itself should be deleted.
+fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) -> bool {
+    if binds(body, "until", feature) {
+        report.removed.push(path.to_string());
+        return true;
+    }
+    if binds(body, "from", feature) {
+        body.remove_attribute("from");
+        body.remove_blocks("from");
+        report.made_permanent.push(path.to_string());
+    }
+
+    let mut remove = Vec::new();
+    let mut removed_columns = Vec::new();
+    for (i, mut structure) in body.iter_mut().enumerate() {
+        let Some(child) = structure.as_block_mut() else { continue };
+        let Some(label) = child.labels.first().map(|l| l.as_str().to_string()) else { continue };
+        let child_path = format!("{path}, {} {label}", child.ident.as_str());
+        if clean(&mut child.body, feature, &child_path, report) {
+            remove.push(i);
+            if child.ident.as_str() == "column" {
+                removed_columns.push(label);
+            }
+        }
+    }
+    // Constraints follow their columns: those on a removed column go too.
+    if !removed_columns.is_empty() {
+        for (i, structure) in body.iter().enumerate() {
+            let Some(child) = structure.as_block() else { continue };
+            if remove.contains(&i)
+                || !matches!(child.ident.as_str(), "index" | "unique" | "foreign_key" | "check")
+            {
+                continue;
+            }
+            if constraint_columns(&child.body).iter().any(|c| removed_columns.contains(c)) {
+                let label = child.labels.first().map(|l| l.as_str()).unwrap_or_default();
+                report.removed.push(format!("{path}, {} {label}", child.ident.as_str()));
+                remove.push(i);
+            }
+        }
+        remove.sort_unstable();
+    }
+    remove_keeping_headers(body, remove);
+    false
+}
+
+/// Columns a constraint block refers to: `columns = [column.a, "b"]`, or the identifiers in a
+/// check's `expr = sql("...")`.
+fn constraint_columns(body: &Body) -> Vec<String> {
+    let mut cols = Vec::new();
+    if let Some(attr) = body.get_attribute("columns") {
+        let text = attr.value.to_string();
+        let ident = |s: &str| s.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>();
+        cols.extend(text.split("column.").skip(1).map(ident));
+        cols.extend(text.split('"').skip(1).step_by(2).map(String::from));
+    }
+    if let Some(attr) = body.get_attribute("expr") {
+        let text = attr.value.to_string();
+        let sql = match (text.find('"'), text.rfind('"')) {
+            (Some(start), Some(end)) if end > start => text[start + 1..end].replace("\\\"", "\""),
+            _ => text,
+        };
+        cols.extend(ruin_core::views::referenced_columns(&sql));
+    }
+    cols
+}
+
+/// Removes structures by index. A removed element's leading comment goes with it, except any
+/// part separated from it by a blank line (a file or section header), which moves to the
+/// following element.
+fn remove_keeping_headers(body: &mut Body, indices: Vec<usize>) {
+    for i in indices.into_iter().rev() {
+        let removed = body.remove(i);
+        let prefix = removed.decor().prefix().map(|p| p.to_string()).unwrap_or_default();
+        let Some(mut next) = body.iter_mut().nth(i) else { continue };
+        let existing = next.decor().prefix().map(|p| p.to_string()).unwrap_or_default();
+        if let Some(split) = prefix.rfind("\n\n") {
+            let header = &prefix[..split + 2];
+            next.decor_mut().set_prefix(format!("{header}{}", existing.trim_start_matches('\n')));
+        } else if prefix.starts_with('\n') && !existing.starts_with('\n') {
+            // Keep the blank line that separated the removed element from what came before.
+            next.decor_mut().set_prefix(format!("\n{existing}"));
+        }
+    }
+}
+
+/// Whether `key = <ref>` or `key { feature = <ref> }` refers to `feature`.
+fn binds(body: &Body, key: &str, feature: &str) -> bool {
+    let refers = |text: &str| {
+        let text = text.trim();
+        let text = text.strip_prefix("feature.").unwrap_or(text);
+        text == feature || text.strip_prefix(feature).is_some_and(|rest| rest.starts_with('.'))
+    };
+    if body.get_attribute(key).is_some_and(|a| refers(&a.value.to_string())) {
+        return true;
+    }
+    body.blocks()
+        .filter(|b| b.ident.as_str() == key)
+        .any(|b| b.body.get_attribute("feature").is_some_and(|a| refers(&a.value.to_string())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SRC: &str = r#"# Users and their contact details.
+
+feature "email_rename" { lifecycle = true }
+
+feature "audit" { default = true }
+
+table "users" {
+  column "id" { type = int }
+
+  # Old address column, being renamed.
+  column "email" {
+    type  = text
+    null  = false
+    until = email_rename
+  }
+
+  column "email_address" {
+    type = text # canonical address
+    null = false
+    from {
+      feature  = email_rename.expand
+      backfill = column.email
+    }
+  }
+
+  column "nickname" {
+    type = text
+    from = feature.email_rename
+  }
+
+  unique "users_email_key" {
+    columns = [column.email]
+    until   = email_rename.contract
+  }
+
+  # Inherits the column's lifecycle: removed with it.
+  check "email_has_at" {
+    expr = sql("email LIKE '%@%'")
+  }
+
+  check "nickname_short" {
+    expr = sql("length(nickname) < 30")
+  }
+}
+"#;
+
+    #[test]
+    fn finishing_removes_old_structures_and_bindings_but_keeps_formatting() {
+        let (out, report) = finish_feature(SRC, "email_rename").unwrap();
+        assert_eq!(
+            report,
+            FinishReport {
+                removed: vec![
+                    "table users, column email".into(),
+                    "table users, unique users_email_key".into(),
+                    "table users, check email_has_at".into(),
+                ],
+                made_permanent: vec![
+                    "table users, column email_address".into(),
+                    "table users, column nickname".into()
+                ],
+                removed_declaration: true,
+            }
+        );
+        assert!(!out.contains("email_rename"), "{out}");
+        assert!(!out.contains("column \"email\""), "{out}");
+        assert!(out.contains("# Users and their contact details."), "{out}");
+        assert!(!out.contains("# Old address column"), "a removed element's comment goes with it");
+        assert!(out.contains("type = text # canonical address"));
+        assert!(out.contains("feature \"audit\""));
+
+        // The result is still a valid schema, with the new shape permanent.
+        let schema = crate::parse_str(&out).unwrap();
+        let users = &schema.tables["users"];
+        assert!(!users.columns["email_address"].nullable);
+        assert!(users.columns.contains_key("nickname"));
+        assert!(!users.uniques.contains_key("users_email_key"));
+        assert!(!users.checks.contains_key("email_has_at"));
+        assert!(users.checks.contains_key("nickname_short"));
+    }
+
+    #[test]
+    fn other_features_are_untouched() {
+        let (out, report) = finish_feature(SRC, "audit").unwrap();
+        assert!(report.removed.is_empty() && report.made_permanent.is_empty());
+        assert!(report.removed_declaration);
+        assert!(out.contains("email_rename"));
+    }
+}

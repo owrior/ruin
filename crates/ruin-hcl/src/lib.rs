@@ -16,12 +16,14 @@
 //! }
 //! ```
 
+mod edit;
 mod features;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
+pub use edit::{FinishReport, finish_feature};
 pub use features::{FeatureDecl, FeatureOverrides, FeatureValue, FeatureValues, parse_flag};
 use features::{Features, Presence};
 use hcl::eval::{Context, Evaluate};

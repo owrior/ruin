@@ -82,6 +82,17 @@ enum Command {
     Drift,
     /// Check schema files for errors without touching a database.
     Validate,
+    /// Show every feature's value in every environment, and migrations in progress.
+    Features {
+        /// Also read the stage each environment's database has recorded.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Manage a feature.
+    Feature {
+        #[command(subcommand)]
+        action: FeatureAction,
+    },
     /// Plan between two schema files offline, for any dialect.
     Diff {
         from: PathBuf,
@@ -89,6 +100,25 @@ enum Command {
         /// Target dialect, optionally with a version: `sqlite`, `postgres@14`, `sqlite@3.40`.
         #[arg(long, default_value = "sqlite")]
         dialect: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum FeatureAction {
+    /// Clean up after a lifecycle feature has reached contract everywhere: delete the old
+    /// structures marked `until` it, make `from` structures permanent, and remove the feature
+    /// from the schema files and ruin.toml. Shows a diff first.
+    Finish {
+        name: String,
+        /// Write the changes without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Finish even if some environment is not at contract.
+        #[arg(long)]
+        force: bool,
+        /// Also require every environment's database to have recorded contract.
+        #[arg(long)]
+        check_db: bool,
     },
 }
 
@@ -112,6 +142,15 @@ fn default_schema_dir() -> PathBuf {
 }
 
 impl Cli {
+    fn config(&self) -> Result<Config> {
+        if !self.config.exists() {
+            return Ok(Config::default());
+        }
+        let text = std::fs::read_to_string(&self.config)
+            .with_context(|| format!("reading {}", self.config.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing {}", self.config.display()))
+    }
+
     fn env_config(&self) -> Result<Option<EnvConfig>> {
         if !self.config.exists() {
             return Ok(None);
@@ -369,6 +408,28 @@ fn main() -> Result<()> {
             desired.schema.validate().map_err(anyhow::Error::msg)?;
             print_features(&desired.features);
             println!("Schema is valid: {} table(s).", desired.schema.tables.len());
+            let config = cli.config()?;
+            if !config.env.is_empty() {
+                for feature in FeatureTable::load(&config, false)?.ready_to_finish() {
+                    println!(
+                        "\n{feature} is at contract in every environment. \
+                         Run `ruin feature finish {feature}` to clean up."
+                    );
+                }
+            }
+        }
+
+        Command::Features { live } => {
+            let config = cli.config()?;
+            if config.env.is_empty() {
+                bail!("no environments defined in {}", cli.config.display());
+            }
+            let table = FeatureTable::load(&config, *live)?;
+            table.print();
+        }
+
+        Command::Feature { action: FeatureAction::Finish { name, yes, force, check_db } } => {
+            finish_feature(&cli, name, *yes, *force, *check_db)?;
         }
 
         Command::Diff { from, to, dialect } => {
@@ -401,4 +462,221 @@ fn load_plan(path: &Path, dialect: &dyn Dialect) -> Result<Plan> {
         );
     }
     Ok(plan)
+}
+
+/// Every feature's value per environment, for `ruin features` and finish checks.
+struct FeatureTable {
+    envs: Vec<String>,
+    /// feature -> (lifecycle?, value per env)
+    rows: BTreeMap<String, (bool, Vec<FeatureValue>)>,
+    /// Recorded stage per env, with --live (None when the env could not be reached).
+    recorded: Option<Vec<Option<lifecycle::Stages>>>,
+}
+
+impl FeatureTable {
+    fn load(config: &Config, live: bool) -> Result<Self> {
+        let envs: Vec<String> = config.env.keys().cloned().collect();
+        let mut rows: BTreeMap<String, (bool, Vec<FeatureValue>)> = BTreeMap::new();
+        let mut recorded = live.then(Vec::new);
+        for (i, (env_name, env)) in config.env.iter().enumerate() {
+            let overrides = config_feature_values(&env.features, env_name)?;
+            let loaded =
+                ruin_hcl::load(&env.schema, &overrides).with_context(|| format!("environment {env_name}"))?;
+            for (feature, value) in &loaded.features {
+                let lifecycle = matches!(value, FeatureValue::Stage(_));
+                let row = rows.entry(feature.clone()).or_insert_with(|| (lifecycle, Vec::new()));
+                row.1.resize(i, *value);
+                row.1.push(*value);
+            }
+            if let Some(recorded) = &mut recorded {
+                let stages =
+                    connect(&env.url).and_then(|mut db| Ok(state::read_feature_stages(db.as_mut())?));
+                recorded.push(stages.ok());
+            }
+        }
+        Ok(FeatureTable { envs, rows, recorded })
+    }
+
+    fn stages<'a>(&'a self, values: &'a [FeatureValue]) -> impl Iterator<Item = Stage> + 'a {
+        values.iter().filter_map(|v| match v {
+            FeatureValue::Stage(s) => Some(*s),
+            FeatureValue::Flag(_) => None,
+        })
+    }
+
+    fn ready_to_finish(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|(_, (lifecycle, values))| {
+                *lifecycle && self.stages(values).all(|s| s == Stage::Contract)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn status(&self, values: &[FeatureValue]) -> &'static str {
+        let stages: Vec<Stage> = self.stages(values).collect();
+        if stages.is_empty() {
+            ""
+        } else if stages.iter().all(|s| *s == Stage::Contract) {
+            "ready to finish"
+        } else if stages.iter().any(|s| matches!(s, Stage::Expand | Stage::Migrate))
+            || stages.windows(2).any(|w| w[0] != w[1])
+        {
+            "in progress"
+        } else {
+            ""
+        }
+    }
+
+    fn print(&self) {
+        let mut grid = vec![{
+            let mut header = vec!["FEATURE".to_string(), "KIND".to_string()];
+            header.extend(self.envs.iter().cloned());
+            header.push(String::new());
+            header
+        }];
+        for (feature, (lifecycle, values)) in &self.rows {
+            let mut row = vec![feature.clone(), if *lifecycle { "lifecycle" } else { "flag" }.to_string()];
+            for (i, value) in values.iter().enumerate() {
+                let mut cell = value.to_string();
+                if let (Some(recorded), FeatureValue::Stage(want)) = (&self.recorded, value) {
+                    match &recorded[i] {
+                        None => cell.push_str(" (db: ?)"),
+                        Some(stages) => {
+                            let have = stages.get(feature).copied().unwrap_or(Stage::Off);
+                            if have != *want {
+                                cell.push_str(&format!(" (db: {have})"));
+                            }
+                        }
+                    }
+                }
+                row.push(cell);
+            }
+            row.push(match self.status(values) {
+                "" => String::new(),
+                status => format!("<- {status}"),
+            });
+            grid.push(row);
+        }
+        let widths: Vec<usize> = (0..grid[0].len())
+            .map(|c| grid.iter().map(|r| r.get(c).map_or(0, String::len)).max().unwrap_or(0))
+            .collect();
+        for row in grid {
+            let line: Vec<String> =
+                row.iter().enumerate().map(|(c, cell)| format!("{cell:<w$}", w = widths[c])).collect();
+            println!("{}", line.join("  ").trim_end());
+        }
+    }
+}
+
+fn schema_files(path: &Path) -> Result<Vec<PathBuf>> {
+    if !path.is_dir() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(path)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "hcl"))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+fn print_diff(path: &Path, old: &str, new: &str) {
+    let name = path.display().to_string();
+    print!(
+        "{}",
+        similar::TextDiff::from_lines(old, new).unified_diff().context_radius(2).header(&name, &name)
+    );
+}
+
+fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool) -> Result<()> {
+    let config = cli.config()?;
+    let table = FeatureTable::load(&config, check_db)?;
+    let Some((lifecycle, values)) = table.rows.get(name) else {
+        bail!("unknown feature `{name}`");
+    };
+    if !lifecycle {
+        bail!("`{name}` is an on/off feature; finishing applies to lifecycle features");
+    }
+
+    let mut blockers: Vec<String> = table
+        .envs
+        .iter()
+        .zip(values)
+        .filter(|(_, v)| **v != FeatureValue::Stage(Stage::Contract))
+        .map(|(env, v)| format!("{env} is configured at {v}"))
+        .collect();
+    if let Some(recorded) = &table.recorded {
+        for (env, stages) in table.envs.iter().zip(recorded) {
+            match stages {
+                None => blockers.push(format!("{env}: could not read the database")),
+                Some(stages) if stages.get(name) != Some(&Stage::Contract) => {
+                    let have = stages.get(name).copied().unwrap_or(Stage::Off);
+                    blockers.push(format!("{env}'s database has recorded {have}"));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if !blockers.is_empty() && !force {
+        bail!(
+            "{name} has not reached contract everywhere:\n  {}\n(--force to finish anyway)",
+            blockers.join("\n  ")
+        );
+    }
+
+    let mut edits: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut removed = 0;
+    let mut permanent = 0;
+    for file in schema_files(&cli.schema_path()?)? {
+        let old = std::fs::read_to_string(&file)?;
+        let (new, report) =
+            ruin_hcl::finish_feature(&old, name).with_context(|| file.display().to_string())?;
+        removed += report.removed.len();
+        permanent += report.made_permanent.len();
+        if new != old {
+            edits.push((file, old, new));
+        }
+    }
+    if cli.config.exists() {
+        let old = std::fs::read_to_string(&cli.config)?;
+        let mut doc: toml_edit::DocumentMut =
+            old.parse().with_context(|| cli.config.display().to_string())?;
+        if let Some(envs) = doc.get_mut("env").and_then(|e| e.as_table_like_mut()) {
+            for (_, env) in envs.iter_mut() {
+                if let Some(features) = env.get_mut("features").and_then(|f| f.as_table_like_mut()) {
+                    features.remove(name);
+                }
+            }
+        }
+        let new = doc.to_string();
+        if new != old {
+            edits.push((cli.config.clone(), old, new));
+        }
+    }
+
+    if edits.is_empty() {
+        println!("Nothing to clean up for {name}.");
+        return Ok(());
+    }
+    for (path, old, new) in &edits {
+        print_diff(path, old, new);
+    }
+    println!("\nFinishing {name}: removes {removed} old element(s), makes {permanent} permanent.");
+    if !yes {
+        print!("Write these changes? Only 'yes' will be accepted: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if line.trim() != "yes" {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+    for (path, _, new) in &edits {
+        std::fs::write(path, new)?;
+    }
+    println!("Done. `ruin plan` in each environment should now show no changes.");
+    Ok(())
 }
