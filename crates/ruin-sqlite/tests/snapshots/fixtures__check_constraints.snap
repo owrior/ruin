@@ -8,6 +8,9 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (check_constraints))"
       + check credit_non_negative: credit >= 0
       + check kind_known: kind IN ('a', 'b')
       ! table rewrite: accounts is recreated and its rows copied
+      ! may fail: accounts: fails if existing rows violate check balance_non_negative
+      ! may fail: accounts: fails if existing rows violate check credit_non_negative
+      ! may fail: accounts: fails if existing rows violate check kind_known
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

@@ -341,6 +341,9 @@ impl Dialect for SqliteDialect {
         for index in to.indexes.values() {
             sql.push(self.create_index(&to.name, index));
         }
+        // Dropping the old table dropped the user's triggers on it; re-create them as stored
+        // (the optimizer refuses rebuilds where that SQL may no longer fit).
+        sql.extend(from.triggers.values().cloned());
         Ok(sql.into_iter().map(Statement::from).collect())
     }
 }

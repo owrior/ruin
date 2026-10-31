@@ -23,6 +23,7 @@ CREATE TABLE "users" (
       + email_address varchar(255)
       + unique users_email_address_key (email_address)
       ! table rewrite: users is recreated and its rows copied
+      ! may fail: users: fails if existing rows have duplicate (email_address)
 #1 ~ backfill users.email_address  (after #0)  [email_rename]
       from email, where email_address is null, 1000 rows at a time
 

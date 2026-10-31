@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::logical::{LogicalOp, LogicalPlan, Node};
-use crate::schema::Schema;
+use crate::schema::{Schema, Table};
 
 pub struct OptContext<'a> {
     pub current: &'a Schema,
@@ -56,6 +56,15 @@ impl OptimizerRule for FoldIntoRebuild {
             return Ok(plan);
         }
 
+        // Tables renamed, or with a column renamed, in this plan.
+        let renamed: BTreeSet<String> = plan
+            .ops()
+            .filter_map(|op| match op {
+                LogicalOp::RenameTable { to, .. } => Some(to.clone()),
+                LogicalOp::RenameColumn { table, .. } => Some(table.clone()),
+                _ => None,
+            })
+            .collect();
         let mut ops = Vec::new();
         let mut emitted = BTreeSet::new();
         for op in plan.nodes.into_iter().map(|n| n.op) {
@@ -77,11 +86,77 @@ impl OptimizerRule for FoldIntoRebuild {
                         col.ty = old.ty.clone();
                     }
                 }
+                check_triggers_survive(from, &to, &renamed)?;
                 ops.push(LogicalOp::RebuildTable { from: from.clone(), to });
             }
         }
         Ok(LogicalPlan::from_ops(ops))
     }
+}
+
+/// A rebuild drops the old table, and with it the user's own triggers, which the rebuild then
+/// re-creates from their stored SQL. That SQL predates this plan, so refuse when it may no longer
+/// fit: the table or a column was renamed, or the trigger mentions a column the rebuild removes.
+fn check_triggers_survive(from: &Table, to: &Table, renamed: &BTreeSet<String>) -> Result<()> {
+    let is_renamed = renamed.contains(&to.name);
+    let uses_removed = |sql: &str| {
+        from.columns.keys().filter(|c| !to.columns.contains_key(*c)).any(|c| mentions_identifier(sql, c))
+    };
+    let Some(name) =
+        from.triggers.iter().find_map(|(name, sql)| (is_renamed || uses_removed(sql)).then_some(name))
+    else {
+        return Ok(());
+    };
+    let (why, fix) = if is_renamed {
+        (
+            "the table or one of its columns is renamed in the same plan",
+            "Apply the rename on its own first, then the rest",
+        )
+    } else {
+        ("it uses a column the rebuild removes", "Drop or change the trigger first, then apply")
+    };
+    Err(Error::Schema(format!(
+        "{}: this change rebuilds the table, which drops its trigger {name}; ruin does not model \
+         triggers and re-creates them from their stored SQL, which is unsafe here because {why}. \
+         {fix}",
+        to.name
+    )))
+}
+
+/// Whether `sql` mentions `ident` as an identifier (bare, `"quoted"`, `` `quoted` `` or
+/// `[quoted]`; case-insensitive), outside string literals. Errs towards yes.
+fn mentions_identifier(sql: &str, ident: &str) -> bool {
+    let mut chars = sql.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        let token = match c {
+            '\'' => {
+                // A string literal; '' is an escaped quote.
+                while let Some((_, n)) = chars.next() {
+                    if n == '\'' && chars.next_if(|(_, n)| *n == '\'').is_none() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                chars.by_ref().map(|(_, n)| n).take_while(|n| *n != close).collect::<String>()
+            }
+            c if c.is_alphanumeric() || c == '_' || c == '$' => {
+                let mut end = start + c.len_utf8();
+                while let Some((i, n)) = chars.next_if(|(_, n)| n.is_alphanumeric() || *n == '_' || *n == '$')
+                {
+                    end = i + n.len_utf8();
+                }
+                sql[start..end].to_string()
+            }
+            _ => continue,
+        };
+        if token.eq_ignore_ascii_case(ident) {
+            return true;
+        }
+    }
+    false
 }
 
 /// On engines that can, builds and drops indexes on existing tables without blocking writes.

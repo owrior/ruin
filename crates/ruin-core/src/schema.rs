@@ -121,6 +121,11 @@ pub struct Table {
     pub checks: BTreeMap<String, Check>,
     #[serde(default)]
     pub uniques: BTreeMap<String, Unique>,
+    /// Triggers on this table that ruin does not model (the user's own), by name, as the engine
+    /// stores their `CREATE TRIGGER` statement. Current-state only: never diffed, but a table
+    /// rebuild re-creates them verbatim, since dropping the old table drops its triggers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub triggers: BTreeMap<String, String>,
 }
 
 impl Table {
@@ -134,6 +139,7 @@ impl Table {
             renamed_from: Vec::new(),
             checks: BTreeMap::new(),
             uniques: BTreeMap::new(),
+            triggers: BTreeMap::new(),
         }
     }
 }

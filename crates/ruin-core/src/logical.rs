@@ -372,6 +372,57 @@ impl LogicalOp {
                         _ => {}
                     }
                 }
+                // Constraints new to the table are checked against the copied rows.
+                // Not worth a warning: an unchanged or widened check, or one that reads only
+                // columns the rebuild adds without a default (copied rows hold NULL there).
+                let added_null = |name: &str| {
+                    !from.columns.keys().any(|k| k.eq_ignore_ascii_case(name))
+                        && to
+                            .columns
+                            .values()
+                            .any(|c| c.name.eq_ignore_ascii_case(name) && c.default.is_none())
+                };
+                let looser = |c: &crate::schema::Check| {
+                    let widened = from.checks.get(&c.name).is_some_and(|old| {
+                        old.expr == c.expr || crate::views::in_list_widens(&old.expr, &c.expr)
+                    });
+                    let reads = crate::views::referenced_columns(&c.expr);
+                    widened || (!reads.is_empty() && reads.iter().all(|r| added_null(r)))
+                };
+                for check in to.checks.values().filter(|c| !looser(c)) {
+                    hazards.push(Hazard::MayFail(format!(
+                        "{}: fails if existing rows violate check {}",
+                        to.name, check.name
+                    )));
+                }
+                let had_unique = |cols: &[String]| {
+                    from.uniques.values().any(|u| u.columns == cols)
+                        || from.indexes.values().any(|i| i.unique && i.columns == cols)
+                        || from.primary_key.as_ref().is_some_and(|pk| pk.columns == cols)
+                };
+                let new_uniques = to
+                    .uniques
+                    .values()
+                    .map(|u| &u.columns)
+                    .chain(to.indexes.values().filter(|i| i.unique).map(|i| &i.columns))
+                    .chain(to.primary_key.iter().map(|pk| &pk.columns));
+                for cols in new_uniques.filter(|c| !had_unique(c)) {
+                    hazards.push(Hazard::MayFail(format!(
+                        "{}: fails if existing rows have duplicate ({})",
+                        to.name,
+                        cols.join(", ")
+                    )));
+                }
+                for fk in
+                    to.foreign_keys.iter().filter(|fk| !from.foreign_keys.iter().any(|f| f.same_shape(fk)))
+                {
+                    hazards.push(Hazard::MayFail(format!(
+                        "{}: fails if existing rows violate foreign key ({}) -> {}",
+                        to.name,
+                        fk.columns.join(", "),
+                        fk.ref_table
+                    )));
+                }
                 hazards
             }
             _ => Vec::new(),
@@ -574,6 +625,9 @@ impl LogicalOp {
                     if !to.foreign_keys.iter().any(|f| f.same_shape(fk)) {
                         lines.push(format!("- foreign key ({}) -> {}", fk.columns.join(", "), fk.ref_table));
                     }
+                }
+                for trigger in from.triggers.keys() {
+                    lines.push(format!("= trigger {trigger} (not modelled; re-created as stored)"));
                 }
                 (format!("rebuild table {}", to.name), lines)
             }

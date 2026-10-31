@@ -5,6 +5,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (unique_constraints))"
 #0 ± rebuild table users
       + unique users_email_key (email)
       ! table rewrite: users is recreated and its rows copied
+      ! may fail: users: fails if existing rows have duplicate (email)
 #1 + create table invites  (after #0)
       id int not null
       inviter_email varchar(255)

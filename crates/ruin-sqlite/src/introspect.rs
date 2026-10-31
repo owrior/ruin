@@ -1,12 +1,20 @@
+//! Reads a live SQLite database into a [`Schema`].
+//!
+//! What ruin does not model is refused with an error naming the object, rather than read
+//! partially: a table rebuild recreates a table from the schema, so anything missing from it
+//! (a collation, `WITHOUT ROWID`, a partial index's `WHERE`) would be silently lost. The user's
+//! own triggers are the exception: they are kept verbatim and re-created after a rebuild.
+
 use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use ruin_core::schema::{
     Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
 };
+use ruin_core::types::split_type_name;
 use ruin_core::{Dialect, Error, Result, Version};
 use rusqlite::{Connection, OptionalExtension};
-use sqlparser::ast::{ColumnOption, Statement, TableConstraint};
+use sqlparser::ast::{ColumnOption, CreateTable, Expr, Statement, TableConstraint};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 
@@ -14,6 +22,10 @@ use crate::dialect::SqliteDialect;
 
 fn db_err(e: rusqlite::Error) -> Error {
     Error::Database(e.to_string())
+}
+
+fn unmodelled(what: String) -> Error {
+    Error::Database(format!("{what}, which ruin does not model yet"))
 }
 
 pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> {
@@ -37,21 +49,28 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
         let table = introspect_table(conn, dialect, &name, &sql)?;
         schema.tables.insert(name, table);
     }
+    resolve_implicit_references(&mut schema)?;
 
     let mut stmt = conn
-        .prepare(
-            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '_ruin_sync_*' ORDER BY name",
-        )
+        .prepare("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
         .map_err(db_err)?;
-    let triggers: Vec<(String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    let triggers: Vec<(String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default())))
         .map_err(db_err)?
         .collect::<rusqlite::Result<_>>()
         .map_err(db_err)?;
-    for (name, table) in triggers {
-        // One sync trigger is up to three SQLite triggers (insert, forward, reverse).
-        let base = crate::dialect::SYNC_SUFFIXES.iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
-        schema.syncs.insert(base.to_string(), ruin_core::SyncTrigger::named(base, table));
+    for (name, table, sql) in triggers {
+        if name.starts_with("_ruin_sync_") {
+            // One sync trigger is up to three SQLite triggers (insert, forward, reverse).
+            let base =
+                crate::dialect::SYNC_SUFFIXES.iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+            schema.syncs.insert(base.to_string(), ruin_core::SyncTrigger::named(base, table));
+        } else if let Some(t) = schema.tables.get_mut(&table) {
+            t.triggers.insert(name, sql);
+        } else if !table.starts_with("_ruin_") {
+            // On a view: views are dropped and recreated freely, which would lose it.
+            return Err(unmodelled(format!("view {table} has trigger {name}; triggers on views are")));
+        }
     }
 
     let mut stmt = conn
@@ -82,14 +101,13 @@ fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql:
             .optional()
             .map_err(db_err)?;
         if let Some(col) = generated {
-            return Err(Error::Database(format!(
-                "{name}.{col} is a generated column, which ruin does not model yet"
-            )));
+            return Err(unmodelled(format!("{name}.{col} is a generated column")));
         }
     }
 
     let mut columns: IndexMap<String, Column> = IndexMap::new();
     let mut pk_cols: Vec<(i64, String)> = Vec::new();
+    let mut declared_types = Vec::new();
 
     let mut stmt = conn
         .prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid")
@@ -110,10 +128,9 @@ fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql:
         if pk > 0 {
             pk_cols.push((pk, col.clone()));
         }
-        columns.insert(
-            col.clone(),
-            Column { nullable: !notnull, default, ..Column::new(col, dialect.parse_native_type(&ty)) },
-        );
+        let logical = dialect.parse_native_type(&ty);
+        declared_types.push(ty);
+        columns.insert(col.clone(), Column { nullable: !notnull, default, ..Column::new(col, logical) });
     }
 
     pk_cols.sort();
@@ -129,37 +146,84 @@ fn introspect_table(conn: &Connection, dialect: &SqliteDialect, name: &str, sql:
         col.identity = true;
     }
 
+    let create = parse_create_table(name, sql, &declared_types)?;
+    refuse_unmodelled_table_options(name, &create)?;
+    let mut foreign_keys = introspect_foreign_keys(conn, name)?;
+    name_foreign_keys(&create, &mut foreign_keys);
+
     Ok(Table {
         columns,
         primary_key,
         indexes: introspect_indexes(conn, name)?,
-        foreign_keys: introspect_foreign_keys(conn, name)?,
-        checks: parse_checks(name, sql)?,
-        uniques: parse_uniques(name, sql)?,
+        foreign_keys,
+        checks: parse_checks(name, &create),
+        uniques: parse_uniques(name, &create)?,
         ..Table::new(name)
     })
+}
+
+/// `WITHOUT ROWID`, `STRICT` and column collations live only in the `CREATE TABLE` text, and a
+/// rebuild would drop them.
+fn refuse_unmodelled_table_options(table: &str, create: &CreateTable) -> Result<()> {
+    if create.without_rowid {
+        return Err(unmodelled(format!("{table} is a WITHOUT ROWID table")));
+    }
+    if create.strict {
+        return Err(unmodelled(format!("{table} is a STRICT table")));
+    }
+    for col in &create.columns {
+        for opt in &col.options {
+            if let ColumnOption::Collation(collation) = &opt.option {
+                let collation = collation.to_string();
+                if !collation.trim_matches('"').eq_ignore_ascii_case("BINARY") {
+                    return Err(unmodelled(format!("{table}.{} uses COLLATE {collation}", col.name.value)));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn introspect_indexes(conn: &Connection, table: &str) -> Result<BTreeMap<String, Index>> {
     // origin 'c' = CREATE INDEX; 'pk' and 'u' are implied by table constraints.
     let mut stmt = conn
-        .prepare("SELECT name, \"unique\" FROM pragma_index_list(?1) WHERE origin = 'c' ORDER BY name")
+        .prepare(
+            "SELECT name, \"unique\", partial FROM pragma_index_list(?1) WHERE origin = 'c' ORDER BY name",
+        )
         .map_err(db_err)?;
-    let list: Vec<(String, bool)> = stmt
-        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))
+    let list: Vec<(String, bool, bool)> = stmt
+        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(db_err)?
         .collect::<rusqlite::Result<_>>()
         .map_err(db_err)?;
 
-    let mut cols_stmt =
-        conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno").map_err(db_err)?;
+    // Key columns only; cid -2 is an expression (and has no name).
+    let mut cols_stmt = conn
+        .prepare("SELECT cid, name, \"desc\", coll FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno")
+        .map_err(db_err)?;
     let mut indexes = BTreeMap::new();
-    for (name, unique) in list {
-        let columns: Vec<String> = cols_stmt
-            .query_map([&name], |r| r.get(0))
+    for (name, unique, partial) in list {
+        if partial {
+            return Err(unmodelled(format!("{table}: index {name} has a WHERE clause (a partial index)")));
+        }
+        let parts: Vec<(i64, Option<String>, bool, Option<String>)> = cols_stmt
+            .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .map_err(db_err)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_err)?;
+        let mut columns = Vec::new();
+        for (cid, column, desc, coll) in parts {
+            let Some(column) = column.filter(|_| cid >= 0) else {
+                return Err(unmodelled(format!("{table}: index {name} is on an expression")));
+            };
+            if desc {
+                return Err(unmodelled(format!("{table}: index {name} orders {column} DESC")));
+            }
+            if let Some(coll) = coll.filter(|c| !c.eq_ignore_ascii_case("BINARY")) {
+                return Err(unmodelled(format!("{table}: index {name} uses COLLATE {coll} on {column}")));
+            }
+            columns.push(column);
+        }
         indexes.insert(name.clone(), Index { name, columns, unique });
     }
     Ok(indexes)
@@ -207,18 +271,98 @@ fn introspect_foreign_keys(conn: &Connection, table: &str) -> Result<Vec<Foreign
         }
         let fk = &mut fks.last_mut().expect("pushed above").1;
         fk.columns.push(from);
-        // `to` is NULL when the FK implicitly targets the parent's primary key.
-        fk.ref_columns.push(to.unwrap_or_default());
+        // `to` is NULL when the FK implicitly targets the parent's primary key; left empty here
+        // and filled in by `resolve_implicit_references` once every table is known.
+        if let Some(to) = to {
+            fk.ref_columns.push(to);
+        }
     }
+    // SQLite numbers foreign keys from the last declared; restore declaration order.
+    fks.reverse();
     Ok(fks.into_iter().map(|(_, fk)| fk).collect())
+}
+
+/// `REFERENCES users` without a column list targets the parent's primary key. SQLite reports no
+/// columns for it, so take them from the parent. Also matches the parent's name exactly, since
+/// SQLite reports it as written in the `REFERENCES` clause (identifiers ignore case).
+fn resolve_implicit_references(schema: &mut Schema) -> Result<()> {
+    let keys: BTreeMap<String, (String, Option<Vec<String>>)> = schema
+        .tables
+        .values()
+        .map(|t| {
+            (t.name.to_lowercase(), (t.name.clone(), t.primary_key.as_ref().map(|pk| pk.columns.clone())))
+        })
+        .collect();
+    for table in schema.tables.values_mut() {
+        for fk in &mut table.foreign_keys {
+            let parent = keys.get(&fk.ref_table.to_lowercase());
+            if let Some((name, _)) = parent {
+                fk.ref_table = name.clone();
+            }
+            if !fk.ref_columns.is_empty() {
+                continue;
+            }
+            match parent {
+                Some((_, Some(pk))) if pk.len() == fk.columns.len() => fk.ref_columns = pk.clone(),
+                _ => {
+                    return Err(Error::Database(format!(
+                        "{}: foreign key ({}) references {} without naming columns, and {} has no \
+                         primary key of matching width to stand in for them",
+                        table.name,
+                        fk.columns.join(", "),
+                        fk.ref_table,
+                        fk.ref_table
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Constraint names (`CONSTRAINT x FOREIGN KEY ...`) are only in the stored `CREATE TABLE` text.
+/// Matches each declared foreign key to an introspected one by columns and parent table.
+fn name_foreign_keys(create: &CreateTable, fks: &mut [ForeignKey]) {
+    let column_level = create.columns.iter().flat_map(|col| {
+        col.options.iter().filter_map(move |opt| match &opt.option {
+            ColumnOption::ForeignKey(fk) => Some((
+                opt.name.as_ref().or(fk.name.as_ref()),
+                vec![col.name.value.clone()],
+                fk.foreign_table.0.last().map(|p| p.to_string()),
+            )),
+            _ => None,
+        })
+    });
+    let table_level = create.constraints.iter().filter_map(|c| match c {
+        TableConstraint::ForeignKey(fk) => Some((
+            fk.name.as_ref(),
+            fk.columns.iter().map(|c| c.value.clone()).collect(),
+            fk.foreign_table.0.last().map(|p| p.to_string()),
+        )),
+        _ => None,
+    });
+    let mut declared: Vec<_> = column_level.chain(table_level).collect();
+    let same = |a: &str, b: &str| unquote(a).eq_ignore_ascii_case(unquote(b));
+    for fk in fks.iter_mut() {
+        let found = declared.iter().position(|(_, cols, parent)| {
+            cols.len() == fk.columns.len()
+                && cols.iter().zip(&fk.columns).all(|(a, b)| same(a, b))
+                && parent.as_deref().is_some_and(|p| same(p, &fk.ref_table))
+        });
+        if let Some(i) = found {
+            fk.name = declared.remove(i).0.map(|n| n.value.clone());
+        }
+    }
+}
+
+fn unquote(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
 }
 
 /// SQLite keeps check constraints only in the stored `CREATE TABLE` text, so parse it. Unnamed
 /// checks get `<table>_check<n>`. Expressions come back in sqlparser's canonical rendering, which
 /// `_ruin_meta` maps to the source written in HCL.
-fn parse_checks(table: &str, sql: &str) -> Result<BTreeMap<String, Check>> {
-    let create = parse_create_table(table, sql)?;
-
+fn parse_checks(table: &str, create: &CreateTable) -> BTreeMap<String, Check> {
     let column_checks = create.columns.iter().flat_map(|col| {
         col.options.iter().filter_map(|opt| match &opt.option {
             ColumnOption::Check(c) => Some((opt.name.as_ref().or(c.name.as_ref()), c.expr.to_string())),
@@ -242,7 +386,7 @@ fn parse_checks(table: &str, sql: &str) -> Result<BTreeMap<String, Check>> {
         };
         checks.insert(name.clone(), Check { name, expr });
     }
-    Ok(checks)
+    checks
 }
 
 /// The query part of a stored `CREATE VIEW`, in sqlparser's canonical rendering.
@@ -255,8 +399,18 @@ fn parse_view_query(view: &str, sql: &str) -> Result<String> {
     }
 }
 
-fn parse_create_table(table: &str, sql: &str) -> Result<sqlparser::ast::CreateTable> {
-    let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
+/// Parses the stored `CREATE TABLE`. SQLite accepts any sequence of words as a type name
+/// (`UNSIGNED BIG INT`), which sqlparser does not; such names are swapped for a placeholder
+/// first. Types come from `pragma_table_info`, not from this parse.
+fn parse_create_table(table: &str, sql: &str, declared_types: &[String]) -> Result<CreateTable> {
+    let mut sql = sql.to_string();
+    for ty in declared_types {
+        let (base, _) = split_type_name(ty);
+        if base.split_whitespace().nth(1).is_some() {
+            sql = replace_words(&sql, &base, "RUIN_TYPE");
+        }
+    }
+    let statements = Parser::parse_sql(&SQLiteDialect {}, &sql)
         .map_err(|e| Error::Database(format!("{table}: cannot parse stored definition: {e}")))?;
     match statements.into_iter().next() {
         Some(Statement::CreateTable(create)) => Ok(create),
@@ -264,16 +418,59 @@ fn parse_create_table(table: &str, sql: &str) -> Result<sqlparser::ast::CreateTa
     }
 }
 
+/// Replaces each occurrence of the word sequence `words` (any whitespace between words, ASCII
+/// case-insensitive, on word boundaries) in `sql` with `with`.
+fn replace_words(sql: &str, words: &str, with: &str) -> String {
+    let words: Vec<String> = words.split_whitespace().map(|w| w.to_ascii_uppercase()).collect();
+    let upper = sql.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let match_at = |start: usize| -> Option<usize> {
+        if start > 0 && is_word(bytes[start - 1]) {
+            return None;
+        }
+        let mut i = start;
+        for (n, word) in words.iter().enumerate() {
+            if n > 0 {
+                let ws = i;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i == ws {
+                    return None;
+                }
+            }
+            if !upper[i..].starts_with(word.as_str()) {
+                return None;
+            }
+            i += word.len();
+        }
+        (i == bytes.len() || !is_word(bytes[i])).then_some(i)
+    };
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < sql.len() {
+        if let Some(end) = match_at(i) {
+            out.push_str(with);
+            i = end;
+        } else {
+            let ch = sql[i..].chars().next().expect("in bounds");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Unique constraints, column- and table-level, from the stored `CREATE TABLE` text. Unnamed ones
 /// get Postgres' convention, `<table>_<columns>_key`.
-fn parse_uniques(table: &str, sql: &str) -> Result<BTreeMap<String, Unique>> {
-    let create = parse_create_table(table, sql)?;
+fn parse_uniques(table: &str, create: &CreateTable) -> Result<BTreeMap<String, Unique>> {
     let column_level = create.columns.iter().flat_map(|col| {
         col.options.iter().filter_map(move |opt| match &opt.option {
-            ColumnOption::Unique(u) => Some((
+            ColumnOption::Unique(u) => Some(Ok((
                 opt.name.as_ref().or(u.name.as_ref()).map(|i| i.value.clone()),
                 vec![col.name.value.clone()],
-            )),
+            ))),
             _ => None,
         })
     });
@@ -283,19 +480,37 @@ fn parse_uniques(table: &str, sql: &str) -> Result<BTreeMap<String, Unique>> {
                 .columns
                 .iter()
                 .map(|ic| match &ic.column.expr {
-                    sqlparser::ast::Expr::Identifier(ident) => ident.value.clone(),
-                    other => other.to_string(),
+                    Expr::Identifier(ident) => Ok(ident.value.clone()),
+                    other => Err(unmodelled(format!("{table}: unique constraint on {other}"))),
                 })
-                .collect();
-            Some((u.name.as_ref().map(|i| i.value.clone()), columns))
+                .collect::<Result<Vec<_>>>();
+            Some(columns.map(|columns| (u.name.as_ref().map(|i| i.value.clone()), columns)))
         }
         _ => None,
     });
 
     let mut uniques = BTreeMap::new();
-    for (name, columns) in column_level.chain(table_level).collect::<Vec<_>>() {
+    for item in column_level.chain(table_level).collect::<Vec<_>>() {
+        let (name, columns) = item?;
         let name = name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_")));
         uniques.insert(name.clone(), Unique { name, columns });
     }
     Ok(uniques)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaces_multi_word_type_names() {
+        assert_eq!(
+            replace_words(
+                "CREATE TABLE t (a unsigned  big INT, b UNSIGNED BIG INTEGER)",
+                "UNSIGNED BIG INT",
+                "X"
+            ),
+            "CREATE TABLE t (a X, b UNSIGNED BIG INTEGER)"
+        );
+    }
 }

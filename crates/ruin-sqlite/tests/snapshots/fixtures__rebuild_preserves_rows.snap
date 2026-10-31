@@ -12,6 +12,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (rebuild_preserves_row
       ! DATA LOSS: drops column posts.legacy
       ! may fail: posts.user_id: fails if any row is NULL
       ! may fail: posts.title: fails if any row is NULL
+      ! may fail: posts: fails if existing rows violate foreign key (user_id) -> users
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

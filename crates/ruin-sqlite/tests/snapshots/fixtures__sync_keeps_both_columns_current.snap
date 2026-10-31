@@ -9,6 +9,7 @@ expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
       + email_address varchar(255)
       + unique users_email_address_key (email_address)
       ! table rewrite: users is recreated and its rows copied
+      ! may fail: users: fails if existing rows have duplicate (email_address)
 #2 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1, #0)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
