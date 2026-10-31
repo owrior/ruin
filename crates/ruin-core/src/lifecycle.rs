@@ -127,6 +127,27 @@ pub enum BackfillSource {
     Sql(String),
 }
 
+/// Name for a sync trigger: `_ruin_sync_<table>_<column>_<hash of the definition>`, within
+/// Postgres' 63-byte identifier limit (leaving room for SQLite's per-event suffixes).
+pub fn sync_name(
+    table: &str,
+    column: &str,
+    source: &BackfillSource,
+    reverse: Option<&(String, BackfillSource)>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let definition =
+        serde_json::json!({ "table": table, "column": column, "source": source, "reverse": reverse });
+    let hash: String = Sha256::digest(definition.to_string().as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut stem = format!("{table}_{column}");
+    stem.truncate(40);
+    format!("_ruin_sync_{stem}_{hash}")
+}
+
 /// Rows per backfill batch unless `from { batch_size = ... }` says otherwise.
 pub const DEFAULT_BATCH_SIZE: u32 = 1000;
 
@@ -237,6 +258,7 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
         LogicalOp::AlterColumn { to, .. } => Some(&to.name),
         LogicalOp::RenameColumn { to, .. } => Some(to),
         LogicalOp::Backfill { column, .. } | LogicalOp::VerifyFilled { column, .. } => Some(column),
+        LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => Some(&sync.column),
         _ => None,
     };
     let constraint: Option<String> = match op {
@@ -289,6 +311,7 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
             Element::Column { table: t, column: c } => {
                 t == table
                     && (column == Some(c.as_str())
+                        || introspected_sync_for(op, t, c)
                         || changed.as_ref().is_some_and(|(cols, _)| cols.contains(c.as_str())))
             }
             Element::Constraint { table: t, name } => {
@@ -302,6 +325,19 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
         .map(|b| b.feature.as_str())
         .collect();
     (!features.is_empty()).then(|| features.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+/// A sync trigger read back from the database knows only its name and table; its name starts
+/// with `_ruin_sync_<table>_<column>_`.
+fn introspected_sync_for(op: &LogicalOp, table: &str, column: &str) -> bool {
+    match op {
+        LogicalOp::DropSync { sync } if sync.column.is_empty() => {
+            let mut stem = format!("{table}_{column}");
+            stem.truncate(40);
+            sync.name.starts_with(&format!("_ruin_sync_{stem}_"))
+        }
+        _ => false,
+    }
 }
 
 /// Each constraint of a table by name, with a comparable rendering of its definition.

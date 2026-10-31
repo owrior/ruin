@@ -285,6 +285,51 @@ pub fn backfill_runs_in_batches(db: &mut dyn Database) {
     assert_eq!(filled.as_deref(), Some("250"));
 }
 
+/// With `sync = true`, triggers keep both columns current while old and new app versions write,
+/// including updates after the backfill copied a row, and survive a table rebuild mid-migration.
+pub fn sync_keeps_both_columns_current(db: &mut dyn Database) -> String {
+    let schema =
+        LIFECYCLE_RENAME.replace("backfill = column.email", "backfill = column.email\n      sync     = true");
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
+    let stage = |db: &mut dyn Database, schema: &str, s| apply_stage(db, schema, "email_rename", s).unwrap();
+
+    stage(db, &schema, Stage::Off);
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@example.com')").unwrap();
+    let (expand, _) = stage(db, &schema, Stage::Expand);
+
+    // An old app instance changes the old column after the backfill copied the row.
+    db.execute_script("UPDATE users SET email = 'a2@example.com' WHERE id = 1").unwrap();
+    assert_eq!(value(db, "SELECT email_address FROM users WHERE id = 1").as_deref(), Some("a2@example.com"));
+    // An old app instance inserts without the new column: filled at once, no migrate needed.
+    db.execute_script("INSERT INTO users (id, email) VALUES (2, 'b@example.com')").unwrap();
+    assert_eq!(value(db, "SELECT email_address FROM users WHERE id = 2").as_deref(), Some("b@example.com"));
+    // A new app instance writes only the new column: the old one is filled for old instances.
+    db.execute_script("INSERT INTO users (id, email_address) VALUES (3, 'c@example.com')").unwrap();
+    assert_eq!(value(db, "SELECT email FROM users WHERE id = 3").as_deref(), Some("c@example.com"));
+    db.execute_script("UPDATE users SET email_address = 'c2@example.com' WHERE id = 3").unwrap();
+    assert_eq!(value(db, "SELECT email FROM users WHERE id = 3").as_deref(), Some("c2@example.com"));
+
+    // An unrelated change mid-migration (a rebuild on SQLite) keeps the triggers.
+    let with_check = schema.replace(
+        "  unique \"users_email_address_key\" { columns = [column.email_address] }",
+        "  unique \"users_email_address_key\" { columns = [column.email_address] }\n  check \"id_positive\" { expr = sql(\"id > 0\") }",
+    );
+    stage(db, &with_check, Stage::Expand);
+    db.execute_script("UPDATE users SET email = 'a3@example.com' WHERE id = 1").unwrap();
+    assert_eq!(value(db, "SELECT email_address FROM users WHERE id = 1").as_deref(), Some("a3@example.com"));
+
+    stage(db, &with_check, Stage::Migrate);
+    let (contract, _) = stage(db, &with_check, Stage::Contract);
+    assert!(current_state(db).unwrap().syncs.is_empty(), "sync triggers left behind after contract");
+    format!(
+        "=== expand\n{}\n\n{}\n=== contract\n{}\n\n{}",
+        expand.logical.explain(),
+        expand.physical.to_sql(),
+        contract.logical.explain(),
+        contract.physical.to_sql()
+    )
+}
+
 /// Changes made outside ruin show up in the next plan.
 pub fn drift_is_detected(db: &mut dyn Database) {
     let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
@@ -379,6 +424,13 @@ macro_rules! fixture_tests {
         fn backfill_runs_in_batches() {
             let mut db = $db;
             $crate::backfill_runs_in_batches(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn sync_keeps_both_columns_current() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("sync_keeps_both_columns_current", $crate::sync_keeps_both_columns_current(&mut *db));
         }
 
         #[test]

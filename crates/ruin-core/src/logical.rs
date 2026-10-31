@@ -3,7 +3,7 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 
 use crate::lifecycle::BackfillSource;
-use crate::schema::{Check, Column, Enum, ForeignKey, Index, PrimaryKey, Table, Unique, View};
+use crate::schema::{Check, Column, Enum, ForeignKey, Index, PrimaryKey, SyncTrigger, Table, Unique, View};
 use crate::types::LogicalType;
 
 pub type NodeId = usize;
@@ -126,6 +126,13 @@ pub enum LogicalOp {
         source: BackfillSource,
         key: Vec<String>,
         batch_size: u32,
+    },
+    /// Install dual-write triggers for a lifecycle migration.
+    CreateSync {
+        sync: SyncTrigger,
+    },
+    DropSync {
+        sync: SyncTrigger,
     },
     /// Abort unless `column` has no NULL rows (run before a contract tightens it).
     VerifyFilled {
@@ -257,6 +264,7 @@ impl LogicalOp {
             LogicalOp::RebuildTable { to, .. } => &to.name,
             LogicalOp::RenameTable { to, .. } => to,
             LogicalOp::CreateView { view } | LogicalOp::DropView { view } => &view.name,
+            LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => &sync.table,
             LogicalOp::CreateEnum { r#enum } | LogicalOp::DropEnum { r#enum } => &r#enum.name,
             LogicalOp::AddEnumValue { name, .. } => name,
             LogicalOp::RecreateEnum { to, .. } => &to.name,
@@ -369,6 +377,7 @@ impl LogicalOp {
             | LogicalOp::AddForeignKey { .. }
             | LogicalOp::AddCheck { .. }
             | LogicalOp::AddUnique { .. }
+            | LogicalOp::CreateSync { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::CreateEnum { .. }
             | LogicalOp::AddEnumValue { .. } => '+',
@@ -378,6 +387,7 @@ impl LogicalOp {
             | LogicalOp::DropForeignKey { .. }
             | LogicalOp::DropCheck { .. }
             | LogicalOp::DropUnique { .. }
+            | LogicalOp::DropSync { .. }
             | LogicalOp::DropView { .. }
             | LogicalOp::DropEnum { .. } => '-',
             LogicalOp::AlterColumn { .. }
@@ -409,6 +419,24 @@ impl LogicalOp {
                     }
                 }],
             ),
+            LogicalOp::CreateSync { sync } => {
+                let mut lines = vec![match &sync.source {
+                    Some(crate::lifecycle::BackfillSource::Column(c)) => {
+                        format!("writes to {c} fill {}", sync.column)
+                    }
+                    Some(crate::lifecycle::BackfillSource::Sql(s)) => {
+                        format!("writes fill {} = {s}", sync.column)
+                    }
+                    None => String::new(),
+                }];
+                if let Some(rev) = &sync.reverse {
+                    lines.push(format!("writes to {} fill {}", sync.column, rev.column));
+                }
+                (format!("create sync trigger {} on {}", sync.name, sync.table), lines)
+            }
+            LogicalOp::DropSync { sync } => {
+                (format!("drop sync trigger {} on {}", sync.name, sync.table), Vec::new())
+            }
             LogicalOp::VerifyFilled { table, column } => (
                 format!("verify {table}.{column} has no NULL rows"),
                 vec!["required before it is tightened".into()],

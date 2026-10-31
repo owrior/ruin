@@ -342,6 +342,10 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
         LogicalOp::Backfill { .. } | LogicalOp::VerifyFilled { .. } => unreachable!("lowered above"),
+        // Trigger syntax is engine-specific; dialects implement these in lower_op.
+        LogicalOp::CreateSync { .. } | LogicalOp::DropSync { .. } => {
+            return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
+        }
     };
     Ok(sql.into_iter().map(Statement::from).collect())
 }

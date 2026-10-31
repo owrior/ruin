@@ -207,6 +207,7 @@ impl Parser<'_> {
 
         let mut table =
             Table { renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?, ..Table::new(&name) };
+        let mut pending_syncs: Vec<(String, BackfillSource, Option<String>)> = Vec::new();
 
         for child in block.body.blocks() {
             let kind = child.identifier.as_str();
@@ -258,6 +259,11 @@ impl Parser<'_> {
                     if presence.relax_not_null && !col.identity {
                         col.nullable = true;
                     }
+                    if presence.sync
+                        && let Some(source) = &presence.backfill
+                    {
+                        pending_syncs.push((col.name.clone(), source.clone(), presence.reverse.clone()));
+                    }
                     if let (Some(source), Some(feature)) = (&presence.backfill, &presence.from_feature) {
                         self.backfills.push(Backfill {
                             feature: feature.clone(),
@@ -299,6 +305,10 @@ impl Parser<'_> {
                 }
                 other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
             }
+        }
+        for (column, source, reverse) in pending_syncs {
+            let sync = build_sync(&table, column, source, reverse, &ctx)?;
+            self.schema.syncs.insert(sync.name.clone(), sync);
         }
         self.schema.tables.insert(name, table);
         Ok(())
@@ -556,6 +566,52 @@ fn parse_column(block: &Block, table_ctx: &str) -> Result<Column> {
         identity: bool_attr(&block.body, "identity", false, &ctx)?,
         renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?,
         ..Column::new(name, ty)
+    })
+}
+
+/// The dual-write trigger for a synced column. Column copies sync both ways; a `sql()` backfill
+/// syncs back only with `reverse`, into the one column it reads.
+fn build_sync(
+    table: &Table,
+    column: String,
+    source: BackfillSource,
+    reverse: Option<String>,
+    ctx: &str,
+) -> Result<ruin_core::SyncTrigger> {
+    let cctx = format!("{ctx}, column {column}");
+    let reverse = match (&source, reverse) {
+        (BackfillSource::Column(old), None) => Some((old.clone(), BackfillSource::Column(column.clone()))),
+        (BackfillSource::Column(_), Some(_)) => {
+            return Err(invalid(format!("{cctx}: `reverse` is automatic for column backfills; remove it")));
+        }
+        (BackfillSource::Sql(_), None) => None,
+        (BackfillSource::Sql(expr), Some(rev)) => {
+            let reads: Vec<String> = ruin_core::views::referenced_columns(expr)
+                .into_iter()
+                .filter(|c| table.columns.contains_key(c) && *c != column)
+                .collect();
+            let [target] = reads.as_slice() else {
+                return Err(invalid(format!(
+                    "{cctx}: `reverse` needs a backfill that reads exactly one column (it writes that column)"
+                )));
+            };
+            Some((target.clone(), BackfillSource::Sql(rev)))
+        }
+    };
+    if let Some((target, _)) = &reverse
+        && !table.columns.contains_key(target)
+    {
+        return Err(invalid(format!("{cctx}: sync source column `{target}` does not exist at this stage")));
+    }
+    let name = ruin_core::lifecycle::sync_name(&table.name, &column, &source, reverse.as_ref());
+    Ok(ruin_core::SyncTrigger {
+        name,
+        table: table.name.clone(),
+        column,
+        source: Some(source),
+        reverse: reverse.map(|(column, value)| ruin_core::SyncReverse { column, value }),
+        key: table.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default(),
+        columns: table.columns.keys().cloned().collect(),
     })
 }
 
@@ -1197,5 +1253,53 @@ table "users" {
 
         let bad_stage = LIFECYCLE.replace("until = email_rename", "until = email_rename.off");
         assert!(parse_str(&bad_stage).is_err());
+    }
+
+    fn synced(extra: &str) -> String {
+        LIFECYCLE.replace("backfill = column.email", &format!("backfill = column.email\n      {extra}"))
+    }
+
+    #[test]
+    fn sync_builds_two_way_triggers_during_the_migration_only() {
+        let src = synced("sync     = true");
+        let expand = parse_str_with(&src, &flags(&[("email_rename", "expand")])).unwrap();
+        let sync = expand.schema.syncs.values().next().expect("sync trigger at expand");
+        assert_eq!((sync.table.as_str(), sync.column.as_str()), ("users", "email_address"));
+        assert_eq!(sync.source, Some(BackfillSource::Column("email".into())));
+        let reverse = sync.reverse.as_ref().expect("column copies sync back automatically");
+        assert_eq!(reverse.column, "email");
+        assert_eq!(sync.key, ["id"]);
+
+        for stage in ["off", "contract"] {
+            let loaded = parse_str_with(&src, &flags(&[("email_rename", stage)])).unwrap();
+            assert!(loaded.schema.syncs.is_empty(), "no triggers at {stage}");
+        }
+    }
+
+    #[test]
+    fn sync_rules() {
+        let at_expand = |src: &str| parse_str_with(src, &flags(&[("email_rename", "expand")]));
+
+        let sql_backfill = LIFECYCLE
+            .replace("backfill = column.email", "backfill = sql(\"lower(email)\")\n      sync     = true");
+        let loaded = at_expand(&sql_backfill).unwrap();
+        assert!(
+            loaded.schema.syncs.values().next().unwrap().reverse.is_none(),
+            "sql() syncs one way by default"
+        );
+
+        let with_reverse = sql_backfill
+            .replace("sync     = true", "sync     = true\n      reverse  = sql(\"email_address\")");
+        let rev =
+            at_expand(&with_reverse).unwrap().schema.syncs.into_values().next().unwrap().reverse.unwrap();
+        assert_eq!(rev.column, "email", "reverse writes the column the backfill reads");
+
+        let err = at_expand(&synced("reverse  = sql(\"x\")")).unwrap_err().to_string();
+        assert!(err.contains("only applies with `sync = true`"), "{err}");
+        let err = at_expand(&synced("sync     = true\n      reverse  = sql(\"x\")")).unwrap_err().to_string();
+        assert!(err.contains("automatic for column backfills"), "{err}");
+        let no_backfill = LIFECYCLE.replace("backfill = column.email", "sync     = true");
+        let err = at_expand(&no_backfill).unwrap_err().to_string();
+        assert!(err.contains("`sync` needs `backfill`"), "{err}");
     }
 }

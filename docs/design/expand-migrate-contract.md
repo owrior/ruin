@@ -1,8 +1,8 @@
 # Expand / Migrate / Contract
 
-Status: **E1 and E2 implemented**: lifecycle features, stage tracking, batched backfill,
-verification before contract, `ruin features` and `ruin feature finish`. E3–E5 are designed
-below. A runnable example is in
+Status: **E1–E3 implemented**: lifecycle features, stage tracking, batched backfill,
+verification before contract, dual-write triggers, `ruin features` and `ruin feature finish`.
+E4–E5 are designed below. A runnable example is in
 [`examples/rename-column`](../../examples/rename-column).
 
 ## Problem
@@ -132,6 +132,43 @@ WHERE id IN (SELECT id FROM users
   backfill again, and it picks up only the rows still NULL.
 - `apply` reports how many rows were backfilled, and in how many batches.
 
+## Sync triggers
+
+`from { ..., sync = true }` keeps the two columns in step during expand and migrate, whichever
+app version writes:
+
+- Inserting without the new column fills it from the source, and inserting without the old
+  column fills it back.
+- Updating the source carries over to the new column, so there are no stale copies.
+- Updating the new column independently carries back to the old one.
+- Column copies sync both ways automatically. A `sql()` backfill syncs old → new, and new → old
+  only with `reverse = sql("...")`, which writes the one column the backfill reads.
+
+Implementation:
+
+- **Postgres:** a `BEFORE INSERT OR UPDATE` trigger function sets the incoming row directly.
+  `EXECUTE FUNCTION` is used from Postgres 11, `EXECUTE PROCEDURE` before.
+- **SQLite:** `BEFORE` triggers cannot modify the row, so `AFTER` triggers (insert, update of the
+  source, update of the new column) update it by primary key or `rowid`. `WHEN` guards limit
+  each trigger to the change it handles, and SQLite does not re-fire triggers from within
+  triggers by default.
+- **The backfill must not write back.** The backfill's own `UPDATE` fires the triggers. The
+  reverse direction therefore only fires when the new column changes to something other than
+  what the source gives, which is a genuinely independent write; the backfill's writes always
+  match.
+- **Schema objects.** Triggers exist only during expand and migrate. Their names embed a hash of
+  the definition (`_ruin_sync_users_email_address_321cb93e`), so a changed definition is a drop
+  plus a create. Introspection finds them by prefix.
+- **Ordering.** They are created after the column exists and before the backfill, and dropped
+  before contract drops the old column.
+- **SQLite rebuilds.** A rebuild drops a table's triggers, so ruin recreates them after any
+  rebuild during the migration.
+
+`NOT NULL` stays relaxed even with triggers. Postgres could enforce it from expand, since its
+trigger fills the row before the check, but SQLite's `AFTER` triggers run only after the
+`NOT NULL` check has already rejected the row. With triggers the data is filled either way.
+Enforcing early on Postgres is a possible later refinement.
+
 ## Verification before contract
 
 Moving to contract tightens every column the feature added that is `NOT NULL` in its final
@@ -146,8 +183,8 @@ NULL` must be 0):
 A failing check usually means rows whose backfill source is NULL, which no backfill can fill.
 Fix the data, then apply again.
 
-**E1 limitation:** a row that an old app instance *updates* after it was copied keeps the stale
-copy, because catch-up only fills NULLs. E3's sync triggers close that gap.
+Without `sync`, a row that an old app instance *updates* after it was copied keeps the stale
+copy, because catch-up only fills NULLs. Sync triggers (below) close that gap.
 
 ## Stage tracking and transitions
 
@@ -190,19 +227,6 @@ are dead code. `ruin validate` points this out, and `ruin feature finish <name>`
 Afterwards, `ruin plan` in each environment shows no changes.
 
 ## Still to build
-
-### E3: dual-write triggers
-
-Generated from `backfill` (old → new) plus an optional `reverse` (new → old), so writes from
-either app version reach both columns. Each direction fires only when its source column changed,
-so the two triggers don't keep updating each other. Lowered per dialect:
-
-- **Postgres**: a `BEFORE` trigger function sets the incoming row's column.
-- **MySQL**: `BEFORE` triggers can set the incoming row too.
-- **SQLite**: `BEFORE` triggers cannot modify the row, so use `AFTER ... UPDATE` with a `WHEN`
-  guard.
-
-With triggers in place, `NOT NULL` need not be relaxed: every insert gets a value.
 
 ### E4: recipes
 

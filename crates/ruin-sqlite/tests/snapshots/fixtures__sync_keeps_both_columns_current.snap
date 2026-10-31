@@ -1,0 +1,74 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
+---
+=== expand
+#0 ± rebuild table users  [email_rename]
+      ~ email: drop not null
+      + email_address text
+      + unique users_email_address_key (email_address)
+      ! table rewrite: users is recreated and its rows copied
+#1 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [email_rename]
+      writes to email fill email_address
+      writes to email_address fill email
+#2 ~ backfill users.email_address  (after #0, #1)  [email_rename]
+      from email, where email_address is null, 1000 rows at a time
+
+Plan: 1 to add, 2 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_users" (
+  "id" INTEGER NOT NULL,
+  "email" TEXT,
+  "email_address" TEXT,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_email_address_key" UNIQUE ("email_address"),
+  CONSTRAINT "users_email_key" UNIQUE ("email")
+);
+INSERT INTO "_ruin_new_users" ("id", "email") SELECT "id", "email" FROM "users";
+DROP TABLE "users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+
+-- #1
+CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e_ins" AFTER INSERT ON "users" WHEN NEW."email_address" IS NULL OR NEW."email" IS NULL BEGIN UPDATE "users" SET "email_address" = coalesce("email_address", "email"), "email" = coalesce("email", "email_address") WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e_fwd" AFTER UPDATE OF "email" ON "users" WHEN (NEW."email" IS NOT OLD."email") AND NEW."email_address" IS OLD."email_address" BEGIN UPDATE "users" SET "email_address" = "email" WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e_rev" AFTER UPDATE OF "email_address" ON "users" WHEN NEW."email_address" IS NOT OLD."email_address" AND NEW."email" IS OLD."email" AND NEW."email_address" IS NOT NEW."email" BEGIN UPDATE "users" SET "email" = "email_address" WHERE "id" = NEW."id"; END;
+
+-- #2
+-- (repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
+
+=== contract
+#0 ? verify users.email_address has no NULL rows  [email_rename]
+      required before it is tightened
+#1 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [email_rename]
+#2 ± rebuild table users  (after #1, #0)  [email_rename]
+      ~ email_address: set not null
+      - email
+      - unique users_email_key
+      ! table rewrite: users is recreated and its rows copied
+      ! DATA LOSS: drops column users.email
+      ! may fail: users.email_address: fails if any row is NULL
+
+Plan: 0 to add, 1 to change, 1 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count(*) FROM "users" WHERE "email_address" IS NULL;
+
+-- #1
+DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_321cb93e_ins";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_321cb93e_fwd";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_321cb93e_rev";
+
+-- #2
+CREATE TABLE "_ruin_new_users" (
+  "id" INTEGER NOT NULL,
+  "email_address" TEXT NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_email_address_key" UNIQUE ("email_address"),
+  CONSTRAINT "id_positive" CHECK (id > 0)
+);
+INSERT INTO "_ruin_new_users" ("id", "email_address") SELECT "id", "email_address" FROM "users";
+DROP TABLE "users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";

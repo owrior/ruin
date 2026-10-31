@@ -37,6 +37,22 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
     }
 
     let mut stmt = conn
+        .prepare(
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '\\_ruin\\_sync\\_%' ESCAPE '\\' ORDER BY name",
+        )
+        .map_err(db_err)?;
+    let triggers: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_err)?;
+    for (name, table) in triggers {
+        // One sync trigger is up to three SQLite triggers (insert, forward, reverse).
+        let base = crate::dialect::SYNC_SUFFIXES.iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+        schema.syncs.insert(base.to_string(), ruin_core::SyncTrigger::named(base, table));
+    }
+
+    let mut stmt = conn
         .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'view' ORDER BY name")
         .map_err(db_err)?;
     let views: Vec<(String, String)> = stmt

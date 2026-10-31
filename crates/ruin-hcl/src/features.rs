@@ -106,6 +106,10 @@ pub(crate) struct Presence {
     pub backfill: Option<BackfillSource>,
     /// `from { batch_size = ... }`: rows per backfill batch.
     pub batch_size: Option<u32>,
+    /// `from { sync = true }`: keep the columns in step with triggers while both app versions run.
+    pub sync: bool,
+    /// `from { reverse = sql("...") }`: value for the old column, for sql() backfills with sync.
+    pub reverse: Option<String>,
     /// `NOT NULL` is relaxed: a column added with `from` before contract (rows are not filled
     /// yet), or one being removed with `until` from expand on (the new app no longer writes it).
     pub relax_not_null: bool,
@@ -120,6 +124,8 @@ struct LifecycleSpec {
     stage: Stage,
     backfill: Option<BackfillSource>,
     batch_size: Option<u32>,
+    sync: bool,
+    reverse: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -277,12 +283,22 @@ impl Features {
             }
             (Some(expr), None) => {
                 let (feature, stage) = self.stage_ref(expr, default, &format!("{ctx}, {key}"))?;
-                Ok(Some(LifecycleSpec { feature, stage, backfill: None, batch_size: None }))
+                Ok(Some(LifecycleSpec {
+                    feature,
+                    stage,
+                    backfill: None,
+                    batch_size: None,
+                    sync: false,
+                    reverse: None,
+                }))
             }
             (None, Some(block)) => {
                 let bctx = format!("{ctx}, {key}");
-                let allowed: &[&str] =
-                    if key == "from" { &["feature", "backfill", "batch_size"] } else { &["feature"] };
+                let allowed: &[&str] = if key == "from" {
+                    &["feature", "backfill", "batch_size", "sync", "reverse"]
+                } else {
+                    &["feature"]
+                };
                 check_attrs(&block.body, &bctx, allowed)?;
                 let Some(expr) = attr(&block.body, "feature") else {
                     return Err(invalid(format!("{bctx}: missing `feature`")));
@@ -307,7 +323,30 @@ impl Features {
                         return Err(invalid(format!("{bctx}: `batch_size` must be a positive whole number")));
                     }
                 };
-                Ok(Some(LifecycleSpec { feature, stage, backfill, batch_size }))
+                let sync = match attr(&block.body, "sync") {
+                    None => false,
+                    Some(Expression::Bool(b)) => *b,
+                    Some(_) => return Err(invalid(format!("{bctx}: `sync` must be true or false"))),
+                };
+                if sync && backfill.is_none() {
+                    return Err(invalid(format!(
+                        "{bctx}: `sync` needs `backfill` (what the new column follows)"
+                    )));
+                }
+                let reverse = match attr(&block.body, "reverse") {
+                    None => None,
+                    Some(_) if !sync => {
+                        return Err(invalid(format!("{bctx}: `reverse` only applies with `sync = true`")));
+                    }
+                    Some(Expression::FuncCall(call)) if call.name.name.as_str() == "sql" => {
+                        match call.args.as_slice() {
+                            [Expression::String(s)] => Some(s.clone()),
+                            _ => return Err(invalid(format!("{bctx}: sql() takes one string argument"))),
+                        }
+                    }
+                    Some(_) => return Err(invalid(format!("{bctx}: `reverse` must be sql(\"...\")"))),
+                };
+                Ok(Some(LifecycleSpec { feature, stage, backfill, batch_size, sync, reverse }))
             }
             (None, None) => Ok(None),
         }
@@ -317,7 +356,7 @@ impl Features {
     pub fn presence(&self, body: &Body, ctx: &str) -> Result<Presence> {
         let enabled = attr(body, "enabled").map_or(Ok(true), |e| self.eval(e, ctx))?;
         let mut p = Presence { present: enabled, ..Presence::default() };
-        if let Some(LifecycleSpec { feature, stage: at, backfill, batch_size }) =
+        if let Some(LifecycleSpec { feature, stage: at, backfill, batch_size, sync, reverse }) =
             self.lifecycle_spec(body, "from", Stage::Expand, ctx)?
         {
             let current = self.stage(&feature).unwrap_or(Stage::Off);
@@ -330,6 +369,9 @@ impl Features {
             // Backfills run on entering expand and migrate; at contract the source may be gone.
             p.backfill = backfill.filter(|_| current < Stage::Contract);
             p.batch_size = batch_size;
+            // Triggers only while both app versions may run.
+            p.sync = sync && current < Stage::Contract;
+            p.reverse = reverse;
             p.bound_by.push(feature);
         }
         if let Some(LifecycleSpec { feature, stage: at, .. }) =

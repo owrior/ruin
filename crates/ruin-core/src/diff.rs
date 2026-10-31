@@ -34,6 +34,17 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
         }
     }
 
+    for sync in desired.syncs.values() {
+        if !current.syncs.contains_key(&sync.name) {
+            ops.push(LogicalOp::CreateSync { sync: sync.clone() });
+        }
+    }
+    for sync in current.syncs.values() {
+        if !desired.syncs.contains_key(&sync.name) {
+            ops.push(LogicalOp::DropSync { sync: sync.clone() });
+        }
+    }
+
     for view in desired.views.values() {
         match current.views.get(&view.name) {
             None => ops.push(LogicalOp::CreateView { view: view.clone() }),

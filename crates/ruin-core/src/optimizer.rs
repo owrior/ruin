@@ -19,7 +19,12 @@ pub trait OptimizerRule {
 }
 
 pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
-    vec![Box::new(FoldIntoRebuild), Box::new(RecreateDependentViews), Box::new(DependencyOrder)]
+    vec![
+        Box::new(FoldIntoRebuild),
+        Box::new(RestoreTriggersAfterRebuild),
+        Box::new(RecreateDependentViews),
+        Box::new(DependencyOrder),
+    ]
 }
 
 pub fn optimize(mut plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
@@ -71,6 +76,41 @@ impl OptimizerRule for FoldIntoRebuild {
                     }
                 }
                 ops.push(LogicalOp::RebuildTable { from: from.clone(), to });
+            }
+        }
+        Ok(LogicalPlan::from_ops(ops))
+    }
+}
+
+/// A table rebuild drops the table and with it its triggers. Re-creates the sync triggers the
+/// desired schema has on each rebuilt table (dropping such a trigger first is unnecessary; drops
+/// of sync triggers use IF EXISTS).
+pub struct RestoreTriggersAfterRebuild;
+
+impl OptimizerRule for RestoreTriggersAfterRebuild {
+    fn name(&self) -> &'static str {
+        "restore_triggers_after_rebuild"
+    }
+
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        let rebuilt: BTreeSet<String> = ops
+            .iter()
+            .filter_map(|op| match op {
+                LogicalOp::RebuildTable { to, .. } => Some(to.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let created: BTreeSet<String> = ops
+            .iter()
+            .filter_map(|op| match op {
+                LogicalOp::CreateSync { sync } => Some(sync.name.clone()),
+                _ => None,
+            })
+            .collect();
+        for sync in ctx.desired.syncs.values() {
+            if rebuilt.contains(&sync.table) && !created.contains(&sync.name) {
+                ops.push(LogicalOp::CreateSync { sync: sync.clone() });
             }
         }
         Ok(LogicalPlan::from_ops(ops))
@@ -160,6 +200,8 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
             | LogicalOp::RecreateEnum { .. }
             | LogicalOp::Backfill { .. }
             | LogicalOp::VerifyFilled { .. }
+            | LogicalOp::CreateSync { .. }
+            | LogicalOp::DropSync { .. }
     )
 }
 
@@ -234,7 +276,8 @@ fn phase(op: &LogicalOp) -> u8 {
         LogicalOp::RenameTable { .. }
         | LogicalOp::RenameColumn { .. }
         | LogicalOp::DropView { .. }
-        | LogicalOp::VerifyFilled { .. } => 0,
+        | LogicalOp::VerifyFilled { .. }
+        | LogicalOp::DropSync { .. } => 0,
         LogicalOp::DropForeignKey { .. }
         | LogicalOp::DropIndex { .. }
         | LogicalOp::DropCheck { .. }
@@ -251,7 +294,7 @@ fn phase(op: &LogicalOp) -> u8 {
         | LogicalOp::AddCheck { .. }
         | LogicalOp::AddUnique { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
-        LogicalOp::Backfill { .. } => 5,
+        LogicalOp::Backfill { .. } | LogicalOp::CreateSync { .. } => 5,
         LogicalOp::CreateView { .. } => 7,
         LogicalOp::DropEnum { .. } => 8,
     }
@@ -386,10 +429,22 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (VerifyFilled { .. }, _) => true,
         (RenameTable { .. } | RenameColumn { .. }, VerifyFilled { .. }) => true,
         (_, VerifyFilled { .. }) => false,
+        // Sync triggers go in once the columns exist (and before backfilling, so rows written
+        // meanwhile are covered), and come out before columns they read change or go.
+        (AddColumn { .. } | RebuildTable { .. } | CreateTable { .. }, CreateSync { .. }) => true,
+        (CreateSync { .. }, Backfill { .. }) => true,
+        // Dropping a sync trigger precedes even a rebuild of its table (an exception to "a
+        // rebuild comes first"): the trigger reads columns the rebuild may remove.
+        (RebuildTable { .. }, DropSync { .. }) => false,
+        (
+            DropSync { .. },
+            DropColumn { .. } | AlterColumn { .. } | RebuildTable { .. } | RenameColumn { .. },
+        ) => true,
         // A backfill runs once its column exists, before the column is tightened and before
         // its source column is dropped.
         (AddColumn { .. } | RebuildTable { .. } | CreateTable { .. }, Backfill { .. }) => true,
-        (Backfill { .. }, AlterColumn { .. } | DropColumn { .. }) => true,
+        (Backfill { column, .. }, AlterColumn { to, .. }) => *column == to.name,
+        (Backfill { .. }, DropColumn { .. }) => true,
         // Renames come first: everything else already uses the new names. A table rename
         // precedes column renames on it; column renames are independent of each other.
         (RenameTable { .. }, _) => true,

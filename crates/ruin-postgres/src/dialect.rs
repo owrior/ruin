@@ -1,10 +1,13 @@
+use ruin_core::lifecycle::BackfillSource;
 use ruin_core::logical::{Hazard, LogicalOp};
 use ruin_core::physical::Statement;
+use ruin_core::schema::SyncTrigger;
 use ruin_core::schema::{Column, Schema};
 use ruin_core::sql::lower_standard;
 use ruin_core::sql::{SqlWriter, strip_wrapping_parens};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
 use ruin_core::version::{FeatureTable, Version};
+use ruin_core::views::qualify_columns;
 use ruin_core::{Capabilities, Dialect, Error, Result};
 
 /// Names as written by users and as reported by `format_type()` / `information_schema`.
@@ -52,9 +55,14 @@ pub const LATEST_VERSION: Version = Version::new(18, 0, 0);
 enum Feature {
     /// `ADD COLUMN ... DEFAULT <constant>` without rewriting the table.
     FastColumnDefault,
+    /// `CREATE TRIGGER ... EXECUTE FUNCTION` (before 11: `EXECUTE PROCEDURE`).
+    ExecuteFunction,
 }
 
-const FEATURES: FeatureTable<Feature> = FeatureTable(&[(Feature::FastColumnDefault, Version::new(11, 0, 0))]);
+const FEATURES: FeatureTable<Feature> = FeatureTable(&[
+    (Feature::FastColumnDefault, Version::new(11, 0, 0)),
+    (Feature::ExecuteFunction, Version::new(11, 0, 0)),
+]);
 
 #[derive(Debug, Clone, Copy)]
 pub struct PostgresDialect {
@@ -62,6 +70,70 @@ pub struct PostgresDialect {
 }
 
 impl PostgresDialect {
+    /// A `BEFORE INSERT OR UPDATE` trigger function that sets the incoming row: on insert it
+    /// fills whichever column is missing; on update it carries a change to the source over to the
+    /// new column, or (with a reverse) an independent change to the new column back to the old.
+    fn create_sync(&self, sync: &SyncTrigger) -> Result<Vec<String>> {
+        let q = |c: &str| self.quote_ident(c);
+        let on_new = |source: &BackfillSource| -> Result<String> {
+            match source {
+                BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
+                BackfillSource::Sql(s) => qualify_columns(s, "NEW", &sync.columns).ok_or_else(|| {
+                    Error::Schema(format!("{}: cannot parse backfill expression `{s}`", sync.name))
+                }),
+            }
+        };
+        let Some(source) = &sync.source else {
+            return Err(Error::Schema(format!("{}: sync trigger without a source", sync.name)));
+        };
+        let new = format!("NEW.{}", q(&sync.column));
+        let old_new = format!("OLD.{}", q(&sync.column));
+        let value = on_new(source)?;
+
+        let mut insert = vec![format!("IF {new} IS NULL THEN {new} := {value}; END IF;")];
+        let changed: Vec<String> =
+            sync.source_columns().iter().map(|c| format!("NEW.{0} IS DISTINCT FROM OLD.{0}", q(c))).collect();
+        let mut update = Vec::new();
+        if !changed.is_empty() {
+            update.push(format!(
+                "IF ({}) AND {new} IS NOT DISTINCT FROM {old_new} THEN {new} := {value};",
+                changed.join(" OR ")
+            ));
+        }
+        if let Some(rev) = &sync.reverse {
+            let target = format!("NEW.{}", q(&rev.column));
+            let old_target = format!("OLD.{}", q(&rev.column));
+            let rev_value = on_new(&rev.value)?;
+            insert.push(format!("IF {target} IS NULL THEN {target} := {rev_value}; END IF;"));
+            // Only an independent change: the backfill's own writes match the source.
+            let keyword = if update.is_empty() { "IF" } else { "ELSIF" };
+            update.push(format!(
+                "{keyword} {new} IS DISTINCT FROM {old_new} AND {target} IS NOT DISTINCT FROM {old_target} \
+                 AND {new} IS DISTINCT FROM {value} THEN {target} := {rev_value};"
+            ));
+        }
+        if !update.is_empty() {
+            update.push("END IF;".into());
+        }
+
+        let f = q(&sync.name);
+        let body = format!(
+            "BEGIN\n  IF TG_OP = 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;\n  RETURN NEW;\nEND",
+            insert.join("\n    "),
+            if update.is_empty() { "NULL;".to_string() } else { update.join("\n    ") }
+        );
+        let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
+        Ok(vec![
+            format!(
+                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS $ruin$\n{body}\n$ruin$"
+            ),
+            format!(
+                "CREATE TRIGGER {f} BEFORE INSERT OR UPDATE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
+                q(&sync.table)
+            ),
+        ])
+    }
+
     pub fn new(version: Version) -> Result<Self> {
         if version < MIN_VERSION {
             return Err(Error::UnsupportedVersion {
@@ -226,6 +298,19 @@ impl Dialect for PostgresDialect {
                 sql.push(format!("DROP TYPE {}", self.quote_ident(&old)));
                 Ok(sql.into_iter().map(Statement::from).collect())
             }
+            LogicalOp::CreateSync { sync } => {
+                Ok(self.create_sync(sync)?.into_iter().map(Statement::from).collect())
+            }
+            LogicalOp::DropSync { sync } => {
+                let f = self.quote_ident(&sync.name);
+                Ok(vec![
+                    Statement::from(format!(
+                        "DROP TRIGGER IF EXISTS {f} ON {}",
+                        self.quote_ident(&sync.table)
+                    )),
+                    Statement::from(format!("DROP FUNCTION IF EXISTS {f}()")),
+                ])
+            }
             _ => lower_standard(self, op),
         }
     }
@@ -319,6 +404,21 @@ mod tests {
         assert_eq!(d.normalize_default("CURRENT_TIMESTAMP"), "CURRENT_TIMESTAMP");
         assert_eq!(d.normalize_default("(a) + (b)"), "(a) + (b)");
         assert_eq!(d.normalize_default("now()"), "now()");
+    }
+
+    #[test]
+    fn trigger_syntax_follows_the_version() {
+        let sync = SyncTrigger {
+            column: "b".into(),
+            source: Some(BackfillSource::Column("a".into())),
+            columns: vec!["a".into(), "b".into()],
+            ..SyncTrigger::named("_ruin_sync_t_b_0", "t")
+        };
+        let sql = |major| {
+            PostgresDialect::new(Version::new(major, 0, 0)).unwrap().create_sync(&sync).unwrap().join("\n")
+        };
+        assert!(sql(17).contains("EXECUTE FUNCTION"), "{}", sql(17));
+        assert!(sql(10).contains("EXECUTE PROCEDURE"), "{}", sql(10));
     }
 
     #[test]

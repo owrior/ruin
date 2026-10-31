@@ -87,6 +87,14 @@ JOIN pg_class rt ON rt.oid = c.confrelid
 WHERE c.conrelid = $1 AND c.contype = 'f'
 ORDER BY c.conname";
 
+const SYNC_TRIGGERS: &str = r"
+SELECT t.tgname::text, c.relname::text
+FROM pg_trigger t
+JOIN pg_class c ON c.oid = t.tgrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE NOT t.tgisinternal AND n.nspname = current_schema() AND t.tgname LIKE '\_ruin\_sync\_%'
+ORDER BY 1";
+
 const ENUMS: &str = r"
 SELECT t.typname::text, array_agg(e.enumlabel::text ORDER BY e.enumsortorder)
 FROM pg_type t
@@ -154,6 +162,10 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
                 col.ty = LogicalType::Enum { name: bare.to_string() };
             }
         }
+    }
+    for row in client.query(SYNC_TRIGGERS, &[]).map_err(pg_err)? {
+        let name: String = row.get(0);
+        schema.syncs.insert(name.clone(), ruin_core::SyncTrigger::named(name, row.get::<_, String>(1)));
     }
     for row in client.query(VIEWS, &[]).map_err(pg_err)? {
         let name: String = row.get(0);

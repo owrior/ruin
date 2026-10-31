@@ -1,9 +1,11 @@
+use ruin_core::lifecycle::BackfillSource;
 use ruin_core::logical::LogicalOp;
 use ruin_core::physical::Statement;
-use ruin_core::schema::{Column, Schema, Table};
+use ruin_core::schema::{Column, Schema, SyncTrigger, Table};
 use ruin_core::sql::{SqlWriter, lower_standard};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
 use ruin_core::version::{FeatureTable, Version};
+use ruin_core::views::qualify_columns;
 use ruin_core::{Capabilities, Dialect, Error, Result};
 
 /// Native spellings SQLite users write, mapped to neutral families. SQLite accepts any type name,
@@ -253,7 +255,9 @@ impl Dialect for SqliteDialect {
             | LogicalOp::DropView { .. }
             | LogicalOp::RebuildTable { .. }
             | LogicalOp::Backfill { .. }
-            | LogicalOp::VerifyFilled { .. } => true,
+            | LogicalOp::VerifyFilled { .. }
+            | LogicalOp::CreateSync { .. }
+            | LogicalOp::DropSync { .. } => true,
             // Never planned: SQLite has no native enums.
             LogicalOp::CreateEnum { .. }
             | LogicalOp::DropEnum { .. }
@@ -280,6 +284,20 @@ impl Dialect for SqliteDialect {
     }
 
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
+        if let LogicalOp::CreateSync { sync } = op {
+            return Ok(self.create_sync(sync)?.into_iter().map(Statement::from).collect());
+        }
+        if let LogicalOp::DropSync { sync } = op {
+            return Ok(SYNC_SUFFIXES
+                .iter()
+                .map(|suffix| {
+                    Statement::from(format!(
+                        "DROP TRIGGER IF EXISTS {}",
+                        self.quote_ident(&format!("{}{suffix}", sync.name))
+                    ))
+                })
+                .collect());
+        }
         let LogicalOp::RebuildTable { from, to } = op else {
             let mut stmts = lower_standard(self, op)?;
             // Everything, batches included, runs in the plan's single transaction (see
@@ -308,6 +326,85 @@ impl Dialect for SqliteDialect {
             sql.push(self.create_index(&to.name, index));
         }
         Ok(sql.into_iter().map(Statement::from).collect())
+    }
+}
+
+/// SQLite needs one trigger per event; each sync trigger is up to three, named with these.
+pub(crate) const SYNC_SUFFIXES: [&str; 3] = ["_ins", "_fwd", "_rev"];
+
+impl SqliteDialect {
+    /// `BEFORE` triggers cannot modify the row in SQLite, so these are `AFTER` triggers that
+    /// update it, guarded by `WHEN` so each fires only on the change it handles (and SQLite does
+    /// not re-fire triggers from within triggers by default).
+    fn create_sync(&self, sync: &SyncTrigger) -> Result<Vec<String>> {
+        let q = |c: &str| self.quote_ident(c);
+        let Some(source) = &sync.source else {
+            return Err(Error::Schema(format!("{}: sync trigger without a source", sync.name)));
+        };
+        let in_row = |s: &BackfillSource| match s {
+            BackfillSource::Column(c) => q(c),
+            BackfillSource::Sql(e) => format!("({e})"),
+        };
+        let on_new = |s: &BackfillSource| -> Result<String> {
+            match s {
+                BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
+                BackfillSource::Sql(e) => {
+                    qualify_columns(e, "NEW", &sync.columns).map(|e| format!("({e})")).ok_or_else(|| {
+                        Error::Schema(format!("{}: cannot parse backfill expression `{e}`", sync.name))
+                    })
+                }
+            }
+        };
+        let t = q(&sync.table);
+        let new = q(&sync.column);
+        let row = if sync.key.is_empty() {
+            "rowid = NEW.rowid".to_string()
+        } else {
+            sync.key.iter().map(|k| format!("{0} = NEW.{0}", q(k))).collect::<Vec<_>>().join(" AND ")
+        };
+        let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
+        let value = in_row(source);
+
+        let mut sets = vec![format!("{new} = coalesce({new}, {value})")];
+        let mut missing = vec![format!("NEW.{new} IS NULL")];
+        if let Some(rev) = &sync.reverse {
+            let target = q(&rev.column);
+            sets.push(format!("{target} = coalesce({target}, {})", in_row(&rev.value)));
+            missing.push(format!("NEW.{target} IS NULL"));
+        }
+        let mut sql = vec![format!(
+            "CREATE TRIGGER {} AFTER INSERT ON {t} WHEN {} BEGIN UPDATE {t} SET {} WHERE {row}; END",
+            name("_ins"),
+            missing.join(" OR "),
+            sets.join(", ")
+        )];
+
+        let sources = sync.source_columns();
+        if !sources.is_empty() {
+            let changed: Vec<String> =
+                sources.iter().map(|c| format!("NEW.{0} IS NOT OLD.{0}", q(c))).collect();
+            let of: Vec<String> = sources.iter().map(|c| q(c)).collect();
+            sql.push(format!(
+                "CREATE TRIGGER {} AFTER UPDATE OF {} ON {t} WHEN ({}) AND NEW.{new} IS OLD.{new} \
+                 BEGIN UPDATE {t} SET {new} = {value} WHERE {row}; END",
+                name("_fwd"),
+                of.join(", "),
+                changed.join(" OR ")
+            ));
+        }
+        if let Some(rev) = &sync.reverse {
+            let target = q(&rev.column);
+            // Only an independent change: the backfill's own writes match the source.
+            sql.push(format!(
+                "CREATE TRIGGER {} AFTER UPDATE OF {new} ON {t} \
+                 WHEN NEW.{new} IS NOT OLD.{new} AND NEW.{target} IS OLD.{target} AND NEW.{new} IS NOT {} \
+                 BEGIN UPDATE {t} SET {target} = {} WHERE {row}; END",
+                name("_rev"),
+                on_new(source)?,
+                in_row(&rev.value)
+            ));
+        }
+        Ok(sql)
     }
 }
 

@@ -38,9 +38,11 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
 - **E2** (done): batched, resumable backfill (primary key or row id, skipping NULL sources,
   per-batch commits on Postgres), checks before contract tightens columns, and apply reporting
   rows backfilled.
-- **E3** (next): dual-write triggers (SQLite, Postgres). These close E1's gap, where a row an old app
-  updates after it was copied keeps the stale copy, and remove the need to relax `NOT NULL`.
-- **E4**: recipes (rename, change type, add `NOT NULL`, split table).
+- **E3** (done): dual-write sync triggers (`from { sync = true }`) for Postgres and SQLite,
+  closing E1's stale-copy gap; restored after SQLite rebuilds. `NOT NULL` stays relaxed, since
+  SQLite triggers can't fill a row before the check. Early `NOT NULL` on Postgres is a possible
+  refinement.
+- **E4** (next): recipes (rename, change type, add `NOT NULL`, split table).
   - *Deferred here:* renaming a column used in a check expression can cause a harmless drop
     and re-add of the check on Postgres. Rewrite expression identifiers as part of the rename
     recipe.

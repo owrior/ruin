@@ -3,9 +3,9 @@
 # Each environment moves through the stages independently (see ruin.toml):
 #
 #   off       only `email` exists
-#   expand    `email_address` is added and filled from `email`; both columns accept NULL so
-#             old and new app versions can both write
-#   migrate   catch-up backfill for rows old app instances wrote meanwhile
+#   expand    `email_address` is added and filled from `email`; triggers keep the two columns
+#             in step whichever app version writes; both accept NULL meanwhile
+#   migrate   catch-up backfill (a safety net; the triggers already cover new writes)
 #   contract  `email` is dropped and `email_address` becomes NOT NULL
 #
 # Try: ruin features, ruin plan -e staging, ruin plan -F email_rename=migrate
@@ -33,6 +33,7 @@ table "users" {
     from {
       feature  = email_rename.expand
       backfill = column.email
+      sync     = true
     }
   }
 

@@ -19,6 +19,69 @@ pub struct Schema {
     pub views: BTreeMap<String, View>,
     #[serde(default)]
     pub enums: BTreeMap<String, Enum>,
+    /// Dual-write triggers ruin maintains during a lifecycle migration, by name.
+    #[serde(default)]
+    pub syncs: BTreeMap<String, SyncTrigger>,
+}
+
+/// Keeps a column added by a lifecycle feature in step with the column it replaces while old and
+/// new app versions both write: writes to the source fill the new column, and (with `reverse`)
+/// writes to the new column fill the source.
+///
+/// The name embeds a hash of the definition, so a changed definition is a different trigger.
+/// Introspection only recovers `name` and `table`; triggers are compared by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncTrigger {
+    pub name: String,
+    pub table: String,
+    /// The new column.
+    #[serde(default)]
+    pub column: String,
+    /// Value for the new column, from the row.
+    #[serde(default)]
+    pub source: Option<crate::lifecycle::BackfillSource>,
+    /// Old column and the value for it, from the row.
+    #[serde(default)]
+    pub reverse: Option<SyncReverse>,
+    /// Columns identifying a row (primary key), for engines whose triggers update by key.
+    #[serde(default)]
+    pub key: Vec<String>,
+    /// The table's columns, for qualifying expressions inside trigger bodies.
+    #[serde(default)]
+    pub columns: Vec<String>,
+}
+
+impl SyncTrigger {
+    /// As recovered by introspection: name and table only.
+    pub fn named(name: impl Into<String>, table: impl Into<String>) -> Self {
+        SyncTrigger {
+            name: name.into(),
+            table: table.into(),
+            column: String::new(),
+            source: None,
+            reverse: None,
+            key: Vec::new(),
+            columns: Vec::new(),
+        }
+    }
+
+    /// Columns the source value reads (what an update must change for the new column to follow).
+    pub fn source_columns(&self) -> Vec<String> {
+        match &self.source {
+            Some(crate::lifecycle::BackfillSource::Column(c)) => vec![c.clone()],
+            Some(crate::lifecycle::BackfillSource::Sql(s)) => crate::views::referenced_columns(s)
+                .into_iter()
+                .filter(|c| self.columns.iter().any(|t| t.eq_ignore_ascii_case(c)))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReverse {
+    pub column: String,
+    pub value: crate::lifecycle::BackfillSource,
 }
 
 /// A named enumerated type. Value order is significant.
