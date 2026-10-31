@@ -435,6 +435,19 @@ pub fn recipe_tighten(db: &mut dyn Database) -> String {
     format!("=== expand\n{}\n=== contract\n{}", expand.logical.explain(), contract.logical.explain())
 }
 
+/// Enum columns reject values outside the enum: natively where the engine has enum types,
+/// through a generated check elsewhere.
+pub fn enum_values_are_enforced(db: &mut dyn Database) {
+    let desired = load(&fixtures_dir().join("enums_add_values/to.hcl"));
+    apply_converged(db, &desired, &PlanOptions::default());
+    db.execute_script("INSERT INTO posts (id, status, visibility) VALUES (1, 'draft', 'public')").unwrap();
+    assert!(
+        db.execute_script("INSERT INTO posts (id, status, visibility) VALUES (2, 'deleted', 'public')")
+            .is_err(),
+        "a value outside the enum was accepted"
+    );
+}
+
 /// Changes made outside ruin show up in the next plan.
 pub fn drift_is_detected(db: &mut dyn Database) {
     let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
@@ -557,6 +570,13 @@ macro_rules! fixture_tests {
         fn recipe_tighten() {
             let mut db = $db;
             ::insta::assert_snapshot!("recipe_tighten", $crate::recipe_tighten(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn enum_values_are_enforced() {
+            let mut db = $db;
+            $crate::enum_values_are_enforced(&mut *db);
         }
 
         #[test]

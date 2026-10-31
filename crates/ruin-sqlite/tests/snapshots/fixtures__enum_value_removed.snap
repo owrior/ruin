@@ -2,5 +2,19 @@
 source: crates/ruin-sqlite/tests/fixtures.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_removed))"
 ---
+#0 ± rebuild table posts
+      + check posts_status_enum: "status" IN ('draft', 'published')
+      ! table rewrite: posts is recreated and its rows copied
 
-Plan: 0 to add, 0 to change, 0 to destroy.
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_posts" (
+  "id" INTEGER NOT NULL,
+  "status" TEXT NOT NULL DEFAULT 'draft',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "posts_status_enum" CHECK ("status" IN ('draft', 'published'))
+);
+INSERT INTO "_ruin_new_posts" ("id", "status") SELECT "id", "status" FROM "posts";
+DROP TABLE "posts";
+ALTER TABLE "_ruin_new_posts" RENAME TO "posts";

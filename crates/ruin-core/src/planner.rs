@@ -106,6 +106,9 @@ pub fn plan(
     current_n.normalize();
     let mut desired_n = desired.clone();
     desired_n.normalize();
+    if !dialect.capabilities().native_enums {
+        add_enum_checks(&mut desired_n, dialect);
+    }
     crate::views::resolve_dependencies(&mut current_n);
     crate::views::resolve_dependencies(&mut desired_n);
     // From here on, "current" means current with renames applied.
@@ -162,10 +165,26 @@ pub fn plan(
         logical,
         physical,
         deferred,
-        expression_sources: expression_sources(desired),
+        expression_sources: expression_sources(&desired_n),
         feature_stages: options.feature_stages.clone(),
         recorded_stages: options.recorded_stages.clone(),
     })
+}
+
+/// Engines without enum types enforce enum columns with a generated check instead:
+/// `<table>_<column>_enum`, `column IN ('a', 'b')`. Changing the values changes the check.
+fn add_enum_checks(schema: &mut Schema, dialect: &dyn Dialect) {
+    let enums = schema.enums.clone();
+    for table in schema.tables.values_mut() {
+        for col in table.columns.values() {
+            let crate::types::LogicalType::Enum { name } = &col.ty else { continue };
+            let Some(e) = enums.get(name) else { continue };
+            let values: Vec<String> = e.values.iter().map(|v| dialect.quote_literal(v)).collect();
+            let check_name = format!("{}_{}_enum", table.name, col.name);
+            let expr = format!("{} IN ({})", dialect.quote_ident(&col.name), values.join(", "));
+            table.checks.insert(check_name.clone(), crate::schema::Check { name: check_name, expr });
+        }
+    }
 }
 
 /// Adds every table and column that `desired` would drop back into it, so the diff contains no
