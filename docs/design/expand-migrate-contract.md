@@ -69,9 +69,14 @@ table "users" {
 email_rename = "expand"
 ```
 
-- `from` / `until` take a reference (`email_rename`, `email_rename.migrate`, or the long form
-  `feature.email_rename.expand`), either as an attribute or as a block. The block form is where
-  `backfill` lives, since it says where the new column's data comes from.
+- The feature is always named by one keyword, `feature`: `from { feature = email_rename }` and
+  the shorthands' `replaces { feature = ... }` / `tighten { feature = ... }`. `until =
+  email_rename` is the one exception, an attribute, since it never says more than the feature.
+- Each has exactly one form. `from` is always a block, because it is where `backfill`, `sync`
+  and `batch_size` live (where the new column's data comes from); a second, attribute form for
+  the cases without them would be two spellings of the same thing. `until` is always an
+  attribute. A reference is `email_rename` or `email_rename.migrate` (the stage defaults to
+  expand for `from` and contract for `until`).
 - They work on tables, columns, indexes, unique constraints, checks, foreign keys, views and enums.
 - Mixing the two kinds is an error: `enabled` on a lifecycle feature, `from`/`until` on an
   on/off one, or an on/off value (`on`) for a lifecycle feature.
@@ -107,9 +112,12 @@ A constraint inherits the lifecycle of the columns it references: one on `email_
 with it, and one on `email` disappears with it. Check expressions are parsed to find their
 columns. No separate annotation is needed, though constraints accept `from`/`until` too.
 
-A constraint on the old column that has no counterpart on the new one (say `unique` on `email`
-but nothing on `email_address`) would silently vanish at contract, so `ruin plan` and
-`ruin validate` warn about it.
+`replaces` carries the old column's constraints to the new one (see Shorthands). In the long
+form, or with `carry_constraints = false`, a constraint on the old column that has no
+counterpart on the new one (say `unique` on `email` but nothing on `email_address`) would
+silently vanish at contract, so `ruin plan` and `ruin validate` warn about it, as they do about
+a foreign key referencing the old column that cannot move (no unique key on the new column, or
+a `using` transform changing the values) and is dropped at contract.
 
 A foreign key *referencing* a column of a copy pair follows the pair rather than the column:
 while both exist it keeps referencing the old column, which is filled (the new one is not
@@ -235,15 +243,33 @@ column "email_address" {
   type = text
   null = false
   replaces {
-    column = column.email
-    via    = email_rename
+    column  = column.email
+    feature = email_rename
   }
 }
 ```
 
 - The old column is removed at contract, and the new one is backfilled from it and synced.
 - With a plain copy, the old column need not be declared: ruin derives it from the new column's
-  definition. Keep declaring any constraints it has; they follow it out.
+  definition. Keep declaring any constraints it has; they follow it out, and are carried over.
+- **Constraints are carried over.** Each unique constraint, index (unique or not), check and
+  foreign key using the old column gets an equivalent using the new column: composite ones with
+  the old column swapped for the new, checks with their expression rewritten. The carried ones
+  are constraints on the new column like any other, so they follow its stage: added at expand
+  with the column (enforced from then on; a not-yet-backfilled row is NULL there, which they all
+  accept, and a backfill that would violate one fails at expand), while the old ones leave at
+  contract with the old column. A foreign key referencing the old column moves to the new one at
+  contract (see above), which the carried unique key makes possible.
+  - Names are deterministic, the same in every environment and at every stage: the old column's
+    name swapped for the new one inside the constraint's name where it appears as a whole
+    `_`-separated word (`users_email_key` -> `users_email_address_key`), else `<name>_<new>`. A
+    name past 63 bytes (Postgres' limit, within MySQL's 64 characters), or one the table already
+    declares, is cut and given a hash suffix.
+  - An equivalent constraint already declared on the new column is not carried again.
+  - `carry_constraints = false` turns this off; the warnings above then apply.
+  - With `using` the new column's values differ: review what is carried (a check may not make
+    sense for the new type) or opt out. Foreign keys referencing the old column cannot follow a
+    transform and are dropped at contract, with a warning.
 - `using = sql("...")` transforms the value (say, a type change). In that case declare the old
   column, since its definition differs. Sync defaults to `"forward"`, or `"bidirectional"` if
   you give `reverse`.
@@ -259,8 +285,8 @@ column "status" {
   type = text
   null = false
   tighten {
-    via  = status_required
-    fill = "draft"   # or sql("..."), or column.other
+    feature = status_required
+    fill    = "draft"   # or sql("..."), or column.other
   }
 }
 ```
@@ -270,7 +296,8 @@ column "status" {
 - Contract verifies there are no NULLs left, then sets `NOT NULL`.
 
 `ruin feature finish` removes the shorthand blocks, the replaced column and the constraints on
-it.
+it, and writes the carried constraints out explicitly (each in the place of the one it was
+carried from), since afterwards nothing derives them.
 
 Separately, instant renames (`renamed_from`) now rewrite check expressions that mention the
 renamed column, as the database itself does, so those checks don't churn.
@@ -310,14 +337,33 @@ configured stage against that record:
   nullable until contract anyway).
 - Saved plans record the stages they were made against and go stale if those change.
 - Contract's drops are destructive, so plain `apply` refuses them; `--allow-destructive` applies
-  them and `--apply-non-destructive` defers them. Deferring them leaves the feature recorded at
+  them and `--apply-non-destructive` defers them. `--allow-destructive=email_rename` approves
+  only the data loss that belongs to that feature (repeatable, or comma-separated): each
+  dropped table or column is attributed to the features bound to it, one by one, so a SQLite
+  rebuild that drops the feature's old column and an unrelated one still refuses the unrelated
+  drop, naming it. Deferring them leaves the feature recorded at
   its previous stage, since the old structures still exist; the next apply with
   `--allow-destructive` completes the move.
+
+## Moving a stage
+
+`ruin feature advance email_rename [-e prod]` reads the stage the environment's database has
+recorded, writes the next one into `[env.prod.features]` of `ruin.toml` (keeping its formatting),
+and then runs the same flow as `ruin apply`: the plan, the confirmation (`--auto-approve` skips
+it), the destructive-change gate (`--allow-destructive[=feature]`, `--apply-non-destructive`).
+Going from the database's record rather than the file means a move that was deferred or never
+applied is not skipped. It refuses at contract, pointing at `ruin feature finish`.
+
+`ruin feature set email_rename <stage>` writes a given stage instead, so it can also roll back;
+backwards moves follow the rules above, with the same messages. Either way, if the apply fails or
+is declined, `ruin.toml` is put back as it was, so the file never claims a stage the database
+did not reach.
 
 ## Seeing what is in progress
 
 - Plans label each operation with its feature (`[email_rename]`). The plan header lists the
-  migrations in progress for that environment, with the next step for each.
+  migrations in progress for that environment, with the next step for each as a command
+  (`ruin feature advance email_rename -e prod`).
 - `ruin features` shows every feature in every environment and flags lifecycle features that are
   *in progress* or *ready to finish*. `--live` also reads each database's recorded stage and
   shows mismatches: a feature is only ready to finish once every database has recorded
@@ -336,6 +382,8 @@ are dead code. `ruin validate` points this out, and `ruin feature finish <name>`
 - It deletes elements marked `until` the feature, and the constraints on them, including those
   on an old column `replaces` derived without a declaration.
 - It drops `from` bindings, so those elements become permanent.
+- It writes out what ruin derived at contract: constraints `replaces` carried, and foreign keys
+  referencing a removed column pointed at its replacement (or deleted, if they were dropped).
 - It removes the feature block and its `ruin.toml` entries.
 - Edits preserve formatting (via `hcl-edit` and `toml_edit`). It shows a diff and asks first.
 - It refuses unless every environment is at contract (`--force` overrides). `--check-db` also
@@ -358,7 +406,7 @@ shows its own shape, so apps don't need to know about both columns.
 
 ## Open questions
 
-- Should reaching contract count as approval for that feature's own drops, instead of needing
-  `--allow-destructive`?
+- Should reaching contract count as approval for that feature's own drops? For now the approval
+  is explicit but can be scoped: `--allow-destructive=<feature>`.
 - How should two lifecycle features touching the same column interact? Probably reject it.
 - Splitting a table needs an `INSERT ... SELECT` backfill.

@@ -15,17 +15,19 @@ table "users" {
   column "id" { type = int }
 
   # Rename: the old column is derived from this one, backfilled, kept in sync both ways,
-  # removed at contract. Views reading `email` switch automatically.
+  # removed at contract. Views reading `email` switch automatically, and the unique key below
+  # is carried over to `email_address` (as users_email_address_key).
   column "email_address" {
     type = text
     null = false
     replaces {
-      column = column.email
-      via    = email_rename
+      column  = column.email
+      feature = email_rename
     }
   }
 
   primary_key { columns = [column.id] }
+  unique "users_email_key" { columns = [column.email] }
 }
 
 table "posts" {
@@ -36,8 +38,8 @@ table "posts" {
     type = text
     null = false
     tighten {
-      via  = status_required
-      fill = "draft"
+      feature = status_required
+      fill    = "draft"
     }
   }
 

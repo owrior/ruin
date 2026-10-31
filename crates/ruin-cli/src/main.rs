@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use registry::{connect, connect_or_create};
 use ruin_core::lifecycle::{self, Stage};
-use ruin_core::{Database, Dialect, Hazard, Plan, PlanOptions, Schema, StepKind, state};
+use ruin_core::{Database, DestructiveChange, Dialect, Plan, PlanOptions, Schema, StepKind, state};
 use ruin_hcl::{FeatureOverrides, FeatureValue, FeatureValues, Loaded};
 use serde::Deserialize;
 
@@ -61,18 +61,8 @@ enum Command {
     Apply {
         /// Plan file written by `ruin plan --out`.
         plan: Option<PathBuf>,
-        /// Skip the interactive confirmation.
-        #[arg(long)]
-        auto_approve: bool,
-        /// Apply everything, including changes that delete data.
-        #[arg(long, conflicts_with = "apply_non_destructive")]
-        allow_destructive: bool,
-        /// Apply only the non-destructive changes; defer the rest.
-        #[arg(long)]
-        apply_non_destructive: bool,
-        /// Allow lifecycle features to move more than one stage at once.
-        #[arg(long)]
-        allow_skip: bool,
+        #[command(flatten)]
+        flags: ApplyFlags,
     },
     /// Print the live database schema as HCL.
     Dump,
@@ -103,8 +93,49 @@ enum Command {
     },
 }
 
+/// How `apply` (and the feature commands that apply) handle confirmation and data loss.
+#[derive(clap::Args, Clone, Debug, Default)]
+struct ApplyFlags {
+    /// Skip the interactive confirmation.
+    #[arg(long)]
+    auto_approve: bool,
+    /// Apply changes that delete data: all of them, or with `=FEATURE` only those belonging to
+    /// that lifecycle feature (repeatable, or comma-separated).
+    #[arg(
+        long,
+        value_name = "FEATURE",
+        num_args = 0..=1,
+        require_equals = true,
+        value_delimiter = ',',
+        conflicts_with = "apply_non_destructive"
+    )]
+    allow_destructive: Option<Vec<String>>,
+    /// Apply only the non-destructive changes; defer the rest.
+    #[arg(long)]
+    apply_non_destructive: bool,
+    /// Allow lifecycle features to move more than one stage at once.
+    #[arg(long)]
+    allow_skip: bool,
+}
+
 #[derive(Subcommand)]
 enum FeatureAction {
+    /// Set a feature's value for an environment in ruin.toml (`[env.X.features]`), then apply
+    /// it, as `ruin apply` would. ruin.toml is restored if the apply fails or is declined.
+    Set {
+        name: String,
+        /// A stage (off, expand, migrate, contract) for a lifecycle feature; on or off otherwise.
+        value: String,
+        #[command(flatten)]
+        flags: ApplyFlags,
+    },
+    /// Move a lifecycle feature one stage forward from the stage the environment's database has
+    /// recorded, writing it into ruin.toml and applying it (see `set`).
+    Advance {
+        name: String,
+        #[command(flatten)]
+        flags: ApplyFlags,
+    },
     /// Clean up after a lifecycle feature has reached contract everywhere: delete the old
     /// structures marked `until` it, make `from` structures permanent, and remove the feature
     /// from the schema files and ruin.toml. Shows a diff first.
@@ -154,6 +185,11 @@ impl Cli {
 
     fn env_name(&self) -> &str {
         self.env.as_deref().unwrap_or("dev")
+    }
+
+    /// ` -e <env>` when an environment was named, for commands suggested in messages.
+    fn env_flag(&self) -> String {
+        self.env.as_ref().map(|e| format!(" -e {e}")).unwrap_or_default()
     }
 
     fn env_config(&self) -> Result<Option<EnvConfig>> {
@@ -279,7 +315,8 @@ fn print_features(features: &FeatureValues) {
 }
 
 /// Lifecycle features this plan moves, or that are mid-migration, with what to do next.
-fn print_migrations(plan: &Plan) {
+/// `env_flag` is the `-e <env>` to put in suggested commands (empty for the default).
+fn print_migrations(plan: &Plan, env_flag: &str) {
     let lines: Vec<String> = plan
         .feature_stages
         .iter()
@@ -289,7 +326,7 @@ fn print_migrations(plan: &Plan) {
             let in_progress = matches!(to, Stage::Expand | Stage::Migrate);
             (moving || in_progress).then(|| {
                 let stage = if moving { format!("{from} -> {to}") } else { to.to_string() };
-                format!("  {feature}: {stage}\n    next: {}", to.guidance_after(from, feature))
+                format!("  {feature}: {stage}\n    next: {}", to.guidance_after(from, feature, env_flag))
             })
         })
         .collect();
@@ -300,7 +337,7 @@ fn print_migrations(plan: &Plan) {
         let stage = plan.feature_stages.get(feature).copied().unwrap_or(Stage::Off);
         println!(
             "Note: {feature}'s drops are deferred, so it stays recorded at {stage} rather than contract. \
-             Apply with --allow-destructive to finish the move.\n"
+             Apply with --allow-destructive={feature} to finish the move.\n"
         );
     }
 }
@@ -396,10 +433,6 @@ fn failed_checks(db: &mut dyn Database, plan: &Plan) -> Result<Vec<String>> {
     Ok(failures)
 }
 
-fn destructive_hazards(plan: &Plan) -> Vec<Hazard> {
-    plan.hazards().into_iter().filter(Hazard::is_destructive).collect()
-}
-
 fn confirm() -> Result<bool> {
     print!("Do you want to perform these actions? Only 'yes' will be accepted: ");
     std::io::stdout().flush()?;
@@ -419,7 +452,7 @@ fn main() -> Result<()> {
             let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
             print_features(&desired.features);
             print_warnings(&desired);
-            print_migrations(&plan);
+            print_migrations(&plan, &cli.env_flag());
             print_plan(&plan);
             print_atomicity(db.dialect(), &plan);
             let failures = failed_checks(db.as_mut(), &plan)?;
@@ -432,9 +465,15 @@ fn main() -> Result<()> {
                 }
             }
             if plan.is_destructive() {
+                let features = destructive_features(&plan);
+                let scoped = if features.is_empty() {
+                    String::new()
+                } else {
+                    format!(", --allow-destructive={} (only those features' changes)", features.join(","))
+                };
                 println!(
                     "\nThis plan deletes data. `ruin apply` will refuse it unless given \
-                     --allow-destructive (apply all) or --apply-non-destructive (skip those changes)."
+                     --allow-destructive (apply all){scoped} or --apply-non-destructive (skip those changes)."
                 );
             }
             if let Some(out) = out {
@@ -443,88 +482,8 @@ fn main() -> Result<()> {
             }
         }
 
-        Command::Apply {
-            plan: plan_file,
-            auto_approve,
-            allow_destructive,
-            apply_non_destructive,
-            allow_skip,
-        } => {
-            // A saved plan was made against an existing database; only a fresh apply creates one.
-            let url = cli.url()?;
-            let mut db = if plan_file.is_some() { connect(&url)? } else { connect_or_create(&url)? };
-            let current = state::current_state(db.as_mut())?;
-            let plan = match plan_file {
-                Some(path) => {
-                    if *apply_non_destructive {
-                        bail!(
-                            "--apply-non-destructive cannot filter a saved plan; \
-                             re-plan with `ruin plan --non-destructive --out <file>`"
-                        );
-                    }
-                    let plan = load_plan(path, db.dialect())?;
-                    plan.verify_against(&current)?;
-                    plan.verify_stages(&state::read_feature_stages(db.as_mut())?)?;
-                    plan
-                }
-                None => {
-                    let desired = cli.desired()?;
-                    print_features(&desired.features);
-                    print_warnings(&desired);
-                    let options =
-                        plan_options(db.as_mut(), &current, &desired, *apply_non_destructive, *allow_skip)?;
-                    ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?
-                }
-            };
-            print_migrations(&plan);
-            print_plan(&plan);
-            print_atomicity(db.dialect(), &plan);
-
-            let failures = failed_checks(db.as_mut(), &plan)?;
-            if !failures.is_empty() {
-                bail!("refusing to apply: checks fail:\n  - {}", failures.join("\n  - "));
-            }
-
-            let destructive = destructive_hazards(&plan);
-            if !destructive.is_empty() && !allow_destructive {
-                let list: Vec<_> = destructive.iter().map(|h| format!("  - {h}")).collect();
-                bail!(
-                    "refusing to apply: the plan deletes data:\n{}\n\n\
-                     Re-run with --apply-non-destructive to apply everything else, \
-                     or --allow-destructive to apply all of it.",
-                    list.join("\n")
-                );
-            }
-            if plan.is_empty() && !moves_stages(&plan) {
-                return Ok(());
-            }
-            if plan.is_empty() {
-                // Nothing to run, but the stage still moves: record it, or the next move would be
-                // checked against the old stage.
-                state::apply(db.as_mut(), &plan)?;
-                let stages: Vec<String> = plan
-                    .feature_stages
-                    .iter()
-                    .filter(|(f, s)| plan.recorded_stages.get(*f).copied().unwrap_or(Stage::Off) != **s)
-                    .map(|(f, s)| format!("{f} = {s}"))
-                    .collect();
-                println!("\nRecorded {} (no schema changes needed).", stages.join(", "));
-                return Ok(());
-            }
-            // A saved plan was already reviewed when it was written.
-            if plan_file.is_none() && !auto_approve && !confirm()? {
-                println!("Apply cancelled.");
-                return Ok(());
-            }
-            let report = state::apply(db.as_mut(), &plan)?;
-            let s = plan.logical.summary();
-            println!("\nApply complete! {}.", s.describe("added", "changed", "replaced", "destroyed"));
-            if !plan.deferred.is_empty() {
-                println!("{} destructive change(s) deferred.", plan.deferred.len());
-            }
-            if report.rows > 0 {
-                println!("Backfilled {} row(s) in {} batch(es).", report.rows, report.batches);
-            }
+        Command::Apply { plan: plan_file, flags } => {
+            run_apply(&cli, plan_file.as_deref(), flags, "ruin apply")?;
         }
 
         Command::Dump => {
@@ -603,6 +562,14 @@ fn main() -> Result<()> {
             table.print();
         }
 
+        Command::Feature { action: FeatureAction::Set { name, value, flags } } => {
+            set_feature(&cli, name, Some(value), flags)?;
+        }
+
+        Command::Feature { action: FeatureAction::Advance { name, flags } } => {
+            set_feature(&cli, name, None, flags)?;
+        }
+
         Command::Feature { action: FeatureAction::Finish { name, yes, force, check_db } } => {
             finish_feature(&cli, name, *yes, *force, *check_db)?;
         }
@@ -618,6 +585,160 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// How an apply ended, when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Applied {
+    /// Changes ran, or a stage move was recorded.
+    Done,
+    /// Nothing to do: the database already matches.
+    NoChanges,
+    /// The confirmation was declined.
+    Cancelled,
+}
+
+/// `ruin apply`: plans (or loads `plan_file`), shows the plan, enforces the checks and the
+/// destructive-change gate, confirms, and applies. `rerun` is the command to suggest in
+/// messages (`ruin apply`, `ruin feature advance f -e prod`).
+fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &str) -> Result<Applied> {
+    // A saved plan was made against an existing database; only a fresh apply creates one.
+    let url = cli.url()?;
+    let mut db = if plan_file.is_some() { connect(&url)? } else { connect_or_create(&url)? };
+    let current = state::current_state(db.as_mut())?;
+    let plan = match plan_file {
+        Some(path) => {
+            if flags.apply_non_destructive {
+                bail!(
+                    "--apply-non-destructive cannot filter a saved plan; \
+                     re-plan with `ruin plan --non-destructive --out <file>`"
+                );
+            }
+            let plan = load_plan(path, db.dialect())?;
+            plan.verify_against(&current)?;
+            plan.verify_stages(&state::read_feature_stages(db.as_mut())?)?;
+            plan
+        }
+        None => {
+            let desired = cli.desired()?;
+            print_features(&desired.features);
+            print_warnings(&desired);
+            let options =
+                plan_options(db.as_mut(), &current, &desired, flags.apply_non_destructive, flags.allow_skip)?;
+            ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?
+        }
+    };
+    print_migrations(&plan, &cli.env_flag());
+    print_plan(&plan);
+    print_atomicity(db.dialect(), &plan);
+
+    let failures = failed_checks(db.as_mut(), &plan)?;
+    if !failures.is_empty() {
+        bail!("refusing to apply: checks fail:\n  - {}", failures.join("\n  - "));
+    }
+    check_destructive(&plan, flags.allow_destructive.as_deref(), rerun)?;
+
+    if plan.is_empty() && !moves_stages(&plan) {
+        return Ok(Applied::NoChanges);
+    }
+    if plan.is_empty() {
+        // Nothing to run, but the stage still moves: record it, or the next move would be
+        // checked against the old stage.
+        state::apply(db.as_mut(), &plan)?;
+        let stages: Vec<String> = plan
+            .feature_stages
+            .iter()
+            .filter(|(f, s)| plan.recorded_stages.get(*f).copied().unwrap_or(Stage::Off) != **s)
+            .map(|(f, s)| format!("{f} = {s}"))
+            .collect();
+        println!("\nRecorded {} (no schema changes needed).", stages.join(", "));
+        return Ok(Applied::Done);
+    }
+    // A saved plan was already reviewed when it was written.
+    if plan_file.is_none() && !flags.auto_approve && !confirm()? {
+        println!("Apply cancelled.");
+        return Ok(Applied::Cancelled);
+    }
+    let report = state::apply(db.as_mut(), &plan)?;
+    let s = plan.logical.summary();
+    println!("\nApply complete! {}.", s.describe("added", "changed", "replaced", "destroyed"));
+    if !plan.deferred.is_empty() {
+        println!("{} destructive change(s) deferred.", plan.deferred.len());
+    }
+    if report.rows > 0 {
+        println!("Backfilled {} row(s) in {} batch(es).", report.rows, report.batches);
+    }
+    Ok(Applied::Done)
+}
+
+/// The lifecycle features the plan's destructive changes belong to, sorted.
+fn destructive_features(plan: &Plan) -> Vec<String> {
+    let mut features: Vec<String> = plan.destructive_changes().into_iter().flat_map(|c| c.features).collect();
+    features.sort_unstable();
+    features.dedup();
+    features
+}
+
+/// The destructive-change gate. `approved` is `--allow-destructive`: `None` when not given,
+/// empty when given bare (approves everything), or the features whose changes it approves.
+fn check_destructive(plan: &Plan, approved: Option<&[String]>, rerun: &str) -> Result<()> {
+    let changes = plan.destructive_changes();
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let list = |changes: &[DestructiveChange]| {
+        changes.iter().map(|c| format!("  - {c}")).collect::<Vec<_>>().join("\n")
+    };
+    match approved {
+        Some([]) => Ok(()),
+        None => {
+            // Changes that belong to lifecycle features can be approved feature by feature.
+            let features = destructive_features(plan);
+            let scoped = if features.is_empty() {
+                String::new()
+            } else if changes.iter().all(|c| !c.features.is_empty()) {
+                format!(
+                    "\n\nThese belong to {}: `{rerun} --allow-destructive={}` approves exactly those.",
+                    features.join(", "),
+                    features.join(",")
+                )
+            } else {
+                format!(
+                    "\n\nThe ones marked [{}] can be approved on their own with `{rerun} \
+                     --allow-destructive={}`; the others only with --allow-destructive.",
+                    features.join(", "),
+                    features.join(",")
+                )
+            };
+            bail!(
+                "refusing to apply: the plan deletes data:\n{}\n\n\
+                 Re-run with --apply-non-destructive to apply everything else, \
+                 or --allow-destructive to apply all of it.{scoped}",
+                list(&changes)
+            )
+        }
+        Some(features) => {
+            if let Some(unknown) = features.iter().find(|f| !plan.feature_stages.contains_key(*f)) {
+                bail!(
+                    "--allow-destructive={unknown}: no lifecycle feature `{unknown}` in this plan (known: {})",
+                    plan.feature_stages.keys().cloned().collect::<Vec<_>>().join(", ")
+                );
+            }
+            let unapproved = plan.unapproved_destructive(features);
+            if unapproved.is_empty() {
+                return Ok(());
+            }
+            bail!(
+                "refusing to apply: --allow-destructive={} approves only changes belonging to {}, but the \
+                 plan also deletes data that does not:\n{}\n\n\
+                 Approve these too with --allow-destructive (everything), or take them out of the schema \
+                 files and apply them separately.",
+                features.join(","),
+                features.join(", "),
+                list(&unapproved)
+            )
+        }
+    }
 }
 
 fn load_plan(path: &Path, dialect: &dyn Dialect) -> Result<Plan> {
@@ -811,6 +932,115 @@ fn print_diff(path: &Path, old: &str, new: &str) {
     );
 }
 
+/// `ruin feature set` (`value` given) and `ruin feature advance` (`value` is `None`: one stage
+/// past what the database recorded). Writes the value into `[env.X.features]` of ruin.toml, then
+/// applies like `ruin apply`; ruin.toml is put back if that fails or is declined.
+fn set_feature(cli: &Cli, name: &str, value: Option<&str>, flags: &ApplyFlags) -> Result<()> {
+    let env = cli.env_name().to_string();
+    let config_path = cli.config.display().to_string();
+    if !cli.config.exists() {
+        bail!(
+            "no {config_path} found; `ruin feature set/advance` records the stage in [env.{env}.features] there"
+        );
+    }
+    if !cli.config()?.env.contains_key(&env) {
+        let names: Vec<String> = cli.config()?.env.keys().cloned().collect();
+        bail!("{config_path} has no [env.{env}] (environments: {}); choose one with -e", names.join(", "));
+    }
+    if !cli.uses_env() {
+        bail!(
+            "--url points at another database than [env.{env}], whose stage this would record; \
+             name the environment with -e, or drop --url"
+        );
+    }
+    for flag in &cli.features {
+        if ruin_hcl::parse_flag(flag).is_ok_and(|(f, _)| f == name) {
+            bail!("-F {flag} would override the value being set; drop it");
+        }
+    }
+
+    let desired = cli.desired()?;
+    let Some(decl) = desired.feature_decls.get(name) else {
+        bail!("unknown feature `{name}` (not declared in any schema file)");
+    };
+    let rerun_env = cli.env_flag();
+    let (new_value, describe): (toml_edit::Value, String) = match value {
+        Some(raw) if decl.is_lifecycle() => {
+            let stage: Stage = raw.parse().map_err(anyhow::Error::msg)?;
+            (stage.as_str().into(), format!("\"{stage}\""))
+        }
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "on" | "true" => (true.into(), "true".into()),
+            "off" | "false" => (false.into(), "false".into()),
+            other => bail!("`{name}` is an on/off feature: expected on or off, got `{other}`"),
+        },
+        None => {
+            if !decl.is_lifecycle() {
+                bail!("`{name}` is an on/off feature; use `ruin feature set {name} on|off`");
+            }
+            let mut db = connect(&cli.url()?)
+                .with_context(|| format!("reading the stage {env}'s database has recorded for {name}"))?;
+            let recorded = state::read_feature_stages(db.as_mut())?.get(name).copied().unwrap_or(Stage::Off);
+            let Some(next) = recorded.next() else {
+                bail!(
+                    "{name} is already at contract in {env}'s database. Once every environment is there, \
+                     `ruin feature finish {name}` cleans up the schema files"
+                );
+            };
+            println!("{name}: {env}'s database is at {recorded}; advancing to {next}.\n");
+            (next.as_str().into(), format!("\"{next}\""))
+        }
+    };
+
+    let old = std::fs::read_to_string(&cli.config).with_context(|| format!("reading {config_path}"))?;
+    let mut doc: toml_edit::DocumentMut = old.parse().with_context(|| config_path.clone())?;
+    let Some(env_table) =
+        doc.get_mut("env").and_then(|e| e.get_mut(&env)).and_then(|e| e.as_table_like_mut())
+    else {
+        bail!("{config_path}: [env.{env}] is not a table");
+    };
+    if env_table.get("features").is_none() {
+        let mut features = toml_edit::Table::new();
+        features.set_implicit(false);
+        env_table.insert("features", toml_edit::Item::Table(features));
+    }
+    let Some(features) = env_table.get_mut("features").and_then(|f| f.as_table_like_mut()) else {
+        bail!("{config_path}: [env.{env}.features] is not a table");
+    };
+    let previous = features.get(name).and_then(|v| v.as_value()).map(|v| v.to_string().trim().to_string());
+    features.insert(name, toml_edit::Item::Value(new_value));
+    let new = doc.to_string();
+    if new != old {
+        std::fs::write(&cli.config, &new).with_context(|| format!("writing {config_path}"))?;
+        match previous {
+            Some(prev) => {
+                println!("Set {name} = {describe} in [env.{env}.features] of {config_path} (was {prev}).\n")
+            }
+            None => println!("Set {name} = {describe} in [env.{env}.features] of {config_path}.\n"),
+        }
+    }
+
+    let rerun = match value {
+        Some(raw) => format!("ruin feature set {name} {raw}{rerun_env}"),
+        None => format!("ruin feature advance {name}{rerun_env}"),
+    };
+    let restore = || -> Result<()> {
+        if new != old {
+            std::fs::write(&cli.config, &old).with_context(|| format!("restoring {config_path}"))?;
+            println!("\n{config_path} restored: {name} is back as it was.");
+        }
+        Ok(())
+    };
+    match run_apply(cli, None, flags, &rerun) {
+        Ok(Applied::Cancelled) => restore(),
+        Ok(Applied::Done | Applied::NoChanges) => Ok(()),
+        Err(e) => {
+            restore()?;
+            Err(e)
+        }
+    }
+}
+
 fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool) -> Result<()> {
     let config = cli.config()?;
     let table = FeatureTable::load(&config, check_db)?;
@@ -847,33 +1077,28 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         );
     }
 
-    // Views ruin switches to the new columns at contract: write that SQL into the files.
+    // What ruin derives at contract (switched views, carried constraints, moved foreign keys)
+    // is written into the files, since afterwards there is no feature left to derive it from.
     let mut overrides = cli.feature_overrides()?;
     overrides.insert(name.to_string(), Stage::Contract.to_string());
     let at_contract = ruin_hcl::load(&cli.schema_path()?, &overrides)?;
-    let view_sql: BTreeMap<String, String> = at_contract
-        .bindings
-        .iter()
-        .filter_map(|b| match &b.element {
-            // A view `until` the feature is absent at contract: finishing deletes it instead.
-            lifecycle::Element::View { view } if b.feature == name => {
-                at_contract.schema.views.get(view).map(|v| (view.clone(), v.sql.clone()))
-            }
-            _ => None,
-        })
-        .collect();
+    let inputs = ruin_hcl::finish_inputs(&at_contract, name);
 
     let mut edits: Vec<(PathBuf, String, String)> = Vec::new();
     let mut removed = 0;
     let mut permanent = 0;
     let mut switched = 0;
+    let mut carried = 0;
+    let mut retargeted = 0;
     for file in schema_files(&cli.schema_path()?)? {
         let old = std::fs::read_to_string(&file)?;
         let (new, report) =
-            ruin_hcl::finish_feature(&old, name, &view_sql).with_context(|| file.display().to_string())?;
+            ruin_hcl::finish_feature(&old, name, &inputs).with_context(|| file.display().to_string())?;
         removed += report.removed.len();
         permanent += report.made_permanent.len();
         switched += report.switched_views.len();
+        carried += report.carried.len();
+        retargeted += report.retargeted.len();
         if new != old {
             edits.push((file, old, new));
         }
@@ -904,7 +1129,8 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     }
     println!(
         "\nFinishing {name}: removes {removed} old element(s), makes {permanent} permanent, \
-         switches {switched} view(s) to the new columns."
+         switches {switched} view(s) to the new columns, writes out {carried} carried constraint(s), \
+         moves {retargeted} foreign key(s) to the new columns."
     );
     if !yes {
         print!("Write these changes? Only 'yes' will be accepted: ");
@@ -938,6 +1164,23 @@ mod tests {
             .expect("conflict");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
         assert!(err.to_string().contains("cannot be used with"), "{err}");
+    }
+
+    #[test]
+    fn allow_destructive_optionally_names_features() {
+        let parse = |args: &[&str]| match cli(args).command {
+            Command::Apply { plan, flags } => (plan, flags.allow_destructive),
+            _ => unreachable!(),
+        };
+        assert_eq!(parse(&["apply"]), (None, None));
+        assert_eq!(parse(&["apply", "--allow-destructive"]), (None, Some(vec![])));
+        let names = parse(&["apply", "--allow-destructive=a,b", "--allow-destructive=c"]).1.unwrap();
+        assert_eq!(names, ["a", "b", "c"]);
+        // A value needs `=`, so a plan file after the bare flag stays the plan file.
+        assert_eq!(
+            parse(&["apply", "--allow-destructive", "plan.json"]),
+            (Some(PathBuf::from("plan.json")), Some(vec![]))
+        );
     }
 
     #[test]

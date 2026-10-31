@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature finish.
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive.
 ---
 
 # ruin
@@ -44,12 +44,14 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 | Command | Does |
 |---|---|
 | `ruin plan [-o plan.json] [--non-destructive] [--allow-skip]` | Show changes (and SQL); optionally save the plan. |
-| `ruin apply [plan.json] [--auto-approve] [--allow-destructive \| --apply-non-destructive] [--allow-skip]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. |
+| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--allow-skip]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. |
 | `ruin drift` | Exit 0 in sync, 2 drift, 1 error. |
 | `ruin dump` | Print the live schema as HCL (to adopt an existing database). |
 | `ruin validate` | Check the schema files, including that every lifecycle feature can reach contract. |
 | `ruin diff FROM TO --dialect postgres@14` | Plan between two schema files offline (`sqlite`, `postgres`, `mysql`, optional `@version`). |
 | `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage. |
+| `ruin feature advance NAME [-e ENV] [apply flags]` | Move a lifecycle feature one stage past what the env's database recorded: writes it into ruin.toml, then applies. |
+| `ruin feature set NAME VALUE [-e ENV] [apply flags]` | Set a stage (or on/off) in ruin.toml, then apply. ruin.toml is restored if the apply fails or is declined. |
 | `ruin feature finish NAME [--yes] [--force] [--check-db]` | Clean up a lifecycle feature once it is at contract everywhere. |
 
 `-F name=value` overrides a feature for one run (`-F comments=off`, `-F email_rename=migrate`).
@@ -123,7 +125,9 @@ Edit the HCL, then `ruin plan`, read it, then `ruin apply`. Plan markers: `+` ad
 table rewrite, may fail).
 
 - **Destructive changes.** Plain `apply` refuses them. `--apply-non-destructive` applies
-  everything else and lists what it deferred; `--allow-destructive` applies all.
+  everything else and lists what it deferred; `--allow-destructive` applies all;
+  `--allow-destructive=email_rename` (repeatable, or comma-separated) approves only the changes
+  labelled with that lifecycle feature, and still refuses any other data loss in the plan.
 - **Instant rename:** `renamed_from = "old"` on a table or column, for when no running app
   depends on the old name.
 - **On/off features:** `feature "x" { default = false }` plus `enabled = feature.x` on an
@@ -134,19 +138,23 @@ table rewrite, may fail).
 ## Zero-downtime changes (expand / migrate / contract)
 
 Use these when old and new app versions run at the same time. Declare a lifecycle feature and
-move each environment through `off -> expand -> migrate -> contract`, one stage per apply.
+move each environment through `off -> expand -> migrate -> contract`, one stage per apply:
+`ruin feature advance email_rename -e prod` writes the next stage into ruin.toml and applies it
+(`ruin feature set email_rename expand` names the stage instead).
 
 ```hcl
 feature "email_rename" { lifecycle = true }
 
-# Shorthand: rename (old column derived; backfill, two-way sync, views switched)
+# Shorthand: rename (old column derived; backfill, two-way sync, views switched,
+# constraints carried over)
 column "email_address" {
   type = varchar(255)
   null = false
   replaces {
-    column = column.email
-    via    = email_rename
+    column  = column.email
+    feature = email_rename
     # using = sql("lower(email)")   transform; then declare the old column yourself
+    # carry_constraints = false     don't give the new column the old one's constraints
   }
 }
 
@@ -155,8 +163,8 @@ column "status" {
   type = text
   null = false
   tighten {
-    via  = status_required
-    fill = "draft"
+    feature = status_required
+    fill    = "draft"
   }
 }
 ```
@@ -189,9 +197,19 @@ What each stage does:
 - **migrate:** a catch-up backfill.
 - **contract:** checks that tightened columns have no NULLs (and refuses otherwise), drops the
   old structures, and switches views to the new columns, keeping the views' output names.
-  Needs `--allow-destructive`.
+  Needs `--allow-destructive=email_rename` (approves only this feature's drops).
 - **finish:** once every environment is at contract, `ruin feature finish email_rename`
-  rewrites the files into the final shape. `ruin plan` then shows no changes.
+  rewrites the files into the final shape (carried constraints and moved foreign keys written
+  out). `ruin plan` then shows no changes.
+
+`replaces` carries the old column's constraints over: each unique constraint, index, check
+(expression rewritten) and foreign key on `email` gets an equivalent on `email_address`, present
+from expand, named by swapping the column name inside the constraint's name
+(`users_email_key` -> `users_email_address_key`, else `<name>_<new column>`; cut with a hash
+past 63 bytes). Keep declaring the old column's constraints as they are: the old ones go at
+contract. Foreign keys in other tables referencing `email` move to `email_address` at contract.
+One declared already on the new column is not duplicated. `carry_constraints = false` opts out,
+and plans then warn about each constraint that would vanish.
 
 `ruin features` shows where each environment is. Plans label operations `[feature]` and say
 what to do next.

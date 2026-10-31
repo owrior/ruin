@@ -217,7 +217,7 @@ impl Features {
                     match self.values.get(name.as_str()) {
                         Some(FeatureValue::Flag(on)) => Ok(*on),
                         Some(FeatureValue::Stage(_)) => Err(invalid(format!(
-                            "{ctx}: `{}` is a lifecycle feature; use from = feature.{0}.<stage> or until = ...",
+                            "{ctx}: `{}` is a lifecycle feature; use from {{ feature = {0} }} or until = {0}",
                             name.as_str()
                         ))),
                         None => Err(invalid(format!("{ctx}: unknown feature `{}`", name.as_str()))),
@@ -282,7 +282,9 @@ impl Features {
         Ok((name.to_string(), stage))
     }
 
-    /// `key = <ref>` or `key { feature = <ref> [backfill = ...] }`.
+    /// `until = <ref>` (an attribute: it only ever names the feature) or
+    /// `from { feature = <ref> [backfill = ...] }` (a block: it also says where the data comes
+    /// from). Each has exactly one form, so schemas read the same everywhere.
     fn lifecycle_spec(
         &self,
         body: &Body,
@@ -293,10 +295,14 @@ impl Features {
         let attr_form = attr(body, key);
         let block_form = body.blocks().find(|b| b.identifier.as_str() == key);
         match (attr_form, block_form) {
-            (Some(_), Some(_)) => {
-                Err(invalid(format!("{ctx}: `{key}` given both as an attribute and a block")))
+            (Some(expr), _) if key == "from" => Err(invalid(format!(
+                "{ctx}: `from` is a block: from {{ feature = {} }}",
+                hcl::format::to_string(expr).unwrap_or_else(|_| "<feature>".into())
+            ))),
+            (_, Some(_)) if key == "until" => {
+                Err(invalid(format!("{ctx}: `until` is an attribute: until = <feature>[.<stage>]")))
             }
-            (Some(expr), None) => {
+            (Some(expr), _) => {
                 let (feature, stage) = self.stage_ref(expr, default, &format!("{ctx}, {key}"))?;
                 Ok(Some(LifecycleSpec {
                     feature,
@@ -309,12 +315,7 @@ impl Features {
             }
             (None, Some(block)) => {
                 let bctx = format!("{ctx}, {key}");
-                let allowed: &[&str] = if key == "from" {
-                    &["feature", "backfill", "batch_size", "sync", "reverse"]
-                } else {
-                    &["feature"]
-                };
-                check_attrs(&block.body, &bctx, allowed)?;
+                check_attrs(&block.body, &bctx, &["feature", "backfill", "batch_size", "sync", "reverse"])?;
                 let Some(expr) = attr(&block.body, "feature") else {
                     return Err(invalid(format!("{bctx}: missing `feature`")));
                 };
@@ -362,10 +363,15 @@ impl Features {
         }
     }
 
-    /// `via = <feature>` in the shorthand blocks: a lifecycle feature, no stage.
-    pub fn via(&self, body: &Body, ctx: &str) -> Result<String> {
-        let Some(expr) = attr(body, "via") else {
-            return Err(invalid(format!("{ctx}: missing `via` (the lifecycle feature)")));
+    /// `feature = <name>` in the shorthand blocks: a lifecycle feature, no stage.
+    pub fn shorthand_feature(&self, body: &Body, ctx: &str) -> Result<String> {
+        let Some(expr) = attr(body, "feature") else {
+            if attr(body, "via").is_some() {
+                return Err(invalid(format!(
+                    "{ctx}: unknown attribute `via`; name the feature with `feature = <name>`"
+                )));
+            }
+            return Err(invalid(format!("{ctx}: missing `feature` (the lifecycle feature)")));
         };
         let has_stage = match expr {
             Expression::Traversal(t) => match &t.expr {
@@ -375,23 +381,27 @@ impl Features {
             _ => false,
         };
         if has_stage {
-            return Err(invalid(format!("{ctx}: `via` takes a feature name, without a stage")));
+            return Err(invalid(format!("{ctx}: `feature` takes a feature name, without a stage")));
         }
         Ok(self.stage_ref(expr, Stage::Expand, ctx)?.0)
     }
 
-    /// `replaces { column = column.old, via = f, using = sql(..), reverse = sql(..), sync = .., batch_size = n }`
+    /// `replaces { column = column.old, feature = f, using = sql(..), reverse = sql(..), sync = .., batch_size = n }`
     /// as the equivalent `from` spec, plus the old column's name.
     fn replaces_spec(&self, body: &Body, ctx: &str) -> Result<Option<(LifecycleSpec, String)>> {
         let Some(block) = body.blocks().find(|b| b.identifier.as_str() == "replaces") else {
             return Ok(None);
         };
         let rctx = format!("{ctx}, replaces");
-        check_attrs(&block.body, &rctx, &["column", "via", "using", "reverse", "sync", "batch_size"])?;
+        check_attrs(
+            &block.body,
+            &rctx,
+            &["column", "feature", "using", "reverse", "sync", "batch_size", "carry_constraints"],
+        )?;
         let Some(old) = attr(&block.body, "column").and_then(|e| single_ref(e, "column")) else {
             return Err(invalid(format!("{rctx}: `column` must be column.<name>")));
         };
-        let feature = self.via(&block.body, &rctx)?;
+        let feature = self.shorthand_feature(&block.body, &rctx)?;
         let using = attr(&block.body, "using").map(|e| backfill_source(e, &rctx)).transpose()?;
         let reverse = match attr(&block.body, "reverse") {
             None => None,
@@ -421,7 +431,7 @@ impl Features {
         Ok(Some((LifecycleSpec { feature, stage: Stage::Expand, backfill, batch_size, sync, reverse }, old)))
     }
 
-    /// `tighten { via = f, fill = "..." | 0 | sql("...") | column.x, batch_size = n }`.
+    /// `tighten { feature = f, fill = "..." | 0 | sql("...") | column.x, batch_size = n }`.
     #[allow(clippy::type_complexity)]
     fn tighten_spec(
         &self,
@@ -430,8 +440,8 @@ impl Features {
     ) -> Result<Option<(String, Option<BackfillSource>, Option<u32>)>> {
         let Some(block) = body.blocks().find(|b| b.identifier.as_str() == "tighten") else { return Ok(None) };
         let tctx = format!("{ctx}, tighten");
-        check_attrs(&block.body, &tctx, &["via", "fill", "batch_size"])?;
-        let feature = self.via(&block.body, &tctx)?;
+        check_attrs(&block.body, &tctx, &["feature", "fill", "batch_size"])?;
+        let feature = self.shorthand_feature(&block.body, &tctx)?;
         let fill = match attr(&block.body, "fill") {
             None => None,
             Some(e @ Expression::Traversal(_)) => Some(backfill_source(e, &tctx)?),

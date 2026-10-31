@@ -48,6 +48,28 @@ pub struct Plan {
     /// structures are actually gone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_back: Vec<String>,
+    /// Which lifecycle feature controls which elements, to tell which feature each destructive
+    /// change belongs to (see [`Plan::destructive_changes`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<Binding>,
+}
+
+/// A change that deletes data, with the lifecycle features it belongs to (none for a change no
+/// feature controls, say a column deleted from the schema files).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestructiveChange {
+    pub hazard: Hazard,
+    pub features: Vec<String>,
+}
+
+impl fmt::Display for DestructiveChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.hazard)?;
+        if !self.features.is_empty() {
+            write!(f, "  [{}]", self.features.join(", "))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -243,6 +265,7 @@ pub fn plan(
             .collect(),
         recorded_stages: options.recorded_stages.clone(),
         held_back,
+        bindings: options.bindings.clone(),
     })
 }
 
@@ -391,6 +414,54 @@ impl Plan {
 
     pub fn is_destructive(&self) -> bool {
         self.hazards().iter().any(Hazard::is_destructive)
+    }
+
+    /// Every change that deletes data, each with the lifecycle features it belongs to: a dropped
+    /// table to the features bound to the table, a dropped or truncated column to those bound to
+    /// the column. Attributed per change, not per operation, so a table rebuild that drops one
+    /// feature's old column and an unrelated column reports them separately.
+    pub fn destructive_changes(&self) -> Vec<DestructiveChange> {
+        use crate::lifecycle::Element;
+        let owners = |table: &str, column: Option<&str>| -> Vec<String> {
+            let mut features: Vec<String> = self
+                .bindings
+                .iter()
+                .filter(|b| match (&b.element, column) {
+                    (Element::Table { table: t }, None) => t == table,
+                    (Element::Column { table: t, column: c }, Some(col)) => t == table && c == col,
+                    _ => false,
+                })
+                .map(|b| b.feature.clone())
+                .collect();
+            features.sort();
+            features.dedup();
+            features
+        };
+        let mut out = Vec::new();
+        for node in &self.logical.nodes {
+            let hazards: Vec<&Hazard> = node.hazards.iter().filter(|h| h.is_destructive()).collect();
+            let subjects = node.op.data_loss_subjects();
+            // Hazards and subjects line up unless a dialect added data-loss hazards of its own;
+            // then none is attributed, and only a blanket approval covers them.
+            let aligned = subjects.len() == hazards.len();
+            for (hazard, i) in hazards.into_iter().zip(0..) {
+                let features = match subjects.get(i) {
+                    Some((table, column)) if aligned => owners(table, column.as_deref()),
+                    _ => Vec::new(),
+                };
+                out.push(DestructiveChange { hazard: hazard.clone(), features });
+            }
+        }
+        out
+    }
+
+    /// The destructive changes that approving `features` (`--allow-destructive=<feature>`) does
+    /// not cover: those belonging to none of them.
+    pub fn unapproved_destructive(&self, features: &[String]) -> Vec<DestructiveChange> {
+        self.destructive_changes()
+            .into_iter()
+            .filter(|c| !c.features.iter().any(|f| features.contains(f)))
+            .collect()
     }
 
     /// Fails if the database's recorded lifecycle stages changed since this plan was made.

@@ -186,16 +186,17 @@ table "users" {
 }
 "#;
 
-/// Plans and applies `schema` at a lifecycle stage the way the CLI does: transitions checked
-/// against the stages recorded in the database, due backfills included.
-pub fn apply_stage(
+/// Plans `schema` at a lifecycle stage the way the CLI does: transitions checked against the
+/// stages recorded in the database, due backfills included. Returns the plan and the schema it
+/// targets.
+pub fn plan_stage(
     db: &mut dyn Database,
     schema: &str,
     feature: &str,
     stage: Stage,
-) -> ruin_core::Result<(Plan, ExecReport)> {
+) -> ruin_core::Result<(Plan, Schema)> {
     let overrides = [(feature.to_string(), stage.to_string())].into_iter().collect();
-    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
+    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stage}: {e}"));
     let current = current_state(db)?;
     let recorded = read_feature_stages(db)?;
     let transitions = lifecycle::transitions(&recorded, &loaded.stages, current.tables.is_empty(), false)?;
@@ -205,13 +206,25 @@ pub fn apply_stage(
         bindings: loaded.bindings.clone(),
         feature_stages: loaded.stages.clone(),
         recorded_stages: recorded,
+        existing_columns: loaded.existing_columns.clone(),
         ..PlanOptions::default()
     };
     let plan = plan(&current, &loaded.schema, db.dialect(), &options)?;
+    Ok((plan, loaded.schema))
+}
+
+/// Plans (see [`plan_stage`]) and applies `schema` at a lifecycle stage, and checks it converged.
+pub fn apply_stage(
+    db: &mut dyn Database,
+    schema: &str,
+    feature: &str,
+    stage: Stage,
+) -> ruin_core::Result<(Plan, ExecReport)> {
+    let (plan, desired) = plan_stage(db, schema, feature, stage)?;
     let report = apply(db, &plan)?;
 
     // Converged: replanning at the same stage (no transition, no backfill) is empty.
-    let replan = ruin_core::plan(&current_state(db)?, &loaded.schema, db.dialect(), &PlanOptions::default())?;
+    let replan = ruin_core::plan(&current_state(db)?, &desired, db.dialect(), &PlanOptions::default())?;
     assert!(replan.is_empty(), "{stage} did not converge:\n{}", replan.logical.explain());
     assert_eq!(read_feature_stages(db)?.get(feature), Some(&stage), "stage not recorded");
     Ok((plan, report))
@@ -383,8 +396,8 @@ table "users" {
     type = text
     null = false
     replaces {
-      column = column.email
-      via    = email_rename
+      column  = column.email
+      feature = email_rename
     }
   }
 
@@ -422,8 +435,8 @@ table "posts" {
     type = text
     null = false
     tighten {
-      via  = status_required
-      fill = "draft"
+      feature = status_required
+      fill    = "draft"
     }
   }
 
@@ -471,8 +484,8 @@ table "users" {
     type = varchar(255)
     null = false
     replaces {
-      column = column.email
-      via    = f
+      column  = column.email
+      feature = f
     }
   }
   primary_key { columns = [column.id] }
@@ -516,7 +529,7 @@ table "p" {
     type = bigint
     replaces {
       column  = column.price
-      via     = f
+      feature = f
       using   = sql("ROUND(p.price * 100)")
       reverse = sql("p.cents / 100.0")
     }
@@ -574,8 +587,8 @@ table "orgs" {
     type = varchar(20)
     null = false
     replaces {
-      column = column.code
-      via    = f
+      column  = column.code
+      feature = f
     }
   }
   primary_key { columns = [column.id] }
@@ -639,6 +652,159 @@ pub fn rollback_verifies_old_columns(db: &mut dyn Database) {
 
     db.execute_script("UPDATE users SET email = 'b@example.com' WHERE id = 2").unwrap();
     stage(db, Stage::Off).unwrap();
+}
+
+/// `--allow-destructive=<feature>` approves only that feature's data loss: at contract, a plan
+/// that drops the feature's old column and, alongside, an unrelated column (in one table rebuild
+/// on SQLite) reports the two separately, and approving the feature leaves the other unapproved.
+pub fn destructive_approval_is_per_feature(db: &mut dyn Database) {
+    let with_legacy = RECIPE_RENAME.replace(
+        "  column \"id\" { type = int }",
+        "  column \"id\" { type = int }\n  column \"legacy\" { type = text }",
+    );
+    for stage in [Stage::Off, Stage::Expand, Stage::Migrate] {
+        apply_stage(db, &with_legacy, "email_rename", stage).unwrap();
+    }
+    db.execute_script("INSERT INTO users (id, email_address, legacy) VALUES (1, 'a@example.com', 'x')")
+        .unwrap();
+
+    let (plan, _) = plan_stage(db, RECIPE_RENAME, "email_rename", Stage::Contract).unwrap();
+    let changes: Vec<String> = plan.destructive_changes().iter().map(ToString::to_string).collect();
+    let mut sorted = changes.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        ["DATA LOSS: drops column users.email  [email_rename]", "DATA LOSS: drops column users.legacy"],
+        "{}",
+        plan.logical.explain()
+    );
+    let unapproved = plan.unapproved_destructive(&["email_rename".to_string()]);
+    assert_eq!(unapproved.len(), 1);
+    assert_eq!(unapproved[0].hazard.to_string(), "DATA LOSS: drops column users.legacy");
+    assert!(plan.unapproved_destructive(&["other".to_string()]).len() == 2);
+
+    // A saved plan keeps what it needs to attribute its changes.
+    let saved: Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+    assert_eq!(saved.unapproved_destructive(&["email_rename".to_string()]), unapproved);
+
+    // Without the unrelated drop, approving the feature covers the whole contract.
+    let (plan, _) = plan_stage(db, &with_legacy, "email_rename", Stage::Contract).unwrap();
+    assert!(plan.is_destructive());
+    assert!(plan.unapproved_destructive(&["email_rename".to_string()]).is_empty());
+    apply_stage(db, &with_legacy, "email_rename", Stage::Contract).unwrap();
+    assert_eq!(db.query_scalar("SELECT legacy FROM users WHERE id = 1").unwrap().as_deref(), Some("x"));
+}
+
+/// `replaces` carries the old column's constraints to the new one: a unique constraint, a
+/// composite index, a check (rewritten) and a foreign key on it get equivalents on the new column
+/// from expand, enforced alongside the old ones; a foreign key referencing the old column moves to
+/// the new one at contract, through the carried unique key.
+pub const CARRIED_CONSTRAINTS: &str = r#"
+feature "er" { lifecycle = true }
+
+table "allowed" {
+  column "addr" { type = varchar(255) }
+  primary_key { columns = [column.addr] }
+}
+
+table "users" {
+  column "id" { type = int }
+  column "team" { type = varchar(20) }
+  column "email_address" {
+    type = varchar(255)
+    null = false
+    replaces {
+      column  = column.email
+      feature = er
+    }
+  }
+  primary_key { columns = [column.id] }
+
+  unique "users_email_key" { columns = [column.email] }
+  index "users_team_email_idx" { columns = [column.team, column.email] }
+  check "email_has_at" { expr = sql("email LIKE '%@%'") }
+  foreign_key "users_email_fk" {
+    columns    = [column.email]
+    references = [table.allowed.column.addr]
+  }
+}
+
+table "invites" {
+  column "id" { type = int }
+  column "user_email" { type = varchar(255) }
+  primary_key { columns = [column.id] }
+  foreign_key "invites_user_fk" {
+    columns    = [column.user_email]
+    references = [table.users.column.email]
+  }
+}
+"#;
+
+pub fn replaces_carries_constraints(db: &mut dyn Database) -> String {
+    let schema = CARRIED_CONSTRAINTS;
+    let constraints = |db: &mut dyn Database| -> Vec<String> {
+        let users = current_state(db).unwrap().tables["users"].clone();
+        let mut names: Vec<String> = users
+            .indexes
+            .keys()
+            .chain(users.uniques.keys())
+            .chain(users.checks.keys())
+            .cloned()
+            .chain(users.foreign_keys.iter().map(|fk| fk.display_name("users")))
+            .filter(|n| !n.contains("_enum"))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let fails = |db: &mut dyn Database, sql: &str| {
+        assert!(db.execute_script(sql).is_err(), "accepted: {sql}");
+    };
+
+    apply_stage(db, schema, "er", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO allowed (addr) VALUES ('a@x'), ('b@x'), ('c@x'), ('d@x')").unwrap();
+    db.execute_script("INSERT INTO users (id, team, email) VALUES (1, 't', 'a@x')").unwrap();
+    db.execute_script("INSERT INTO invites (id, user_email) VALUES (1, 'a@x')").unwrap();
+
+    let (expand, _) = apply_stage(db, schema, "er", Stage::Expand).unwrap();
+    let have = constraints(db);
+    for carried in [
+        "email_address_has_at",
+        "users_email_address_fk",
+        "users_email_address_key",
+        "users_team_email_address_idx",
+    ] {
+        assert!(have.iter().any(|n| n == carried), "{carried} missing at expand: {have:?}");
+    }
+    assert!(have.iter().any(|n| n == "users_email_key"), "old constraints stay until contract: {have:?}");
+    // A new app instance writing only the new column is held to the carried constraints.
+    db.execute_script("INSERT INTO users (id, team, email_address) VALUES (2, 't', 'b@x')").unwrap();
+    assert_eq!(db.query_scalar("SELECT email FROM users WHERE id = 2").unwrap().as_deref(), Some("b@x"));
+
+    apply_stage(db, schema, "er", Stage::Migrate).unwrap();
+    let (contract, _) = apply_stage(db, schema, "er", Stage::Contract).unwrap();
+    let have = constraints(db);
+    assert_eq!(
+        have,
+        [
+            "email_address_has_at",
+            "users_email_address_fk",
+            "users_email_address_key",
+            "users_team_email_address_idx"
+        ],
+        "only the carried constraints remain"
+    );
+    let invites = current_state(db).unwrap().tables["invites"].clone();
+    assert_eq!(invites.foreign_keys[0].ref_columns, ["email_address"]);
+
+    // Every carried constraint is enforced on the new column.
+    fails(db, "INSERT INTO users (id, team, email_address) VALUES (3, 't', 'a@x')"); // unique
+    fails(db, "INSERT INTO users (id, team, email_address) VALUES (3, 't', 'no-at')"); // check
+    fails(db, "INSERT INTO users (id, team, email_address) VALUES (3, 't', 'z@x')"); // foreign key
+    fails(db, "INSERT INTO invites (id, user_email) VALUES (2, 'nobody@x')"); // moved foreign key
+    db.execute_script("INSERT INTO users (id, team, email_address) VALUES (3, 't', 'c@x')").unwrap();
+    db.execute_script("INSERT INTO invites (id, user_email) VALUES (2, 'c@x')").unwrap();
+    format!("=== expand\n{}\n=== contract\n{}", expand.logical.explain(), contract.logical.explain())
 }
 
 fn load_str(src: &str) -> Schema {
@@ -820,6 +986,20 @@ macro_rules! fixture_tests {
         fn rollback_verifies_old_columns() {
             let mut db = $db;
             $crate::rollback_verifies_old_columns(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn replaces_carries_constraints() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("replaces_carries_constraints", $crate::replaces_carries_constraints(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn destructive_approval_is_per_feature() {
+            let mut db = $db;
+            $crate::destructive_approval_is_per_feature(&mut *db);
         }
 
         #[test]
