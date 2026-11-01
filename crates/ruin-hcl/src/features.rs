@@ -200,7 +200,7 @@ impl Features {
         Ok(Features { decls, values })
     }
 
-    fn stage(&self, name: &str) -> Option<Stage> {
+    pub(crate) fn stage(&self, name: &str) -> Option<Stage> {
         match self.values.get(name) {
             Some(FeatureValue::Stage(s)) => Some(*s),
             _ => None,

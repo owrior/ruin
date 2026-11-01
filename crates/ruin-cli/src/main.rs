@@ -83,6 +83,11 @@ enum Command {
         /// shows no changes, 2 (printing the plan) when it does.
         #[arg(long)]
         check: bool,
+        /// Instead of the schema, print a `data` block holding TABLE's current rows (keyed by its
+        /// primary key, else its first unique key), to adopt existing reference data.
+        /// Repeatable.
+        #[arg(long, value_name = "TABLE", conflicts_with = "check")]
+        data: Vec<String>,
     },
     /// Check schema files for errors without touching a database.
     Validate,
@@ -815,7 +820,7 @@ fn main() -> Result<()> {
         } => {
             let desired = cli.desired()?;
             let (mut db, missing) = registry::connect_for_plan(&cli.url()?)?;
-            let current = state::current_state(db.as_mut())?;
+            let current = state::current_state_for(db.as_mut(), &desired.schema)?;
             let identity = check_identity(&cli, db.as_mut(), &current, *reclaim, "plan")?;
             guard_empty_schema(&cli, &desired.schema, &current, *allow_empty_schema)?;
             let options = plan_options(db.as_mut(), &current, &desired, *non_destructive, *allow_skip)?;
@@ -866,8 +871,15 @@ fn main() -> Result<()> {
             run_apply(&cli, plan_file.as_deref(), flags, "ruin apply")?;
         }
 
-        Command::Dump { check } => {
+        Command::Dump { check, data } => {
             let mut db = connect(&cli.url()?)?;
+            if !data.is_empty() {
+                let current = state::current_state(db.as_mut())?;
+                for table in data {
+                    print!("{}", dump_data(db.as_mut(), &current, table)?);
+                }
+                return Ok(());
+            }
             let schema = state::dump_state(db.as_mut())?;
             print_unmanaged(&schema);
             let hcl = ruin_hcl::to_hcl(&schema);
@@ -972,7 +984,10 @@ fn main() -> Result<()> {
             let to = cli.load(to)?;
             let dialect = registry::dialect(dialect)?;
             let options = PlanOptions { bindings: to.bindings.clone(), ..PlanOptions::default() };
-            let plan = ruin_core::plan(&from.schema, &to.schema, dialect.as_ref(), &options)?;
+            // Offline, `from`'s data blocks stand for the rows already there.
+            let mut current = from.schema.clone();
+            ruin_core::data::assume_applied(&mut current, &to.schema)?;
+            let plan = ruin_core::plan(&current, &to.schema, dialect.as_ref(), &options)?;
             print_features(&to.features);
             print_plan(&plan);
         }
@@ -1005,7 +1020,7 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         Some(path) => registry::is_missing(&url)? && planned_from_nothing(path)?,
     };
     let mut db = if creates { connect_or_create(&url)? } else { connect(&url)? };
-    let current = state::current_state(db.as_mut())?;
+    let mut current = state::current_state(db.as_mut())?;
     let (plan, identity) = match plan_file {
         Some(path) => {
             if flags.apply_non_destructive {
@@ -1015,6 +1030,7 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
                 );
             }
             let plan = load_plan(path, db.dialect())?;
+            current.rows = ruin_core::data::read(db.as_mut(), &plan.data_reads)?;
             plan.verify_against(&current)?;
             plan.verify_stages(&state::read_feature_stages(db.as_mut())?)?;
             let identity = match &plan.identity {
@@ -1033,6 +1049,8 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         None => {
             let identity = check_identity(cli, db.as_mut(), &current, flags.reclaim, "apply")?;
             let desired = cli.desired()?;
+            current.rows =
+                ruin_core::data::read(db.as_mut(), &ruin_core::data::reads(&current, &desired.schema)?)?;
             guard_empty_schema(cli, &desired.schema, &current, flags.allow_empty_schema)?;
             print_features(&desired.features);
             print_warnings(&desired);
@@ -1174,6 +1192,55 @@ fn check_destructive(plan: &Plan, approved: Option<&[String]>, rerun: &str) -> R
             )
         }
     }
+}
+
+/// `ruin dump --data TABLE`: a data block holding the table's rows, keyed by its primary key or
+/// else its first unique key.
+fn dump_data(db: &mut dyn Database, current: &Schema, name: &str) -> Result<String> {
+    use ruin_core::data::{DataRead, ReadColumn};
+    let Some(table) = current.tables.get(name) else {
+        bail!("dump --data {name}: no table {name} in the database");
+    };
+    let key = table
+        .primary_key
+        .as_ref()
+        .map(|pk| pk.columns.clone())
+        .or_else(|| table.uniques.values().next().map(|u| u.columns.clone()))
+        .or_else(|| table.indexes.values().find(|i| i.unique).map(|i| i.columns.clone()))
+        .with_context(|| {
+            format!("dump --data {name}: the table has no primary or unique key to identify rows by")
+        })?;
+    let skipped: Vec<&str> = table
+        .columns
+        .values()
+        .filter(|c| c.ty == ruin_core::LogicalType::Bytes)
+        .map(|c| c.name.as_str())
+        .collect();
+    if !skipped.is_empty() {
+        eprintln!(
+            "ruin dump: {name}: left out bytes column(s) {}, which data blocks do not support",
+            skipped.join(", ")
+        );
+    }
+    let mut names: Vec<&String> = key.iter().collect();
+    names.extend(table.columns.keys().filter(|c| !key.contains(c) && !skipped.contains(&c.as_str())));
+    let read = DataRead {
+        table: name.to_string(),
+        source: name.to_string(),
+        key: key.clone(),
+        columns: names
+            .into_iter()
+            .map(|c| ReadColumn {
+                name: c.clone(),
+                source: c.clone(),
+                ty: table.columns[c].ty.clone(),
+                reference: None,
+            })
+            .collect(),
+        keys: None,
+    };
+    let rows = ruin_core::data::read(db, std::slice::from_ref(&read))?.remove(name).unwrap_or_default();
+    Ok(ruin_hcl::data_to_hcl(name, &key, &rows))
 }
 
 /// Whether a saved plan was made against a database with nothing in it.

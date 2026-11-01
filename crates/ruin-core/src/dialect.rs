@@ -144,6 +144,9 @@ pub trait Database {
     /// such as backfill verification.
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>>;
 
+    /// Every row of a query, each value as text (`None` for NULL). Used to read reference data.
+    fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>>;
+
     /// Reads a value from ruin's `_ruin_meta` table; `None` if the key or table is absent.
     fn read_meta(&mut self, key: &str) -> Result<Option<String>>;
 

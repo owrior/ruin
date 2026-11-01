@@ -8,8 +8,10 @@ use ruin_postgres::PostgresDialect;
 
 fn run(name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name);
-    let from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
+    let mut from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
     let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
+    // `from`'s data blocks stand for the rows already there, as in `ruin diff`.
+    ruin_core::data::assume_applied(&mut from, &to).unwrap();
     let plan = plan(&from, &to, &PostgresDialect::default(), &PlanOptions::default()).unwrap();
     insta::assert_snapshot!(name, format!("{}\n\n{}", plan.logical.explain(), plan.physical.to_sql()));
 }
@@ -119,6 +121,30 @@ fn long_enum_name_value_removed() {
 #[test]
 fn rename_foreign_key() {
     run("rename_foreign_key");
+}
+
+#[test]
+fn data_upsert() {
+    run("data_upsert");
+}
+
+#[test]
+fn data_link_prune() {
+    run("data_link_prune");
+}
+
+/// `--apply-non-destructive` keeps rows a `prune = true` data block would delete, and says so.
+#[test]
+fn non_destructive_defers_pruned_rows() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data_link_prune");
+    let mut from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
+    let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
+    ruin_core::data::assume_applied(&mut from, &to).unwrap();
+    let plan = plan(&from, &to, &PostgresDialect::default(), &PlanOptions::non_destructive()).unwrap();
+    assert!(!plan.is_destructive(), "{}", plan.logical.explain());
+    let deferred: Vec<String> = plan.deferred.iter().map(ToString::to_string).collect();
+    assert_eq!(deferred, ["delete row plan_capabilities[free, export]"]);
+    assert_eq!(plan.logical.nodes.len(), 2, "{}", plan.logical.explain());
 }
 
 /// `--apply-non-destructive` holds back a type change that would truncate or round values in

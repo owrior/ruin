@@ -1,0 +1,1 @@
+SELECT count(*) FROM plans WHERE (code = 'custom' AND monthly_credits = 5) OR (code = 'free' AND notes = 'kept') OR (code = 'pro' AND monthly_credits = 40000 AND tier = 'paid') OR (code = 'team' AND price = 49.5 AND active = FALSE)

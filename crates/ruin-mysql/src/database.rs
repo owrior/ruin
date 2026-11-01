@@ -109,6 +109,11 @@ impl Database for MysqlDatabase {
         self.conn.query_drop(sql).map_err(my_err)
     }
 
+    fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let rows: Vec<Row> = self.conn.query(sql).map_err(my_err)?;
+        Ok(rows.iter().map(|r| (0..r.len()).map(|i| r.as_ref(i).and_then(value_text)).collect()).collect())
+    }
+
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         let row: Option<Row> = self.conn.query_first(sql).map_err(my_err)?;
         Ok(row.and_then(|r| r.as_ref(0).and_then(value_text)))

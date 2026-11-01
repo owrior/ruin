@@ -1364,7 +1364,9 @@ version = "0.1.0"
 dependencies = [
  "hcl-edit",
  "hcl-rs",
+ "indexmap",
  "ruin-core",
+ "serde_json",
  "thiserror",
 ]
 

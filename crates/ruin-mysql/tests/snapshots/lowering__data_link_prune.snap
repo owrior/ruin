@@ -1,0 +1,23 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 + row capabilities[vat.validate]
+      code = "vat.validate"
+      name = "VAT validation"
+#1 + row plan_capabilities[pro, vat.validate]
+      plan_id = plans[pro]
+      capability_id = capabilities[vat.validate]
+#2 - row plan_capabilities[free, export]
+      ! DATA LOSS: deletes row plan_capabilities[free, export] (prune = true)
+
+Plan: 2 to add, 0 to change, 1 to destroy.
+
+-- #0
+INSERT INTO `capabilities` (`code`, `name`) VALUES ('vat.validate', 'VAT validation');
+
+-- #1
+INSERT INTO `plan_capabilities` (`plan_id`, `capability_id`) VALUES ((SELECT `id` FROM `plans` WHERE `code` = 'pro'), (SELECT `id` FROM `capabilities` WHERE `code` = 'vat.validate'));
+
+-- #2
+DELETE FROM `plan_capabilities` WHERE `plan_id` = (SELECT `id` FROM `plans` WHERE `code` = 'free') AND `capability_id` = (SELECT `id` FROM `capabilities` WHERE `code` = 'export');

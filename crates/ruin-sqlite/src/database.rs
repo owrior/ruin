@@ -192,6 +192,17 @@ impl Database for SqliteDatabase {
         Ok(())
     }
 
+    fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let mut stmt = self.conn.prepare(sql).map_err(db_err)?;
+        let n = stmt.column_count();
+        let rows = stmt
+            .query_map([], |r| {
+                (0..n).map(|i| r.get::<_, Value>(i).map(value_text)).collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         let value: Option<Value> = self.conn.query_row(sql, [], |r| r.get(0)).optional().map_err(db_err)?;
         Ok(value.and_then(value_text))

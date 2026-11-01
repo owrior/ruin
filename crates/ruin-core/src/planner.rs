@@ -56,6 +56,10 @@ pub struct Plan {
     /// `identity`). Set by the front end; `None` when the configuration names no project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<crate::identity::PlanIdentity>,
+    /// The reference rows the plan was made from (see `data`): `apply` reads them again to
+    /// check the fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_reads: Vec<crate::data::DataRead>,
 }
 
 /// A change that deletes data, with the lifecycle features it belongs to (none for a change no
@@ -124,6 +128,11 @@ pub enum Deferred {
         from: String,
         to: String,
     },
+    /// A row a `prune = true` data block would delete.
+    DeleteRow {
+        table: String,
+        row: String,
+    },
 }
 
 impl fmt::Display for Deferred {
@@ -140,6 +149,7 @@ impl fmt::Display for Deferred {
             Deferred::ChangeType { table, column, from, to } => {
                 write!(f, "change {table}.{column} from {from} to {to}")
             }
+            Deferred::DeleteRow { row, .. } => write!(f, "delete row {row}"),
         }
     }
 }
@@ -153,6 +163,14 @@ pub fn plan(
 ) -> Result<Plan> {
     desired.validate().map_err(Error::Schema)?;
     crate::validate::check_rules(desired, dialect)?;
+    let data_reads = crate::data::reads(current, desired)?;
+    if let Some(r) = data_reads.iter().find(|r| !current.rows.contains_key(&r.table)) {
+        return Err(Error::Schema(format!(
+            "internal: the rows of data block table {} were not read (read the database with \
+             state::current_state_for)",
+            r.table
+        )));
+    }
 
     let mut current_n = current.clone();
     crate::ignore::isolate_or_err(&mut current_n, &desired.ignore)?;
@@ -180,7 +198,7 @@ pub fn plan(
         }
     }
 
-    let deferred = if options.defer_destructive {
+    let mut deferred = if options.defer_destructive {
         retain_destructive(&current_n, &mut desired_n, dialect)
     } else {
         Vec::new()
@@ -240,6 +258,10 @@ pub fn plan(
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
     crate::ignore::check_plan(&logical, &current_n.unmanaged)?;
+    // Rows go in once the schema is in its final shape (see `data::diff` for their own order).
+    let (row_ops, row_deferred) = crate::data::diff(&current.rows, desired, options.defer_destructive)?;
+    logical.nodes.extend(LogicalPlan::from_ops(row_ops).nodes);
+    deferred.extend(row_deferred);
     for node in &mut logical.nodes {
         node.hazards = dialect.hazards(&node.op);
         node.feature = label(&node.op, &options.bindings);
@@ -273,6 +295,7 @@ pub fn plan(
         held_back,
         bindings: options.bindings.clone(),
         identity: None,
+        data_reads,
     })
 }
 

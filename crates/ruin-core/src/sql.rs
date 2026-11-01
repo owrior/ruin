@@ -5,6 +5,7 @@
 //! rowid primary keys, Postgres `USING` casts, ...). [`lower_standard`] maps logical operations
 //! onto those statements.
 
+use crate::data::{Cells, Value};
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::lifecycle::BackfillSource;
@@ -257,6 +258,65 @@ pub trait SqlWriter {
         format!("'{}'", value.replace('\'', "''"))
     }
 
+    /// How reference data reads a column (`expr`) so [`crate::data::canonical_read`] can parse
+    /// it: as is, unless the engine reports values of the type in a session-dependent form.
+    fn read_value(&self, expr: &str, _ty: &LogicalType) -> String {
+        expr.to_string()
+    }
+
+    /// A reference-data value as a SQL literal; a reference is a subquery for the parent's id.
+    fn data_value(&self, value: &Value) -> String {
+        match value {
+            Value::Null => "NULL".into(),
+            Value::Bool(true) => "TRUE".into(),
+            Value::Bool(false) => "FALSE".into(),
+            Value::Number(n) => n.clone(),
+            Value::Text(s) => self.quote_literal(s),
+            Value::Raw(s) if s.parse::<f64>().is_ok() && !s.contains(char::is_alphabetic) => s.clone(),
+            Value::Raw(s) => self.quote_literal(s),
+            Value::Ref(r) => format!(
+                "(SELECT {} FROM {} WHERE {})",
+                self.quote_ident(&r.column),
+                self.quote_ident(&r.table),
+                self.row_condition(&r.key)
+            ),
+        }
+    }
+
+    /// `"a" = 1 AND "b" = 'x'`: the row with this key.
+    fn row_condition(&self, key: &Cells) -> String {
+        key.iter()
+            .map(|(c, v)| format!("{} = {}", self.quote_ident(c), self.data_value(v)))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
+
+    fn insert_row(&self, table: &str, key: &Cells, values: &Cells) -> String {
+        let cells: Vec<&(String, Value)> = key.iter().chain(values).collect();
+        format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            self.quote_ident(table),
+            cells.iter().map(|(c, _)| self.quote_ident(c)).collect::<Vec<_>>().join(", "),
+            cells.iter().map(|(_, v)| self.data_value(v)).collect::<Vec<_>>().join(", ")
+        )
+    }
+
+    fn update_row(&self, table: &str, key: &Cells, set: &Cells) -> String {
+        format!(
+            "UPDATE {} SET {} WHERE {}",
+            self.quote_ident(table),
+            set.iter()
+                .map(|(c, v)| format!("{} = {}", self.quote_ident(c), self.data_value(v)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.row_condition(key)
+        )
+    }
+
+    fn delete_row(&self, table: &str, key: &Cells) -> String {
+        format!("DELETE FROM {} WHERE {}", self.quote_ident(table), self.row_condition(key))
+    }
+
     fn create_enum(&self, e: &Enum) -> String {
         let values: Vec<String> = e.values.iter().map(|v| self.quote_literal(v)).collect();
         format!("CREATE TYPE {} AS ENUM ({})", self.quote_ident(&e.name), values.join(", "))
@@ -364,6 +424,9 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::DropEnum { r#enum } => vec![d.drop_enum(r#enum)],
         LogicalOp::DropView { view } => vec![d.drop_view(view)],
         LogicalOp::DropCheck { table, check } => vec![d.drop_check(table, check)],
+        LogicalOp::InsertRow { table, key, values } => vec![d.insert_row(table, key, values)],
+        LogicalOp::UpdateRow { table, key, set, .. } => vec![d.update_row(table, key, set)],
+        LogicalOp::DeleteRow { table, key } => vec![d.delete_row(table, key)],
         LogicalOp::RebuildTable { .. } | LogicalOp::AddEnumValue { .. } | LogicalOp::RecreateEnum { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }

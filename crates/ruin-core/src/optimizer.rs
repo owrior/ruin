@@ -599,6 +599,8 @@ fn change_phase(op: &LogicalOp) -> u8 {
         // backfill ends.
         LogicalOp::Backfill { .. } => 8,
         LogicalOp::DropEnum { .. } => 9,
+        // Never ordered here: the planner appends row operations after the optimized plan.
+        LogicalOp::InsertRow { .. } | LogicalOp::UpdateRow { .. } | LogicalOp::DeleteRow { .. } => 10,
     }
 }
 

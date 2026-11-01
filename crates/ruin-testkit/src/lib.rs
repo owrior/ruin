@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use ruin_core::lifecycle::{self, Stage};
-use ruin_core::state::{apply, current_state, read_feature_stages};
+use ruin_core::state::{apply, current_state, current_state_for, read_feature_stages};
 use ruin_core::{Database, ExecReport, LogicalOp, Plan, PlanOptions, Schema, plan};
 
 /// Every fixture directory, sorted. [`fixture_tests!`] generates one test per entry and checks
@@ -25,6 +25,9 @@ pub const FIXTURES: &[&str] = &[
     "add_column_in_place",
     "check_constraints",
     "create_from_empty",
+    "data_escaping",
+    "data_link_prune",
+    "data_upsert",
     "drop_foreign_key",
     "drop_tables_in_fk_order",
     "enum_check_names",
@@ -71,11 +74,11 @@ pub fn load(path: &Path) -> Schema {
 
 /// Plans `desired` against the live database, applies it, and asserts convergence.
 pub fn apply_converged(db: &mut dyn Database, desired: &Schema, options: &PlanOptions) -> Plan {
-    let current = current_state(db).unwrap();
+    let current = current_state_for(db, desired).unwrap();
     let plan = plan(&current, desired, db.dialect(), options).unwrap();
     apply(db, &plan).unwrap_or_else(|e| panic!("{e}\n\n{}", plan.physical.to_sql()));
 
-    let after = current_state(db).unwrap();
+    let after = current_state_for(db, desired).unwrap();
     let mut replan = ruin_core::plan(&after, desired, db.dialect(), options).unwrap();
     // A deferred-destructive plan legitimately leaves the deferred work behind.
     replan.deferred.clear();
@@ -955,6 +958,9 @@ macro_rules! fixture_tests {
             add_column_in_place,
             check_constraints,
             create_from_empty,
+            data_escaping,
+            data_link_prune,
+            data_upsert,
             drop_foreign_key,
             drop_tables_in_fk_order,
             enum_check_names,

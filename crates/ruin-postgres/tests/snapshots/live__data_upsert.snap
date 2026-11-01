@@ -1,0 +1,46 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (data_upsert))"
+---
+#0 + add column plans.tier
+      tier varchar(20)
+#1 + add column plans.ratio
+      ratio real
+#2 + add column plans.launch_day
+      launch_day date
+#3 + add column plans.settings
+      settings json
+#4 ~ row plans[pro]
+      monthly_credits: 30000 -> 40000
+      tier: (new column) -> "paid"
+      ratio: (new column) -> 0.1
+      launch_day: (new column) -> "2024-06-01"
+      settings: (new column) -> "{\"features\":[\"export\",\"api\"],\"seats\":5}"
+#5 + row plans[team]
+      code = "team"
+      name = "Team"
+      monthly_credits = 100000
+      price = 49.5
+      active = false
+      tier = "paid"
+      settings = "{\"seats\":20}"
+
+Plan: 5 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "plans" ADD COLUMN "tier" varchar(20);
+
+-- #1
+ALTER TABLE "plans" ADD COLUMN "ratio" real;
+
+-- #2
+ALTER TABLE "plans" ADD COLUMN "launch_day" date;
+
+-- #3
+ALTER TABLE "plans" ADD COLUMN "settings" json;
+
+-- #4
+UPDATE "plans" SET "monthly_credits" = 40000, "tier" = 'paid', "ratio" = 0.1, "launch_day" = '2024-06-01', "settings" = '{"features":["export","api"],"seats":5}' WHERE "code" = 'pro';
+
+-- #5
+INSERT INTO "plans" ("code", "name", "monthly_credits", "price", "active", "tier", "settings") VALUES ('team', 'Team', 100000, 49.5, FALSE, 'paid', '{"seats":20}');

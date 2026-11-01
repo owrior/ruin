@@ -2,6 +2,7 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
+use crate::data::{Cells, Value, row_label};
 use crate::lifecycle::BackfillSource;
 use crate::schema::{Check, Column, Enum, ForeignKey, Index, PrimaryKey, SyncTrigger, Table, Unique, View};
 use crate::types::LogicalType;
@@ -176,6 +177,25 @@ pub enum LogicalOp {
         from: Table,
         to: Table,
     },
+    /// Insert a reference row declared in a `data` block (see `data`).
+    InsertRow {
+        table: String,
+        key: Cells,
+        values: Cells,
+    },
+    /// Set the columns of a reference row that differ from the declaration; `from` holds their
+    /// values before (`None` for a column the database does not have yet).
+    UpdateRow {
+        table: String,
+        key: Cells,
+        set: Cells,
+        from: Vec<(String, Option<Value>)>,
+    },
+    /// Delete a row a `prune = true` data block does not declare.
+    DeleteRow {
+        table: String,
+        key: Cells,
+    },
 }
 
 /// A column converted by `RecreateEnum`, with the default to restore afterwards.
@@ -337,7 +357,10 @@ impl LogicalOp {
             | LogicalOp::AddUnique { table, .. }
             | LogicalOp::DropUnique { table, .. }
             | LogicalOp::AddCheck { table, .. }
-            | LogicalOp::DropCheck { table, .. } => table,
+            | LogicalOp::DropCheck { table, .. }
+            | LogicalOp::InsertRow { table, .. }
+            | LogicalOp::UpdateRow { table, .. }
+            | LogicalOp::DeleteRow { table, .. } => table,
         }
     }
 
@@ -410,6 +433,9 @@ impl LogicalOp {
                 } else {
                     Vec::new()
                 }
+            }
+            LogicalOp::DeleteRow { table, key } => {
+                vec![Hazard::DataLoss(format!("deletes row {} (prune = true)", row_label(table, key)))]
             }
             LogicalOp::AddUnique { table, unique } => vec![Hazard::MayFail(format!(
                 "{table}: fails if existing rows have duplicate ({})",
@@ -525,7 +551,8 @@ impl LogicalOp {
             | LogicalOp::CreateSync { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::CreateEnum { .. }
-            | LogicalOp::AddEnumValue { .. } => '+',
+            | LogicalOp::AddEnumValue { .. }
+            | LogicalOp::InsertRow { .. } => '+',
             LogicalOp::DropTable { .. }
             | LogicalOp::DropColumn { .. }
             | LogicalOp::DropIndex { .. }
@@ -534,13 +561,15 @@ impl LogicalOp {
             | LogicalOp::DropUnique { .. }
             | LogicalOp::DropSync { .. }
             | LogicalOp::DropView { .. }
-            | LogicalOp::DropEnum { .. } => '-',
+            | LogicalOp::DropEnum { .. }
+            | LogicalOp::DeleteRow { .. } => '-',
             LogicalOp::AlterColumn { .. }
             | LogicalOp::SetPrimaryKey { .. }
             | LogicalOp::RenameTable { .. }
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::RenameForeignKey { .. }
-            | LogicalOp::Backfill { .. } => '~',
+            | LogicalOp::Backfill { .. }
+            | LogicalOp::UpdateRow { .. } => '~',
             LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => '?',
             LogicalOp::RebuildTable { .. } | LogicalOp::RecreateEnum { .. } => '±',
         }
@@ -553,6 +582,21 @@ impl LogicalOp {
                 (format!("create table {}", table.name), table.columns.values().map(column_line).collect())
             }
             LogicalOp::DropTable { table } => (format!("drop table {}", table.name), Vec::new()),
+            LogicalOp::InsertRow { table, key, values } => (
+                format!("row {}", row_label(table, key)),
+                key.iter().chain(values).map(|(c, v)| format!("{c} = {v}")).collect(),
+            ),
+            LogicalOp::UpdateRow { table, key, set, from } => (
+                format!("row {}", row_label(table, key)),
+                set.iter()
+                    .zip(from)
+                    .map(|((c, v), (_, old))| match old {
+                        Some(old) => format!("{c}: {old} -> {v}"),
+                        None => format!("{c}: (new column) -> {v}"),
+                    })
+                    .collect(),
+            ),
+            LogicalOp::DeleteRow { table, key } => (format!("row {}", row_label(table, key)), Vec::new()),
             LogicalOp::RenameTable { from, to } => (format!("rename table {from} -> {to}"), Vec::new()),
             LogicalOp::Backfill { table, column, source, batch_size, .. } => (
                 format!("backfill {table}.{column}"),

@@ -13,6 +13,7 @@
 //! dialect finally lowers each operation to concrete statements.
 
 pub mod casts;
+pub mod data;
 pub mod dialect;
 pub mod diff;
 pub mod driver;

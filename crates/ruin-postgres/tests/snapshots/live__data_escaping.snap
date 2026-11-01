@@ -1,0 +1,11 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (data_escaping))"
+---
+#0 ~ row messages[quote]
+      body: "say \"hi\"" -> "say \"hello\", \\n is not a newline"
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+UPDATE "messages" SET "body" = 'say "hello", \n is not a newline' WHERE "code" = 'quote';

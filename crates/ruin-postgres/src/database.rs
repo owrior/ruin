@@ -149,6 +149,22 @@ impl Database for PostgresDatabase {
         Ok(())
     }
 
+    fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        // The simple protocol returns every value as text, whatever its type.
+        Ok(self
+            .client
+            .simple_query(sql)
+            .map_err(pg_err)?
+            .into_iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(row) => {
+                    Some((0..row.len()).map(|i| row.get(i).map(str::to_string)).collect())
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         // The simple protocol returns every value as text, whatever its type.
         for message in self.client.simple_query(sql).map_err(pg_err)? {

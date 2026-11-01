@@ -21,6 +21,7 @@
 //! `references = [table["Order Items"].column["ID"]]`. The string form `"table.column"` is kept
 //! for two-part names only; with a dot inside a name it is ambiguous and refused.
 
+mod data;
 mod edit;
 mod features;
 
@@ -28,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
+pub use data::data_to_hcl;
 pub use edit::{FinishInputs, FinishReport, finish_feature, finish_inputs};
 pub use features::{FeatureDecl, FeatureOverrides, FeatureValue, FeatureValues, parse_flag};
 use features::{Features, Presence, SyncMode};
@@ -161,10 +163,19 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         constraint_names: BTreeMap::new(),
         carried: Vec::new(),
     };
+    let mut data_sets = Vec::new();
     for (file, body) in &bodies {
         for block in body.blocks() {
             match block.identifier.as_str() {
                 "feature" => {}
+                "data" => {
+                    let presence =
+                        features.presence(&block.body, &format!("data {}", label(block)?), None)?;
+                    // A data block switched off manages nothing: its rows stay as they are.
+                    if presence.present {
+                        data_sets.push(data::parse_block(block, file)?);
+                    }
+                }
                 "table" => parser.table(block, file)?,
                 "view" => parser.view(block, file)?,
                 "enum" => parser.enumeration(block, file)?,
@@ -178,6 +189,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
     parser.switch_views()?;
     parser.check_disabled_references()?;
     parser.check_backfills()?;
+    parser.check_data(data_sets)?;
 
     let stages = features
         .values
@@ -212,6 +224,10 @@ fn parse_body(src: &str) -> Result<Body, hcl::Error> {
 fn keep_number_text(body: &mut hcl_edit::structure::Body) {
     use hcl_edit::expr::{Expression as E, FuncCall};
     for mut attr in body.attributes_mut() {
+        if attr.key.as_str() == "rows" {
+            data::keep_row_numbers(attr.value_mut());
+            continue;
+        }
         if !matches!(attr.key.as_str(), "default" | "fill") {
             continue;
         }
@@ -1060,6 +1076,61 @@ impl Parser<'_> {
             Some(_) => return Err(invalid(format!("{ctx}: `depends_on` must be a list"))),
         };
         self.schema.views.insert(name.clone(), View { name, sql, depends_on });
+        Ok(())
+    }
+
+    /// Data blocks may only use tables and columns present at this stage and with these flags;
+    /// one data block per table.
+    fn check_data(&mut self, sets: Vec<ruin_core::data::DataSet>) -> Result<()> {
+        for set in sets {
+            let ctx = format!("data {}", set.name);
+            let mut columns: Vec<&String> = set.key.iter().collect();
+            for row in &set.rows {
+                columns.extend(row.keys().filter(|c| !set.key.contains(c)));
+            }
+            columns.sort();
+            columns.dedup();
+            let subjects = std::iter::once((set.table.clone(), format!("table {}", set.table))).chain(
+                columns.iter().map(|c| (format!("{}.{c}", set.table), format!("column {}.{c}", set.table))),
+            );
+            for (key, what) in subjects {
+                if let Some(reason) = self.disabled.get(&key) {
+                    return Err(invalid(format!(
+                        "{ctx}: {what} is disabled ({reason}); gate the data block with the same `enabled`, or \
+                         leave that column out of its rows"
+                    )));
+                }
+                if self.lifecycle_absent.contains(&key) {
+                    let features: Vec<String> = self
+                        .bindings
+                        .iter()
+                        .filter(|b| match &b.element {
+                            Element::Table { table } => *table == key,
+                            Element::Column { table, column } => format!("{table}.{column}") == key,
+                            _ => false,
+                        })
+                        .map(|b| {
+                            let stage =
+                                self.features.stage(&b.feature).unwrap_or(ruin_core::lifecycle::Stage::Off);
+                            format!("{} is at {stage}", b.feature)
+                        })
+                        .collect();
+                    return Err(invalid(format!(
+                        "{ctx}: {what} does not exist at this lifecycle stage ({}), so its rows cannot be \
+                         written. Leave it out of the rows until the stage that has it, or put those rows in a \
+                         data block gated with `enabled`",
+                        features.join(", ")
+                    )));
+                }
+            }
+            if let Some(other) = self.schema.data.get(&set.table) {
+                return Err(invalid(format!(
+                    "{ctx}: table {} already has data block {}; declare its rows in one block",
+                    set.table, other.name
+                )));
+            }
+            self.schema.data.insert(set.table.clone(), set);
+        }
         Ok(())
     }
 

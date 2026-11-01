@@ -40,6 +40,10 @@ impl Database for TempDb {
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         self.db.query_scalar(sql)
     }
+
+    fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        self.db.query_rows(sql)
+    }
     fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
         self.db.read_meta(key)
     }

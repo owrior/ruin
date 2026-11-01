@@ -30,6 +30,14 @@ pub struct Schema {
     /// them (from introspection) or the ignore rules leave them out (see [`crate::ignore`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmanaged: Vec<Unmanaged>,
+    /// Desired state: reference rows declared in `data` blocks, by table (see [`crate::data`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data: BTreeMap<String, crate::data::DataSet>,
+    /// Current state: the rows of tables with a data block, as read for planning (only those
+    /// rows and columns the blocks manage), in canonical form, by table. Part of the
+    /// fingerprint, so a saved plan goes stale when they change.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rows: BTreeMap<String, Vec<crate::data::Row>>,
 }
 
 /// Keeps a column added by a lifecycle feature in step with the column it replaces while old and
@@ -411,6 +419,7 @@ impl Schema {
             }
         }
         problems.extend(crate::ignore::declared_and_ignored(self));
+        problems.extend(crate::data::validate(self));
         problems.extend(crate::validate::neutral_problems(self));
         if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
     }

@@ -762,3 +762,66 @@ fn saved_plans_carry_the_claim() {
     let out = ok(&dir, &["apply", "plan.json"]);
     assert!(out.contains("Recorded this database as belonging to project tessera, env dev"), "{out}");
 }
+
+const REFERENCE_DATA: &str = r#"table "plans" {
+  column "id" {
+    type     = int
+    identity = true
+  }
+  column "code" {
+    type = varchar(20)
+    null = false
+  }
+  column "credits" {
+    type = int
+    null = false
+  }
+  primary_key { columns = [column.id] }
+  unique "plans_code_key" { columns = [column.code] }
+}
+
+data "plans" {
+  table = table.plans
+  key   = [column.code]
+  prune = true
+  rows  = file("data/plans.csv")
+}
+"#;
+
+/// Reference rows from a CSV file: planned row by row, applied, converged; a saved plan goes
+/// stale when the rows change underneath it; pruning is gated like any data loss; `dump --data`
+/// writes the rows back as a data block.
+#[test]
+fn reference_data_is_planned_applied_and_guarded() {
+    let dir = project("data", "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n", REFERENCE_DATA);
+    std::fs::create_dir_all(dir.join("schema/data")).unwrap();
+    let csv = |rows: &str| {
+        std::fs::write(dir.join("schema/data/plans.csv"), format!("code,credits\n{rows}")).unwrap()
+    };
+    csv("free,1000\npro,30000\n");
+
+    let plan = ok(&dir, &["plan"]);
+    assert!(plan.contains("+ row plans[free]") && plan.contains("+ row plans[pro]"), "{plan}");
+    ok(&dir, &["apply", "--auto-approve"]);
+    assert!(ok(&dir, &["plan"]).contains("No changes."));
+
+    // A saved plan covers the rows it was made from: once they change, it is stale.
+    csv("free,1000\npro,40000\n");
+    let plan = ok(&dir, &["plan", "-o", "plan.json"]);
+    assert!(plan.contains("~ row plans[pro]") && plan.contains("credits: 30000 -> 40000"), "{plan}");
+    ok(&dir, &["apply", "--auto-approve"]);
+    let stale = ruin(&dir, &["apply", "plan.json"]);
+    assert!(!stale.status.success() && stderr(&stale).contains("plan is stale"), "{}", stderr(&stale));
+
+    // Rows no longer declared are deleted only with approval.
+    csv("pro,40000\n");
+    let refused = ruin(&dir, &["apply", "--auto-approve"]);
+    assert!(!refused.status.success(), "{}", String::from_utf8_lossy(&refused.stdout));
+    assert!(stderr(&refused).contains("deletes row plans[free] (prune = true)"), "{}", stderr(&refused));
+    ok(&dir, &["apply", "--auto-approve", "--allow-destructive"]);
+    assert!(ok(&dir, &["plan"]).contains("No changes."));
+
+    let dumped = ok(&dir, &["dump", "--data", "plans"]);
+    assert!(dumped.contains("data \"plans\" {") && dumped.contains("code = \"pro\""), "{dumped}");
+    assert!(dumped.contains("credits = 40000"), "{dumped}");
+}

@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive.
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune.
 ---
 
 # ruin
@@ -72,6 +72,7 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 | `ruin plan [-o plan.json] [--non-destructive] [--allow-skip] [--detailed-exitcode] [--reclaim]` | Show changes (and SQL); optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes, 1 error (CI drift checks). |
 | `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--allow-skip]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. |
 | `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
+| `ruin dump --data TABLE` | Print a `data` block holding TABLE's current rows (keyed by its primary key, else first unique key), to adopt reference data. Repeatable. |
 | `ruin validate` | Check the schema files, including that every lifecycle feature can reach contract. |
 | `ruin diff FROM TO --dialect postgres@14` | Plan between two schema files offline (`sqlite`, `postgres`, `mysql`, optional `@version`). |
 | `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage where it differs (`expand (db at off: apply pending)`) and each database's claim. |
@@ -151,6 +152,60 @@ Notes per engine:
   referenced.
 - MySQL commits DDL statement by statement, so a failed apply leaves earlier steps done.
 - Enums are native on Postgres, and a generated `CHECK` elsewhere.
+
+## Reference data (`data` blocks)
+
+Rows the app needs (plans, capabilities, link tables) live with the schema instead of a seed
+command. `plan` shows them row by row and `apply` writes them, after the DDL.
+
+```hcl
+data "plans" {
+  table = table.plans
+  key   = [column.code]             # primary key or a unique key of the table
+  prune = false                     # true: delete rows whose key is not declared (DATA LOSS)
+  rows = [
+    { code = "free", name = "Free", monthly_credits = 1000 },
+    { code = "pro",  name = "Pro",  monthly_credits = 40000, settings = { seats = 5 } },
+  ]
+}
+
+data "plan_capabilities" {
+  table = table.plan_capabilities
+  key   = [column.plan_id, column.capability_id]
+  prune = true
+  rows = [
+    { plan_id = ref(table.plans, "pro"), capability_id = ref(table.capabilities, "vat.validate") },
+  ]
+}
+
+data "capabilities" {
+  table   = table.capabilities
+  key     = [column.code]
+  enabled = feature.vat             # gated like any element; disabled = rows left alone
+  rows    = file("data/capabilities.csv")   # or .json; path relative to this .hcl file
+}
+```
+
+- ruin owns the rows with declared keys and only the columns each row names: missing rows are
+  inserted, changed columns updated, other rows and columns left alone (unless `prune`). One data
+  block per table.
+- Plan lines: `+ row plans[team]`, `~ row plans[pro]` with `monthly_credits: 30000 -> 40000`,
+  `- row plans[legacy]` with a DATA LOSS hazard (approve with `--allow-destructive`; never covered
+  by `--allow-destructive=<feature>`; deferred by `--apply-non-destructive`).
+- `ref(table.P, "key")` (or `["a", 1]` for a composite key) fills a foreign key from the row of P
+  with that data-block key: the column needs a `foreign_key` to P, P needs a data block declaring
+  that row. Use it when parents have identity ids, which differ per environment.
+- Rows must give every `NOT NULL` column without a default. Keys can't be NULL or json.
+- CSV: header row of column names; an empty unquoted field is NULL, `""` is the empty string.
+  JSON: an array of objects. Objects/lists in HCL rows go to `json` columns.
+- Values compare canonically per type (`9.90` = `9.9`, `t`/`1` = true, timestamptz in UTC,
+  JSON key order), so a plan after apply says "No changes". Decimals with more places than the
+  column's scale are refused (they would round). `bytes` columns are not supported.
+- A data block using a column that doesn't exist at the environment's lifecycle stage is
+  refused, naming the feature and stage.
+- `ruin dump` never writes data blocks; `ruin dump --data plans` prints one from the live rows.
+- MySQL compares keys by collation (case-insensitive by default): keep declared keys distinct
+  regardless of case.
 
 ## Everyday changes
 
@@ -291,6 +346,8 @@ expand`), and what to do next.
   - `to.hcl`, the target schema;
   - `check.sql` plus `check.expected` (optional), a query run afterwards and its expected
     output. `check.<dialect>.sql` overrides it where the SQL differs.
+  - Data blocks in `from.hcl`/`to.hcl` are applied and converge too (`data_*` fixtures); files
+    they name with `file()` sit next to them.
 - Each fixture is applied and must **converge**: a second plan is empty.
 - Register a new fixture in `crates/ruin-testkit/src/lib.rs`, in both `FIXTURES` and
   `fixture_tests!`. A guard test fails otherwise.

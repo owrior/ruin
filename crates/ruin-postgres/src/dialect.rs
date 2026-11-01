@@ -207,6 +207,14 @@ impl Default for PostgresDialect {
 }
 
 impl SqlWriter for PostgresDialect {
+    /// `timestamptz` is reported in the session's time zone; epoch seconds are not.
+    fn read_value(&self, expr: &str, ty: &LogicalType) -> String {
+        match ty {
+            LogicalType::Timestamp { tz: true } => format!("extract(epoch from {expr})"),
+            _ => expr.to_string(),
+        }
+    }
+
     fn render_type(&self, ty: &LogicalType) -> String {
         match ty {
             LogicalType::Int { bits: 16 } => "smallint".into(),

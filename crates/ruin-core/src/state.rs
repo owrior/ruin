@@ -194,6 +194,15 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     Ok(schema)
 }
 
+/// [`current_state`], plus the rows `desired`'s data blocks manage (see [`crate::data`]): what
+/// planning `desired` needs.
+pub fn current_state_for(db: &mut dyn Database, desired: &Schema) -> Result<Schema> {
+    let mut schema = current_state(db)?;
+    let reads = crate::data::reads(&schema, desired)?;
+    schema.rows = crate::data::read(db, &reads)?;
+    Ok(schema)
+}
+
 /// The live schema as `ruin dump` writes it: [`current_state`], with enums put back together
 /// on engines that store them as text plus a generated check, so the dump is portable, and an
 /// `ignore` rule for every object ruin cannot model (those objects and what depends on them are

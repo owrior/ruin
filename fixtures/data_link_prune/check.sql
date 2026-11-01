@@ -1,0 +1,1 @@
+SELECT (SELECT count(*) FROM plan_capabilities pc JOIN plans p ON p.id = pc.plan_id WHERE p.code = 'pro') * 100 + (SELECT count(*) FROM plan_capabilities) * 10 + (SELECT count(*) FROM capabilities WHERE code = 'legacy')

@@ -78,6 +78,25 @@ they are picked up with related work rather than forgotten.
 - *Possible refinements:* a `ruin status` summary; refusing (rather than flagging) other-checkout
   drops behind a flag.
 
+## Done: reference data
+
+Design: [`design/reference-data.md`](design/reference-data.md).
+
+- `data` blocks declare reference rows with the schema (inline, or `file()` with CSV or JSON),
+  owned by key: missing rows inserted, changed columns updated, only the columns a row names
+  managed. `prune = true` deletes undeclared rows (DATA LOSS, gated and deferrable like drops).
+- Link tables name parents by their data-block key with `ref(table.plans, "pro")`, resolved by
+  subquery in the SQL and read back as the parent's key, so surrogate ids may differ per
+  environment.
+- Rows are read, compared in a canonical form per type (decimals, bools, timestamps in UTC,
+  JSON, `char` padding) and planned row by row after the DDL, parents first; deletes children
+  first. The rows are part of the saved-plan fingerprint.
+- Gated by `enabled`; a data block using a column absent at the lifecycle stage is refused.
+  `ruin dump --data TABLE` bootstraps a block from existing rows; `ruin diff` treats `FROM`'s
+  data as applied.
+- *Deferred:* `bytes` columns; `ref()` to tables without a data block, or to the same table;
+  `from`/`until` on data blocks (rows that appear at a stage).
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).

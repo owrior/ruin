@@ -1,0 +1,9 @@
+code,body
+path,O'Brien \ C:\temp\new
+quote,"say ""hello"", \n is not a newline"
+template,${not interpolated} 100%
+lines,"one
+two"
+it's,"Grüße, 日本"
+empty,""
+nothing,

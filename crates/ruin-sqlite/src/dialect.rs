@@ -275,7 +275,10 @@ impl Dialect for SqliteDialect {
             | LogicalOp::VerifyFilled { .. }
             | LogicalOp::VerifyEvaluates { .. }
             | LogicalOp::CreateSync { .. }
-            | LogicalOp::DropSync { .. } => true,
+            | LogicalOp::DropSync { .. }
+            | LogicalOp::InsertRow { .. }
+            | LogicalOp::UpdateRow { .. }
+            | LogicalOp::DeleteRow { .. } => true,
             // Never planned: SQLite has no native enums.
             LogicalOp::CreateEnum { .. }
             | LogicalOp::DropEnum { .. }

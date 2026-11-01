@@ -7,4 +7,6 @@ edition.workspace = true
 ruin-core.workspace = true
 hcl-edit.workspace = true
 hcl-rs.workspace = true
+indexmap.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
