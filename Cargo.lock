@@ -1343,6 +1343,7 @@ dependencies = [
  "similar 3.2.1",
  "toml",
  "toml_edit",
+ "whoami",
 ]
 
 [[package]]

@@ -196,7 +196,10 @@ table "t" {
     std::fs::write(dir.join("ruin.toml"), sqlite_toml("contract")).unwrap();
 
     let out = ok(&dir, &["features", "--live"]);
-    assert!(out.contains("contract (db: migrate)") && !out.contains("ready to finish"), "{out}");
+    assert!(
+        out.contains("contract (db at migrate: apply pending)") && !out.contains("ready to finish"),
+        "{out}"
+    );
     assert!(out.contains("old is recorded in a database (dev: expand)"), "{out}");
     let out = ruin(&dir, &["feature", "finish", "f", "--yes", "--check-db"]);
     assert!(!out.status.success());
@@ -205,7 +208,7 @@ table "t" {
     let out = ok(&dir, &["apply", "--auto-approve", "--apply-non-destructive"]);
     assert!(out.contains("stays recorded at migrate"), "{out}");
     let out = ok(&dir, &["features", "--live"]);
-    assert!(out.contains("contract (db: migrate)"), "{out}");
+    assert!(out.contains("contract (db at migrate: apply pending)"), "{out}");
     ok(&dir, &["apply", "--auto-approve", "--allow-destructive"]);
     let out = ok(&dir, &["features", "--live"]);
     assert!(out.contains("ready to finish"), "{out}");
@@ -567,4 +570,195 @@ fn feature_plan_only_shows_the_move_without_applying_it() {
     // --plan-only and --auto-approve contradict each other.
     let out = ruin(&dir, &["feature", "advance", "er", "--plan-only", "--auto-approve"]);
     assert!(!out.status.success());
+}
+
+#[test]
+fn plans_say_where_the_stage_comes_from() {
+    let schema = r#"feature "f" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "b" {
+    type = int
+    replaces {
+      column  = column.a
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let dir = project("stage-source", &sqlite_toml("expand"), schema);
+    ok(&dir, &["-F", "f=off", "apply", "--auto-approve"]);
+    let out = ok(&dir, &["plan"]);
+    assert!(
+        out.contains("f: ruin.toml says expand; the database recorded off: applying moves it to expand"),
+        "{out}"
+    );
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("expand (db at off: apply pending)"), "{out}");
+    ok(&dir, &["apply", "--auto-approve"]);
+    let out = ok(&dir, &["-F", "f=off", "plan"]);
+    assert!(
+        out.contains("f: -F sets off; the database recorded expand: applying rolls it back to off"),
+        "{out}"
+    );
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("f: at expand (the database agrees)"), "{out}");
+    std::fs::write(dir.join("ruin.toml"), sqlite_toml("off")).unwrap();
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("off (db at expand: apply rolls back)"), "{out}");
+}
+
+/// ruin.toml for `project` with environments `dev` and `prod` that both point at `db` (an
+/// absolute path, so other project directories can share it).
+fn claimed_toml(project: &str, db: &Path) -> String {
+    let db = db.display();
+    format!(
+        "project = \"{project}\"\n[env.dev]\nurl = \"sqlite://{db}\"\nschema = \"schema\"\n\
+         [env.prod]\nurl = \"sqlite://{db}\"\nschema = \"schema\"\n"
+    )
+}
+
+const OTHER_TABLE: &str =
+    "table \"u\" {\n  column \"id\" { type = int }\n  primary_key { columns = [column.id] }\n}\n";
+
+#[test]
+fn databases_are_claimed_and_other_environments_refused() {
+    let dir = project("claim-env", "", ONE_TABLE);
+    let db = dir.join("shared.db");
+    std::fs::write(dir.join("ruin.toml"), claimed_toml("tessera", &db)).unwrap();
+
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("Claimed this database for project tessera, env dev."), "{out}");
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+
+    // prod's URL points at dev's database: refused, naming both and the override.
+    for cmd in [&["-e", "prod", "plan"][..], &["-e", "prod", "apply", "--auto-approve"]] {
+        let out = ruin(&dir, cmd);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(err.contains("refusing to"), "{err}");
+        assert!(err.contains("claimed by env dev of project tessera, but this run uses env prod"), "{err}");
+        assert!(err.contains("The url of [env.prod] in ruin.toml") && err.contains("--reclaim"), "{err}");
+    }
+    // `features --live` shows it too.
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("Databases:"), "{out}");
+    assert!(out.contains("dev   tessera/dev (last applied from "), "{out}");
+    assert!(out.contains("prod  MISMATCH: claimed by tessera/dev, not tessera/prod"), "{out}");
+
+    // --url without -e compares the project only.
+    let url = format!("sqlite://{}", db.display());
+    assert!(ok(&dir, &["--url", &url, "plan"]).contains("No changes"));
+    assert!(!ruin(&dir, &["--url", &url, "-e", "prod", "plan"]).status.success());
+
+    // --reclaim takes it over.
+    let out = ok(&dir, &["-e", "prod", "plan", "--reclaim"]);
+    assert!(out.contains("Note: --reclaim:"), "{out}");
+    let out = ok(&dir, &["-e", "prod", "apply", "--auto-approve", "--reclaim"]);
+    assert!(
+        out.contains(
+            "Recorded this database as belonging to project tessera, env prod (was project tessera, env dev)"
+        ),
+        "{out}"
+    );
+    assert!(!ruin(&dir, &["plan"]).status.success());
+    assert!(ok(&dir, &["-e", "prod", "plan"]).contains("No changes"));
+
+    // Another project's configuration pointing at the same file.
+    let other = project("claim-project", "", ONE_TABLE);
+    std::fs::write(other.join("ruin.toml"), claimed_toml("other", &db)).unwrap();
+    let err = stderr(&ruin(&other, &["-e", "prod", "plan"]));
+    assert!(
+        err.contains("belongs to project tessera (claimed by env prod), but ruin.toml is project other"),
+        "{err}"
+    );
+}
+
+#[test]
+fn unclaimed_databases_with_objects_are_claimed_with_a_warning() {
+    let unnamed = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n";
+    let dir = project("claim-adopt", unnamed, ONE_TABLE);
+    // Without a project nothing is recorded or checked.
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(!out.contains("Claimed"), "{out}");
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(!out.contains("Databases:"), "{out}");
+
+    std::fs::write(dir.join("ruin.toml"), format!("project = \"tessera\"\n{unnamed}")).unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(
+        out.contains("Warning: this database already has objects (t) but no record of the project"),
+        "{out}"
+    );
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("unclaimed: the next apply claims it for project tessera, env dev"), "{out}");
+    // Nothing to change, but the apply still claims it.
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("Claimed this database for project tessera, env dev."), "{out}");
+    let out = ok(&dir, &["plan"]);
+    assert!(!out.contains("Warning") && out.contains("No changes"), "{out}");
+
+    // Dropping the project again: a note, no checks.
+    std::fs::write(dir.join("ruin.toml"), unnamed).unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("this database is claimed by project tessera, env dev"), "{out}");
+}
+
+#[test]
+fn drops_in_a_database_another_checkout_applied_are_flagged() {
+    let mine = project("checkout-mine", "", ONE_TABLE);
+    let db = mine.join("dev.db");
+    std::fs::write(mine.join("ruin.toml"), claimed_toml("tessera", &db)).unwrap();
+    ok(&mine, &["apply", "--auto-approve"]);
+
+    // My own drops carry no warning.
+    std::fs::write(mine.join("schema/s.hcl"), format!("{ONE_TABLE}{OTHER_TABLE}")).unwrap();
+    ok(&mine, &["apply", "--auto-approve"]);
+    std::fs::write(mine.join("schema/s.hcl"), ONE_TABLE).unwrap();
+    let out = ok(&mine, &["plan"]);
+    assert!(out.contains("drop table u") && !out.contains("right database"), "{out}");
+
+    // A teammate whose dev URL points at my database (same project, same env name).
+    let theirs = project("checkout-theirs", "", OTHER_TABLE);
+    std::fs::write(theirs.join("ruin.toml"), claimed_toml("tessera", &db)).unwrap();
+    let out = ok(&theirs, &["plan"]);
+    let mine_toml = std::fs::canonicalize(mine.join("ruin.toml")).unwrap();
+    assert!(
+        out.contains(&format!(
+            "! This plan drops or rebuilds objects in a database created and last applied from {} by ",
+            mine_toml.display()
+        )),
+        "{out}"
+    );
+    assert!(out.contains("is this the right database?"), "{out}");
+    // Only additions: nothing to warn about.
+    std::fs::write(theirs.join("schema/s.hcl"), format!("{ONE_TABLE}{OTHER_TABLE}")).unwrap();
+    assert!(!ok(&theirs, &["plan"]).contains("right database"));
+}
+
+#[test]
+fn saved_plans_carry_the_claim() {
+    let dir = project("claim-saved", "", ONE_TABLE);
+    let db = dir.join("shared.db");
+    std::fs::write(dir.join("ruin.toml"), claimed_toml("tessera", &db)).unwrap();
+    ok(&dir, &["apply", "--auto-approve"]);
+    std::fs::write(dir.join("schema/s.hcl"), format!("{ONE_TABLE}{OTHER_TABLE}")).unwrap();
+    ok(&dir, &["plan", "-o", "plan.json"]);
+    let saved = read(dir.join("plan.json"));
+    assert!(saved.contains("\"identity\"") && saved.contains("\"project\": \"tessera\""), "{saved}");
+
+    // Claimed by another environment since: the plan is stale.
+    std::fs::write(dir.join("schema/s.hcl"), ONE_TABLE).unwrap();
+    ok(&dir, &["-e", "prod", "apply", "--auto-approve", "--reclaim"]);
+    let out = ruin(&dir, &["apply", "plan.json"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("the database's claim changed since the plan was made"), "{err}");
+
+    // A plan made with --reclaim records the takeover when applied.
+    std::fs::write(dir.join("schema/s.hcl"), format!("{ONE_TABLE}{OTHER_TABLE}")).unwrap();
+    ok(&dir, &["plan", "--reclaim", "-o", "plan.json"]);
+    let out = ok(&dir, &["apply", "plan.json"]);
+    assert!(out.contains("Recorded this database as belonging to project tessera, env dev"), "{out}");
 }

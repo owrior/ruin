@@ -19,6 +19,8 @@ cargo install --path crates/ruin-cli      # from the repo; or use target/debug/r
 A project is a `ruin.toml` plus a directory of `.hcl` files:
 
 ```toml
+project = "tessera"                   # optional: databases record whose they are (below)
+
 [env.dev]
 url    = "sqlite://dev.db"           # or postgres://u:p@host/db, mysql://u:p@host/db
 schema = "schema"                     # directory of .hcl files (or one file)
@@ -41,6 +43,24 @@ from one.
 Select an environment with `-e prod` (default `dev`), or bypass the config with
 `--url ... --schema ...`.
 
+### Database identity (`project`)
+
+With `project` set, the first apply *claims* the database: `_ruin_meta` records the project and
+the environment, plus who last applied (env, `user@host`, the ruin.toml path, time). Later:
+
+- `plan`/`apply` **refuse** a database claimed by another project, or by another environment of
+  this one (staging's URL pointing at prod). The error names both. `--reclaim` overrides and
+  records the new owner (e.g. after renaming an environment). With `--url` and no `-e`, only the
+  project is compared.
+- An unclaimed database that already has tables gets a warning on plan; apply claims it.
+- Same project and env, but last applied by someone else or from another checkout, and the plan
+  drops or rebuilds objects: a `! ... is this the right database?` line naming who and where.
+  (Everyone's personal database is `dev`, so this is what catches a URL pointing at a
+  teammate's or the shared one.)
+- `ruin features --live` lists each env's claim under `Databases:` (`MISMATCH` when wrong).
+- Saved plans carry the claim; applying one refuses if the claim changed since.
+- No `project`: nothing is checked or recorded (a note if the database has a claim).
+
 Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, `verify-ca`,
 `verify-full`, plus `sslrootcert=path`). MySQL URLs take the driver's TLS options
 (`root_cert_path=...`, `danger_accept_invalid_certs=true` for self-signed test servers).
@@ -49,12 +69,12 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 
 | Command | Does |
 |---|---|
-| `ruin plan [-o plan.json] [--non-destructive] [--allow-skip] [--detailed-exitcode]` | Show changes (and SQL); optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes, 1 error (CI drift checks). |
+| `ruin plan [-o plan.json] [--non-destructive] [--allow-skip] [--detailed-exitcode] [--reclaim]` | Show changes (and SQL); optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes, 1 error (CI drift checks). |
 | `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--allow-skip]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. |
 | `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
 | `ruin validate` | Check the schema files, including that every lifecycle feature can reach contract. |
 | `ruin diff FROM TO --dialect postgres@14` | Plan between two schema files offline (`sqlite`, `postgres`, `mysql`, optional `@version`). |
-| `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage. |
+| `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage where it differs (`expand (db at off: apply pending)`) and each database's claim. |
 | `ruin feature advance NAME [-e ENV] [apply flags]` | Move a lifecycle feature one stage past what the env's database recorded: writes it into ruin.toml, then applies. |
 | `ruin feature set NAME VALUE [-e ENV] [apply flags]` | Set a stage (or on/off) in ruin.toml, then apply. ruin.toml is restored if the apply fails or is declined. |
 | `ruin feature advance/set ... --plan-only` | Preview the move: plan, checks and the approval it needs (`--allow-destructive=NAME`); nothing applied, ruin.toml unchanged. For pipelines' review step. |
@@ -259,8 +279,9 @@ contract. Foreign keys in other tables referencing `email` move to `email_addres
 One declared already on the new column is not duplicated. `carry_constraints = false` opts out,
 and plans then warn about each constraint that would vanish.
 
-`ruin features` shows where each environment is. Plans label operations `[feature]` and say
-what to do next.
+`ruin features` shows where each environment is. Plans label operations `[feature]`, say where
+each stage stands (`f: ruin.toml says expand; the database recorded off: applying moves it to
+expand`), and what to do next.
 
 ## Testing ruin itself
 

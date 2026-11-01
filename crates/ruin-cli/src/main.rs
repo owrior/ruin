@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use registry::{connect, connect_or_create};
+use ruin_core::identity::{self, Claim, Identity, Mismatch, PlanIdentity, Stamp};
 use ruin_core::lifecycle::{self, Stage};
 use ruin_core::{Database, DestructiveChange, Dialect, Plan, PlanOptions, Schema, StepKind, state};
 use ruin_hcl::{FeatureOverrides, FeatureValue, FeatureValues, Loaded};
@@ -59,6 +60,10 @@ enum Command {
         /// Plan even though the schema files describe nothing and the database has tables.
         #[arg(long)]
         allow_empty_schema: bool,
+        /// Plan against a database claimed by another project or environment; applying the plan
+        /// records it as this one's.
+        #[arg(long)]
+        reclaim: bool,
     },
     /// Apply a saved plan, or plan and apply in one go.
     ///
@@ -128,6 +133,10 @@ struct ApplyFlags {
     /// Apply even though the schema files describe nothing and the database has tables.
     #[arg(long)]
     allow_empty_schema: bool,
+    /// Apply to a database claimed by another project or environment (see `project` in
+    /// ruin.toml), recording it as this one's.
+    #[arg(long)]
+    reclaim: bool,
     /// Show the plan and stop (set by `feature set/advance --plan-only`).
     #[arg(skip)]
     plan_only: bool,
@@ -178,6 +187,10 @@ enum FeatureAction {
 
 #[derive(Debug, Default, Deserialize)]
 struct Config {
+    /// Names the project, so each database records which project and environment it belongs to
+    /// and plans refuse a database claimed by another (see `ruin_core::identity`).
+    #[serde(default)]
+    project: Option<String>,
     /// In file order, which is usually promotion order (dev, staging, prod).
     #[serde(default)]
     env: indexmap::IndexMap<String, EnvConfig>,
@@ -356,6 +369,21 @@ impl Cli {
     fn desired(&self) -> Result<Loaded> {
         self.load(&self.schema_path()?)
     }
+
+    /// Where a lifecycle feature's target stage comes from, for plan output: `-F`, the
+    /// environment's `[env.X.features]`, or else the schema's default.
+    fn stage_source(&self, feature: &str) -> String {
+        if self.features.iter().any(|f| ruin_hcl::parse_flag(f).is_ok_and(|(name, _)| name == feature)) {
+            return "-F sets".to_string();
+        }
+        let configured = self.uses_env()
+            && self.env_config().ok().flatten().is_some_and(|e| e.features.contains_key(feature));
+        if configured {
+            format!("{} says", self.config.display())
+        } else {
+            "the schema files say".to_string()
+        }
+    }
 }
 
 /// `[env.X.features]` values: booleans for on/off features, strings (stage names) for lifecycle.
@@ -382,8 +410,9 @@ fn print_features(features: &FeatureValues) {
 }
 
 /// Lifecycle features this plan moves, or that are mid-migration, with what to do next.
-/// `env_flag` is the `-e <env>` to put in suggested commands (empty for the default).
-fn print_migrations(plan: &Plan, env_flag: &str) {
+/// `env_flag` is the `-e <env>` to put in suggested commands (empty for the default); `source`
+/// says where a feature's target stage comes from (`ruin.toml says`).
+fn print_migrations(plan: &Plan, env_flag: &str, source: &dyn Fn(&str) -> String) {
     let lines: Vec<String> = plan
         .feature_stages
         .iter()
@@ -392,7 +421,12 @@ fn print_migrations(plan: &Plan, env_flag: &str) {
             let moving = from != to;
             let in_progress = matches!(to, Stage::Expand | Stage::Migrate);
             (moving || in_progress).then(|| {
-                let stage = if moving { format!("{from} -> {to}") } else { to.to_string() };
+                let stage = if moving {
+                    let verb = if to < from { "rolls it back" } else { "moves it" };
+                    format!("{} {to}; the database recorded {from}: applying {verb} to {to}", source(feature))
+                } else {
+                    format!("at {to} (the database agrees)")
+                };
                 format!("  {feature}: {stage}\n    next: {}", to.guidance_after(from, feature, env_flag))
             })
         })
@@ -491,6 +525,194 @@ fn guard_empty_schema(cli: &Cli, desired: &Schema, current: &Schema, allow: bool
     )
 }
 
+/// The claim this run targets: ruin.toml's `project`, with the environment unless `--url`
+/// replaced the environment's database without naming it. `None` without a project.
+fn target_claim(cli: &Cli) -> Result<Option<Claim>> {
+    let Some(project) = cli.config()?.project else { return Ok(None) };
+    Ok(Some(Claim { project, env: cli.uses_env().then(|| cli.env_name().to_string()) }))
+}
+
+/// Who is running ruin, from which checkout, now.
+fn current_stamp(cli: &Cli, env: Option<String>) -> Stamp {
+    let user = whoami::username().unwrap_or_else(|_| "unknown".into());
+    let host = whoami::hostname().unwrap_or_else(|_| "unknown".into());
+    let from = std::fs::canonicalize(&cli.config)
+        .or_else(|_| std::env::current_dir())
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    Stamp { env, by: format!("{user}@{host}"), from, at: identity::rfc3339(secs) }
+}
+
+/// The database identity guard's findings for one run.
+struct IdentityCheck {
+    /// What this run targets; `None` when ruin.toml names no project (nothing is checked).
+    target: Option<Claim>,
+    /// The database's record before this run.
+    recorded: Option<Identity>,
+    /// This run.
+    me: Stamp,
+}
+
+impl IdentityCheck {
+    /// The record to write after applying, if it changes anything worth writing: always after
+    /// changes ran (`applied`), else only to claim a database.
+    fn after_apply(&self, applied: bool) -> Option<Identity> {
+        let target = self.target.as_ref()?;
+        let claiming = self.recorded.as_ref().is_none_or(|r| {
+            identity::check(Some(r), target).is_some() || (r.env.is_none() && target.env.is_some())
+        });
+        (applied || claiming).then(|| identity::after_apply(self.recorded.as_ref(), target, &self.me))
+    }
+
+    /// Writes the record after an apply and says when it claimed the database.
+    fn record(&self, db: &mut dyn Database, applied: bool) -> Result<()> {
+        let Some(new) = self.after_apply(applied) else { return Ok(()) };
+        identity::write(db, &new)?;
+        let was = self.recorded.as_ref().map(Identity::claim);
+        if was.as_ref() != Some(&new.claim()) {
+            match was {
+                None => println!("Claimed this database for {}.", new.claim()),
+                Some(was) => println!("Recorded this database as belonging to {} (was {was}).", new.claim()),
+            }
+        }
+        Ok(())
+    }
+
+    /// For a saved plan: what it was made for.
+    fn plan_identity(&self) -> Option<PlanIdentity> {
+        Some(PlanIdentity {
+            target: self.target.clone()?,
+            recorded: self.recorded.as_ref().map(Identity::claim),
+        })
+    }
+
+    /// The hazard for a plan that drops or rebuilds objects in a database this project and
+    /// environment's, but last applied by someone else or from another checkout: per-engineer
+    /// databases all have the same environment name, so this is what notices a URL pointing at
+    /// a teammate's (or a shared) database.
+    fn other_checkout_hazard(&self, plan: &Plan) -> Option<String> {
+        let target = self.target.as_ref()?;
+        let recorded = self.recorded.as_ref()?;
+        if identity::check(Some(recorded), target).is_some()
+            || recorded.last_applied.same_checkout(&self.me)
+            || !drops_or_rebuilds(plan)
+        {
+            return None;
+        }
+        let history = if recorded.claimed == recorded.last_applied {
+            format!("created and last applied {}", recorded.last_applied.describe())
+        } else {
+            format!(
+                "created {}; last applied {}",
+                recorded.claimed.describe(),
+                recorded.last_applied.describe()
+            )
+        };
+        Some(format!(
+            "! This plan drops or rebuilds objects in a database {history}, not from this checkout ({} as {}): \
+             is this the right database?",
+            self.me.from, self.me.by
+        ))
+    }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Whether the plan drops or rebuilds anything (or defers doing so).
+fn drops_or_rebuilds(plan: &Plan) -> bool {
+    !plan.deferred.is_empty() || plan.logical.ops().any(|op| matches!(op.symbol(), '-' | '±'))
+}
+
+/// The database identity guard: compares the database's record (project, environment) with
+/// this run's, and refuses a mismatch unless `reclaim`. Prints notes about an unclaimed
+/// database that already has objects, or one claimed although ruin.toml names no project.
+/// `verb` is the command, for messages.
+fn check_identity(
+    cli: &Cli,
+    db: &mut dyn Database,
+    current: &Schema,
+    reclaim: bool,
+    verb: &str,
+) -> Result<IdentityCheck> {
+    let target = target_claim(cli)?;
+    let recorded = identity::read(db)?;
+    let me = current_stamp(cli, target.as_ref().and_then(|t| t.env.clone()));
+    let config = cli.config.display();
+    let Some(want) = &target else {
+        if let Some(rec) = &recorded {
+            println!(
+                "Note: this database is claimed by {} (last applied {}), but {config} names no `project`, \
+                 so ruin does not check it belongs here.\n",
+                rec.claim(),
+                rec.last_applied.describe()
+            );
+        }
+        return Ok(IdentityCheck { target, recorded, me });
+    };
+    let url_source = if cli.url.is_some() {
+        "--url".to_string()
+    } else {
+        format!("the url of [env.{}] in {config}", cli.env_name())
+    };
+    match identity::check(recorded.as_ref(), want) {
+        None if recorded.is_none() => {
+            let mut objects: Vec<&String> =
+                current.tables.keys().chain(current.views.keys()).chain(current.enums.keys()).collect();
+            if !objects.is_empty() {
+                let more = objects.len().saturating_sub(5);
+                objects.truncate(5);
+                let names = objects.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                println!(
+                    "Warning: this database already has objects ({names}{more}) but no record of the \
+                     project it belongs to. Applying claims it for {want}. If it is not this \
+                     environment's database, stop and check {url_source}.\n"
+                );
+            }
+        }
+        None => {}
+        Some(mismatch) => {
+            let (recorded_claim, problem) = match &mismatch {
+                Mismatch::Project { recorded, .. } => (
+                    recorded,
+                    format!(
+                        "this database belongs to project {} (claimed by {}), but {config} is project {}",
+                        recorded.project,
+                        recorded.env.as_deref().map_or("--url".to_string(), |e| format!("env {e}")),
+                        want.project
+                    ),
+                ),
+                Mismatch::Env { recorded, target } => (
+                    recorded,
+                    format!(
+                        "this database was claimed by env {} of project {}, but this run uses env {}",
+                        recorded.env.as_deref().unwrap_or_default(),
+                        recorded.project,
+                        target.env.as_deref().unwrap_or_default()
+                    ),
+                ),
+            };
+            let last = recorded.as_ref().map(|r| r.last_applied.describe()).unwrap_or_default();
+            if !reclaim {
+                bail!(
+                    "refusing to {verb}: {problem}. It was last applied {last}.\n\n\
+                     {} probably points at the wrong database. If this database really belongs to {want} \
+                     now (say the environment was renamed), pass --reclaim to record that.",
+                    capitalized(&url_source)
+                );
+            }
+            println!(
+                "Note: --reclaim: {problem}. Applying records it as belonging to {want} (it was {recorded_claim}).\n"
+            );
+        }
+    }
+    Ok(IdentityCheck { target, recorded, me })
+}
+
 /// What `ruin dump` left out of the schema and put in its `ignore` block, on stderr.
 fn print_unmanaged(schema: &Schema) {
     let refused: Vec<String> =
@@ -583,21 +805,33 @@ fn confirm() -> Result<bool> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
-        Command::Plan { out, non_destructive, allow_skip, detailed_exitcode, allow_empty_schema } => {
+        Command::Plan {
+            out,
+            non_destructive,
+            allow_skip,
+            detailed_exitcode,
+            allow_empty_schema,
+            reclaim,
+        } => {
             let desired = cli.desired()?;
             let (mut db, missing) = registry::connect_for_plan(&cli.url()?)?;
             let current = state::current_state(db.as_mut())?;
+            let identity = check_identity(&cli, db.as_mut(), &current, *reclaim, "plan")?;
             guard_empty_schema(&cli, &desired.schema, &current, *allow_empty_schema)?;
             let options = plan_options(db.as_mut(), &current, &desired, *non_destructive, *allow_skip)?;
-            let plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
+            let mut plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
+            plan.identity = identity.plan_identity();
             if let Some(note) = missing {
                 println!("Note: {note}\n");
             }
             print_features(&desired.features);
             print_warnings(&desired);
-            print_migrations(&plan, &cli.env_flag());
+            print_migrations(&plan, &cli.env_flag(), &|f| cli.stage_source(f));
             print_plan(&plan);
             print_atomicity(db.dialect(), &plan);
+            if let Some(hazard) = identity.other_checkout_hazard(&plan) {
+                println!("\n{hazard}");
+            }
             let failures = failed_checks(db.as_mut(), &plan)?;
             if !failures.is_empty() {
                 println!(
@@ -772,7 +1006,7 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     };
     let mut db = if creates { connect_or_create(&url)? } else { connect(&url)? };
     let current = state::current_state(db.as_mut())?;
-    let plan = match plan_file {
+    let (plan, identity) = match plan_file {
         Some(path) => {
             if flags.apply_non_destructive {
                 bail!(
@@ -783,21 +1017,42 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
             let plan = load_plan(path, db.dialect())?;
             plan.verify_against(&current)?;
             plan.verify_stages(&state::read_feature_stages(db.as_mut())?)?;
-            plan
+            let identity = match &plan.identity {
+                // Checked (or overridden with --reclaim) when the plan was made; it only has to
+                // be the same database, with the same claim, now.
+                Some(planned) => {
+                    let recorded = identity::read(db.as_mut())?;
+                    plan.verify_identity(recorded.as_ref())?;
+                    let me = current_stamp(cli, planned.target.env.clone());
+                    IdentityCheck { target: Some(planned.target.clone()), recorded, me }
+                }
+                None => check_identity(cli, db.as_mut(), &current, flags.reclaim, "apply")?,
+            };
+            (plan, identity)
         }
         None => {
+            let identity = check_identity(cli, db.as_mut(), &current, flags.reclaim, "apply")?;
             let desired = cli.desired()?;
             guard_empty_schema(cli, &desired.schema, &current, flags.allow_empty_schema)?;
             print_features(&desired.features);
             print_warnings(&desired);
             let options =
                 plan_options(db.as_mut(), &current, &desired, flags.apply_non_destructive, flags.allow_skip)?;
-            ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?
+            let mut plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
+            plan.identity = identity.plan_identity();
+            (plan, identity)
         }
     };
-    print_migrations(&plan, &cli.env_flag());
+    let source = |feature: &str| match plan_file {
+        Some(_) => "the plan targets".to_string(),
+        None => cli.stage_source(feature),
+    };
+    print_migrations(&plan, &cli.env_flag(), &source);
     print_plan(&plan);
     print_atomicity(db.dialect(), &plan);
+    if let Some(hazard) = identity.other_checkout_hazard(&plan) {
+        println!("\n{hazard}");
+    }
 
     let failures = failed_checks(db.as_mut(), &plan)?;
     if !failures.is_empty() {
@@ -815,12 +1070,15 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     check_destructive(&plan, flags.allow_destructive.as_deref(), rerun)?;
 
     if plan.is_empty() && !moves_stages(&plan) {
+        // Nothing to apply, but an unclaimed database is still claimed.
+        identity.record(db.as_mut(), false)?;
         return Ok(Applied::NoChanges);
     }
     if plan.is_empty() {
         // Nothing to run, but the stage still moves: record it, or the next move would be
         // checked against the old stage.
         state::apply(db.as_mut(), &plan)?;
+        identity.record(db.as_mut(), true)?;
         let stages: Vec<String> = plan
             .feature_stages
             .iter()
@@ -838,6 +1096,7 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     let report = state::apply(db.as_mut(), &plan)?;
     let s = plan.logical.summary();
     println!("\nApply complete! {}.", s.describe("added", "changed", "replaced", "destroyed"));
+    identity.record(db.as_mut(), true)?;
     if !plan.deferred.is_empty() {
         println!("{} destructive change(s) deferred.", plan.deferred.len());
     }
@@ -967,6 +1226,10 @@ struct FeatureTable {
     rows: BTreeMap<String, (bool, Vec<FeatureValue>)>,
     /// Recorded stage per env, with --live (None when the env could not be reached).
     recorded: Option<Vec<Option<lifecycle::Stages>>>,
+    /// With --live, each env's database record of whom it belongs to (or why it couldn't be read).
+    claims: Vec<std::result::Result<Option<Identity>, String>>,
+    /// ruin.toml's `project`.
+    project: Option<String>,
 }
 
 impl FeatureTable {
@@ -974,6 +1237,7 @@ impl FeatureTable {
         let envs: Vec<String> = config.env.keys().cloned().collect();
         let mut rows: BTreeMap<String, (bool, Vec<FeatureValue>)> = BTreeMap::new();
         let mut recorded = live.then(Vec::new);
+        let mut claims = Vec::new();
         for (i, (env_name, env)) in config.env.iter().enumerate() {
             let overrides = config_feature_values(&env.features, env_name)?;
             let loaded =
@@ -985,14 +1249,22 @@ impl FeatureTable {
                 row.1.push(*value);
             }
             if let Some(recorded) = &mut recorded {
-                let stages = env
-                    .resolved_url(env_name)
-                    .and_then(|url| connect(&url))
-                    .and_then(|mut db| Ok(state::read_feature_stages(db.as_mut())?));
-                recorded.push(stages.ok());
+                let read = env.resolved_url(env_name).and_then(|url| connect(&url)).and_then(|mut db| {
+                    Ok((state::read_feature_stages(db.as_mut())?, identity::read(db.as_mut())?))
+                });
+                match read {
+                    Ok((stages, claim)) => {
+                        recorded.push(Some(stages));
+                        claims.push(Ok(claim));
+                    }
+                    Err(e) => {
+                        recorded.push(None);
+                        claims.push(Err(format!("{e:#}").lines().next().unwrap_or_default().to_string()));
+                    }
+                }
             }
         }
-        Ok(FeatureTable { envs, rows, recorded })
+        Ok(FeatureTable { envs, rows, recorded, claims, project: config.project.clone() })
     }
 
     fn stages<'a>(&'a self, values: &'a [FeatureValue]) -> impl Iterator<Item = Stage> + 'a {
@@ -1062,12 +1334,10 @@ impl FeatureTable {
                 let mut cell = value.to_string();
                 if let (Some(recorded), FeatureValue::Stage(want)) = (&self.recorded, value) {
                     match &recorded[i] {
-                        None => cell.push_str(" (db: ?)"),
+                        None => cell.push_str(" (db unreachable)"),
                         Some(stages) => {
                             let have = stages.get(feature).copied().unwrap_or(Stage::Off);
-                            if have != *want {
-                                cell.push_str(&format!(" (db: {have})"));
-                            }
+                            cell.push_str(&stage_gap(*want, have));
                         }
                     }
                 }
@@ -1094,6 +1364,56 @@ impl FeatureTable {
                 envs.join(", ")
             );
         }
+        self.print_claims();
+    }
+
+    /// With --live, whom each environment's database belongs to (see `project` in ruin.toml).
+    fn print_claims(&self) {
+        let any_claim = self.claims.iter().any(|c| matches!(c, Ok(Some(_))));
+        if self.claims.is_empty() || (self.project.is_none() && !any_claim) {
+            return;
+        }
+        println!("\nDatabases:");
+        let width = self.envs.iter().map(String::len).max().unwrap_or(0);
+        for (env, claim) in self.envs.iter().zip(&self.claims) {
+            let target = self.project.clone().map(|project| Claim { project, env: Some(env.clone()) });
+            let line = match (claim, &target) {
+                (Err(e), _) => format!("unreachable ({e})"),
+                (Ok(None), Some(target)) => format!("unclaimed: the next apply claims it for {target}"),
+                (Ok(None), None) => "unclaimed".to_string(),
+                (Ok(Some(rec)), target) => {
+                    let last = format!("last applied {}", rec.last_applied.describe());
+                    match target {
+                        None => {
+                            format!("claimed by {} ({last}); ruin.toml names no project", rec.claim().short())
+                        }
+                        Some(t) if identity::check(Some(rec), t).is_some() => format!(
+                            "MISMATCH: claimed by {}, not {} ({last}); [env.{env}]'s url points at \
+                             another database, and plan/apply there refuse",
+                            rec.claim().short(),
+                            t.short()
+                        ),
+                        Some(_) => format!("{} ({last})", rec.claim().short()),
+                    }
+                }
+            };
+            println!("  {env:<width$}  {line}");
+        }
+    }
+}
+
+/// How a database's recorded stage differs from the configured one, for `ruin features --live`
+/// (empty when they agree).
+fn stage_gap(want: Stage, have: Stage) -> String {
+    use std::cmp::Ordering;
+    match have.cmp(&want) {
+        Ordering::Equal => String::new(),
+        Ordering::Less if have.next() == Some(want) => format!(" (db at {have}: apply pending)"),
+        Ordering::Less => format!(" (db at {have}: more than one stage behind)"),
+        Ordering::Greater if have == Stage::Expand && want == Stage::Off => {
+            format!(" (db at {have}: apply rolls back)")
+        }
+        Ordering::Greater => format!(" (db at {have}: ahead of this setting)"),
     }
 }
 

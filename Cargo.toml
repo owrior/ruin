@@ -35,3 +35,4 @@ sqlparser = { version = "0.63", default-features = false, features = ["std", "vi
 thiserror = "2"
 toml = { version = "1", features = ["preserve_order"] }
 toml_edit = "0.25"
+whoami = { version = "2", default-features = false, features = ["std"] }

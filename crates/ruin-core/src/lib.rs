@@ -17,6 +17,7 @@ pub mod dialect;
 pub mod diff;
 pub mod driver;
 pub mod error;
+pub mod identity;
 pub mod ignore;
 pub mod lifecycle;
 pub mod logical;

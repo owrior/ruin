@@ -866,6 +866,50 @@ fn load_str(src: &str) -> Schema {
     ruin_hcl::parse_str(src).unwrap()
 }
 
+/// The database identity record (which project and environment claimed the database, and who
+/// applied last) round-trips through `_ruin_meta` next to ruin's other records, survives applies,
+/// and a saved plan notices when the claim changes underneath it.
+pub fn identity_is_recorded(db: &mut dyn Database) {
+    use ruin_core::identity::{self, Claim, PlanIdentity, Stamp};
+
+    assert_eq!(identity::read(db).unwrap(), None);
+    let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
+    apply_converged(db, &desired, &PlanOptions::default());
+
+    let dev = Claim { project: "tessera".into(), env: Some("dev".into()) };
+    let ana = Stamp {
+        env: Some("dev".into()),
+        by: "ana@laptop".into(),
+        from: "/home/ana/tessera's \"checkout\"/ruin.toml".into(),
+        at: identity::rfc3339(1_793_527_323),
+    };
+    let claimed = identity::after_apply(None, &dev, &ana);
+    identity::write(db, &claimed).unwrap();
+    assert_eq!(identity::read(db).unwrap().as_ref(), Some(&claimed));
+
+    // A later apply leaves the record alone (the front end updates it), and the record doesn't
+    // disturb the other ones.
+    let current = current_state(db).unwrap();
+    let options =
+        PlanOptions { feature_stages: [("f".into(), Stage::Expand)].into(), ..PlanOptions::default() };
+    let mut saved = plan(&current, &desired, db.dialect(), &options).unwrap();
+    saved.identity = Some(PlanIdentity { target: dev.clone(), recorded: Some(dev.clone()) });
+    apply(db, &saved).unwrap();
+    assert_eq!(identity::read(db).unwrap().as_ref(), Some(&claimed));
+    assert_eq!(read_feature_stages(db).unwrap().get("f"), Some(&Stage::Expand));
+    saved.verify_identity(Some(&claimed)).unwrap();
+
+    // Reclaimed by prod: the saved plan is stale, and the new record reads back.
+    let prod = Claim { project: "tessera".into(), env: Some("prod".into()) };
+    let ben = Stamp { by: "ben@ci".into(), ..ana.clone() };
+    let reclaimed = identity::after_apply(Some(&claimed), &prod, &ben);
+    identity::write(db, &reclaimed).unwrap();
+    let now = identity::read(db).unwrap().unwrap();
+    assert_eq!((now.claim(), &now.claimed, &now.last_applied), (prod, &ben, &ben));
+    let err = saved.verify_identity(Some(&now)).unwrap_err().to_string();
+    assert!(err.contains("claim changed since the plan was made"), "{err}");
+}
+
 /// Enum columns reject values outside the enum: natively where the engine has enum types,
 /// through a generated check elsewhere.
 pub fn enum_values_are_enforced(db: &mut dyn Database) {
@@ -1070,6 +1114,13 @@ macro_rules! fixture_tests {
         fn enum_values_are_enforced() {
             let mut db = $db;
             $crate::enum_values_are_enforced(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn identity_is_recorded() {
+            let mut db = $db;
+            $crate::identity_is_recorded(&mut *db);
         }
 
         #[test]

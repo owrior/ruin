@@ -52,6 +52,10 @@ pub struct Plan {
     /// change belongs to (see [`Plan::destructive_changes`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<Binding>,
+    /// The project and environment the plan was made for, and the database's claim then (see
+    /// `identity`). Set by the front end; `None` when the configuration names no project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::identity::PlanIdentity>,
 }
 
 /// A change that deletes data, with the lifecycle features it belongs to (none for a change no
@@ -268,6 +272,7 @@ pub fn plan(
         recorded_stages: options.recorded_stages.clone(),
         held_back,
         bindings: options.bindings.clone(),
+        identity: None,
     })
 }
 
@@ -476,6 +481,26 @@ impl Plan {
                     .into(),
             ))
         }
+    }
+
+    /// Fails if the database's claim (see `identity`) changed since this plan was made: someone
+    /// else claimed it, or the plan is being applied to another database.
+    pub fn verify_identity(&self, live: Option<&crate::identity::Identity>) -> Result<()> {
+        let Some(planned) = &self.identity else { return Ok(()) };
+        let now = live.map(crate::identity::Identity::claim);
+        if now == planned.recorded {
+            return Ok(());
+        }
+        let show = |c: &Option<crate::identity::Claim>| match c {
+            Some(c) => c.to_string(),
+            None => "unclaimed".to_string(),
+        };
+        Err(Error::Schema(format!(
+            "plan is stale: the database's claim changed since the plan was made (was {}, now {}); \
+             re-plan against this database",
+            show(&planned.recorded),
+            show(&now)
+        )))
     }
 
     /// Fails if the database has changed since this plan was made.

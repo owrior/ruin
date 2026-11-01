@@ -60,6 +60,24 @@ they are picked up with related work rather than forgotten.
   still matches by shape, whatever the schema calls it. MySQL's implicit index for a key declared
   without a name (named after its first column) is no longer read as a declared index.
 
+## Done: team safety
+
+- **Database identity.** With `project = "..."` in ruin.toml, the first apply claims the
+  database (`_ruin_meta` key `identity`: project, the env that claimed it, and who last applied:
+  env, `user@host`, ruin.toml path, time). `plan`/`apply` refuse a database claimed by another
+  project or environment (`--reclaim` overrides and records the new owner; `--url` without `-e`
+  compares the project only), warn before claiming an unclaimed database that already has
+  objects, and flag a plan that drops or rebuilds objects in a database last applied by someone
+  else or from another checkout (per-engineer databases all share the env name `dev`). Saved
+  plans carry the claim and refuse if it changed. `ruin features --live` lists each database's
+  claim. Without `project` nothing changes.
+- **Stage display.** `ruin features --live` says what a stage gap means (`expand (db at off:
+  apply pending)`, `apply rolls back`, `more than one stage behind`), and plans say where the
+  target comes from (`ruin.toml says expand; the database recorded off: applying moves it to
+  expand`).
+- *Possible refinements:* a `ruin status` summary; refusing (rather than flagging) other-checkout
+  drops behind a flag.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
