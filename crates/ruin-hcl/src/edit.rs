@@ -125,7 +125,7 @@ pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result
             follow_references(&mut block.body, &name, inputs, &path, &mut report)?;
         }
     }
-    remove_keeping_headers(&mut body, remove);
+    remove_keeping_headers(&mut body, remove, true);
     // Don't leave the file starting with a blank line where a removed block was.
     if let Some(mut first) = body.iter_mut().next() {
         let prefix = first.decor().prefix().map(|p| p.to_string()).unwrap_or_default();
@@ -206,7 +206,7 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
         }
         remove.sort_unstable();
     }
-    remove_keeping_headers(body, remove);
+    remove_keeping_headers(body, remove, false);
     false
 }
 
@@ -251,7 +251,7 @@ fn follow_references(
             }
         }
     }
-    remove_keeping_headers(body, remove);
+    remove_keeping_headers(body, remove, false);
     Ok(())
 }
 
@@ -325,14 +325,21 @@ fn constraint_columns(body: &Body) -> Vec<String> {
 
 /// Removes structures by index. A removed element's leading comment goes with it, except any
 /// part separated from it by a blank line (a file or section header), which moves to the
-/// following element.
-fn remove_keeping_headers(body: &mut Body, indices: Vec<usize>) {
+/// following element. At the top of a file (`file_level` and the first element), the whole
+/// comment is kept: a header written directly above the first block can't be told apart from
+/// that block's own comment, and losing a hand-written header is worse than keeping a line.
+fn remove_keeping_headers(body: &mut Body, indices: Vec<usize>, file_level: bool) {
     for i in indices.into_iter().rev() {
         let removed = body.remove(i);
-        let prefix = removed.decor().prefix().map(|p| p.to_string()).unwrap_or_default();
+        let mut prefix = removed.decor().prefix().map(|p| p.to_string()).unwrap_or_default();
         let Some(mut next) = body.iter_mut().nth(i) else { continue };
         let existing = next.decor().prefix().map(|p| p.to_string()).unwrap_or_default();
-        if let Some(split) = prefix.rfind("\n\n") {
+        if file_level && i == 0 && prefix.trim_start().starts_with('#') {
+            if !prefix.ends_with("\n\n") {
+                prefix = format!("{}\n\n", prefix.trim_end_matches('\n'));
+            }
+            next.decor_mut().set_prefix(format!("{prefix}{}", existing.trim_start_matches('\n')));
+        } else if let Some(split) = prefix.rfind("\n\n") {
             let header = &prefix[..split + 2];
             next.decor_mut().set_prefix(format!("{header}{}", existing.trim_start_matches('\n')));
         } else if prefix.starts_with('\n') && !existing.starts_with('\n') {
@@ -426,6 +433,35 @@ table "users" {
   }
 }
 "#;
+
+    #[test]
+    fn finishing_keeps_a_file_header_written_directly_above_the_feature() {
+        let src = r#"# Usage: one row per metered request. Owner: backend-2.
+# Writes stay compatible with the previous binary.
+feature "latency_rename" { lifecycle = true }
+
+table "calls" {
+  column "id" { type = bigint }
+  column "duration_ms" {
+    type = int
+    replaces {
+      column  = column.total_latency_ms
+      feature = latency_rename
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+        let (out, report) = finish_feature(src, "latency_rename", &FinishInputs::default()).unwrap();
+        assert!(report.removed_declaration);
+        assert!(!out.contains("latency_rename"), "{out}");
+        assert!(
+            out.starts_with("# Usage: one row per metered request. Owner: backend-2.\n# Writes stay"),
+            "{out}"
+        );
+        assert!(out.contains("previous binary.\n\ntable \"calls\""), "header kept, then a blank line: {out}");
+        crate::parse_str(&out).unwrap();
+    }
 
     #[test]
     fn finishing_removes_old_structures_and_bindings_but_keeps_formatting() {
