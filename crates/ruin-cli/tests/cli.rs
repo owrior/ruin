@@ -688,16 +688,22 @@ fn unclaimed_databases_with_objects_are_claimed_with_a_warning() {
     std::fs::write(dir.join("ruin.toml"), format!("project = \"tessera\"\n{unnamed}")).unwrap();
     let out = ok(&dir, &["plan"]);
     assert!(
-        out.contains("Warning: this database already has objects (t) but no record of the project"),
+        out.contains("! claims this database: it already has objects (t) but no record of the project"),
         "{out}"
     );
+    // Only the claim is pending: --detailed-exitcode still reports a change, so pipelines that
+    // apply on exit 2 claim it.
+    let out = ruin(&dir, &["plan", "--detailed-exitcode"]);
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stdout));
     let out = ok(&dir, &["features", "--live"]);
     assert!(out.contains("unclaimed: the next apply claims it for project tessera, env dev"), "{out}");
     // Nothing to change, but the apply still claims it.
     let out = ok(&dir, &["apply", "--auto-approve"]);
     assert!(out.contains("Claimed this database for project tessera, env dev."), "{out}");
     let out = ok(&dir, &["plan"]);
-    assert!(!out.contains("Warning") && out.contains("No changes"), "{out}");
+    assert!(!out.contains("claims this database") && out.contains("No changes"), "{out}");
+    let out = ruin(&dir, &["plan", "--detailed-exitcode"]);
+    assert_eq!(out.status.code(), Some(0), "claimed: nothing pending");
 
     // Dropping the project again: a note, no checks.
     std::fs::write(dir.join("ruin.toml"), unnamed).unwrap();

@@ -494,7 +494,16 @@ fn moves_stages(plan: &Plan) -> bool {
 /// Whether `ruin apply` would do anything: run DDL, record a stage, or (with deferral) leave
 /// changes behind. Exit status 2 under `plan --detailed-exitcode`.
 fn has_changes(plan: &Plan) -> bool {
-    !plan.is_empty() || moves_stages(plan) || !plan.deferred.is_empty()
+    !plan.is_empty() || moves_stages(plan) || !plan.deferred.is_empty() || claim_pending(plan)
+}
+
+/// Whether applying would write the database's identity record: it is unclaimed, or a
+/// `--reclaim` takes it over. Pipelines that apply only on changes must still claim it.
+fn claim_pending(plan: &Plan) -> bool {
+    plan.identity.as_ref().is_some_and(|i| match &i.recorded {
+        None => true,
+        Some(rec) => rec.project != i.target.project || (i.target.env.is_some() && rec.env != i.target.env),
+    })
 }
 
 /// Refuses to plan schema files that describe nothing against a database that has tables, views
@@ -673,8 +682,8 @@ fn check_identity(
                 let names = objects.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
                 let more = if more > 0 { format!(" and {more} more") } else { String::new() };
                 println!(
-                    "Warning: this database already has objects ({names}{more}) but no record of the \
-                     project it belongs to. Applying claims it for {want}. If it is not this \
+                    "! claims this database: it already has objects ({names}{more}) but no record of \
+                     the project it belongs to. Applying claims it for {want}. If it is not this \
                      environment's database, stop and check {url_source}.\n"
                 );
             }
@@ -754,7 +763,9 @@ fn print_atomicity(dialect: &dyn Dialect, plan: &Plan) {
 
 fn print_plan(plan: &Plan) {
     if plan.is_empty() {
-        if plan.deferred.is_empty() {
+        if plan.deferred.is_empty() && claim_pending(plan) {
+            println!("No schema changes. Applying records this database's claim (see above).");
+        } else if plan.deferred.is_empty() {
             println!("No changes. The database matches the schema.");
         } else {
             println!("No non-destructive changes.");
