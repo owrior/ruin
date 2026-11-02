@@ -1,0 +1,40 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_renamed))"
+---
+#0 ~ rewrite values of accounts.status
+      "active" -> "enabled"
+      ! writes data: rewrites rows of accounts.status from "active" to "enabled", 1000 rows per batch
+      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (rename_values { feature = ... } lets old and new versions run side by side)
+      lock: write lock on the database: writes wait while it changes rows of accounts
+#1 ± rebuild table accounts  (after #0)
+      ~ status: default 'active' -> 'enabled'
+      + check accounts_status_enum_825f0867: "status" IN ('pending', 'enabled', 'closed')
+      ! table rewrite: accounts is recreated and its rows copied
+      ! may fail: accounts: fails if existing rows violate check accounts_status_enum_825f0867
+      lock: write lock on the database: writes wait while it rewrites accounts (time grows with the table)
+
+Linked steps:
+  rewrite values of accounts.status (#0)
+      the column's check is suspended while the rows are rewritten (inside the plan's transaction); a rebuild that changes the check copies the rewritten rows and checks every one
+  rebuild table accounts (#1)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+PRAGMA ignore_check_constraints = ON;
+-- (repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE "id" IN (SELECT "id" FROM "accounts" WHERE "status" = 'active' LIMIT 1000);
+PRAGMA ignore_check_constraints = OFF;
+
+-- #1
+CREATE TABLE "_ruin_new_accounts" (
+  "id" INTEGER NOT NULL,
+  "status" TEXT NOT NULL DEFAULT 'enabled',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "accounts_status_enum_825f0867" CHECK ("status" IN ('pending', 'enabled', 'closed'))
+);
+INSERT INTO "_ruin_new_accounts" ("id", "status") SELECT "id", "status" FROM "accounts";
+DROP TABLE "accounts";
+ALTER TABLE "_ruin_new_accounts" RENAME TO "accounts";

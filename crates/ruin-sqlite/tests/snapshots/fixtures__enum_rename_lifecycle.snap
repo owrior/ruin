@@ -1,0 +1,93 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: enum_rename_lifecycle(& mut * db)"
+---
+=== expand
+#0 ± rebuild table accounts  [status_rename]
+      + check accounts_status_enum_825f0867: "status" IN ('pending', 'active', 'enabled', 'closed')
+      ! table rewrite: accounts is recreated and its rows copied
+
+Linked steps:
+  rebuild table accounts (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_accounts" (
+  "id" INTEGER NOT NULL,
+  "status" TEXT NOT NULL DEFAULT 'active',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "accounts_status_enum_825f0867" CHECK ("status" IN ('pending', 'active', 'enabled', 'closed'))
+);
+INSERT INTO "_ruin_new_accounts" ("id", "status") SELECT "id", "status" FROM "accounts";
+DROP TABLE "accounts";
+ALTER TABLE "_ruin_new_accounts" RENAME TO "accounts";
+
+=== migrate
+#0 + create sync trigger _ruin_sync_accounts_status_1d69a57b on accounts  [status_rename]
+      writes of status store "active" as "enabled"
+#1 ~ rewrite values of accounts.status  (after #0)  [status_rename]
+      "active" -> "enabled"
+      ! writes data: rewrites rows of accounts.status from "active" to "enabled", 2 rows per batch
+
+Linked steps:
+  lifecycle status_rename: expand -> migrate (#0, #1)
+      a trigger turns writes of the old value into the new one, then the rows holding it are rewritten in batches: every row says the new value from here on, and versions still writing the old one keep working
+  rewrite values of accounts.status (#1)
+      the column's check is suspended while the rows are rewritten (inside the plan's transaction); a rebuild that changes the check copies the rewritten rows and checks every one
+
+Plan: 1 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TRIGGER "_ruin_sync_accounts_status_1d69a57b_ins" AFTER INSERT ON "accounts" WHEN NEW."status" IN ('active') BEGIN UPDATE "accounts" SET "status" = CASE "status" WHEN 'active' THEN 'enabled' ELSE "status" END WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_accounts_status_1d69a57b_fwd" AFTER UPDATE OF "status" ON "accounts" WHEN NEW."status" IN ('active') BEGIN UPDATE "accounts" SET "status" = CASE "status" WHEN 'active' THEN 'enabled' ELSE "status" END WHERE "id" = NEW."id"; END;
+
+-- #1
+PRAGMA ignore_check_constraints = ON;
+-- (repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE "id" IN (SELECT "id" FROM "accounts" WHERE "status" = 'active' LIMIT 2);
+PRAGMA ignore_check_constraints = OFF;
+
+=== contract
+#0 ~ rewrite values of accounts.status  [status_rename]
+      "active" -> "enabled"
+      ! writes data: rewrites rows of accounts.status from "active" to "enabled", 2 rows per batch
+#1 - drop sync trigger _ruin_sync_accounts_status_1d69a57b on accounts  [status_rename]
+#2 ± rebuild table accounts  (after #0, #1)  [status_rename]
+      ~ status: default 'active' -> 'enabled'
+      + check accounts_status_enum_825f0867: "status" IN ('pending', 'enabled', 'closed')
+      ! table rewrite: accounts is recreated and its rows copied
+      ! may fail: accounts: fails if existing rows violate check accounts_status_enum_825f0867
+
+Linked steps:
+  lifecycle status_rename: migrate -> contract (#0, #1, #2)
+      rows still holding the old value are rewritten, then the old value is removed and the trigger translating it dropped, now that no app version writes it
+  rewrite values of accounts.status (#0)
+      the column's check is suspended while the rows are rewritten (inside the plan's transaction); a rebuild that changes the check copies the rewritten rows and checks every one
+  rebuild table accounts (#2)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 0 to add, 2 to change, 1 to destroy.
+
+-- #0
+PRAGMA ignore_check_constraints = ON;
+-- (repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE "id" IN (SELECT "id" FROM "accounts" WHERE "status" = 'active' LIMIT 2);
+PRAGMA ignore_check_constraints = OFF;
+
+-- #1
+DROP TRIGGER IF EXISTS "_ruin_sync_accounts_status_1d69a57b_ins";
+DROP TRIGGER IF EXISTS "_ruin_sync_accounts_status_1d69a57b_fwd";
+DROP TRIGGER IF EXISTS "_ruin_sync_accounts_status_1d69a57b_rev";
+
+-- #2
+CREATE TABLE "_ruin_new_accounts" (
+  "id" INTEGER NOT NULL,
+  "status" TEXT NOT NULL DEFAULT 'enabled',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "accounts_status_enum_825f0867" CHECK ("status" IN ('pending', 'enabled', 'closed'))
+);
+INSERT INTO "_ruin_new_accounts" ("id", "status") SELECT "id", "status" FROM "accounts";
+DROP TABLE "accounts";
+ALTER TABLE "_ruin_new_accounts" RENAME TO "accounts";

@@ -1,0 +1,82 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: enum_rename_lifecycle(& mut * db)"
+---
+=== expand
+#0 + add value "enabled" to enum account_status  [status_rename]
+      after "active"
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+-- (runs outside transaction)
+ALTER TYPE "account_status" ADD VALUE 'enabled' AFTER 'active';
+
+=== migrate
+#0 + create sync trigger _ruin_sync_accounts_status_1d69a57b on accounts  [status_rename]
+      writes of status store "active" as "enabled"
+#1 ~ rewrite values of accounts.status  (after #0)  [status_rename]
+      "active" -> "enabled"
+      ! writes data: rewrites rows of accounts.status from "active" to "enabled", 2 rows per batch
+
+Linked steps:
+  lifecycle status_rename: expand -> migrate (#0, #1)
+      a trigger turns writes of the old value into the new one, then the rows holding it are rewritten in batches: every row says the new value from here on, and versions still writing the old one keep working
+
+Plan: 1 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE OR REPLACE FUNCTION "_ruin_sync_accounts_status_1d69a57b"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+BEGIN
+  IF NEW."status"::text = 'active' THEN NEW."status" := 'enabled';
+  END IF;
+  RETURN NEW;
+END
+$ruin$;
+CREATE TRIGGER "_ruin_sync_accounts_status_1d69a57b" BEFORE INSERT OR UPDATE ON "accounts" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_accounts_status_1d69a57b"();
+
+-- #1
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE "accounts" SET "status" = 'enabled' WHERE "id" IN (SELECT "id" FROM "accounts" WHERE "status" = 'active' LIMIT 2);
+
+=== contract
+#0 ~ rewrite values of accounts.status  [status_rename]
+      "active" -> "enabled"
+      ! writes data: rewrites rows of accounts.status from "active" to "enabled", 2 rows per batch
+#1 - drop sync trigger _ruin_sync_accounts_status_1d69a57b on accounts  [status_rename]
+#2 ± recreate enum account_status  (after #0)  [status_rename]
+      (pending, active, enabled, closed) -> (pending, enabled, closed)
+      converts accounts.status
+      ! may fail: enum account_status: rows still using "active" fail to convert
+      ! table rewrite: accounts.status is converted to the new enum
+#3 ~ alter column accounts.status  (after #2, #1)
+      default 'active' -> 'enabled'
+
+Linked steps:
+  lifecycle status_rename: migrate -> contract (#0, #1, #2)
+      rows still holding the old value are rewritten, then the old value is removed and the trigger translating it dropped, now that no app version writes it
+  recreate enum account_status (#2)
+      Postgres can't remove or reorder enum values: the type is renamed, the new one created, each column converted through text (defaults dropped and restored around it), then the old type dropped
+
+Plan: 0 to add, 3 to change, 1 to destroy.
+
+-- #0
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE "accounts" SET "status" = 'enabled' WHERE "id" IN (SELECT "id" FROM "accounts" WHERE "status" = 'active' LIMIT 2);
+
+-- #1
+DROP TRIGGER IF EXISTS "_ruin_sync_accounts_status_1d69a57b" ON "accounts";
+DROP FUNCTION IF EXISTS "_ruin_sync_accounts_status_1d69a57b"();
+
+-- #2
+ALTER TYPE "account_status" RENAME TO "account_status__ruin_old";
+CREATE TYPE "account_status" AS ENUM ('pending', 'enabled', 'closed');
+ALTER TABLE "accounts" ALTER COLUMN "status" DROP DEFAULT;
+ALTER TABLE "accounts" ALTER COLUMN "status" TYPE "account_status" USING "status"::text::"account_status";
+ALTER TABLE "accounts" ALTER COLUMN "status" SET DEFAULT 'enabled';
+DROP TYPE "account_status__ruin_old";
+
+-- #3
+ALTER TABLE "accounts" ALTER COLUMN "status" SET DEFAULT 'enabled';

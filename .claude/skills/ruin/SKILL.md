@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports.
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, rename_values), ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports.
 ---
 
 # ruin
@@ -390,6 +390,17 @@ table rewrite, may fail).
   labelled with that lifecycle feature, and still refuses any other data loss in the plan.
 - **Instant rename:** `renamed_from = "old"` on a table or column, for when no running app
   depends on the old name.
+- **Renaming an enum value:** list the new name in `values` where the old one was and add
+  `renamed_values = { active = "enabled" }` (old = "new"; quote keys that aren't identifiers).
+  Rows move with it instead of failing the removal: Postgres `ALTER TYPE ... RENAME VALUE`
+  (instant, no row touched, defaults follow); MySQL widens the generated check to admit both,
+  rewrites the rows in batches, then narrows it; SQLite rewrites the rows and rebuilds with the new
+  check. Hazard: app versions still writing the old value fail afterwards (use `rename_values`
+  below when old and new versions overlap). A hint, not state: once it ran, plans show no changes
+  and print `Note: enum x: renamed_values { ... } has run on this database ... delete it once
+  every environment has applied it`. Refused: renaming to a value that is still listed, a value
+  both listed and renamed, chains/swaps (`a = "b", b = "c"`), two values to one (a merge: use a
+  data step), and a database that already has both values.
 - **On/off features:** `feature "x" { default = false }` plus `enabled = feature.x` on an
   element, for work in progress kept out of some environments. A feature nothing references is
   a flag only the app reads (see "Feature values for applications").
@@ -568,6 +579,34 @@ past 63 bytes). Keep declaring the old column's constraints as they are: the old
 contract. Foreign keys in other tables referencing `email` move to `email_address` at contract.
 One declared already on the new column is not duplicated. `carry_constraints = false` opts out,
 and plans then warn about each constraint that would vanish.
+
+**Enum value renames as a lifecycle change** (design: `docs/design/enum-value-renames.md`):
+
+```hcl
+enum "account_status" {
+  values = ["pending", "enabled", "closed"]     # final names; "enabled" where "active" was
+  rename_values {
+    feature    = status_rename
+    values     = { active = "enabled" }
+    batch_size = 1000
+  }
+}
+```
+
+- **off:** the old value only. Column defaults naming the new value use the old one until
+  contract.
+- **expand:** both values admitted (Postgres `ADD VALUE ... AFTER` the old one; elsewhere the
+  check widened). No row changes. Then deploy the app version that reads both as the same
+  (writing either is fine once nothing older runs).
+- **migrate** (once every running version reads both): a trigger on each column using the enum
+  turns writes of the old value into the new one, then rows are rewritten in batches. Every row
+  says the new value from here on; versions still writing the old value keep working.
+- **contract** (once nothing writes the old value): rows rewritten again (stragglers), the old
+  value removed, the trigger dropped. On Postgres removing a value recreates the type and
+  converts the columns (a table rewrite under ACCESS EXCLUSIVE), the same as any removed value;
+  the one-shot `renamed_values` is instant there, at the cost of the overlap.
+- **expand -> off** rewrites rows written with the new value back to the old one. `feature
+  finish` removes the `rename_values` block. Not destructive: no `--allow-destructive` needed.
 
 `ruin features` shows where each environment is. Plans label operations `[feature]`, say where
 each stage stands (`f: ruin.toml says expand; the database recorded off: applying moves it to

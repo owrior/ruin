@@ -369,6 +369,18 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
         }
     }
 
+    // Values of a column this plan rewrites (renamed enum values), by (table, column): rows
+    // holding them now are not violations, they are rewritten first.
+    let mut rewritten: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for op in logical.ops() {
+        if let LogicalOp::RewriteValues { table, column, values, .. } = op {
+            rewritten
+                .entry((table.clone(), column.clone()))
+                .or_default()
+                .extend(values.iter().map(|(old, _)| old.clone()));
+        }
+    }
+
     let mut out: Vec<Precheck> = Vec::new();
     let ctx = Ctx { dialect, names: &names, changed: &changed, current, sample };
     for op in logical.ops() {
@@ -377,6 +389,7 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
             if already_holds(&candidate, &table, have, &names, dialect) {
                 continue;
             }
+            let Some(candidate) = past_rewrites(candidate, &table, &rewritten, dialect) else { continue };
             let check = ctx.precheck(&table, have, candidate, &enums_changed);
             if !out.iter().any(|c| c.table == check.table && c.constraint == check.constraint) {
                 out.push(check);
@@ -494,6 +507,38 @@ fn candidates(op: &LogicalOp, dialect: &dyn Dialect) -> Vec<(String, Candidate)>
         _ => return Vec::new(),
     };
     found.into_iter().map(|c| (table.to_string(), c)).collect()
+}
+
+/// A candidate as it applies once the plan has rewritten renamed enum values (see
+/// `enum_renames`): a removed value the rows move off is no violation, and a column's enum check
+/// counts rows holding a value rewritten into an admitted one as passing. `None`: nothing left
+/// to check.
+fn past_rewrites(
+    candidate: Candidate,
+    table: &str,
+    rewritten: &BTreeMap<(String, String), Vec<String>>,
+    dialect: &dyn Dialect,
+) -> Option<Candidate> {
+    let moved = |column: &str| rewritten.get(&(table.to_string(), column.to_string()));
+    match candidate {
+        Candidate::EnumValues { column, name, removed } => {
+            let gone = moved(&column).cloned().unwrap_or_default();
+            let removed: Vec<String> = removed.into_iter().filter(|v| !gone.contains(v)).collect();
+            (!removed.is_empty()).then_some(Candidate::EnumValues { column, name, removed })
+        }
+        Candidate::Check(check) => {
+            let column = rewritten.keys().filter(|(t, _)| t == table).map(|(_, c)| c).find(|c| {
+                check.name == crate::planner::enum_check_name(table, c)
+                    || check.name == crate::planner::legacy_enum_check_name(table, c)
+            });
+            let Some(column) = column else { return Some(Candidate::Check(check)) };
+            let old: Vec<String> =
+                moved(column).into_iter().flatten().map(|v| dialect.quote_literal(v)).collect();
+            let expr = format!("({}) OR {} IN ({})", check.expr, dialect.quote_ident(column), old.join(", "));
+            Some(Candidate::Check(Check { name: check.name, expr }))
+        }
+        other => Some(other),
+    }
 }
 
 fn new_not_null(column: &Column) -> bool {
@@ -944,6 +989,48 @@ mod tests {
             },
         ];
         assert!(derived(ops, &users()).is_empty());
+    }
+
+    #[test]
+    fn rows_a_rename_rewrites_first_are_not_violations() {
+        let rewrite = LogicalOp::RewriteValues {
+            table: "users".into(),
+            column: "mail".into(),
+            r#enum: "e".into(),
+            values: vec![("active".into(), "enabled".into())],
+            key: vec!["id".into()],
+            batch_size: 10,
+            feature: None,
+        };
+        // The column's enum check admits the rewritten value: rows holding it pass.
+        let name = crate::planner::enum_check_name("users", "mail");
+        let narrow = LogicalOp::ReplaceCheck {
+            table: "users".into(),
+            from: Check { name: name.clone(), expr: "mail IN ('active', 'enabled')".into() },
+            to: Check { name: name.clone(), expr: "mail IN ('enabled')".into() },
+            widening: false,
+            validate_separately: false,
+        };
+        let checks = derived(vec![rewrite.clone(), narrow], &users());
+        assert_eq!(
+            query(&checks[0]).0,
+            "SELECT count(*) FROM \"users\" WHERE NOT ((mail IN ('enabled')) OR \"mail\" IN ('active'))"
+        );
+
+        // A removed enum value the rows move off is no violation; another one still is.
+        let removed = |values: &[&str]| LogicalOp::RecreateEnum {
+            from: crate::schema::Enum::new("e", vec!["active".into(), "enabled".into(), "gone".into()]),
+            to: crate::schema::Enum::new("e", values.iter().map(|v| v.to_string()).collect()),
+            columns: vec![crate::logical::EnumColumn {
+                table: "users".into(),
+                column: "mail".into(),
+                default: None,
+            }],
+        };
+        assert!(derived(vec![rewrite.clone(), removed(&["enabled", "gone"])], &users()).is_empty());
+        let checks = derived(vec![rewrite, removed(&["enabled"])], &users());
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].constraint, "mail: enum e drops gone");
     }
 
     #[test]

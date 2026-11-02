@@ -206,7 +206,9 @@ pub fn plan(
     crate::views::resolve_dependencies(&mut current_n);
     crate::views::resolve_dependencies(&mut desired_n);
     // From here on, "current" means current with renames applied.
-    let (current_n, renames) = resolve_renames(&current_n, &desired_n)?;
+    let (mut current_n, renames) = resolve_renames(&current_n, &desired_n)?;
+    // Enum values renamed in place, likewise (see `enum_renames`).
+    let value_renames = crate::enum_renames::rename_in_place(&mut current_n, &desired_n, dialect)?;
     for (feature, table, column) in &options.existing_columns {
         if let Some(have) = current_n.tables.get(table)
             && !have.columns.contains_key(column)
@@ -226,7 +228,19 @@ pub fn plan(
 
     let held_back = held_back_features(&deferred, options);
     let mut logical = diff(&current_n, &desired_n, dialect);
-    logical.nodes.splice(0..0, LogicalPlan::from_ops(renames).nodes);
+    let rewrites = crate::enum_renames::rewrites(
+        &current_n,
+        &desired_n,
+        dialect,
+        &options.recorded_stages,
+        &options.feature_stages,
+        &mut logical,
+    )?;
+    // Renames first; then rows rewritten for renamed enum values, which go ahead of the rest of
+    // the plan where nothing orders them (see `optimizer::change_phase`).
+    logical
+        .nodes
+        .splice(0..0, LogicalPlan::from_ops(renames.into_iter().chain(value_renames).chain(rewrites)).nodes);
     let key_of = |table: &str| {
         desired_n
             .tables
@@ -316,7 +330,8 @@ pub fn plan(
     }
     for node in &mut logical.nodes {
         node.hazards = dialect.hazards(&node.op);
-        node.feature = label(&node.op, &options.bindings);
+        node.feature = label(&node.op, &options.bindings)
+            .or_else(|| crate::enum_renames::label_dropped_sync(&node.op, &desired_n));
     }
     if options.defer_destructive && logical.hazards().iter().any(Hazard::is_destructive) {
         return Err(Error::Schema("internal: destructive operation survived retention".into()));

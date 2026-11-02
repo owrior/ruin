@@ -398,7 +398,7 @@ mod tests {
         let mut t = table("t", &[("c", ty)]);
         t.columns["c"].default = Some(default.into());
         let mut s = schema(vec![t]);
-        s.enums.insert("e".into(), Enum { name: "e".into(), values: vec!["a".into(), "it's".into()] });
+        s.enums.insert("e".into(), Enum::new("e", vec!["a".into(), "it's".into()]));
         neutral_problems(&s)
     }
 

@@ -78,6 +78,9 @@ impl PostgresDialect {
     /// fills whichever column is missing; on update it carries a change to the source over to the
     /// new column, or (with a reverse) an independent change to the new column back to the old.
     fn create_sync(&self, sync: &SyncTrigger) -> Result<Vec<String>> {
+        if let Some(rewrite) = &sync.rewrite {
+            return Ok(self.create_rewrite_sync(sync, &rewrite.values));
+        }
         let q = |c: &str| self.quote_ident(c);
         let on_new = |source: &BackfillSource| -> Result<String> {
             match source {
@@ -120,15 +123,43 @@ impl PostgresDialect {
             update.push("END IF;".into());
         }
 
-        let f = q(&sync.name);
         let body = format!(
             "BEGIN\n  IF TG_OP = 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;\n  RETURN NEW;\nEND",
             insert.join("\n    "),
             if update.is_empty() { "NULL;".to_string() } else { update.join("\n    ") }
         );
+        Ok(self.trigger_function(sync, &body))
+    }
+
+    /// An enum value rename's trigger (see `ruin_core::enum_renames`): a `BEFORE INSERT OR
+    /// UPDATE` function storing the new value for a write of the old one. Compared as text, and
+    /// on every update rather than `UPDATE OF` the column, so the column's type can be recreated
+    /// while the trigger exists.
+    fn create_rewrite_sync(&self, sync: &SyncTrigger, values: &[(String, String)]) -> Vec<String> {
+        let col = format!("NEW.{}", self.quote_ident(&sync.column));
+        let branches: Vec<String> = values
+            .iter()
+            .enumerate()
+            .map(|(i, (old, new))| {
+                format!(
+                    "{} {col}::text = {} THEN {col} := {};",
+                    if i == 0 { "IF" } else { "ELSIF" },
+                    self.quote_literal(old),
+                    self.quote_literal(new)
+                )
+            })
+            .collect();
+        let body = format!("BEGIN\n  {}\n  END IF;\n  RETURN NEW;\nEND", branches.join("\n  "));
+        self.trigger_function(sync, &body)
+    }
+
+    /// The function with `body` and the row trigger calling it, both named after the sync.
+    fn trigger_function(&self, sync: &SyncTrigger, body: &str) -> Vec<String> {
+        let q = |c: &str| self.quote_ident(c);
+        let f = q(&sync.name);
         let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
-        let tag = dollar_tag(&body);
-        Ok(vec![
+        let tag = dollar_tag(body);
+        vec![
             format!(
                 "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS {tag}\n{body}\n{tag}"
             ),
@@ -136,7 +167,7 @@ impl PostgresDialect {
                 "CREATE TRIGGER {f} BEFORE INSERT OR UPDATE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
                 q(&sync.table)
             ),
-        ])
+        ]
     }
 
     pub fn new(version: Version) -> Result<Self> {
@@ -477,6 +508,13 @@ impl Dialect for PostgresDialect {
                 );
                 Ok(vec![Statement::non_transactional(sql)])
             }
+            // In place (10+): rows, defaults and checks holding the value hold the new name.
+            LogicalOp::RenameEnumValue { name, from, to } => Ok(vec![Statement::from(format!(
+                "ALTER TYPE {} RENAME VALUE {} TO {}",
+                self.quote_ident(name),
+                self.quote_literal(from),
+                self.quote_literal(to)
+            ))]),
             LogicalOp::RecreateEnum { from, to, columns } => {
                 let old = fit_identifier(&to.name, "__ruin_old");
                 let mut sql = vec![
@@ -716,7 +754,7 @@ impl Dialect for PostgresDialect {
             LogicalOp::CreateSync { sync } => {
                 vec![Lock::table(&sync.table, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Brief)]
             }
-            LogicalOp::Backfill { table, .. } => vec![
+            LogicalOp::Backfill { table, .. } | LogicalOp::RewriteValues { table, .. } => vec![
                 Lock::table(table, "ROW EXCLUSIVE", Blocks::Writes, Rows)
                     .with_note("one batch at a time, each committed on its own"),
             ],

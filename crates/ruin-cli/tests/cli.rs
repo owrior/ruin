@@ -1728,3 +1728,80 @@ view "open_orders" {{ sql = "SELECT id FROM orders WHERE status = 'open'" }}
     let applied = ok(&dir, &["apply", "plan.json"]);
     assert!(applied.contains("lock: write lock on the database"), "{applied}");
 }
+
+const ACCOUNTS: &str = r#"
+table "accounts" {
+  column "id" { type = int }
+  column "status" { type = enum.account_status }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+fn account_status(dir: &Path) -> String {
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .query_row("SELECT status FROM accounts WHERE id = 1", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_one_shot_enum_value_rename_moves_rows_and_then_suggests_removing_the_hint() {
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n";
+    let schema = |values: &str| format!("enum \"account_status\" {{\n  values = [{values}]\n}}\n{ACCOUNTS}");
+    let dir = project("enum-rename", toml, &schema("\"pending\", \"active\""));
+    ok(&dir, &["apply", "--auto-approve"]);
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO accounts VALUES (1, 'active'), (2, 'pending')")
+        .unwrap();
+
+    // Without the hint, removing the value is refused by the pre-checks: rows still hold it.
+    std::fs::write(dir.join("schema/s.hcl"), schema("\"pending\", \"enabled\"")).unwrap();
+    let out = ruin(&dir, &["plan"]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+
+    let hinted = schema("\"pending\", \"enabled\"")
+        .replace("values = [", "renamed_values = { active = \"enabled\" }\n  values = [");
+    std::fs::write(dir.join("schema/s.hcl"), &hinted).unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(
+        out.contains("rewrite values of accounts.status") && out.contains("\"active\" -> \"enabled\""),
+        "{out}"
+    );
+    assert!(out.contains("app versions still writing \"active\" fail"), "{out}");
+    assert!(!out.contains("has run on this database"), "{out}");
+    ok(&dir, &["apply", "--auto-approve"]);
+    assert_eq!(account_status(&dir), "enabled");
+
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}");
+    assert!(
+        out.contains("enum account_status: renamed_values { active = \"enabled\" } has run on this database"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_lifecycle_enum_value_rename_walks_and_finishes() {
+    let schema = format!(
+        "feature \"f\" {{ lifecycle = true }}\nenum \"account_status\" {{\n  values = [\"pending\", \"enabled\"]\n  \
+         rename_values {{\n    feature = f\n    values  = {{ active = \"enabled\" }}\n  }}\n}}\n{ACCOUNTS}"
+    );
+    let dir = project("enum-rename-lifecycle", &sqlite_toml("off"), &schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO accounts VALUES (1, 'active')")
+        .unwrap();
+    std::fs::write(dir.join("ruin.toml"), sqlite_toml("contract")).unwrap();
+    let out = ok(&dir, &["apply", "--walk", "--auto-approve"]);
+    assert!(out.contains("rewrite values of accounts.status") && out.contains("[f]"), "{out}");
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+    assert_eq!(account_status(&dir), "enabled");
+
+    let out = ok(&dir, &["feature", "finish", "f", "--yes"]);
+    assert!(out.contains("-  rename_values {"), "{out}");
+    let written = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    assert!(!written.contains("rename_values") && !written.contains("feature"), "{written}");
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+}

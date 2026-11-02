@@ -262,7 +262,7 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
     }
     for row in client.query(ENUMS, &[]).map_err(pg_err)? {
         let name: String = row.get(0);
-        schema.enums.insert(name.clone(), Enum { name, values: row.get(1) });
+        schema.enums.insert(name.clone(), Enum::new(name, row.get(1)));
     }
     // format_type reports enum columns by type name, which the alias table does not know.
     for col in schema.tables.values_mut().flat_map(|t| t.columns.values_mut()) {

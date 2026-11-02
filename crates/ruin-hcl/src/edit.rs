@@ -204,6 +204,11 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
         body.remove_blocks("tighten");
         report.made_permanent.push(path.to_string());
     }
+    // An enum's lifecycle rename: `values` already lists the new names.
+    if shorthand_binds(body, "rename_values", feature) {
+        body.remove_blocks("rename_values");
+        report.made_permanent.push(path.to_string());
+    }
 
     let mut remove = Vec::new();
     let mut removed_columns = Vec::new();
@@ -659,6 +664,28 @@ table "users" {
         assert!(!out.contains("tighten"), "{out}");
         let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
         assert!(!schema.tables["users"].columns["status"].nullable);
+    }
+
+    #[test]
+    fn finishing_an_enum_value_rename_removes_its_block() {
+        let src = r#"feature "status_rename" { lifecycle = true }
+
+# Account states.
+enum "account_status" {
+  values = ["pending", "enabled", "closed"]
+  rename_values {
+    feature = status_rename
+    values  = { active = "enabled" }
+  }
+}
+"#;
+        let (out, report) = finish_feature(src, "status_rename", &FinishInputs::default()).unwrap();
+        assert_eq!(report.made_permanent, ["enum account_status"]);
+        assert!(!out.contains("rename_values") && !out.contains("feature"), "{out}");
+        assert!(out.contains("# Account states.\nenum \"account_status\""), "{out}");
+        let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+        assert_eq!(schema.enums["account_status"].values, ["pending", "enabled", "closed"]);
+        assert!(schema.enums["account_status"].renamed_values.is_empty());
     }
 
     #[test]

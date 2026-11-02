@@ -39,6 +39,7 @@ pub const FIXTURES: &[&str] = &[
     "enum_check_names",
     "enum_to_other_enum",
     "enum_value_removed",
+    "enum_value_renamed",
     "enums_add_values",
     "expression_default",
     "identity_on_existing_rows",
@@ -596,6 +597,101 @@ pub fn recipe_tighten(db: &mut dyn Database) -> String {
     );
     assert_eq!(value(db, "SELECT status FROM posts WHERE id = 2").as_deref(), Some("live"));
     format!("=== expand\n{}\n=== contract\n{}", explain(&expand, db), explain(&contract, db))
+}
+
+/// An enum value renamed as a lifecycle change (`rename_values`).
+pub const ENUM_RENAME: &str = r#"
+feature "status_rename" { lifecycle = true }
+
+enum "account_status" {
+  values = ["pending", "enabled", "closed"]
+  rename_values {
+    feature    = status_rename
+    values     = { active = "enabled" }
+    batch_size = 2
+  }
+}
+
+table "accounts" {
+  column "id" { type = int }
+  column "status" {
+    type    = enum.account_status
+    null    = false
+    default = "enabled"
+  }
+
+  primary_key { columns = [column.id] }
+}
+"#;
+
+/// Walks an enum value rename through every stage while old and new app versions write: expand
+/// admits both values and changes no rows; migrate rewrites the rows (in batches) and translates
+/// writes of the old value from then on; contract removes the old value.
+pub fn enum_rename_lifecycle(db: &mut dyn Database) -> String {
+    let stage = |db: &mut dyn Database, s| apply_stage(db, ENUM_RENAME, "status_rename", s).unwrap().0;
+    let status = |db: &mut dyn Database, id: u32| {
+        db.query_scalar(&format!("SELECT status FROM accounts WHERE id = {id}")).unwrap().unwrap_or_default()
+    };
+    let count = |db: &mut dyn Database, value: &str| {
+        db.query_scalar(&format!("SELECT count(*) FROM accounts WHERE status = '{value}'")).unwrap()
+    };
+    let mut out = String::new();
+    let mut show = |name: &str, plan: &Plan| {
+        out.push_str(&format!("=== {name}\n{}\n\n{}\n", plan.logical.explain(), plan.physical.to_sql()))
+    };
+
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO accounts (id, status) VALUES (1, 'active'), (2, 'pending')").unwrap();
+    db.execute_script("INSERT INTO accounts (id) VALUES (3)").unwrap();
+    assert_eq!(status(db, 3), "active", "the default is the old value until contract");
+    assert!(db.execute_script("INSERT INTO accounts (id, status) VALUES (9, 'enabled')").is_err());
+
+    show("expand", &stage(db, Stage::Expand));
+    assert_eq!(status(db, 1), "active", "expand rewrites nothing: old app versions still read the rows");
+    // The new app version may write either value, the old one writes the old value.
+    db.execute_script("INSERT INTO accounts (id, status) VALUES (4, 'enabled'), (5, 'active')").unwrap();
+
+    let migrate = stage(db, Stage::Migrate);
+    show("migrate", &migrate);
+    assert_eq!(count(db, "active").as_deref(), Some("0"), "migrate rewrites every row");
+    assert_eq!(count(db, "enabled").as_deref(), Some("4"));
+    // An old instance still writing the old value: translated.
+    db.execute_script("INSERT INTO accounts (id, status) VALUES (6, 'active')").unwrap();
+    db.execute_script("INSERT INTO accounts (id) VALUES (7)").unwrap();
+    db.execute_script("UPDATE accounts SET status = 'active' WHERE id = 2").unwrap();
+    for id in [2, 6, 7] {
+        assert_eq!(status(db, id), "enabled", "row {id}: a write of the old value is translated");
+    }
+
+    show("contract", &stage(db, Stage::Contract));
+    assert_eq!(count(db, "enabled").as_deref(), Some("7"));
+    assert!(
+        db.execute_script("INSERT INTO accounts (id, status) VALUES (8, 'active')").is_err(),
+        "the old value is gone"
+    );
+    db.execute_script("INSERT INTO accounts (id) VALUES (8)").unwrap();
+    assert_eq!(status(db, 8), "enabled", "the default is the new value");
+    out
+}
+
+/// Rolling an enum value rename back from expand to off moves rows the new app version wrote with
+/// the new value back to the old one, before the type stops admitting it.
+pub fn enum_rename_rolls_back(db: &mut dyn Database) {
+    let stage = |db: &mut dyn Database, s| apply_stage(db, ENUM_RENAME, "status_rename", s).unwrap().0;
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO accounts (id, status) VALUES (1, 'active')").unwrap();
+    stage(db, Stage::Expand);
+    db.execute_script("INSERT INTO accounts (id, status) VALUES (2, 'enabled')").unwrap();
+    let back = stage(db, Stage::Off);
+    assert!(
+        back.logical.ops().any(|op| matches!(op, LogicalOp::RewriteValues { values, .. }
+            if values == &[("enabled".to_string(), "active".to_string())])),
+        "{}",
+        back.logical.explain()
+    );
+    let status = db.query_scalar("SELECT status FROM accounts WHERE id = 2").unwrap();
+    assert_eq!(status.as_deref(), Some("active"));
+    assert!(db.execute_script("INSERT INTO accounts (id, status) VALUES (3, 'enabled')").is_err());
 }
 
 /// Position of the first node matching `pred` in a plan.
@@ -1742,6 +1838,7 @@ macro_rules! fixture_tests {
             enum_check_names,
             enum_to_other_enum,
             enum_value_removed,
+            enum_value_renamed,
             enums_add_values,
             expression_default,
             identity_on_existing_rows,
@@ -1876,6 +1973,20 @@ macro_rules! fixture_tests {
         fn recipe_tighten() {
             let mut db = $db;
             ::insta::assert_snapshot!("recipe_tighten", $crate::recipe_tighten(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn enum_rename_lifecycle() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("enum_rename_lifecycle", $crate::enum_rename_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn enum_rename_rolls_back() {
+            let mut db = $db;
+            $crate::enum_rename_rolls_back(&mut *db);
         }
 
         #[test]

@@ -1,0 +1,32 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
+---
+#0 ~ rewrite values of accounts.status
+      "active" -> "enabled"
+      ! writes data: rewrites rows of accounts.status from "active" to "enabled", 1000 rows per batch
+      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (rename_values { feature = ... } lets old and new versions run side by side)
+      lock: row locks on accounts: writes to those rows wait while it changes rows of accounts; one batch at a time, each committed on its own
+#1 ~ alter column accounts.status
+      default 'active' -> 'enabled'
+      lock: ALGORITHM=INSTANT on accounts: reads and writes wait, briefly
+#2 + add check accounts_status_enum_825f0867 on accounts  (after #0, #1)
+      `status` IN ('pending', 'enabled', 'closed')
+      ! may fail: accounts: fails if existing rows violate check accounts_status_enum_825f0867
+      lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
+
+Plan: 1 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (repeated until no rows change)
+-- (runs outside transaction)
+-- lock: row locks on accounts: writes to those rows wait while it changes rows of accounts; one batch at a time, each committed on its own
+UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 1000;
+
+-- #1
+-- lock: ALGORITHM=INSTANT on accounts: reads and writes wait, briefly
+ALTER TABLE `accounts` MODIFY COLUMN `status` VARCHAR(255) NOT NULL DEFAULT 'enabled';
+
+-- #2
+-- lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
+ALTER TABLE `accounts` ADD CONSTRAINT `accounts_status_enum_825f0867` CHECK (`status` IN ('pending', 'enabled', 'closed'));

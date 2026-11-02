@@ -305,6 +305,10 @@ pub fn divergence(plan: &Plan) -> Divergence {
             LogicalOp::DropEnum { r#enum } => tally.drop(Kind::Enum, r#enum.name.clone()),
             LogicalOp::AddEnumValue { name, .. } => tally.change(Kind::Enum, name.clone()),
             LogicalOp::RecreateEnum { to, .. } => tally.change(Kind::Enum, to.name.clone()),
+            // Renamed values: a change to the enum, whether in place or row by row.
+            LogicalOp::RenameEnumValue { name: e, .. } | LogicalOp::RewriteValues { r#enum: e, .. } => {
+                tally.change(Kind::Enum, e.clone())
+            }
             LogicalOp::CreateView { view } => {
                 tally
                     .created

@@ -1,0 +1,39 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_renamed))"
+---
+#0 ~ alter column accounts.status
+      default 'active' -> 'enabled'
+      lock: ALGORITHM=INSTANT on accounts: reads and writes wait, briefly
+#1 ~ widen check accounts_status_enum_825f0867 on accounts  (after #0)
+      `status` IN ('pending', 'active', 'closed') -> `status` IN ('pending', 'active', 'closed', 'enabled')
+      lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
+#2 ~ rewrite values of accounts.status  (after #1)
+      "active" -> "enabled"
+      ! writes data: rewrites rows of accounts.status from "active" to "enabled", 1000 rows per batch
+      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (rename_values { feature = ... } lets old and new versions run side by side)
+      lock: row locks on accounts: writes to those rows wait while it changes rows of accounts; one batch at a time, each committed on its own
+#3 ± replace check accounts_status_enum_825f0867 on accounts  (after #2, #0)
+      `status` IN ('pending', 'active', 'closed', 'enabled') -> `status` IN ('pending', 'enabled', 'closed')
+      ! may fail: accounts: fails if existing rows violate the new check accounts_status_enum_825f0867
+      lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
+
+Linked steps:
+  rename values of accounts.status (#1, #2, #3)
+      MySQL enforces the enum with a check on the column: it is widened to admit the old and new values, the rows are rewritten in batches, then it is narrowed to the new values, so the table is checked throughout
+
+Plan: 0 to add, 3 to change, 1 to replace, 0 to destroy.
+
+-- #0
+ALTER TABLE `accounts` MODIFY COLUMN `status` VARCHAR(255) NOT NULL DEFAULT 'enabled';
+
+-- #1
+ALTER TABLE `accounts` DROP CHECK `accounts_status_enum_825f0867`, ADD CONSTRAINT `accounts_status_enum_825f0867` CHECK (`status` IN ('pending', 'active', 'closed', 'enabled'));
+
+-- #2
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 1000;
+
+-- #3
+ALTER TABLE `accounts` DROP CHECK `accounts_status_enum_825f0867`, ADD CONSTRAINT `accounts_status_enum_825f0867` CHECK (`status` IN ('pending', 'enabled', 'closed'));

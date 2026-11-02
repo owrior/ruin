@@ -123,7 +123,14 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
         match have.columns.get(&col.name) {
             None => ops.push(LogicalOp::AddColumn { table: table.clone(), column: col.clone() }),
             Some(old) if !columns_equivalent(old, col, dialect) => {
-                ops.push(LogicalOp::AlterColumn { table: table.clone(), from: old.clone(), to: col.clone() })
+                // A type the engine stores the same way is no type change (an enum column read
+                // back as the text it is stored as, say): keep it, so the change shows and is
+                // judged as what it is (a new default, say).
+                let mut to = col.clone();
+                if dialect.types_equivalent(&old.ty, &col.ty) {
+                    to.ty = old.ty.clone();
+                }
+                ops.push(LogicalOp::AlterColumn { table: table.clone(), from: old.clone(), to })
             }
             Some(_) => {}
         }

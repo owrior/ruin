@@ -99,6 +99,40 @@ pub fn find(plan: &LogicalPlan, dialect: &dyn Dialect, recorded: &Stages, target
         }
     }
 
+    // A one-shot enum value rename where the column's check changes in place: widened, the rows
+    // rewritten, narrowed (see `enum_renames`).
+    for (i, op) in ops.iter().enumerate() {
+        let LogicalOp::RewriteValues { table, column, feature: None, .. } = op else { continue };
+        let checks = [
+            crate::planner::enum_check_name(table, column),
+            crate::planner::legacy_enum_check_name(table, column),
+        ];
+        let mut nodes: Vec<NodeId> = ops
+            .iter()
+            .enumerate()
+            .filter(|(c, o)| {
+                !taken.contains(c)
+                    && matches!(o, LogicalOp::ReplaceCheck { table: t, to, .. } if t == table && checks.contains(&to.name))
+            })
+            .map(|(c, _)| c)
+            .collect();
+        if nodes.is_empty() {
+            continue;
+        }
+        nodes.push(i);
+        nodes.sort_unstable();
+        taken.extend(&nodes);
+        groups.push(Group {
+            title: format!("rename values of {table}.{column}"),
+            why: format!(
+                "{engine} enforces the enum with a check on the column: it is widened to admit the old and new \
+                 values, the rows are rewritten in batches, then it is narrowed to the new values, so the table \
+                 is checked throughout"
+            ),
+            nodes,
+        });
+    }
+
     // A lifecycle feature's stage move: everything labelled with it.
     let mut labels: Vec<&str> = Vec::new();
     for node in &plan.nodes {
@@ -120,7 +154,17 @@ pub fn find(plan: &LogicalPlan, dialect: &dyn Dialect, recorded: &Stages, target
             continue;
         }
         let from = recorded.get(label).copied().unwrap_or(Stage::Off);
+        // An enum value rename moves rows in place rather than between structures.
+        let renames_values = nodes.iter().any(
+            |&n| matches!(&plan.nodes[n].op, LogicalOp::RewriteValues { feature: Some(f), .. } if f == label),
+        );
+        let copies = nodes.iter().any(|&n| matches!(plan.nodes[n].op, LogicalOp::Backfill { .. }));
         let (title, why) = match target.get(label).copied() {
+            Some(to) if to != from && renames_values => {
+                let values = value_rename_move(from, to);
+                let why = if copies { format!("{}; {values}", stage_move(from, to)) } else { values };
+                (format!("lifecycle {label}: {from} -> {to}"), why)
+            }
             Some(to) if to != from => (format!("lifecycle {label}: {from} -> {to}"), stage_move(from, to)),
             _ => (
                 format!("lifecycle {label}"),
@@ -164,6 +208,24 @@ fn stage_move(from: Stage, to: Stage) -> String {
                 .into()
         }
         Stage::Off => String::new(),
+    }
+}
+
+/// Why an enum value rename's stage move rewrites rows (see `enum_renames`).
+fn value_rename_move(from: Stage, to: Stage) -> String {
+    if to < from {
+        return "rows written with the new value are rewritten back to the old one, then the new value is \
+                removed"
+            .into();
+    }
+    match to {
+        Stage::Contract => "rows still holding the old value are rewritten, then the old value is removed and \
+                            the trigger translating it dropped, now that no app version writes it"
+            .into(),
+        _ => "a trigger turns writes of the old value into the new one, then the rows holding it are rewritten in \
+              batches: every row says the new value from here on, and versions still writing the old one keep \
+              working"
+            .into(),
     }
 }
 

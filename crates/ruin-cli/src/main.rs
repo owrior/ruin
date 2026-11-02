@@ -1462,6 +1462,9 @@ fn main() -> Result<()> {
             }
             print_features(&first.features);
             print_warnings(&first);
+            for note in ruin_core::enum_renames::applied_hints(&current, &first.schema, db.dialect()) {
+                println!("Note: {note}\n");
+            }
             cli.print_local_overrides()?;
             let walking = Walk::new(&steps, &recorded, disposable.as_deref());
             if let Some(w) = &walking {
@@ -1973,7 +1976,10 @@ impl Run<'_> {
             println!("{} destructive change(s) deferred.", plan.deferred.len());
         }
         if report.rows > 0 {
-            println!("Backfilled {} row(s) in {} batch(es).", report.rows, report.batches);
+            let rewrites =
+                plan.logical.ops().any(|op| matches!(op, ruin_core::LogicalOp::RewriteValues { .. }));
+            let what = if rewrites { "Backfilled or rewrote" } else { "Backfilled" };
+            println!("{what} {} row(s) in {} batch(es).", report.rows, report.batches);
         }
         for step in &report.steps {
             let batches =

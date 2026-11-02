@@ -19,6 +19,7 @@ pub mod dialect;
 pub mod diff;
 pub mod divergence;
 pub mod driver;
+pub mod enum_renames;
 pub mod error;
 pub mod features;
 pub mod identity;
@@ -50,7 +51,7 @@ pub use physical::{ExecReport, PhysicalPlan, Statement, Step, StepKind};
 pub use planner::{Deferred, DestructiveChange, Plan, PlanOptions, plan};
 pub use schema::{
     Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, SyncReverse, SyncTrigger,
-    Table, Unique, View,
+    Table, Unique, ValueRename, ValueRewrite, View,
 };
 pub use sql::SqlWriter;
 pub use types::LogicalType;

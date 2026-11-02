@@ -161,6 +161,19 @@ pub fn sync_name(
     format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
 }
 
+/// Name for an enum value rename's trigger on `table.column` (see `enum_renames`): like
+/// [`sync_name`], hashing the renamed values.
+pub fn rewrite_sync_name(table: &str, column: &str, values: &[(String, String)]) -> String {
+    use sha2::{Digest, Sha256};
+    let definition = serde_json::json!({ "table": table, "column": column, "rewrite": values });
+    let hash: String = Sha256::digest(definition.to_string().as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
+}
+
 /// `<table>_<column>`, cut to at most 40 bytes on a character boundary, so sync trigger names
 /// stay within identifier limits (63 bytes on Postgres, 64 on MySQL) even for non-ASCII names.
 pub fn sync_stem(table: &str, column: &str) -> String {
@@ -380,6 +393,18 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
     match op {
         LogicalOp::RunStep { step, .. } => return step.when.as_ref().map(|w| w.feature().to_string()),
         LogicalOp::VerifyStep { gate, .. } => return gate.as_ref().map(|(f, _)| f.clone()),
+        // So do enum value rewrites, and the triggers translating renamed values belong to the
+        // enum's renames.
+        LogicalOp::RewriteValues { feature, .. } => return feature.clone(),
+        LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } if sync.rewrite.is_some() => {
+            let e = &sync.rewrite.as_ref().expect("checked").r#enum;
+            let features: BTreeSet<&str> = bindings
+                .iter()
+                .filter(|b| matches!(&b.element, Element::Enum { name } if name == e))
+                .map(|b| b.feature.as_str())
+                .collect();
+            return (!features.is_empty()).then(|| features.into_iter().collect::<Vec<_>>().join(", "));
+        }
         _ => {}
     }
     let table = op.table_name();
@@ -434,6 +459,7 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
             | LogicalOp::DropEnum { .. }
             | LogicalOp::AddEnumValue { .. }
             | LogicalOp::RecreateEnum { .. }
+            | LogicalOp::RenameEnumValue { .. }
     );
 
     let features: BTreeSet<&str> = bindings

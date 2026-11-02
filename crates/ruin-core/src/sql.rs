@@ -146,6 +146,41 @@ pub trait SqlWriter {
         }
     }
 
+    /// Rewrites rows of `column` holding `from` to `to` (an enum value rename), batched like
+    /// [`SqlWriter::backfill`]: rewritten rows no longer match, so the loop terminates.
+    fn rewrite_value(
+        &self,
+        table: &str,
+        column: &str,
+        from: &str,
+        to: &str,
+        key: &[String],
+        batch_size: u32,
+    ) -> Statement {
+        let col = self.quote_ident(column);
+        let t = self.quote_ident(table);
+        let set = format!("{col} = {}", self.quote_literal(to));
+        let pending = format!("{col} = {}", self.quote_literal(from));
+        let key: Vec<String> = if key.is_empty() {
+            self.row_locator().map(|l| vec![l.to_string()]).unwrap_or_default()
+        } else {
+            key.iter().map(|k| self.quote_ident(k)).collect()
+        };
+        if key.is_empty() {
+            return Statement::non_transactional(format!("UPDATE {t} SET {set} WHERE {pending}"));
+        }
+        let cols = key.join(", ");
+        let target = if key.len() == 1 { cols.clone() } else { format!("({cols})") };
+        Statement {
+            sql: format!(
+                "UPDATE {t} SET {set} WHERE {target} IN (SELECT {cols} FROM {t} WHERE {pending} LIMIT {batch_size})"
+            ),
+            transactional: false,
+            kind: StepKind::Batched,
+            locks: Vec::new(),
+        }
+    }
+
     fn verify_filled(&self, table: &str, column: &str) -> Statement {
         Statement {
             sql: format!(
@@ -377,6 +412,12 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::Backfill { table, column, source, key, batch_size } => {
             return Ok(vec![locked(d.backfill(table, column, source, key, *batch_size))]);
         }
+        LogicalOp::RewriteValues { table, column, values, key, batch_size, .. } => {
+            return Ok(values
+                .iter()
+                .map(|(from, to)| locked(d.rewrite_value(table, column, from, to, key, *batch_size)))
+                .collect());
+        }
         LogicalOp::VerifyFilled { table, column } => return Ok(vec![locked(d.verify_filled(table, column))]),
         LogicalOp::VerifyEvaluates { table, column, expr } => {
             return Ok(vec![locked(d.verify_evaluates(table, column, expr))]);
@@ -483,10 +524,14 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::InsertRow { table, key, values } => vec![(d.insert_row(table, key, values), None)],
         LogicalOp::UpdateRow { table, key, set, .. } => vec![(d.update_row(table, key, set), None)],
         LogicalOp::DeleteRow { table, key } => vec![(d.delete_row(table, key), None)],
-        LogicalOp::RebuildTable { .. } | LogicalOp::AddEnumValue { .. } | LogicalOp::RecreateEnum { .. } => {
+        LogicalOp::RebuildTable { .. }
+        | LogicalOp::AddEnumValue { .. }
+        | LogicalOp::RecreateEnum { .. }
+        | LogicalOp::RenameEnumValue { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
         LogicalOp::Backfill { .. }
+        | LogicalOp::RewriteValues { .. }
         | LogicalOp::VerifyFilled { .. }
         | LogicalOp::VerifyEvaluates { .. }
         | LogicalOp::VerifyStep { .. }

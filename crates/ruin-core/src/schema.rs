@@ -76,6 +76,22 @@ pub struct SyncTrigger {
     /// The table's columns, for qualifying expressions inside trigger bodies.
     #[serde(default)]
     pub columns: Vec<String>,
+    /// A value-translating trigger instead (an enum value rename's sync, see
+    /// [`crate::enum_renames`]): a write of a renamed value to `column` stores the new value.
+    /// `source` and `reverse` are unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<ValueRewrite>,
+}
+
+/// What a value-translating sync trigger does: on insert and update, a value of the column
+/// equal to the first of a pair is replaced by the second.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueRewrite {
+    /// The enum whose values are renamed (for plan labels).
+    #[serde(rename = "enum")]
+    pub r#enum: String,
+    /// `(old, new)` pairs.
+    pub values: Vec<(String, String)>,
 }
 
 impl SyncTrigger {
@@ -89,6 +105,7 @@ impl SyncTrigger {
             reverse: None,
             key: Vec::new(),
             columns: Vec::new(),
+            rewrite: None,
         }
     }
 
@@ -116,6 +133,29 @@ pub struct SyncReverse {
 pub struct Enum {
     pub name: String,
     pub values: Vec<String>,
+    /// Renamed values (desired state only, like `renamed_from`): `renamed_values` (one-shot) or
+    /// `rename_values { feature = ... }` (a lifecycle change). See [`crate::enum_renames`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed_values: Vec<ValueRename>,
+}
+
+impl Enum {
+    pub fn new(name: impl Into<String>, values: Vec<String>) -> Self {
+        Enum { name: name.into(), values, renamed_values: Vec::new() }
+    }
+}
+
+/// One renamed enum value: rows holding `from` come to hold `to`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueRename {
+    pub from: String,
+    pub to: String,
+    /// The lifecycle feature the rename moves through; `None` for a one-shot rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
+    /// Rows per batch when rows are rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

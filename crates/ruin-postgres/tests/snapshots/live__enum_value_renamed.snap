@@ -1,0 +1,11 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_renamed))"
+---
+#0 ~ rename value "active" of enum account_status -> "enabled"
+      ! may fail: enum account_status: rows holding "active" hold "enabled" at once; app versions still writing "active" fail from then on (rename_values { feature = ... } lets old and new versions run side by side)
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TYPE "account_status" RENAME VALUE 'active' TO 'enabled';

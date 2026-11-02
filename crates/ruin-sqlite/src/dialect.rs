@@ -287,12 +287,14 @@ impl Dialect for SqliteDialect {
             | LogicalOp::UpdateRow { .. }
             | LogicalOp::DeleteRow { .. }
             | LogicalOp::RunStep { .. }
-            | LogicalOp::VerifyStep { .. } => true,
+            | LogicalOp::VerifyStep { .. }
+            | LogicalOp::RewriteValues { .. } => true,
             // Never planned: SQLite has no native enums.
             LogicalOp::CreateEnum { .. }
             | LogicalOp::DropEnum { .. }
             | LogicalOp::AddEnumValue { .. }
-            | LogicalOp::RecreateEnum { .. } => true,
+            | LogicalOp::RecreateEnum { .. }
+            | LogicalOp::RenameEnumValue { .. } => true,
             // https://www.sqlite.org/lang_altertable.html#altertabaddcol
             LogicalOp::AddColumn { column, .. } => {
                 !column.identity
@@ -325,7 +327,7 @@ impl Dialect for SqliteDialect {
         let duration = match op {
             LogicalOp::DropColumn { .. } | LogicalOp::RebuildTable { .. } => Rewrite,
             LogicalOp::CreateIndex { .. } => Build,
-            LogicalOp::Backfill { .. } => Rows,
+            LogicalOp::Backfill { .. } | LogicalOp::RewriteValues { .. } => Rows,
             LogicalOp::RunStep { step, .. }
                 if matches!(step.action, ruin_core::steps::Action::Set { .. }) =>
             {
@@ -347,6 +349,17 @@ impl Dialect for SqliteDialect {
             other => other.table_name(),
         };
         vec![write_lock(table, duration)]
+    }
+
+    fn explain_lowering(&self, op: &LogicalOp) -> Option<String> {
+        match op {
+            LogicalOp::RewriteValues { .. } => Some(
+                "the column's check is suspended while the rows are rewritten (inside the plan's transaction); a \
+                 rebuild that changes the check copies the rewritten rows and checks every one"
+                    .into(),
+            ),
+            _ => None,
+        }
     }
 
     fn lock_note(&self) -> Option<&'static str> {
@@ -374,6 +387,18 @@ impl Dialect for SqliteDialect {
                     .locks(self.locks(op))
                 })
                 .collect());
+        }
+        // An enum value rename's rewrite runs while the column's check may still refuse the new
+        // value (a one-shot rename: the rebuild that changes the check comes after, and copies
+        // the rewritten rows, checking them). The check is suspended around the rewrite only,
+        // inside the plan's transaction.
+        if let LogicalOp::RewriteValues { .. } = op {
+            let mut stmts = vec![Statement::from("PRAGMA ignore_check_constraints = ON".to_string())];
+            stmts.extend(
+                lower_standard(self, op)?.into_iter().map(|s| Statement { transactional: true, ..s }),
+            );
+            stmts.push(Statement::from("PRAGMA ignore_check_constraints = OFF".to_string()));
+            return Ok(stmts);
         }
         let LogicalOp::RebuildTable { from, to } = op else {
             let mut stmts = lower_standard(self, op)?;
@@ -434,6 +459,36 @@ impl SqliteDialect {
     /// not re-fire triggers from within triggers by default).
     fn create_sync(&self, sync: &SyncTrigger) -> Result<Vec<String>> {
         let q = |c: &str| self.quote_ident(c);
+        // An enum value rename's trigger (see `ruin_core::enum_renames`): a row written with the
+        // old value is updated to the new one (on insert, and on an update of the column).
+        if let Some(rewrite) = &sync.rewrite {
+            let t = q(&sync.table);
+            let col = q(&sync.column);
+            let row = if sync.key.is_empty() {
+                "rowid = NEW.rowid".to_string()
+            } else {
+                sync.key.iter().map(|k| format!("{0} = NEW.{0}", q(k))).collect::<Vec<_>>().join(" AND ")
+            };
+            let olds: Vec<String> = rewrite.values.iter().map(|(old, _)| self.quote_literal(old)).collect();
+            let cases: Vec<String> = rewrite
+                .values
+                .iter()
+                .map(|(old, new)| {
+                    format!("WHEN {} THEN {}", self.quote_literal(old), self.quote_literal(new))
+                })
+                .collect();
+            let update =
+                format!("UPDATE {t} SET {col} = CASE {col} {} ELSE {col} END WHERE {row};", cases.join(" "));
+            let when = format!("NEW.{col} IN ({})", olds.join(", "));
+            let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
+            return Ok(vec![
+                format!("CREATE TRIGGER {} AFTER INSERT ON {t} WHEN {when} BEGIN {update} END", name("_ins")),
+                format!(
+                    "CREATE TRIGGER {} AFTER UPDATE OF {col} ON {t} WHEN {when} BEGIN {update} END",
+                    name("_fwd")
+                ),
+            ]);
+        }
         let Some(source) = &sync.source else {
             return Err(Error::Schema(format!("{}: sync trigger without a source", sync.name)));
         };

@@ -1,0 +1,72 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: enum_rename_lifecycle(& mut * db)"
+---
+=== expand
+#0 ~ widen check accounts_status_enum_825f0867 on accounts  [status_rename]
+      `status` IN ('pending', 'active', 'closed') -> `status` IN ('pending', 'active', 'enabled', 'closed')
+
+Linked steps:
+  widen check accounts_status_enum_825f0867 on accounts (#0)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `accounts` DROP CHECK `accounts_status_enum_825f0867`, ADD CONSTRAINT `accounts_status_enum_825f0867` CHECK (`status` IN ('pending', 'active', 'enabled', 'closed'));
+
+=== migrate
+#0 + create sync trigger _ruin_sync_accounts_status_1d69a57b on accounts  [status_rename]
+      writes of status store "active" as "enabled"
+#1 ~ rewrite values of accounts.status  (after #0)  [status_rename]
+      "active" -> "enabled"
+      ! writes data: rewrites rows of accounts.status from "active" to "enabled", 2 rows per batch
+
+Linked steps:
+  lifecycle status_rename: expand -> migrate (#0, #1)
+      a trigger turns writes of the old value into the new one, then the rows holding it are rewritten in batches: every row says the new value from here on, and versions still writing the old one keep working
+
+Plan: 1 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TRIGGER `_ruin_sync_accounts_status_1d69a57b_ins` BEFORE INSERT ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
+CREATE TRIGGER `_ruin_sync_accounts_status_1d69a57b_upd` BEFORE UPDATE ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
+
+-- #1
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 2;
+
+=== contract
+#0 ~ rewrite values of accounts.status  [status_rename]
+      "active" -> "enabled"
+      ! writes data: rewrites rows of accounts.status from "active" to "enabled", 2 rows per batch
+#1 - drop sync trigger _ruin_sync_accounts_status_1d69a57b on accounts  [status_rename]
+#2 ~ alter column accounts.status  (after #1)
+      default 'active' -> 'enabled'
+#3 ± replace check accounts_status_enum_825f0867 on accounts  (after #0, #2)  [status_rename]
+      `status` IN ('pending', 'active', 'enabled', 'closed') -> `status` IN ('pending', 'enabled', 'closed')
+      ! may fail: accounts: fails if existing rows violate the new check accounts_status_enum_825f0867
+
+Linked steps:
+  lifecycle status_rename: migrate -> contract (#0, #1, #3)
+      rows still holding the old value are rewritten, then the old value is removed and the trigger translating it dropped, now that no app version writes it
+  replace check accounts_status_enum_825f0867 on accounts (#3)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
+
+Plan: 0 to add, 2 to change, 1 to replace, 1 to destroy.
+
+-- #0
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 2;
+
+-- #1
+DROP TRIGGER IF EXISTS `_ruin_sync_accounts_status_1d69a57b_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_accounts_status_1d69a57b_upd`;
+
+-- #2
+ALTER TABLE `accounts` MODIFY COLUMN `status` VARCHAR(255) NOT NULL DEFAULT 'enabled';
+
+-- #3
+ALTER TABLE `accounts` DROP CHECK `accounts_status_enum_825f0867`, ADD CONSTRAINT `accounts_status_enum_825f0867` CHECK (`status` IN ('pending', 'enabled', 'closed'));

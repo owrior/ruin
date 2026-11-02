@@ -272,12 +272,12 @@ pub fn restore_enums(schema: &mut Schema, meta: &ExpressionMeta, dialect: &dyn D
         let t = schema.tables.get_mut(&table).expect("found above");
         t.checks.remove(&check);
         t.columns.get_mut(&column).expect("found above").ty = LogicalType::Enum { name: name.clone() };
-        schema.enums.insert(name.clone(), crate::schema::Enum { name, values: values.clone() });
+        schema.enums.insert(name.clone(), crate::schema::Enum::new(name, values.clone()));
     }
 }
 
 /// The values of `column IN ('a', 'b')` (any wrapping parentheses), or `None` for anything else.
-fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<String>> {
+pub(crate) fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<String>> {
     let s = crate::sql::strip_wrapping_parens(expr.trim());
     let lower = s.to_ascii_lowercase();
     let at = lower.find(" in ")?;

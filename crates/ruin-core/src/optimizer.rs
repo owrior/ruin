@@ -540,7 +540,9 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
             | LogicalOp::DropEnum { .. }
             | LogicalOp::AddEnumValue { .. }
             | LogicalOp::RecreateEnum { .. }
+            | LogicalOp::RenameEnumValue { .. }
             | LogicalOp::Backfill { .. }
+            | LogicalOp::RewriteValues { .. }
             | LogicalOp::VerifyFilled { .. }
             | LogicalOp::VerifyEvaluates { .. }
             | LogicalOp::CreateSync { .. }
@@ -635,6 +637,11 @@ fn change_phase(op: &LogicalOp) -> u8 {
         | LogicalOp::RenameForeignKey { .. }
         | LogicalOp::DropView { .. }
         | LogicalOp::DropSync { .. } => 0,
+        // Rows rewritten for an enum value rename go first where nothing forces otherwise: on
+        // Postgres and MySQL they commit batch by batch, and the DDL around them (views dropped
+        // for a type recreated afterwards, say) should not be half done for that long.
+        LogicalOp::RewriteValues { .. } => 0,
+        LogicalOp::RenameEnumValue { .. } => 1,
         LogicalOp::DropForeignKey { .. }
         | LogicalOp::DropIndex { .. }
         | LogicalOp::DropCheck { .. }
@@ -664,6 +671,23 @@ fn change_phase(op: &LogicalOp) -> u8 {
         LogicalOp::InsertRow { .. } | LogicalOp::UpdateRow { .. } | LogicalOp::DeleteRow { .. } => 10,
         // Likewise data steps, after the rows.
         LogicalOp::RunStep { .. } => 11,
+    }
+}
+
+/// Whether a rebuilt table's enum check on `column` still admits every value a rewrite replaces
+/// (it widens the check, as at expand): then the rebuild goes first, and the triggers it restores
+/// are in place before the rows are rewritten. Otherwise (the check drops the old values: a
+/// one-shot rename, contract, a rollback) the rows are rewritten first and the rebuild copies
+/// them (see `enum_renames`).
+fn rebuilt_admits(to: &Table, column: &str, values: &[(String, String)]) -> bool {
+    let names = [
+        crate::planner::enum_check_name(&to.name, column),
+        crate::planner::legacy_enum_check_name(&to.name, column),
+    ];
+    let Some(check) = names.iter().find_map(|n| to.checks.get(n)) else { return true };
+    match crate::state::enum_values(&check.expr, false) {
+        Some(admitted) => values.iter().all(|(old, _)| admitted.contains(old)),
+        None => false,
     }
 }
 
@@ -705,8 +729,29 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     {
         return true;
     }
-    if let AddEnumValue { name, .. } | RecreateEnum { to: crate::schema::Enum { name, .. }, .. } = a
+    if let AddEnumValue { name, .. }
+    | RecreateEnum { to: crate::schema::Enum { name, .. }, .. }
+    | RenameEnumValue { name, .. } = a
         && b.enums_used().contains(&name.as_str())
+    {
+        return true;
+    }
+    // A value is renamed before the type changes further (values placed after the new name, a
+    // recreation that starts from it).
+    if let RenameEnumValue { name, .. } = a
+        && matches!(b, AddEnumValue { name: n, .. } | RecreateEnum { to: crate::schema::Enum { name: n, .. }, .. } if n == name)
+    {
+        return true;
+    }
+    // Rows holding a renamed value are rewritten once the type has the new value, and before a
+    // recreation drops the old one (see `enum_renames`).
+    if let RewriteValues { r#enum, .. } = b
+        && matches!(a, AddEnumValue { name, .. } | RenameEnumValue { name, .. } if name == r#enum)
+    {
+        return true;
+    }
+    if let (RewriteValues { r#enum, .. }, RecreateEnum { to, .. }) = (a, b)
+        && to.name == *r#enum
     {
         return true;
     }
@@ -805,6 +850,20 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         // meanwhile are covered), and come out before columns they read change or go.
         (AddColumn { .. } | RebuildTable { .. } | CreateTable { .. }, CreateSync { .. }) => true,
         (CreateSync { .. }, Backfill { .. }) => true,
+        // Enum value rewrites (see `enum_renames`): after the trigger translating the old value
+        // is in place and the check admits the new value; before the check stops admitting the
+        // old value. On SQLite the rebuild that changes the check copies the rewritten rows.
+        // (A dropped trigger comes out after the rewrite by phase alone: an introspected one
+        // can't say which column it served.)
+        (CreateSync { sync }, RewriteValues { column, .. }) => {
+            sync.rewrite.is_some() && sync.column == *column
+        }
+        (ReplaceCheck { widening: true, .. } | DropCheck { .. }, RewriteValues { .. }) => true,
+        (RewriteValues { .. }, ReplaceCheck { widening: false, .. } | AddCheck { .. }) => true,
+        (RewriteValues { column, values, .. }, RebuildTable { to, .. }) => {
+            !rebuilt_admits(to, column, values)
+        }
+        (RebuildTable { to, .. }, RewriteValues { column, values, .. }) => rebuilt_admits(to, column, values),
         // Dropping a sync trigger precedes even a rebuild of its table (an exception to "a
         // rebuild comes first"): the trigger reads columns the rebuild may remove.
         (RebuildTable { .. }, DropSync { .. }) => false,

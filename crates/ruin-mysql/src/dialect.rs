@@ -287,6 +287,30 @@ impl SqlWriter for MysqlDialect {
             locks: Vec::new(),
         }
     }
+
+    /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n`.
+    fn rewrite_value(
+        &self,
+        table: &str,
+        column: &str,
+        from: &str,
+        to: &str,
+        _key: &[String],
+        batch_size: u32,
+    ) -> Statement {
+        let col = self.quote_ident(column);
+        Statement {
+            sql: format!(
+                "UPDATE {} SET {col} = {} WHERE {col} = {} LIMIT {batch_size}",
+                self.quote_ident(table),
+                self.quote_literal(to),
+                self.quote_literal(from)
+            ),
+            transactional: false,
+            kind: StepKind::Batched,
+            locks: Vec::new(),
+        }
+    }
 }
 
 impl Dialect for MysqlDialect {
@@ -580,7 +604,7 @@ impl Dialect for MysqlDialect {
             LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => {
                 vec![metadata(&sync.table, "metadata lock")]
             }
-            LogicalOp::Backfill { table, .. } => vec![
+            LogicalOp::Backfill { table, .. } | LogicalOp::RewriteValues { table, .. } => vec![
                 Lock::table(table, "row locks", Blocks::Writes, Rows)
                     .with_note("one batch at a time, each committed on its own"),
             ],
@@ -773,6 +797,36 @@ impl MysqlDialect {
     /// so changes are detected with the null-safe `<=>`.
     fn create_sync(&self, sync: &SyncTrigger) -> Result<Vec<String>> {
         let q = |c: &str| self.quote_ident(c);
+        // An enum value rename's trigger (see `ruin_core::enum_renames`): a write of the old
+        // value stores the new one.
+        if let Some(rewrite) = &sync.rewrite {
+            let new = format!("NEW.{}", q(&sync.column));
+            let branches: Vec<String> = rewrite
+                .values
+                .iter()
+                .enumerate()
+                .map(|(i, (old, to))| {
+                    format!(
+                        "{} {new} = {} THEN SET {new} = {};",
+                        if i == 0 { "IF" } else { "ELSEIF" },
+                        self.quote_literal(old),
+                        self.quote_literal(to)
+                    )
+                })
+                .collect();
+            let body = format!("BEGIN {} END IF; END", branches.join(" "));
+            return Ok(["_ins", "_upd"]
+                .iter()
+                .zip(["INSERT", "UPDATE"])
+                .map(|(suffix, event)| {
+                    format!(
+                        "CREATE TRIGGER {} BEFORE {event} ON {} FOR EACH ROW {body}",
+                        q(&format!("{}{suffix}", sync.name)),
+                        q(&sync.table)
+                    )
+                })
+                .collect());
+        }
         let on_new = |source: &BackfillSource| -> Result<String> {
             match source {
                 BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),

@@ -279,6 +279,31 @@ backlog: reviewers had to infer which statements belonged together and what they
   require MySQL's online algorithms (`LOCK=NONE`) so a copy fails instead of blocking writes;
   schema-dependent locks for saved plans that rename and retype the same column.
 
+## Done: enum value renames
+
+Design: [`design/enum-value-renames.md`](design/enum-value-renames.md). Item 7 of the api-market
+backlog: renaming a value was a removal plus an addition, failing on the rows still holding it.
+
+- `renamed_values = { active = "enabled" }` on an `enum` (one-shot, a planning hint like
+  `renamed_from`; `values` lists the new name where the old one was). Postgres renames in place
+  (`ALTER TYPE ... RENAME VALUE`: instant, defaults follow); MySQL widens the generated check,
+  rewrites the rows in batches and narrows it; SQLite rewrites the rows (check suspended inside the
+  plan's transaction) and rebuilds with the new check. A `may fail` hazard says old app versions
+  writing the old value fail afterwards.
+- `rename_values { feature = f, values = { ... }, batch_size = n }` as a lifecycle change on every
+  engine: expand admits both values (no row changes); migrate adds a trigger translating writes
+  of the old value and rewrites the rows in batches; contract rewrites stragglers and removes the
+  old value (on Postgres a type recreation, as for any removed value); expand -> off moves rows
+  back. Defaults keep the old value until contract. `feature finish` removes the block.
+- Read off the database each time: a rename that ran plans "No changes", and `plan` notes a
+  one-shot hint that has run so it can be deleted. Refused: new names not listed, old names still
+  listed, chains and swaps, merges (two values to one, or a database with both).
+- Constraint pre-checks treat rows the plan rewrites as passing. Tested on SQLite, Postgres 14–18
+  and MySQL 8.0/8.4 (a shared fixture, a lifecycle walk with old and new writers, a rollback)
+  and through the CLI.
+- *Possible refinements:* translating `data` block values per stage; rewriting hand-written
+  checks that name the old value.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -393,7 +418,6 @@ one-off data steps, and (before fbe0438) CHECK changes on large tables.
 
 5. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand
    today.
-7. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change.
 8. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync.
 
 Out of scope by design: data changes with side effects (events, emails, external calls),

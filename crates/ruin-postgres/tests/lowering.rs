@@ -82,6 +82,11 @@ fn enum_value_removed() {
 }
 
 #[test]
+fn enum_value_renamed() {
+    run("enum_value_renamed");
+}
+
+#[test]
 fn unique_constraints() {
     run("unique_constraints");
 }

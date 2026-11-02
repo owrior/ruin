@@ -37,9 +37,10 @@ use features::{Features, Presence, SyncMode};
 use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
 use ruin_core::ignore::{Ignore, ObjectKind};
-use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stages};
+use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stage, Stages};
 use ruin_core::schema::{
-    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
+    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique,
+    ValueRename, View,
 };
 use ruin_core::types::{Family, LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
 
@@ -210,6 +211,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
     parser.carry_constraints();
     parser.inherit_lifecycle();
     parser.switch_views()?;
+    parser.enum_rename_columns();
     parser.check_disabled_references()?;
     parser.check_backfills()?;
     parser.check_data(data_sets)?;
@@ -1055,9 +1057,33 @@ impl Parser<'_> {
     fn enumeration(&mut self, block: &Block, file: &str) -> Result<()> {
         let name = label(block)?;
         let ctx = format!("enum {name}");
-        check_attrs(&block.body, &ctx, &["values", "enabled", "from", "until"])?;
+        if attr(&block.body, "rename_values").is_some() {
+            return Err(invalid(format!(
+                "{ctx}: `rename_values` is a block (a lifecycle rename): rename_values {{ feature = <f>, values = \
+                 {{ old = \"new\" }} }}. For a one-shot rename, use the attribute renamed_values = {{ old = \"new\" }}"
+            )));
+        }
+        check_attrs(&block.body, &ctx, &["values", "enabled", "from", "until", "renamed_values"])?;
+        if let Some(nested) =
+            block.body.blocks().find(|b| !["from", "rename_values"].contains(&b.identifier.as_str()))
+        {
+            return Err(invalid(match nested.identifier.as_str() {
+                "renamed_values" => format!(
+                    "{ctx}: `renamed_values` is an attribute (a one-shot rename): renamed_values = {{ old = \"new\" }}. \
+                     For a rename old and new app versions run through, use rename_values {{ feature = <f>, \
+                     values = {{ old = \"new\" }} }}"
+                ),
+                other => format!("{ctx}: unexpected block `{other}`"),
+            }));
+        }
         let presence = self.features.presence(&block.body, &ctx, None)?;
         self.bind(&presence, Element::Enum { name: name.clone() });
+        let renames = enum_renames(&block.body, &ctx, self.features)?;
+        if let Some(feature) = renames.iter().find_map(|r| r.feature.clone())
+            && !presence.bound_by.contains(&feature)
+        {
+            self.bindings.push(Binding { feature, element: Element::Enum { name: name.clone() } });
+        }
         if !self.admit(&presence, name.clone(), &block.body) {
             return Ok(());
         }
@@ -1065,10 +1091,76 @@ impl Parser<'_> {
             Some(Expression::Array(_)) => string_list_attr(&block.body, "values", &ctx)?,
             _ => return Err(invalid(format!("{ctx}: `values` must be a list of strings"))),
         };
-        if self.schema.enums.insert(name.clone(), Enum { name: name.clone(), values }).is_some() {
+        check_renames(&values, &renames, &ctx)?;
+        let values = match renames.iter().find_map(|r| r.feature.as_deref()) {
+            Some(feature) => {
+                values_at_stage(&values, &renames, self.features.stage(feature).unwrap_or(Stage::Off))
+            }
+            None => values,
+        };
+        let e = Enum { name: name.clone(), values, renamed_values: renames };
+        if self.schema.enums.insert(name.clone(), e).is_some() {
             return Err(invalid(format!("{file}: enum `{name}` defined twice")));
         }
         Ok(())
+    }
+
+    /// For enums with `rename_values` (a lifecycle rename), what the stage needs of the columns
+    /// using them: until contract, a default naming a new value names the old one (app versions
+    /// that know only the old value may insert relying on it); at migrate, a trigger on each
+    /// column turns writes of an old value into the new one (see `ruin_core::enum_renames`).
+    fn enum_rename_columns(&mut self) {
+        for e in self.schema.enums.clone().values() {
+            let Some(feature) = e.renamed_values.iter().find_map(|r| r.feature.as_deref()) else { continue };
+            let stage = self.features.stage(feature).unwrap_or(Stage::Off);
+            // Engines without enum types change each column's generated check at expand and
+            // contract: those changes belong to the feature too.
+            for table in self.schema.tables.values() {
+                for col in table.columns.values() {
+                    if matches!(&col.ty, LogicalType::Enum { name } if *name == e.name) {
+                        for check in [
+                            ruin_core::planner::enum_check_name(&table.name, &col.name),
+                            ruin_core::planner::legacy_enum_check_name(&table.name, &col.name),
+                        ] {
+                            self.bindings.push(Binding {
+                                feature: feature.to_string(),
+                                element: Element::Constraint { table: table.name.clone(), name: check },
+                            });
+                        }
+                    }
+                }
+            }
+            if stage == Stage::Contract {
+                continue;
+            }
+            for table in self.schema.tables.values_mut() {
+                let key = table.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default();
+                let columns: Vec<String> = table.columns.keys().cloned().collect();
+                for col in table.columns.values_mut() {
+                    if !matches!(&col.ty, LogicalType::Enum { name } if *name == e.name) {
+                        continue;
+                    }
+                    for r in &e.renamed_values {
+                        if col.default.as_deref() == Some(sql_string(&r.to).as_str()) {
+                            col.default = Some(sql_string(&r.from));
+                        }
+                    }
+                    if stage == Stage::Migrate {
+                        let values: Vec<(String, String)> =
+                            e.renamed_values.iter().map(|r| (r.from.clone(), r.to.clone())).collect();
+                        let name = ruin_core::lifecycle::rewrite_sync_name(&table.name, &col.name, &values);
+                        let sync = ruin_core::SyncTrigger {
+                            column: col.name.clone(),
+                            key: key.clone(),
+                            columns: columns.clone(),
+                            rewrite: Some(ruin_core::ValueRewrite { r#enum: e.name.clone(), values }),
+                            ..ruin_core::SyncTrigger::named(name, table.name.clone())
+                        };
+                        self.schema.syncs.insert(sync.name.clone(), sync);
+                    }
+                }
+            }
+        }
     }
 
     fn view(&mut self, block: &Block, file: &str) -> Result<()> {
@@ -1238,6 +1330,133 @@ fn check_attrs(body: &Body, ctx: &str, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// An enum's renamed values: `renamed_values = { old = "new" }` (one-shot), or
+/// `rename_values { feature = f, values = { old = "new" }, batch_size = n }` (a lifecycle
+/// change). Old values are object keys, bare or quoted.
+fn enum_renames(body: &Body, ctx: &str, features: &Features) -> Result<Vec<ValueRename>> {
+    let block = body.blocks().find(|b| b.identifier.as_str() == "rename_values");
+    match (attr(body, "renamed_values"), block) {
+        (Some(_), Some(_)) => Err(invalid(format!(
+            "{ctx}: use either `renamed_values` (one-shot) or `rename_values {{ feature = ... }}` (a lifecycle \
+             change), not both"
+        ))),
+        (Some(expr), None) => Ok(value_map(expr, &format!("{ctx}, renamed_values"))?
+            .into_iter()
+            .map(|(from, to)| ValueRename { from, to, feature: None, batch_size: None })
+            .collect()),
+        (None, Some(block)) => {
+            let bctx = format!("{ctx}, rename_values");
+            check_attrs(&block.body, &bctx, &["feature", "values", "batch_size"])?;
+            if let Some(nested) = block.body.blocks().next() {
+                return Err(invalid(format!("{bctx}: unexpected block `{}`", nested.identifier.as_str())));
+            }
+            let feature = features.shorthand_feature(&block.body, &bctx)?;
+            let batch_size = features::batch_size(&block.body, &bctx)?;
+            let Some(expr) = attr(&block.body, "values") else {
+                return Err(invalid(format!(
+                    "{bctx}: missing `values` (old = \"new\" for each renamed value)"
+                )));
+            };
+            Ok(value_map(expr, &format!("{bctx}, values"))?
+                .into_iter()
+                .map(|(from, to)| ValueRename { from, to, feature: Some(feature.clone()), batch_size })
+                .collect())
+        }
+        (None, None) => Ok(Vec::new()),
+    }
+}
+
+/// `{ old = "new", "old value" = "new value" }`, in the order written.
+fn value_map(expr: &Expression, ctx: &str) -> Result<Vec<(String, String)>> {
+    let err = || {
+        invalid(format!("{ctx}: expected an object of old = \"new\" values, e.g. {{ active = \"enabled\" }}"))
+    };
+    let Expression::Object(object) = expr else { return Err(err()) };
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (key, value) in object {
+        let from = match key {
+            hcl::ObjectKey::Identifier(id) => id.to_string(),
+            hcl::ObjectKey::Expression(Expression::String(s)) => s.clone(),
+            hcl::ObjectKey::Expression(Expression::Variable(v)) => v.to_string(),
+            _ => return Err(err()),
+        };
+        let Expression::String(to) = value else {
+            return Err(invalid(format!("{ctx}: the new name of {from:?} must be a string")));
+        };
+        if pairs.iter().any(|(f, _)| *f == from) {
+            return Err(invalid(format!("{ctx}: {from:?} is renamed twice")));
+        }
+        pairs.push((from, to.clone()));
+    }
+    if pairs.is_empty() {
+        return Err(err());
+    }
+    Ok(pairs)
+}
+
+/// Renames must make sense against the values as written (the final ones): each new value is
+/// one of them, each old value is not, and no value is both renamed and the new name of another
+/// (a chain, or a swap) or the new name of two (a merge).
+fn check_renames(values: &[String], renames: &[ValueRename], ctx: &str) -> Result<()> {
+    for r in renames {
+        if r.from == r.to {
+            return Err(invalid(format!("{ctx}: {:?} is renamed to itself", r.from)));
+        }
+        if let Some(other) = renames.iter().find(|o| o.from == r.to) {
+            return Err(invalid(format!(
+                "{ctx}: {:?} is renamed to {:?}, which is itself renamed to {:?}; rename each value once, to \
+                 its final name (a chain or a swap needs two separate changes)",
+                r.from, r.to, other.to
+            )));
+        }
+        if let Some(other) = renames.iter().find(|o| o.to == r.to && o.from != r.from) {
+            return Err(invalid(format!(
+                "{ctx}: {:?} and {:?} are both renamed to {:?}; a rename gives one value a new name. To merge \
+                 values, rewrite the rows with a data step and remove the old value",
+                other.from, r.from, r.to
+            )));
+        }
+        if !values.contains(&r.to) {
+            return Err(invalid(format!(
+                "{ctx}: {:?} is renamed to {:?}, which is not one of the values; list the new name in `values` \
+                 where the old one was",
+                r.from, r.to
+            )));
+        }
+        if values.contains(&r.from) {
+            return Err(invalid(format!(
+                "{ctx}: {:?} is renamed to {:?} but is also still one of the values; a renamed value goes, \
+                 its new name takes its place",
+                r.from, r.to
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// An enum's values at a stage of its lifecycle rename: the old values before expand, both
+/// (each new value right after its old one) at expand and migrate, the final ones at contract.
+fn values_at_stage(values: &[String], renames: &[ValueRename], stage: Stage) -> Vec<String> {
+    let old_of = |v: &String| renames.iter().find(|r| r.to == *v).map(|r| r.from.clone());
+    let mut out = Vec::new();
+    for v in values {
+        match (stage, old_of(v)) {
+            (Stage::Contract, _) | (_, None) => out.push(v.clone()),
+            (Stage::Off, Some(old)) => out.push(old),
+            (_, Some(old)) => {
+                out.push(old);
+                out.push(v.clone());
+            }
+        }
+    }
+    out
+}
+
+/// A string as an SQL literal, as `default = "..."` stores it.
+fn sql_string(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 fn attr<'a>(body: &'a Body, key: &str) -> Option<&'a Expression> {
     body.attributes().find(|a| a.key.as_str() == key).map(|a| &a.expr)
 }
@@ -1383,6 +1602,7 @@ fn build_sync(
         reverse: reverse.map(|(column, value)| ruin_core::SyncReverse { column, value }),
         key: table.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default(),
         columns: table.columns.keys().cloned().collect(),
+        rewrite: None,
     })
 }
 
@@ -2466,7 +2686,7 @@ table "posts" {
         let mut schema = Schema::default();
         for name in names {
             let e = format!("e {name}");
-            schema.enums.insert(e.clone(), Enum { name: e, values: vec![name.into(), "plain".into()] });
+            schema.enums.insert(e.clone(), Enum::new(e, vec![name.into(), "plain".into()]));
         }
         for (i, name) in names.iter().enumerate() {
             let mut table = Table::new(*name);
@@ -2886,6 +3106,129 @@ ignore {
         let bare = err("ignore {\n  indexes = [\"shops_name_hash\"]\n}");
         assert!(bare.contains("must name its table too") && bare.contains("\"*.shops_name_hash\""), "{bare}");
         assert!(err("ignore \"x\" {\n  tables = [\"a\"]\n}").contains("takes no label"));
+    }
+
+    const ENUM_RENAME: &str = r#"
+feature "status_rename" { lifecycle = true }
+
+enum "account_status" {
+  values = ["pending", "enabled", "closed"]
+  rename_values {
+    feature    = status_rename
+    values     = { active = "enabled" }
+    batch_size = 50
+  }
+}
+
+table "accounts" {
+  column "id" { type = int }
+  column "status" {
+    type    = enum.account_status
+    default = "enabled"
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+    #[test]
+    fn one_shot_value_renames_are_hints() {
+        let schema = parse_str(
+            "enum \"s\" {\n  values = [\"a\", \"enabled\", \"in progress\"]\n  renamed_values = { active = \"enabled\", \"started\" = \"in progress\" }\n}\n",
+        )
+        .unwrap();
+        let renames: Vec<(&str, &str, Option<&str>)> = schema.enums["s"]
+            .renamed_values
+            .iter()
+            .map(|r| (r.from.as_str(), r.to.as_str(), r.feature.as_deref()))
+            .collect();
+        assert_eq!(renames, [("active", "enabled", None), ("started", "in progress", None)]);
+        assert_eq!(schema.enums["s"].values, ["a", "enabled", "in progress"], "values as written");
+        // A hint, not state: dumps never write it.
+        assert!(!to_hcl(&schema).contains("renamed"), "{}", to_hcl(&schema));
+    }
+
+    #[test]
+    fn lifecycle_value_renames_follow_the_stage() {
+        let at = |stage: &str| {
+            let overrides = [("status_rename".to_string(), stage.to_string())].into_iter().collect();
+            parse_str_with(ENUM_RENAME, &overrides).unwrap()
+        };
+        let default = |l: &Loaded| l.schema.tables["accounts"].columns["status"].default.clone().unwrap();
+
+        let off = at("off");
+        assert_eq!(off.schema.enums["account_status"].values, ["pending", "active", "closed"]);
+        assert_eq!(default(&off), "'active'", "the default is the old value until contract");
+        assert!(off.schema.syncs.is_empty());
+        assert!(
+            off.bindings.iter().any(|b| b.feature == "status_rename"
+                && b.element == Element::Enum { name: "account_status".into() })
+        );
+
+        let expand = at("expand");
+        assert_eq!(expand.schema.enums["account_status"].values, ["pending", "active", "enabled", "closed"]);
+        assert_eq!(default(&expand), "'active'");
+        assert!(expand.schema.syncs.is_empty(), "expand rewrites nothing");
+
+        let migrate = at("migrate");
+        assert_eq!(migrate.schema.enums["account_status"].values, ["pending", "active", "enabled", "closed"]);
+        let syncs: Vec<&ruin_core::SyncTrigger> = migrate.schema.syncs.values().collect();
+        assert_eq!(syncs.len(), 1);
+        assert_eq!((syncs[0].table.as_str(), syncs[0].column.as_str()), ("accounts", "status"));
+        let rewrite = syncs[0].rewrite.as_ref().unwrap();
+        assert_eq!(rewrite.values, [("active".to_string(), "enabled".to_string())]);
+        assert_eq!(syncs[0].key, ["id"]);
+
+        let contract = at("contract");
+        assert_eq!(contract.schema.enums["account_status"].values, ["pending", "enabled", "closed"]);
+        assert_eq!(default(&contract), "'enabled'");
+        assert!(contract.schema.syncs.is_empty());
+        let r = &contract.schema.enums["account_status"].renamed_values[0];
+        assert_eq!((r.feature.as_deref(), r.batch_size), (Some("status_rename"), Some(50)));
+    }
+
+    #[test]
+    fn value_renames_must_make_sense() {
+        let err = |values: &str, renames: &str| {
+            parse_str(&format!("enum \"s\" {{\n  values = [{values}]\n  renamed_values = {renames}\n}}\n"))
+                .unwrap_err()
+                .to_string()
+        };
+        let e = err("\"a\", \"b\"", "{ x = \"c\" }");
+        assert!(e.contains("\"x\" is renamed to \"c\", which is not one of the values"), "{e}");
+        let e = err("\"a\", \"b\"", "{ a = \"b\" }");
+        assert!(e.contains("is also still one of the values"), "{e}");
+        let e = err("\"c\", \"z\"", "{ a = \"b\", b = \"c\" }");
+        assert!(e.contains("\"a\" is renamed to \"b\", which is itself renamed to \"c\""), "{e}");
+        let e = err("\"c\"", "{ a = \"c\", b = \"c\" }");
+        assert!(e.contains("are both renamed to \"c\""), "{e}");
+        let e = err("\"a\"", "{ a = \"a\" }");
+        assert!(e.contains("renamed to itself"), "{e}");
+        let e = err("\"a\"", "[\"x\"]");
+        assert!(e.contains("expected an object of old = \"new\" values"), "{e}");
+        let e = err("\"a\"", "{ x = 1 }");
+        assert!(e.contains("new name of \"x\" must be a string"), "{e}");
+
+        // A chain or swap: a new name that is itself renamed.
+        let e = parse_str(
+            "enum \"s\" {\n  values = [\"b\", \"a\"]\n  renamed_values = { a = \"b\", b = \"a\" }\n}\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("which is itself renamed"), "{e}");
+
+        let wrong_form = ENUM_RENAME.replace("rename_values {", "renamed_values {");
+        let e = parse_str(&wrong_form).unwrap_err().to_string();
+        assert!(e.contains("`renamed_values` is an attribute"), "{e}");
+        let wrong_form = "enum \"s\" {\n  values = [\"b\"]\n  rename_values = { a = \"b\" }\n}\n";
+        let e = parse_str(wrong_form).unwrap_err().to_string();
+        assert!(e.contains("`rename_values` is a block"), "{e}");
+        let both =
+            ENUM_RENAME.replace("rename_values {", "renamed_values = { x = \"enabled\" }\n  rename_values {");
+        let e = parse_str(&both).unwrap_err().to_string();
+        assert!(e.contains("not both"), "{e}");
+        let flag = ENUM_RENAME.replace("lifecycle = true", "default = false");
+        let e = parse_str(&flag).unwrap_err().to_string();
+        assert!(e.contains("is an on/off feature"), "{e}");
     }
 
     #[test]

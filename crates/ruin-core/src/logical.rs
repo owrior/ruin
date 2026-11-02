@@ -149,6 +149,28 @@ pub enum LogicalOp {
         to: Enum,
         columns: Vec<EnumColumn>,
     },
+    /// Rename one value of an enum type in place (Postgres `ALTER TYPE ... RENAME VALUE`): rows
+    /// holding it hold the new value at once. A one-shot `renamed_values` (see `enum_renames`).
+    RenameEnumValue {
+        name: String,
+        from: String,
+        to: String,
+    },
+    /// Rewrite the rows of an enum column holding a renamed value (see `enum_renames`): for each
+    /// `(old, new)` pair, `UPDATE ... SET column = new WHERE column = old`, in batches of
+    /// `batch_size` rows located by `key` like a backfill.
+    RewriteValues {
+        table: String,
+        column: String,
+        #[serde(rename = "enum")]
+        r#enum: String,
+        values: Vec<(String, String)>,
+        key: Vec<String>,
+        batch_size: u32,
+        /// The lifecycle feature the rename moves through; `None` for a one-shot rename.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<String>,
+    },
     CreateView {
         view: View,
     },
@@ -401,6 +423,7 @@ impl LogicalOp {
             LogicalOp::CreateEnum { r#enum } | LogicalOp::DropEnum { r#enum } => &r#enum.name,
             LogicalOp::AddEnumValue { name, .. } => name,
             LogicalOp::RecreateEnum { to, .. } => &to.name,
+            LogicalOp::RenameEnumValue { name, .. } => name,
             LogicalOp::RunStep { step, .. } => match &step.action {
                 Action::Set { table, .. } => table,
                 _ => &step.name,
@@ -408,6 +431,7 @@ impl LogicalOp {
             LogicalOp::VerifyStep { name, .. } => name,
             LogicalOp::RenameColumn { table, .. }
             | LogicalOp::Backfill { table, .. }
+            | LogicalOp::RewriteValues { table, .. }
             | LogicalOp::VerifyFilled { table, .. }
             | LogicalOp::VerifyEvaluates { table, .. }
             | LogicalOp::AddColumn { table, .. }
@@ -556,6 +580,25 @@ impl LogicalOp {
                 }
                 hazards
             }
+            LogicalOp::RenameEnumValue { name, from, to } => vec![Hazard::MayFail(format!(
+                "enum {name}: rows holding {from:?} hold {to:?} at once; app versions still writing {from:?} \
+                 fail from then on (rename_values {{ feature = ... }} lets old and new versions run side by side)"
+            ))],
+            LogicalOp::RewriteValues { table, column, values, batch_size, feature, .. } => {
+                let pairs =
+                    values.iter().map(|(a, b)| format!("{a:?} to {b:?}")).collect::<Vec<_>>().join(", ");
+                let mut hazards = vec![Hazard::WritesData(format!(
+                    "rewrites rows of {table}.{column} from {pairs}, {batch_size} rows per batch"
+                ))];
+                if feature.is_none() {
+                    let old = values.iter().map(|(a, _)| format!("{a:?}")).collect::<Vec<_>>().join(", ");
+                    hazards.push(Hazard::MayFail(format!(
+                        "{table}.{column}: app versions still writing {old} fail once this plan completes \
+                         (rename_values {{ feature = ... }} lets old and new versions run side by side)"
+                    )));
+                }
+                hazards
+            }
             LogicalOp::RebuildTable { from, to } => {
                 let mut hazards =
                     vec![Hazard::TableRewrite(format!("{} is recreated and its rows copied", to.name))];
@@ -666,6 +709,8 @@ impl LogicalOp {
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::RenameForeignKey { .. }
             | LogicalOp::Backfill { .. }
+            | LogicalOp::RenameEnumValue { .. }
+            | LogicalOp::RewriteValues { .. }
             | LogicalOp::UpdateRow { .. }
             | LogicalOp::ReplaceCheck { widening: true, .. } => '~',
             LogicalOp::VerifyFilled { .. }
@@ -766,7 +811,14 @@ impl LogicalOp {
                     Some(crate::lifecycle::BackfillSource::Sql(s)) => {
                         format!("writes fill {} = {s}", sync.column)
                     }
-                    None => String::new(),
+                    None => match &sync.rewrite {
+                        Some(rw) => {
+                            let pairs: Vec<String> =
+                                rw.values.iter().map(|(a, b)| format!("{a:?} as {b:?}")).collect();
+                            format!("writes of {} store {}", sync.column, pairs.join(", "))
+                        }
+                        None => String::new(),
+                    },
                 }];
                 if let Some(rev) = &sync.reverse {
                     lines.push(format!("writes to {} fill {}", sync.column, rev.column));
@@ -806,6 +858,13 @@ impl LogicalOp {
                 lines.extend(columns.iter().map(|c| format!("converts {}.{}", c.table, c.column)));
                 (format!("recreate enum {}", to.name), lines)
             }
+            LogicalOp::RenameEnumValue { name, from, to } => {
+                (format!("rename value {from:?} of enum {name} -> {to:?}"), Vec::new())
+            }
+            LogicalOp::RewriteValues { table, column, values, .. } => (
+                format!("rewrite values of {table}.{column}"),
+                values.iter().map(|(a, b)| format!("{a:?} -> {b:?}")).collect(),
+            ),
             LogicalOp::AddCheck { table, check, validate_separately } => {
                 let mut lines = vec![check.expr.clone()];
                 if *validate_separately {
