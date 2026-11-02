@@ -385,6 +385,8 @@ are dead code. `ruin validate` points this out, and `ruin feature finish <name>`
 - It writes out what ruin derived at contract: constraints `replaces` carried, and foreign keys
   referencing a removed column pointed at its replacement (or deleted, if they were dropped).
 - It removes the feature block and its `ruin.toml` entries.
+- It deletes the `step` blocks attached to the feature (see [data steps](data-steps.md)); their
+  records stay in the databases.
 - Edits preserve formatting (via `hcl-edit` and `toml_edit`). It shows a diff and asks first.
 - It refuses unless every environment is at contract (`--force` overrides). `--check-db` also
   requires every database to have recorded contract.

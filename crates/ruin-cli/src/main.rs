@@ -494,6 +494,45 @@ fn print_warnings(loaded: &Loaded) {
     }
 }
 
+/// Data steps that this plan does not run, and why: waiting for their stage, a gate, skipped, or
+/// changed after they ran (a warning: they never run again). Steps that run are in the plan.
+fn print_steps(plan: &Plan) {
+    use ruin_core::steps::Status;
+    let mut notes = Vec::new();
+    let mut warnings = Vec::new();
+    for state in &plan.steps {
+        let name = match &state.when {
+            Some(when) => format!("{} ({when})", state.name),
+            None => state.name.clone(),
+        };
+        match &state.status {
+            Status::Waiting(_) | Status::AwaitingGate | Status::Missed(_) => {
+                notes.push(format!("  {name}: {}", state.status))
+            }
+            Status::Done { changed: true, at, .. } => warnings.push(format!(
+                "Warning: step {} changed after it ran on this database ({}); it will not run again. Give it a \
+                 new name to run the new SQL.",
+                state.name,
+                ruin_core::identity::display_time(at)
+            )),
+            Status::Restart => warnings.push(format!(
+                "Warning: step {} changed since an interrupted run; it starts over from the first batch.",
+                state.name
+            )),
+            _ => {}
+        }
+    }
+    if !notes.is_empty() {
+        println!("Data steps not run by this plan:\n{}\n", notes.join("\n"));
+    }
+    for w in &warnings {
+        println!("{w}");
+    }
+    if !warnings.is_empty() {
+        println!();
+    }
+}
+
 /// Planning inputs for lifecycle features: enforces the one-step rule against the stages the
 /// database recorded, and picks the backfills the transitions trigger.
 fn plan_options(
@@ -794,6 +833,15 @@ fn print_atomicity(dialect: &dyn Dialect, plan: &Plan) {
              applied. Fix the cause and run `ruin apply` again: it plans from where the database is.",
             dialect.name()
         );
+        let sql_steps = plan.logical.ops().any(|op| {
+            matches!(op, ruin_core::LogicalOp::RunStep { step, .. } if matches!(step.action, ruin_core::steps::Action::Sql { .. }))
+        });
+        if sql_steps {
+            println!(
+                "Data steps run in a transaction with their record, but DDL inside a step's SQL commits on \
+                 its own there too."
+            );
+        }
     }
 }
 
@@ -879,6 +927,7 @@ fn main() -> Result<()> {
             print_features(&desired.features);
             print_warnings(&desired);
             print_migrations(&plan, &cli.env_flag(), &|f| cli.stage_source(f));
+            print_steps(&plan);
             print_plan(&plan);
             print_atomicity(db.dialect(), &plan);
             if let Some(hazard) = identity.other_checkout_hazard(&plan) {
@@ -1046,9 +1095,13 @@ fn main() -> Result<()> {
             let to = cli.load(to)?;
             let dialect = registry::dialect(dialect)?;
             let options = PlanOptions { bindings: to.bindings.clone(), ..PlanOptions::default() };
-            // Offline, `from`'s data blocks stand for the rows already there.
+            // Offline, `from`'s data blocks stand for the rows already there, and its steps for steps
+            // that ran.
             let mut current = from.schema.clone();
             ruin_core::data::assume_applied(&mut current, &to.schema)?;
+            for step in from.schema.steps.values() {
+                current.step_records.insert(step.name.clone(), ruin_core::steps::assume_ran(step));
+            }
             let plan = ruin_core::plan(&current, &to.schema, dialect.as_ref(), &options)?;
             print_features(&to.features);
             print_plan(&plan);
@@ -1128,6 +1181,7 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         None => cli.stage_source(feature),
     };
     print_migrations(&plan, &cli.env_flag(), &source);
+    print_steps(&plan);
     print_plan(&plan);
     print_atomicity(db.dialect(), &plan);
     if let Some(hazard) = identity.other_checkout_hazard(&plan) {
@@ -1135,12 +1189,17 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     }
 
     let failures = failed_checks(db.as_mut(), &plan)?;
-    if !failures.is_empty() {
+    if !failures.is_empty() && !flags.plan_only {
         bail!("refusing to apply: checks fail:\n  - {}", failures.join("\n  - "));
     }
     if flags.plan_only {
         // Report what applying would need instead of refusing.
-        if let Err(e) = check_destructive(&plan, flags.allow_destructive.as_deref(), rerun) {
+        if !failures.is_empty() {
+            println!(
+                "\nTo apply: these checks must pass first (they fail against the database now):\n  - {}",
+                failures.join("\n  - ")
+            );
+        } else if let Err(e) = check_destructive(&plan, flags.allow_destructive.as_deref(), rerun) {
             println!("\nTo apply: {e}");
         } else if plan.is_empty() && !moves_stages(&plan) {
             println!("\nNothing to apply.");
@@ -1175,13 +1234,21 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     }
     let report = state::apply(db.as_mut(), &plan)?;
     let s = plan.logical.summary();
-    println!("\nApply complete! {}.", s.describe("added", "changed", "replaced", "destroyed"));
+    println!("\nApply complete! {}.", s.describe("added", "changed", "replaced", "destroyed", "run"));
     identity.record(db.as_mut(), true)?;
     if !plan.deferred.is_empty() {
         println!("{} destructive change(s) deferred.", plan.deferred.len());
     }
     if report.rows > 0 {
         println!("Backfilled {} row(s) in {} batch(es).", report.rows, report.batches);
+    }
+    for step in &report.steps {
+        let batches = if step.batches > 1 { format!(" in {} batches", step.batches) } else { String::new() };
+        let resumed = match step.resumed_after {
+            Some(n) => format!(", resuming after batch {n}"),
+            None => String::new(),
+        };
+        println!("Ran step {}: {} row(s){batches}{resumed}.", step.name, step.rows);
     }
     Ok(Applied::Done)
 }
@@ -1361,6 +1428,20 @@ struct FeatureTable {
     claims: Vec<std::result::Result<Option<Identity>, String>>,
     /// ruin.toml's `project`.
     project: Option<String>,
+    /// Data steps: name -> (when, state per env).
+    steps: BTreeMap<String, (Option<String>, Vec<String>)>,
+}
+
+/// Rows of cells, left-aligned in columns.
+fn print_grid(grid: Vec<Vec<String>>) {
+    let widths: Vec<usize> = (0..grid[0].len())
+        .map(|c| grid.iter().map(|r| r.get(c).map_or(0, String::len)).max().unwrap_or(0))
+        .collect();
+    for row in grid {
+        let line: Vec<String> =
+            row.iter().enumerate().map(|(c, cell)| format!("{cell:<w$}", w = widths[c])).collect();
+        println!("{}", line.join("  ").trim_end());
+    }
 }
 
 impl FeatureTable {
@@ -1369,6 +1450,7 @@ impl FeatureTable {
         let mut rows: BTreeMap<String, (bool, Vec<FeatureValue>)> = BTreeMap::new();
         let mut recorded = live.then(Vec::new);
         let mut claims = Vec::new();
+        let mut steps: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
         for (i, (env_name, env)) in config.env.iter().enumerate() {
             let overrides = config_feature_values(&env.features, env_name)?;
             let loaded =
@@ -1379,23 +1461,38 @@ impl FeatureTable {
                 row.1.resize(i, *value);
                 row.1.push(*value);
             }
-            if let Some(recorded) = &mut recorded {
+            let cells = if let Some(recorded) = &mut recorded {
                 let read = env.resolved_url(env_name).and_then(|url| connect(&url)).and_then(|mut db| {
-                    Ok((state::read_feature_stages(db.as_mut())?, identity::read(db.as_mut())?))
+                    let stages = state::read_feature_stages(db.as_mut())?;
+                    let claim = identity::read(db.as_mut())?;
+                    let cells = Self::step_cells(Some(db.as_mut()), &loaded, &stages)?;
+                    Ok((stages, claim, cells))
                 });
                 match read {
-                    Ok((stages, claim)) => {
+                    Ok((stages, claim, cells)) => {
                         recorded.push(Some(stages));
                         claims.push(Ok(claim));
+                        cells
                     }
                     Err(e) => {
                         recorded.push(None);
                         claims.push(Err(format!("{e:#}").lines().next().unwrap_or_default().to_string()));
+                        let names = loaded.schema.steps.values();
+                        names
+                            .map(|s| (s.name.clone(), s.when.as_ref().map(ToString::to_string), "?".into()))
+                            .collect()
                     }
                 }
+            } else {
+                Self::step_cells(None, &loaded, &loaded.stages)?
+            };
+            for (name, when, cell) in cells {
+                let row = steps.entry(name).or_insert_with(|| (when, Vec::new()));
+                row.1.resize(i, String::new());
+                row.1.push(cell);
             }
         }
-        Ok(FeatureTable { envs, rows, recorded, claims, project: config.project.clone() })
+        Ok(FeatureTable { envs, rows, recorded, claims, project: config.project.clone(), steps })
     }
 
     fn stages<'a>(&'a self, values: &'a [FeatureValue]) -> impl Iterator<Item = Stage> + 'a {
@@ -1480,13 +1577,21 @@ impl FeatureTable {
             });
             grid.push(row);
         }
-        let widths: Vec<usize> = (0..grid[0].len())
-            .map(|c| grid.iter().map(|r| r.get(c).map_or(0, String::len)).max().unwrap_or(0))
-            .collect();
-        for row in grid {
-            let line: Vec<String> =
-                row.iter().enumerate().map(|(c, cell)| format!("{cell:<w$}", w = widths[c])).collect();
-            println!("{}", line.join("  ").trim_end());
+        print_grid(grid);
+        if !self.steps.is_empty() {
+            let note = if self.recorded.is_some() { "" } else { " (--live reads each database's record)" };
+            println!("\nData steps{note}:");
+            let mut grid = vec![{
+                let mut header = vec!["STEP".to_string(), "WHEN".to_string()];
+                header.extend(self.envs.iter().cloned());
+                header
+            }];
+            for (name, (when, cells)) in &self.steps {
+                let mut row = vec![name.clone(), when.clone().unwrap_or_else(|| "next apply".into())];
+                row.extend(cells.iter().cloned());
+                grid.push(row);
+            }
+            print_grid(grid);
         }
         for (feature, envs) in self.undeclared() {
             println!(
@@ -1496,6 +1601,53 @@ impl FeatureTable {
             );
         }
         self.print_claims();
+    }
+
+    /// Each step's state in one environment: from its database's records with `db` (`--live`),
+    /// else only whether the configured stage has it due.
+    fn step_cells(
+        db: Option<&mut dyn Database>,
+        loaded: &Loaded,
+        recorded: &lifecycle::Stages,
+    ) -> Result<Vec<(String, Option<String>, String)>> {
+        use ruin_core::steps::{self, Status};
+        let live = db.is_some();
+        let (records, mut db) = match db {
+            Some(db) => (steps::read_records(db)?, Some(db)),
+            None => (BTreeMap::new(), None),
+        };
+        let states = steps::statuses(&loaded.schema.steps, &records, &loaded.stages, recorded)
+            .map_err(anyhow::Error::msg)?;
+        let mut out = Vec::new();
+        for state in states {
+            let verify = loaded.schema.steps[&state.name].verify.clone();
+            let cell = match &state.status {
+                Status::Waiting(_) => "waiting".to_string(),
+                Status::Pending if live => "pending".to_string(),
+                Status::Pending => "due".to_string(),
+                Status::Resume { batches, .. } => format!("interrupted after batch {batches}"),
+                Status::Restart => "pending (restarts)".to_string(),
+                Status::Check | Status::AwaitingGate => match (db.as_deref_mut(), verify) {
+                    (Some(db), Some(v)) => match db.query_scalar(&steps::verify_query(&v)) {
+                        Ok(Some(one)) if one == "1" => "verify holds".to_string(),
+                        Ok(_) => "blocked by verify".to_string(),
+                        Err(e) => {
+                            format!("verify fails: {}", e.to_string().lines().next().unwrap_or_default())
+                        }
+                    },
+                    _ => "gate".to_string(),
+                },
+                Status::Done { at, changed, .. } => format!(
+                    "done {}{}",
+                    ruin_core::identity::display_time(at),
+                    if *changed { " (changed since)" } else { "" }
+                ),
+                Status::Missed(_) => "skipped".to_string(),
+                Status::Blocked(_) => "blocked: not run".to_string(),
+            };
+            out.push((state.name, state.when, cell));
+        }
+        Ok(out)
     }
 
     /// With --live, whom each environment's database belongs to (see `project` in ruin.toml).
@@ -1736,6 +1888,7 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     let mut switched = 0;
     let mut carried = 0;
     let mut retargeted = 0;
+    let mut steps = 0;
     for file in schema_files(&cli.schema_path()?)? {
         let old = std::fs::read_to_string(&file)?;
         let (new, report) =
@@ -1745,6 +1898,7 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         switched += report.switched_views.len();
         carried += report.carried.len();
         retargeted += report.retargeted.len();
+        steps += report.removed_steps.len();
         if new != old {
             edits.push((file, old, new));
         }
@@ -1776,7 +1930,7 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     println!(
         "\nFinishing {name}: removes {removed} old element(s), makes {permanent} permanent, \
          switches {switched} view(s) to the new columns, writes out {carried} carried constraint(s), \
-         moves {retargeted} foreign key(s) to the new columns."
+         moves {retargeted} foreign key(s) to the new columns, removes {steps} data step(s)."
     );
     if !yes {
         use std::io::IsTerminal as _;

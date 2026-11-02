@@ -77,7 +77,7 @@ impl Stamp {
 }
 
 /// `2026-11-01T10:02:03Z` as `2026-11-01 10:02 UTC`; anything else as it is.
-fn display_time(at: &str) -> String {
+pub fn display_time(at: &str) -> String {
     match (at.get(..10), at.get(11..16)) {
         (Some(date), Some(time)) if at.ends_with('Z') && at.as_bytes().get(10) == Some(&b'T') => {
             format!("{date} {time} UTC")

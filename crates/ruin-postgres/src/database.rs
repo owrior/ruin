@@ -1,6 +1,7 @@
 use postgres::{Client, GenericClient, SimpleQueryMessage};
 use ruin_core::{
     Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema, Step, StepKind, Version, state,
+    steps::StepUnit,
 };
 
 use crate::dialect::PostgresDialect;
@@ -69,7 +70,20 @@ fn run_step(client: &mut impl GenericClient, step: &Step, report: &mut ExecRepor
                 Err(Error::Database(format!("{message} (check returned {got})")))
             }
         }
+        StepKind::Data { .. } => Err(ruin_core::steps::data_step_error(step.node)),
     }
+}
+
+/// First value of the first row of a simple-protocol query, as text.
+fn first_value(client: &mut impl GenericClient, sql: &str) -> std::result::Result<String, postgres::Error> {
+    Ok(client
+        .simple_query(sql)?
+        .into_iter()
+        .find_map(|m| match m {
+            SimpleQueryMessage::Row(row) => Some(row.get(0).unwrap_or_default().to_string()),
+            _ => None,
+        })
+        .unwrap_or_default())
 }
 
 impl PostgresDatabase {
@@ -147,6 +161,64 @@ impl Database for PostgresDatabase {
             )
             .map_err(pg_err)?;
         Ok(())
+    }
+
+    fn read_meta_prefix(&mut self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let exists: bool = self
+            .client
+            .query_one("SELECT to_regclass('_ruin_meta') IS NOT NULL", &[])
+            .map_err(pg_err)?
+            .get(0);
+        if !exists {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .client
+            .query(
+                "SELECT key, value FROM _ruin_meta WHERE substr(key, 1, length($1)) = $1 ORDER BY key",
+                &[&prefix],
+            )
+            .map_err(pg_err)?;
+        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64> {
+        self.client.batch_execute(state::META_DDL).map_err(pg_err)?;
+        let mut tx = self.client.transaction().map_err(pg_err)?;
+        let fail = |sql: &str| {
+            let sql = sql.to_string();
+            move |e: postgres::Error| {
+                let Error::Database(msg) = pg_err(e) else { unreachable!() };
+                Error::Database(format!("{msg}\n  while running: {sql}"))
+            }
+        };
+        let rows = match unit.sql {
+            None => 0,
+            // The simple protocol runs any number of statements and reports each one's rows.
+            Some(sql) => tx
+                .simple_query(sql)
+                .map_err(fail(sql))?
+                .iter()
+                .map(|m| match m {
+                    SimpleQueryMessage::CommandComplete(n) => *n,
+                    _ => 0,
+                })
+                .sum(),
+        };
+        if let Some((query, message)) = unit.check {
+            let got = first_value(&mut tx, query).map_err(fail(query))?;
+            if got != "1" {
+                return Err(Error::Database(format!("{message} (verify returned {got})")));
+            }
+        }
+        tx.execute(
+            "INSERT INTO _ruin_meta (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            &[&unit.key, &(unit.record)(rows)],
+        )
+        .map_err(pg_err)?;
+        tx.commit().map_err(pg_err)?;
+        Ok(rows)
     }
 
     fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {

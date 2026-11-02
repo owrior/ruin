@@ -36,6 +36,9 @@ pub enum StepKind {
     /// A query that must return `expect` (as text); anything else aborts the apply with
     /// `message`. Checks run before the changes they guard.
     Check { expect: String, message: String },
+    /// Part of a data step: shown in the plan, run by `state::apply` (see `steps::run`) after the
+    /// rest of the plan, never by `Database::execute`. `note` says how it runs.
+    Data { note: String },
 }
 
 /// One statement produced when lowering a logical operation.
@@ -66,12 +69,14 @@ impl Step {
 }
 
 /// What executing a plan did beyond running its DDL.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecReport {
     /// Rows changed by batched steps (backfills).
     pub rows: u64,
     /// Batches run (each a statement changing at most one batch of rows).
     pub batches: u64,
+    /// Data steps run (see `steps`), in order.
+    pub steps: Vec<crate::steps::StepOutcome>,
 }
 
 impl PhysicalPlan {
@@ -90,8 +95,9 @@ impl PhysicalPlan {
                 StepKind::Exec => {}
                 StepKind::Batched => out.push_str("-- (repeated until no rows change)\n"),
                 StepKind::Check { expect, .. } => writeln!(out, "-- (check: must return {expect})").unwrap(),
+                StepKind::Data { note } => writeln!(out, "-- ({note})").unwrap(),
             }
-            if !step.transactional {
+            if !step.transactional && !matches!(step.kind, StepKind::Data { .. }) {
                 out.push_str("-- (runs outside transaction)\n");
             }
             writeln!(out, "{};", step.sql).unwrap();

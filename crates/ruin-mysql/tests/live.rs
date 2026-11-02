@@ -50,6 +50,12 @@ impl Database for TempDb {
     fn write_meta(&mut self, key: &str, value: &str) -> Result<()> {
         self.db.write_meta(key, value)
     }
+    fn read_meta_prefix(&mut self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.db.read_meta_prefix(prefix)
+    }
+    fn run_step_unit(&mut self, unit: &ruin_core::steps::StepUnit<'_>) -> Result<u64> {
+        self.db.run_step_unit(unit)
+    }
 }
 
 impl Drop for TempDb {

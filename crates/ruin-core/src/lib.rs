@@ -30,6 +30,7 @@ pub mod renames;
 pub mod schema;
 pub mod sql;
 pub mod state;
+pub mod steps;
 pub mod types;
 pub mod validate;
 pub mod version;

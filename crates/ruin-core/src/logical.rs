@@ -3,8 +3,9 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 
 use crate::data::{Cells, Value, row_label};
-use crate::lifecycle::BackfillSource;
+use crate::lifecycle::{BackfillSource, Stage};
 use crate::schema::{Check, Column, Enum, ForeignKey, Index, PrimaryKey, SyncTrigger, Table, Unique, View};
+use crate::steps::{Action, DataStep, KeyColumn};
 use crate::types::LogicalType;
 
 pub type NodeId = usize;
@@ -215,6 +216,33 @@ pub enum LogicalOp {
         table: String,
         key: Cells,
     },
+    /// Run a data step and record it (see `steps`). Runs after the rest of the plan has
+    /// committed, from `state::apply`.
+    RunStep {
+        step: DataStep,
+        /// The key a `set` step batches by (primary key or row id); empty for one statement.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        key: Vec<KeyColumn>,
+        /// Rows per batch for a `set` step with a key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_size: Option<u32>,
+        /// An interrupted run this one resumes: (batches, rows) committed so far.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<(u64, u64)>,
+    },
+    /// Abort unless a step's `verify` holds: a lifecycle feature leaving the stage the step is
+    /// attached to (`gate`), or a verify-only step due now. `completes`: a verify-only step not
+    /// yet recorded, recorded done once this holds.
+    VerifyStep {
+        name: String,
+        verify: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<(String, Stage)>,
+        #[serde(default)]
+        completes: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
 }
 
 /// A column converted by `RecreateEnum`, with the default to restore afterwards.
@@ -238,6 +266,8 @@ pub enum Hazard {
     /// Existing rows get a value nobody wrote (MySQL fills a new NOT NULL column without a
     /// default with `0`, `''`, ...).
     Fills(String),
+    /// A data step changes rows (not destructive: plain `apply` runs it).
+    WritesData(String),
 }
 
 impl Hazard {
@@ -253,6 +283,7 @@ impl fmt::Display for Hazard {
             Hazard::TableRewrite(d) => write!(f, "table rewrite: {d}"),
             Hazard::MayFail(d) => write!(f, "may fail: {d}"),
             Hazard::Fills(d) => write!(f, "fills existing rows: {d}"),
+            Hazard::WritesData(d) => write!(f, "writes data: {d}"),
         }
     }
 }
@@ -266,16 +297,22 @@ pub struct Summary {
     /// changed, or a view recreated around a table change).
     pub replace: usize,
     pub destroy: usize,
+    /// Data steps run.
+    pub run: usize,
 }
 
 impl Summary {
-    /// `"1 to add, 0 to change, 2 to destroy"`, with `", N to replace"` only when non-zero.
-    pub fn describe(&self, add: &str, change: &str, replace: &str, destroy: &str) -> String {
+    /// `"1 to add, 0 to change, 2 to destroy"`, with `", N to replace"` and `", N data step(s) to
+    /// run"` only when non-zero.
+    pub fn describe(&self, add: &str, change: &str, replace: &str, destroy: &str, run: &str) -> String {
         let mut parts = vec![format!("{} {add}", self.create), format!("{} {change}", self.change)];
         if self.replace > 0 {
             parts.push(format!("{} {replace}", self.replace));
         }
         parts.push(format!("{} {destroy}", self.destroy));
+        if self.run > 0 {
+            parts.push(format!("{} data step(s) {run}", self.run));
+        }
         parts.join(", ")
     }
 }
@@ -360,6 +397,11 @@ impl LogicalOp {
             LogicalOp::CreateEnum { r#enum } | LogicalOp::DropEnum { r#enum } => &r#enum.name,
             LogicalOp::AddEnumValue { name, .. } => name,
             LogicalOp::RecreateEnum { to, .. } => &to.name,
+            LogicalOp::RunStep { step, .. } => match &step.action {
+                Action::Set { table, .. } => table,
+                _ => &step.name,
+            },
+            LogicalOp::VerifyStep { name, .. } => name,
             LogicalOp::RenameColumn { table, .. }
             | LogicalOp::Backfill { table, .. }
             | LogicalOp::VerifyFilled { table, .. }
@@ -463,6 +505,31 @@ impl LogicalOp {
             LogicalOp::DeleteRow { table, key } => {
                 vec![Hazard::DataLoss(format!("deletes row {} (prune = true)", row_label(table, key)))]
             }
+            LogicalOp::RunStep { step, batch_size, .. } => match &step.action {
+                Action::Sql { sql } => {
+                    let mut hazards = Vec::new();
+                    if let Some(word) = crate::steps::deletes_data(sql) {
+                        hazards.push(Hazard::DataLoss(format!(
+                            "step {} deletes data (its SQL uses {word})",
+                            step.name
+                        )));
+                    }
+                    hazards.push(Hazard::WritesData(
+                        "runs once on this database, in one transaction with its record".into(),
+                    ));
+                    hazards
+                }
+                Action::Set { table, .. } => vec![Hazard::WritesData(match batch_size {
+                    Some(_) => format!(
+                        "updates {table} once on this database; each batch commits on its own, so an \
+                         interrupted apply resumes"
+                    ),
+                    None => format!(
+                        "updates {table} once on this database, in one statement (no key to batch by)"
+                    ),
+                })],
+                Action::Verify => Vec::new(),
+            },
             LogicalOp::AddUnique { table, unique } => vec![Hazard::MayFail(format!(
                 "{table}: fails if existing rows have duplicate ({})",
                 unique.columns.join(", ")
@@ -597,7 +664,10 @@ impl LogicalOp {
             | LogicalOp::Backfill { .. }
             | LogicalOp::UpdateRow { .. }
             | LogicalOp::ReplaceCheck { widening: true, .. } => '~',
-            LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => '?',
+            LogicalOp::VerifyFilled { .. }
+            | LogicalOp::VerifyEvaluates { .. }
+            | LogicalOp::VerifyStep { .. } => '?',
+            LogicalOp::RunStep { .. } => '>',
             LogicalOp::RebuildTable { .. }
             | LogicalOp::RecreateEnum { .. }
             | LogicalOp::ReplaceCheck { widening: false, .. } => '±',
@@ -626,6 +696,47 @@ impl LogicalOp {
                     .collect(),
             ),
             LogicalOp::DeleteRow { table, key } => (format!("row {}", row_label(table, key)), Vec::new()),
+            LogicalOp::RunStep { step, key, batch_size, resume } => {
+                let mut lines: Vec<String> = step.description.iter().map(|d| format!("# {d}")).collect();
+                match &step.action {
+                    Action::Sql { sql } => lines.extend(sql.trim().lines().map(|l| l.trim_end().to_string())),
+                    Action::Set { table, set, filter, .. } => {
+                        lines.extend(set.iter().map(|(c, v)| format!("set {table}.{c} = {v}")));
+                        if let Some(f) = filter {
+                            lines.push(format!("where {}", f.trim()));
+                        }
+                        let by: Vec<&str> = key.iter().map(|k| k.name.as_str()).collect();
+                        lines.push(match batch_size {
+                            Some(n) => format!("{n} rows at a time, by {}", by.join(", ")),
+                            None => "in one statement".into(),
+                        });
+                    }
+                    Action::Verify => {}
+                }
+                if let Some(v) = &step.verify {
+                    lines.push(format!("verify: {}", v.trim()));
+                }
+                if let Some((batches, rows)) = resume {
+                    lines.push(format!(
+                        "resumes after batch {batches} ({rows} rows done by an interrupted apply)"
+                    ));
+                }
+                (format!("run step {}", step.name), lines)
+            }
+            LogicalOp::VerifyStep { name, verify, gate, completes, description } => {
+                let mut lines = vec![verify.trim().to_string()];
+                match gate {
+                    Some((feature, stage)) => lines.push(format!("required before {feature} leaves {stage}")),
+                    None => lines.push("required before anything else in this apply".into()),
+                }
+                if *completes {
+                    lines.push("the application does this step; it is done once this holds".into());
+                }
+                if let Some(d) = description {
+                    lines.push(format!("# {d}"));
+                }
+                (format!("verify step {name}"), lines)
+            }
             LogicalOp::RenameTable { from, to } => (format!("rename table {from} -> {to}"), Vec::new()),
             LogicalOp::Backfill { table, column, source, batch_size, .. } => (
                 format!("backfill {table}.{column}"),
@@ -916,8 +1027,17 @@ impl LogicalPlan {
         let mut s = Summary { replace, ..Summary::default() };
         for op in self.ops() {
             if is_replaced(op)
-                || matches!(op, LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. })
+                || matches!(
+                    op,
+                    LogicalOp::VerifyFilled { .. }
+                        | LogicalOp::VerifyEvaluates { .. }
+                        | LogicalOp::VerifyStep { .. }
+                )
             {
+                continue;
+            }
+            if let LogicalOp::RunStep { .. } = op {
+                s.run += 1;
                 continue;
             }
             if let LogicalOp::ReplaceCheck { widening: false, .. } = op {
@@ -954,7 +1074,8 @@ impl LogicalPlan {
             }
         }
         let s = self.summary();
-        write!(out, "\nPlan: {}.", s.describe("to add", "to change", "to replace", "to destroy")).unwrap();
+        write!(out, "\nPlan: {}.", s.describe("to add", "to change", "to replace", "to destroy", "to run"))
+            .unwrap();
         out
     }
 }

@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune.
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates.
 ---
 
 # ruin
@@ -76,7 +76,7 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 | `ruin dump --data TABLE` | Print a `data` block holding TABLE's current rows (keyed by its primary key, else first unique key), to adopt reference data. Repeatable. |
 | `ruin validate` | Check the schema files, including that every lifecycle feature can reach contract. |
 | `ruin diff FROM TO --dialect postgres@14` | Plan between two schema files offline (`sqlite`, `postgres`, `mysql`, optional `@version`). |
-| `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage where it differs (`expand (db at off: apply pending)`) and each database's claim. |
+| `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage where it differs (`expand (db at off: apply pending)`) and each database's claim. Also lists data steps per environment (with `--live`, from each database's records). |
 | `ruin feature advance NAME [-e ENV] [apply flags]` | Move a lifecycle feature one stage past what the env's database recorded: writes it into ruin.toml, then applies. |
 | `ruin feature set NAME VALUE [-e ENV] [apply flags]` | Set a stage (or on/off) in ruin.toml, then apply. ruin.toml is restored if the apply fails or is declined. |
 | `ruin feature advance/set ... --plan-only` | Preview the move: plan, checks and the approval it needs (`--allow-destructive=NAME`); nothing applied, ruin.toml unchanged. For pipelines' review step. |
@@ -207,6 +207,73 @@ data "capabilities" {
 - `ruin dump` never writes data blocks; `ruin dump --data plans` prints one from the live rows.
 - MySQL compares keys by collation (case-insensitive by default): keep declared keys distinct
   regardless of case.
+
+## One-off data changes (`step` blocks)
+
+A step is a data change that runs **once per database**, at a point ruin controls, and is
+recorded in `_ruin_meta` (`step:<name>`). Use one for backfills, normalisations and retiring
+rows that today live in an app `seed` command. Design: `docs/design/data-steps.md`.
+
+```hcl
+step "retire_payments_request" {          # no feature: runs on the next apply
+  description = "Retire payments.request (D-021)"
+  sql = <<-SQL
+    UPDATE capabilities SET status = 'retired' WHERE slug = 'payments.request'
+  SQL
+}
+
+step "backfill_owners" {                  # batched in-place update at a lifecycle stage
+  feature    = owner_split.migrate        # lifecycle: <feature>.<stage>; on/off: <feature>
+  table      = table.accounts
+  set        = { owner_id = sql("(SELECT id FROM users WHERE users.account_id = accounts.id LIMIT 1)") }
+  where      = sql("owner_id IS NULL")
+  batch_size = 500                        # default 1000
+  verify     = sql("SELECT count(*) = 0 FROM accounts WHERE owner_id IS NULL")
+  after      = [step.retire_payments_request]   # otherwise steps run by name
+}
+
+step "receipts_reissued" {                # verify only: the app does the work
+  feature     = receipts_v2.migrate
+  verify      = sql("SELECT NOT EXISTS (SELECT 1 FROM receipts WHERE version = 1)")
+  description = "Run `tessera-api reissue-receipts` in each env first"
+}
+```
+
+- **When:** no `feature` = next apply; `feature = flag` = once it's on; `feature = f.S` = when the
+  apply targets S (entering it, or later while at it), **after** that apply's DDL, backfills and
+  data-block rows, so expand's new columns exist. Before that the step is "waiting" (not a
+  change). Pending steps are changes: `plan --detailed-exitcode` exits 2.
+- **Once:** a recorded step never runs again. Editing it afterwards prints a warning ("changed
+  after it ran ... give it a new name to run the new SQL"); to run new SQL, add a new step.
+- **verify** (one boolean; on Postgres a real boolean): checked after a `sql`/`set` step runs (false
+  = apply fails, step not recorded; a `sql` step is rolled back). For a step at a lifecycle stage
+  it is also a **gate**: the feature can't leave that stage until it holds (`? verify step ...`
+  first in the plan; `feature advance --plan-only` shows it failing, with the description).
+  A verify-only step is done the first time its gate passes.
+- **Leaving a stage** with a `sql`/`set` step attached to it that hasn't run is refused: apply at
+  that stage first. Skipping a stage (`--allow-skip`, empty database) skips its steps.
+- **set** batches by primary key (SQLite: rowid if none), each batch committed with its progress:
+  an interrupted apply resumes after the last batch. No key on Postgres/MySQL: leave out
+  `batch_size` and it runs as one UPDATE. A `sql` step runs in one transaction with its record
+  (MySQL: DDL inside it commits on its own).
+- **Safety:** plans show `> run step x` with `! writes data`; plain `apply` runs steps. SQL using
+  `DELETE`/`TRUNCATE`/`DROP` is DATA LOSS: refused by plain apply, deferred by
+  `--apply-non-destructive`, approvable with `--allow-destructive=<its lifecycle feature>`.
+- `ruin features` lists steps per env (`due`/`waiting`/`gate`); `--live` reads each database:
+  `pending`, `interrupted after batch N`, `done <time>`, `skipped`, `verify holds` / `blocked by
+  verify`. `feature finish f` deletes f's steps (records stay). `dump`/`init` never write steps.
+
+**Step, data block, or app?**
+
+- Rows the app needs, kept in a declared state (plans, capabilities, link tables): a `data`
+  block. It converges on every apply; a step runs once.
+- A one-off change to existing rows, expressible in SQL, that must happen at a known point
+  (before/after a stage, once per environment): a `step` with `sql` or `set` (prefer `set` for
+  large tables: batched and resumable).
+- Anything with side effects (events, emails, external calls, re-keying) or business logic:
+  the app. Add a verify-only step so ruin won't move the feature on until the app has done it.
+- Filling a new column from an old one during expand/migrate/contract: `from { backfill = ... }`
+  or `replaces`, not a step.
 
 ## Everyday changes
 

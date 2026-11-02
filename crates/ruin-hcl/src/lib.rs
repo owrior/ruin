@@ -24,6 +24,7 @@
 mod data;
 mod edit;
 mod features;
+mod steps;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -180,6 +181,14 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
                 "view" => parser.view(block, file)?,
                 "enum" => parser.enumeration(block, file)?,
                 "ignore" => parse_ignore(block, file, &mut parser.schema.ignore)?,
+                "step" => {
+                    let step =
+                        steps::parse_block(block, &features).map_err(|e| invalid(format!("{file}: {e}")))?;
+                    if parser.schema.steps.contains_key(&step.name) {
+                        return Err(invalid(format!("{file}: step `{}` declared twice", step.name)));
+                    }
+                    parser.schema.steps.insert(step.name.clone(), step);
+                }
                 other => return Err(invalid(format!("{file}: unknown block `{other}`"))),
             }
         }
@@ -190,6 +199,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
     parser.check_disabled_references()?;
     parser.check_backfills()?;
     parser.check_data(data_sets)?;
+    steps::check(&parser.schema, &features)?;
 
     let stages = features
         .values

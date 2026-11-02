@@ -29,6 +29,7 @@ pub const FIXTURES: &[&str] = &[
     "create_from_empty",
     "data_escaping",
     "data_link_prune",
+    "data_steps",
     "data_upsert",
     "drop_foreign_key",
     "drop_tables_in_fk_order",
@@ -370,7 +371,7 @@ pub fn backfill_runs_in_batches(db: &mut dyn Database) {
 
     let (plan, report) = apply_stage(db, &schema, "email_rename", Stage::Expand).unwrap();
     assert!(plan.physical.to_sql().contains("LIMIT 100"), "{}", plan.physical.to_sql());
-    assert_eq!(report, ExecReport { rows: 250, batches: 3 });
+    assert_eq!(report, ExecReport { rows: 250, batches: 3, ..ExecReport::default() });
     let filled = db.query_scalar("SELECT count(*) FROM users WHERE email_address = email").unwrap();
     assert_eq!(filled.as_deref(), Some("250"));
 }
@@ -994,6 +995,249 @@ pub fn drift_is_detected(db: &mut dyn Database) {
     assert!(drops_extra, "{}", plan.logical.explain());
 }
 
+const STEP_TABLE: &str = r#"
+table "t" {
+  column "id" {
+    type = int
+  }
+  column "n" {
+    type    = int
+    null    = false
+    default = 0
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+fn step_record(db: &mut dyn Database, name: &str) -> Option<ruin_core::steps::StepRecord> {
+    ruin_core::steps::read_records(db).unwrap().remove(name)
+}
+
+fn step_status(plan: &Plan, name: &str) -> ruin_core::steps::Status {
+    plan.steps.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no step {name}")).status.clone()
+}
+
+/// A step runs once and is recorded; it never runs again, also not after its SQL changes (the
+/// plan says so instead). A step whose SQL deletes rows is a destructive change.
+pub fn steps_run_once(db: &mut dyn Database) {
+    let bump = |sql: &str| load_str(&format!("{STEP_TABLE}\nstep \"bump\" {{\n  sql = \"{sql}\"\n}}\n"));
+    apply_converged(db, &load_str(STEP_TABLE), &PlanOptions::default());
+    db.execute_script("INSERT INTO t (id) VALUES (1), (2)").unwrap();
+
+    let plan = apply_converged(db, &bump("UPDATE t SET n = n + 1"), &PlanOptions::default());
+    assert!(matches!(plan.logical.nodes[0].op, LogicalOp::RunStep { .. }), "{}", plan.logical.explain());
+    assert_eq!(db.query_scalar("SELECT sum(n) FROM t").unwrap().as_deref(), Some("2"));
+    let rec = step_record(db, "bump").expect("recorded");
+    assert_eq!((rec.status, rec.rows), (ruin_core::steps::RecordStatus::Done, 2));
+
+    // Changed after it ran: not run again, and the plan says why.
+    let changed = bump("UPDATE t SET n = n + 10");
+    let plan = apply_converged(db, &changed, &PlanOptions::default());
+    assert!(plan.is_empty(), "{}", plan.logical.explain());
+    assert!(matches!(step_status(&plan, "bump"), ruin_core::steps::Status::Done { changed: true, .. }));
+    assert_eq!(db.query_scalar("SELECT sum(n) FROM t").unwrap().as_deref(), Some("2"));
+
+    // Deleting rows is data loss: deferred by --apply-non-destructive, gated otherwise.
+    let purge =
+        load_str(&format!("{STEP_TABLE}\nstep \"purge\" {{\n  sql = \"DELETE FROM t WHERE id = 2\"\n}}\n"));
+    let current = current_state(db).unwrap();
+    let p = ruin_core::plan(&current, &purge, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(p.is_destructive(), "{}", p.logical.explain());
+    let p = ruin_core::plan(&current, &purge, db.dialect(), &PlanOptions::non_destructive()).unwrap();
+    assert!(p.is_empty() && p.deferred.len() == 1, "{}", p.logical.explain());
+    assert_eq!(p.deferred[0].to_string(), "run step purge");
+}
+
+const STEP_LIFECYCLE: &str = r#"
+feature "owners" { lifecycle = true }
+
+table "accounts" {
+  column "id" {
+    type = int
+  }
+  column "owner_id" {
+    type = int
+    from {
+      feature = owners.expand
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+
+step "fill_owners" {
+  feature = owners.expand
+  table   = table.accounts
+  set     = { owner_id = sql("id * 10") }
+  where   = sql("owner_id IS NULL")
+}
+"#;
+
+/// A step attached to a lifecycle stage waits until the feature gets there, then runs after that
+/// move's schema changes (here: the column it fills is added by the same apply).
+pub fn steps_run_at_their_stage(db: &mut dyn Database) -> String {
+    let (plan, _) = apply_stage(db, STEP_LIFECYCLE, "owners", Stage::Off).unwrap();
+    assert!(
+        matches!(step_status(&plan, "fill_owners"), ruin_core::steps::Status::Waiting(_)),
+        "{:?}",
+        plan.steps
+    );
+    db.execute_script("INSERT INTO accounts (id) VALUES (1), (2), (3)").unwrap();
+
+    let (expand, report) = apply_stage(db, STEP_LIFECYCLE, "owners", Stage::Expand).unwrap();
+    let ops: Vec<&LogicalOp> = expand.logical.ops().collect();
+    let add =
+        ops.iter().position(|op| matches!(op, LogicalOp::AddColumn { .. } | LogicalOp::RebuildTable { .. }));
+    let run = ops.iter().position(|op| matches!(op, LogicalOp::RunStep { .. }));
+    assert!(add.is_some() && add < run, "{}", expand.logical.explain());
+    assert_eq!(report.steps.len(), 1);
+    assert_eq!(report.steps[0].rows, 3);
+    assert_eq!(db.query_scalar("SELECT sum(owner_id) FROM accounts").unwrap().as_deref(), Some("60"));
+
+    // Done: moving on doesn't run it again.
+    let (plan, _) = apply_stage(db, STEP_LIFECYCLE, "owners", Stage::Migrate).unwrap();
+    assert!(
+        !plan.logical.ops().any(|op| matches!(op, LogicalOp::RunStep { .. })),
+        "{}",
+        plan.logical.explain()
+    );
+    format!("{}\n\n{}", expand.logical.explain(), expand.physical.to_sql())
+}
+
+const STEP_GATE: &str = r#"
+feature "receipts_v2" { lifecycle = true }
+
+table "receipts" {
+  column "id" {
+    type = int
+  }
+  column "version" {
+    type = int
+    null = false
+  }
+  primary_key { columns = [column.id] }
+}
+
+step "receipts_reissued" {
+  feature     = receipts_v2.migrate
+  verify      = sql("SELECT NOT EXISTS (SELECT 1 FROM receipts WHERE version = 1)")
+  description = "Run `tessera-api reissue-receipts` first"
+}
+"#;
+
+/// A verify-only step is a gate: its feature cannot leave the step's stage until the verify
+/// holds (the application does the transform), and it is recorded done once it does. A step
+/// with SQL attached to a stage blocks leaving it until it has run.
+pub fn step_verify_gates_leaving_its_stage(db: &mut dyn Database) -> String {
+    let gate = |db: &mut dyn Database, stage| apply_stage(db, STEP_GATE, "receipts_v2", stage);
+    gate(db, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO receipts (id, version) VALUES (1, 1), (2, 2)").unwrap();
+    gate(db, Stage::Expand).unwrap();
+    let (plan, _) = gate(db, Stage::Migrate).unwrap();
+    assert_eq!(step_status(&plan, "receipts_reissued"), ruin_core::steps::Status::AwaitingGate);
+
+    let (plan, _) = plan_stage(db, STEP_GATE, "receipts_v2", Stage::Contract).unwrap();
+    let snapshot = format!("{}\n\n{}", plan.logical.explain(), plan.physical.to_sql());
+    let err = gate(db, Stage::Contract).unwrap_err().to_string();
+    assert!(
+        err.contains("step receipts_reissued: verify does not hold, so receipts_v2 cannot leave migrate"),
+        "{err}"
+    );
+    assert!(err.contains("reissue-receipts"), "the description says what to do: {err}");
+    assert_eq!(read_feature_stages(db).unwrap().get("receipts_v2"), Some(&Stage::Migrate));
+    assert!(step_record(db, "receipts_reissued").is_none());
+
+    // The application reissues; now the feature may move on, and the step is done.
+    db.execute_script("UPDATE receipts SET version = 2").unwrap();
+    gate(db, Stage::Contract).unwrap();
+    let rec = step_record(db, "receipts_reissued").expect("recorded once it held");
+    assert_eq!(rec.status, ruin_core::steps::RecordStatus::Done);
+
+    // A step with SQL added while at a stage must run there before the feature leaves it.
+    let late = STEP_GATE.replace(
+        "step \"receipts_reissued\"",
+        "step \"stamp\" {\n  feature = receipts_v2.contract\n  sql     = \"UPDATE receipts SET version = 3\"\n}\n\nstep \"receipts_reissued\"",
+    );
+    let (plan, _) = apply_stage(db, &late, "receipts_v2", Stage::Contract).unwrap();
+    assert_eq!(plan.logical.nodes.len(), 1, "{}", plan.logical.explain());
+    assert_eq!(db.query_scalar("SELECT min(version) FROM receipts").unwrap().as_deref(), Some("3"));
+    snapshot
+}
+
+const STEP_RESUME: &str = r#"
+table "items" {
+  column "id" {
+    type = int
+  }
+  column "n" {
+    type    = int
+    null    = false
+    default = 0
+  }
+  column "score" {
+    type = int
+  }
+  primary_key { columns = [column.id] }
+  check "score_not_negative" { expr = sql("score >= 0") }
+}
+
+table "src" {
+  column "id" {
+    type = int
+  }
+  column "v" {
+    type = int
+  }
+  primary_key { columns = [column.id] }
+}
+
+step "rescore" {
+  table      = table.items
+  set        = { n = sql("n + 1"), score = sql("(SELECT v FROM src WHERE src.id = items.id)") }
+  batch_size = 50
+  verify     = sql("SELECT count(*) = 0 FROM items WHERE score IS NULL")
+}
+"#;
+
+/// A batched step commits each batch with its progress: interrupted (here by a row that fails a
+/// check), the next apply resumes after the last committed batch instead of starting over.
+pub fn batched_step_resumes(db: &mut dyn Database) {
+    let tables = STEP_RESUME.split("step \"rescore\"").next().unwrap();
+    apply_converged(db, &load_str(tables), &PlanOptions::default());
+    let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250) SELECT i";
+    db.execute_script(&format!("INSERT INTO items (id) {rows} FROM n")).unwrap();
+    db.execute_script(&format!("INSERT INTO src (id, v) {rows}, i FROM n")).unwrap();
+    db.execute_script("UPDATE src SET v = -1 WHERE id = 120").unwrap();
+
+    let desired = load_str(STEP_RESUME);
+    let current = current_state(db).unwrap();
+    let first = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let err = apply(db, &first).unwrap_err().to_string();
+    assert!(err.contains("step rescore failed in batch 3"), "{err}");
+    let rec = step_record(db, "rescore").expect("progress recorded");
+    assert_eq!(rec.status, ruin_core::steps::RecordStatus::Running);
+    assert_eq!((rec.batches, rec.rows, rec.last_key.clone()), (2, 100, Some(vec!["100".to_string()])));
+    assert_eq!(db.query_scalar("SELECT count(*) FROM items WHERE n = 1").unwrap().as_deref(), Some("100"));
+
+    // Fixed; the next plan resumes.
+    db.execute_script("UPDATE src SET v = 5 WHERE id = 120").unwrap();
+    let current = current_state(db).unwrap();
+    let again = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(
+        again.logical.explain().contains("resumes after batch 2 (100 rows"),
+        "{}",
+        again.logical.explain()
+    );
+    let report = apply(db, &again).unwrap();
+    assert_eq!(report.steps[0].resumed_after, Some(2));
+    assert_eq!((report.steps[0].batches, report.steps[0].rows), (5, 250));
+    // Every row was updated exactly once.
+    assert_eq!(db.query_scalar("SELECT count(*) FROM items WHERE n = 1").unwrap().as_deref(), Some("250"));
+    let rec = step_record(db, "rescore").unwrap();
+    assert_eq!((rec.status, rec.last_key), (ruin_core::steps::RecordStatus::Done, None));
+    let after = current_state(db).unwrap();
+    assert!(plan(&after, &desired, db.dialect(), &PlanOptions::default()).unwrap().is_empty());
+}
+
 /// Generates the shared test suite for a dialect. `$db` must evaluate to a fresh, empty
 /// `Box<dyn Database>` each time; any attributes (e.g. `#[ignore = "..."]`) apply to every
 /// database-backed test.
@@ -1012,6 +1256,7 @@ macro_rules! fixture_tests {
             create_from_empty,
             data_escaping,
             data_link_prune,
+            data_steps,
             data_upsert,
             drop_foreign_key,
             drop_tables_in_fk_order,
@@ -1186,6 +1431,37 @@ macro_rules! fixture_tests {
         fn identity_is_recorded() {
             let mut db = $db;
             $crate::identity_is_recorded(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn steps_run_once() {
+            let mut db = $db;
+            $crate::steps_run_once(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn steps_run_at_their_stage() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("steps_run_at_their_stage", $crate::steps_run_at_their_stage(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn step_verify_gates_leaving_its_stage() {
+            let mut db = $db;
+            ::insta::assert_snapshot!(
+                "step_verify_gates_leaving_its_stage",
+                $crate::step_verify_gates_leaving_its_stage(&mut *db)
+            );
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn batched_step_resumes() {
+            let mut db = $db;
+            $crate::batched_step_resumes(&mut *db);
         }
 
         #[test]

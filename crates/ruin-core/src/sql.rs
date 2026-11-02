@@ -102,6 +102,12 @@ pub trait SqlWriter {
         None
     }
 
+    /// A row identifier that orders rows and survives updating them (SQLite's `rowid`, unlike
+    /// Postgres' `ctid`), so data steps can walk a table without a primary key by it.
+    fn stable_row_id(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Fills `column` from `source` for rows where it is NULL. With a key, one batch of at most
     /// `batch_size` rows per execution (the driver repeats it until no rows change); rows whose
     /// source is NULL are skipped, so the loop terminates.
@@ -371,6 +377,17 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::VerifyEvaluates { table, column, expr } => {
             return Ok(vec![d.verify_evaluates(table, column, expr)]);
         }
+        LogicalOp::VerifyStep { name, verify, gate, description, .. } => {
+            return Ok(vec![Statement {
+                sql: crate::steps::verify_query(verify),
+                transactional: true,
+                kind: StepKind::Check {
+                    expect: "1".into(),
+                    message: crate::steps::verify_message(name, gate.as_ref(), description.as_deref()),
+                },
+            }]);
+        }
+        LogicalOp::RunStep { step, key, batch_size, .. } => return Ok(lower_step(d, step, key, *batch_size)),
         _ => {}
     }
     let sql = match op {
@@ -434,7 +451,11 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::RebuildTable { .. } | LogicalOp::AddEnumValue { .. } | LogicalOp::RecreateEnum { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
-        LogicalOp::Backfill { .. } | LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => {
+        LogicalOp::Backfill { .. }
+        | LogicalOp::VerifyFilled { .. }
+        | LogicalOp::VerifyEvaluates { .. }
+        | LogicalOp::VerifyStep { .. }
+        | LogicalOp::RunStep { .. } => {
             unreachable!("lowered above")
         }
         // Trigger syntax is engine-specific; dialects implement these in lower_op.
@@ -443,6 +464,50 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         }
     };
     Ok(sql.into_iter().map(Statement::from).collect())
+}
+
+/// A data step's statements, for the plan (`steps::run` builds the ones it runs the same way). A
+/// batched step's keys are placeholders: `:after` (the last key of the previous batch, absent
+/// for the first) and `:last` (the last key of this batch).
+fn lower_step<D: Dialect + ?Sized>(
+    d: &D,
+    step: &crate::steps::DataStep,
+    key: &[crate::steps::KeyColumn],
+    batch_size: Option<u32>,
+) -> Vec<Statement> {
+    use crate::steps::{Action, batch_select, batch_update, update_all, verify_query};
+    let data =
+        |sql: String, note: String| Statement { sql, transactional: false, kind: StepKind::Data { note } };
+    let name = &step.name;
+    let mut out = match &step.action {
+        Action::Sql { sql } => vec![data(
+            sql.trim().trim_end_matches(';').to_string(),
+            format!("step {name}: runs once, in one transaction with its record in _ruin_meta"),
+        )],
+        Action::Set { table, set, filter, .. } => match batch_size {
+            Some(n) => {
+                vec![
+                    data(
+                        batch_select(d, table, key, filter.as_deref(), Some(":after"), n),
+                        format!("step {name}: the next batch's keys"),
+                    ),
+                    data(
+                        batch_update(d, table, set, key, filter.as_deref(), Some(":after"), ":last"),
+                        format!("step {name}: each batch in its own transaction, with its progress"),
+                    ),
+                ]
+            }
+            None => vec![data(
+                update_all(d, table, set, filter.as_deref()),
+                format!("step {name}: one statement, in one transaction with its record"),
+            )],
+        },
+        Action::Verify => Vec::new(),
+    };
+    if let Some(v) = &step.verify {
+        out.push(data(verify_query(v), format!("step {name}: must return 1, or the step is not recorded")));
+    }
+    out
 }
 
 /// Removes parentheses that wrap the whole expression: `((-1))` → `-1`, but `(a) + (b)` stays.

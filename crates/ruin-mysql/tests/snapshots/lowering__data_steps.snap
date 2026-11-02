@@ -1,0 +1,39 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 > run step normalise_emails
+      set accounts.email = lower(email)
+      where email <> lower(email)
+      1000 rows at a time, by id
+      verify: SELECT count(*) = 0 FROM accounts WHERE email <> lower(email)
+      ! writes data: updates accounts once on this database; each batch commits on its own, so an interrupted apply resumes
+#1 > run step backfill_owners  (after #0)
+      set accounts.owner_id = (SELECT min(users.id) FROM users WHERE users.account_id = accounts.id)
+      where owner_id IS NULL
+      2 rows at a time, by id
+      ! writes data: updates accounts once on this database; each batch commits on its own, so an interrupted apply resumes
+#2 > run step retire_payments_request
+      # Retire payments.request (D-021)
+      UPDATE capabilities SET status = 'retired' WHERE slug = 'payments.request'
+      ! writes data: runs once on this database, in one transaction with its record
+
+Plan: 0 to add, 0 to change, 0 to destroy, 3 data step(s) to run.
+
+-- #0
+-- (step normalise_emails: the next batch's keys)
+SELECT `id` FROM `accounts` WHERE `id` > :after AND (email <> lower(email)) ORDER BY `id` LIMIT 1000;
+-- (step normalise_emails: each batch in its own transaction, with its progress)
+UPDATE `accounts` SET `email` = (lower(email)) WHERE `id` > :after AND `id` <= :last AND (email <> lower(email));
+-- (step normalise_emails: must return 1, or the step is not recorded)
+SELECT CASE WHEN (SELECT count(*) = 0 FROM accounts WHERE email <> lower(email)) THEN 1 ELSE 0 END;
+
+-- #1
+-- (step backfill_owners: the next batch's keys)
+SELECT `id` FROM `accounts` WHERE `id` > :after AND (owner_id IS NULL) ORDER BY `id` LIMIT 2;
+-- (step backfill_owners: each batch in its own transaction, with its progress)
+UPDATE `accounts` SET `owner_id` = (SELECT min(users.id) FROM users WHERE users.account_id = accounts.id) WHERE `id` > :after AND `id` <= :last AND (owner_id IS NULL);
+
+-- #2
+-- (step retire_payments_request: runs once, in one transaction with its record in _ruin_meta)
+UPDATE capabilities SET status = 'retired' WHERE slug = 'payments.request';

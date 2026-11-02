@@ -157,6 +157,11 @@ impl SqlWriter for SqliteDialect {
         Some("rowid")
     }
 
+    /// An update keeps a row's rowid.
+    fn stable_row_id(&self) -> Option<&'static str> {
+        Some("rowid")
+    }
+
     /// Expression defaults must be parenthesised; literals and the time keywords must not be.
     fn default_clause(&self, expr: &str) -> String {
         if is_constant_default(expr) || is_time_keyword(expr) {
@@ -279,7 +284,9 @@ impl Dialect for SqliteDialect {
             | LogicalOp::DropSync { .. }
             | LogicalOp::InsertRow { .. }
             | LogicalOp::UpdateRow { .. }
-            | LogicalOp::DeleteRow { .. } => true,
+            | LogicalOp::DeleteRow { .. }
+            | LogicalOp::RunStep { .. }
+            | LogicalOp::VerifyStep { .. } => true,
             // Never planned: SQLite has no native enums.
             LogicalOp::CreateEnum { .. }
             | LogicalOp::DropEnum { .. }

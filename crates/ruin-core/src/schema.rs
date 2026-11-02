@@ -38,6 +38,13 @@ pub struct Schema {
     /// fingerprint, so a saved plan goes stale when they change.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rows: BTreeMap<String, Vec<crate::data::Row>>,
+    /// Desired state: data steps declared in `step` blocks, by name (see [`crate::steps`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub steps: BTreeMap<String, crate::steps::DataStep>,
+    /// Current state: what `_ruin_meta` records about steps, by name. Part of the fingerprint, so
+    /// a saved plan goes stale when a step runs in between.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub step_records: BTreeMap<String, crate::steps::StepRecord>,
 }
 
 /// Keeps a column added by a lifecycle feature in step with the column it replaces while old and

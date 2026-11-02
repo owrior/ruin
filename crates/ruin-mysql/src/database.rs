@@ -1,5 +1,6 @@
 use mysql::prelude::Queryable;
-use mysql::{Conn, Opts, Row, Value};
+use mysql::{Conn, Opts, Row, TxOpts, Value};
+use ruin_core::steps::StepUnit;
 use ruin_core::{Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema, StepKind, Version};
 
 use crate::dialect::MysqlDialect;
@@ -50,7 +51,22 @@ impl MysqlDatabase {
             .ok_or_else(|| Error::Database(format!("unrecognised mysql version `{reported}`")))?;
         Ok(MysqlDatabase { conn, dialect: MysqlDialect::new(version)? })
     }
+
+    fn meta_exists(&mut self) -> Result<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .query_first(
+                "SELECT count(*) FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '_ruin_meta'",
+            )
+            .map_err(my_err)?;
+        Ok(exists.unwrap_or(0) > 0)
+    }
 }
+
+/// `key` is reserved in MySQL, hence this driver's own (quoted) DDL.
+const META_DDL: &str = "CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL)";
+const META_UPSERT: &str = "INSERT INTO `_ruin_meta` (`key`, `value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)";
 
 impl Database for MysqlDatabase {
     fn dialect(&self) -> &dyn Dialect {
@@ -100,6 +116,7 @@ impl Database for MysqlDatabase {
                         return Err(Error::Database(format!("{message} (check returned {got})")));
                     }
                 }
+                StepKind::Data { .. } => return Err(ruin_core::steps::data_step_error(step.node)),
             }
         }
         Ok(report)
@@ -120,14 +137,7 @@ impl Database for MysqlDatabase {
     }
 
     fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
-        let exists: Option<i64> = self
-            .conn
-            .query_first(
-                "SELECT count(*) FROM information_schema.TABLES \
-                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '_ruin_meta'",
-            )
-            .map_err(my_err)?;
-        if exists.unwrap_or(0) == 0 {
+        if !self.meta_exists()? {
             return Ok(None);
         }
         self.conn.exec_first("SELECT `value` FROM `_ruin_meta` WHERE `key` = ?", (key,)).map_err(my_err)
@@ -135,16 +145,49 @@ impl Database for MysqlDatabase {
 
     /// `key` is reserved in MySQL, hence this driver's own (quoted) DDL.
     fn write_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.query_drop(META_DDL).map_err(my_err)?;
+        self.conn.exec_drop(META_UPSERT, (key, value)).map_err(my_err)
+    }
+
+    fn read_meta_prefix(&mut self, prefix: &str) -> Result<Vec<(String, String)>> {
+        if !self.meta_exists()? {
+            return Ok(Vec::new());
+        }
         self.conn
-            .query_drop(
-                "CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL)",
-            )
-            .map_err(my_err)?;
-        self.conn
-            .exec_drop(
-                "INSERT INTO `_ruin_meta` (`key`, `value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)",
-                (key, value),
+            .exec(
+                "SELECT `key`, `value` FROM `_ruin_meta` WHERE LEFT(`key`, CHAR_LENGTH(?)) = ? ORDER BY `key`",
+                (prefix, prefix),
             )
             .map_err(my_err)
+    }
+
+    /// DML in the unit is transactional (InnoDB); DDL in a step's SQL commits on its own.
+    fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64> {
+        self.conn.query_drop(META_DDL).map_err(my_err)?;
+        let mut tx = self.conn.start_transaction(TxOpts::default()).map_err(my_err)?;
+        let fail = |sql: &str| {
+            let sql = sql.to_string();
+            move |e: mysql::Error| Error::Database(format!("{}\n  while running: {sql}", error_text(&e)))
+        };
+        let mut rows = 0;
+        if let Some(sql) = unit.sql {
+            let mut result = tx.query_iter(sql).map_err(fail(sql))?;
+            while let Some(set) = result.iter() {
+                rows += set.affected_rows();
+                for row in set {
+                    row.map_err(fail(sql))?;
+                }
+            }
+        }
+        if let Some((query, message)) = unit.check {
+            let row: Option<Row> = tx.query_first(query).map_err(fail(query))?;
+            let got = row.and_then(|r| r.as_ref(0).and_then(value_text)).unwrap_or_default();
+            if got != "1" {
+                return Err(Error::Database(format!("{message} (verify returned {got})")));
+            }
+        }
+        tx.exec_drop(META_UPSERT, (unit.key, (unit.record)(rows))).map_err(my_err)?;
+        tx.commit().map_err(my_err)?;
+        Ok(rows)
     }
 }

@@ -22,6 +22,9 @@ pub struct FinishInputs {
     /// key referencing a removed column is rewritten to this, or deleted if it is not here (it
     /// was dropped at contract, having nowhere to move to).
     pub foreign_keys: BTreeMap<(String, String), String>,
+    /// Data steps attached to the feature: finishing deletes them (they have run everywhere; their
+    /// records stay in the databases) and drops them from other steps' `after`.
+    pub steps: BTreeSet<String>,
 }
 
 /// [`FinishInputs`] for `feature`, from the schema files loaded with it at contract.
@@ -46,6 +49,12 @@ pub fn finish_inputs(at_contract: &Loaded, feature: &str) -> FinishInputs {
         }
     }
     inputs.carried = at_contract.carried.iter().filter(|c| c.feature == feature).cloned().collect();
+    inputs.steps = schema
+        .steps
+        .values()
+        .filter(|s| s.when.as_ref().is_some_and(|w| w.feature() == feature))
+        .map(|s| s.name.clone())
+        .collect();
     for table in schema.tables.values() {
         for fk in &table.foreign_keys {
             inputs
@@ -70,6 +79,8 @@ pub struct FinishReport {
     pub carried: Vec<String>,
     /// Foreign keys whose `references` moved from a removed column to its replacement.
     pub retargeted: Vec<String>,
+    /// Data steps attached to the feature, deleted.
+    pub removed_steps: Vec<String>,
     pub removed_declaration: bool,
 }
 
@@ -80,6 +91,7 @@ impl FinishReport {
             && self.switched_views.is_empty()
             && self.carried.is_empty()
             && self.retargeted.is_empty()
+            && self.removed_steps.is_empty()
             && !self.removed_declaration
     }
 }
@@ -105,6 +117,15 @@ pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result
             continue;
         }
         let path = format!("{kind} {name}");
+        if kind == "step" {
+            if inputs.steps.contains(&name) {
+                report.removed_steps.push(name);
+                remove.push(i);
+            } else {
+                drop_finished_steps(&mut block.body, &inputs.steps);
+            }
+            continue;
+        }
         if kind == "table" {
             let carried: Vec<&crate::CarriedConstraint> =
                 inputs.carried.iter().filter(|c| c.table == name).collect();
@@ -132,6 +153,40 @@ pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result
         first.decor_mut().set_prefix(prefix.trim_start_matches('\n').to_string());
     }
     Ok((body.to_string(), report))
+}
+
+/// Removes finished steps from a remaining step's `after` list (and the list, once empty).
+fn drop_finished_steps(body: &mut Body, finished: &BTreeSet<String>) {
+    use hcl_edit::expr::{Array, Expression};
+    let Some(attr) = body.get_attribute("after") else { return };
+    let Expression::Array(items) = &attr.value else { return };
+    let keep: Vec<Expression> = items
+        .iter()
+        .filter(|item| {
+            let name = match hcl::Expression::from((*item).clone()) {
+                hcl::Expression::String(s) => Some(s),
+                other => single_ref(&other, "step"),
+            };
+            !name.is_some_and(|n| finished.contains(&n))
+        })
+        .cloned()
+        .collect();
+    if keep.len() == items.len() {
+        return;
+    }
+    if keep.is_empty() {
+        body.remove_attribute("after");
+        return;
+    }
+    let mut array = Array::new();
+    for item in keep {
+        let mut item = item;
+        item.decor_mut().clear();
+        array.push(item);
+    }
+    if let Some(mut attr) = body.get_attribute_mut("after") {
+        *attr.value_mut() = Expression::Array(array);
+    }
 }
 
 /// Cleans one element's body; returns true if the element itself should be deleted.
@@ -435,6 +490,42 @@ table "users" {
 "#;
 
     #[test]
+    fn finishing_removes_the_features_steps() {
+        let src = r#"feature "owners" { lifecycle = true }
+
+table "accounts" {
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+
+# Fills owners during the migration.
+step "fill" {
+  feature = owners.migrate
+  sql     = "UPDATE accounts SET id = id"
+}
+
+step "audit" {
+  after = [step.fill, step.other]
+  sql   = "UPDATE accounts SET id = id"
+}
+
+step "other" {
+  after = [step.fill]
+  sql   = "UPDATE accounts SET id = id"
+}
+"#;
+        let loaded = crate::parse_str_with(src, &[("owners".into(), "contract".into())].into()).unwrap();
+        let inputs = finish_inputs(&loaded, "owners");
+        assert_eq!(inputs.steps, BTreeSet::from(["fill".to_string()]));
+        let (out, report) = finish_feature(src, "owners", &inputs).unwrap();
+        assert_eq!(report.removed_steps, ["fill"]);
+        assert!(!out.contains("fill") && !out.contains("Fills") && !out.contains("owners"), "{out}");
+        assert!(out.contains("step \"audit\" {\n  after = [step.other]\n"), "{out}");
+        assert!(out.contains("step \"other\" {\n  sql "), "an emptied `after` goes: {out}");
+        crate::parse_str(&out).unwrap();
+    }
+
+    #[test]
     fn finishing_keeps_a_file_header_written_directly_above_the_feature() {
         let src = r#"# Usage: one row per metered request. Owner: backend-2.
 # Writes stay compatible with the previous binary.
@@ -481,6 +572,7 @@ table "calls" {
                 switched_views: vec![],
                 carried: vec![],
                 retargeted: vec![],
+                removed_steps: vec![],
                 removed_declaration: true,
             }
         );

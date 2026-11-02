@@ -618,14 +618,18 @@ fn phase(op: &LogicalOp) -> u8 {
     match op {
         // Checks first where nothing forces otherwise, so a failing one stops the plan before
         // anything changes (MySQL commits each DDL statement on its own).
-        LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => 0,
+        LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } | LogicalOp::VerifyStep { .. } => {
+            0
+        }
         _ => 1 + change_phase(op),
     }
 }
 
 fn change_phase(op: &LogicalOp) -> u8 {
     match op {
-        LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => 0,
+        LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } | LogicalOp::VerifyStep { .. } => {
+            0
+        }
         LogicalOp::RenameTable { .. }
         | LogicalOp::RenameColumn { .. }
         | LogicalOp::RenameForeignKey { .. }
@@ -658,6 +662,8 @@ fn change_phase(op: &LogicalOp) -> u8 {
         LogicalOp::DropEnum { .. } => 9,
         // Never ordered here: the planner appends row operations after the optimized plan.
         LogicalOp::InsertRow { .. } | LogicalOp::UpdateRow { .. } | LogicalOp::DeleteRow { .. } => 10,
+        // Likewise data steps, after the rows.
+        LogicalOp::RunStep { .. } => 11,
     }
 }
 

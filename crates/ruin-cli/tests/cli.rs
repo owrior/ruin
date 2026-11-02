@@ -1112,3 +1112,129 @@ fn init_writes_into_another_directory_and_keeps_secrets_out() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(read(root.join("vars/ruin.toml")).contains("url    = \"sqlite://${LEGACY_DB}\""));
 }
+
+const RETIRE_STEP: &str = r#"
+step "retire" {
+  description = "Retire payments.request"
+  sql         = "UPDATE t SET id = id + 100 WHERE id = 1"
+}
+"#;
+
+#[test]
+fn data_steps_run_once_and_count_as_changes() {
+    let dir = project("steps", PLAIN_TOML, ONE_TABLE);
+    ok(&dir, &["apply", "--auto-approve"]);
+    let sqlite = |sql: &str| {
+        let conn = rusqlite::Connection::open(dir.join("dev.db")).unwrap();
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO t VALUES (1), (2)")
+        .unwrap();
+
+    std::fs::write(dir.join("schema/s.hcl"), format!("{ONE_TABLE}{RETIRE_STEP}")).unwrap();
+    let out = ruin(&dir, &["plan", "--detailed-exitcode"]);
+    assert_eq!(out.status.code(), Some(2), "a pending step is a change");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("> run step retire") && stdout.contains("! writes data"), "{stdout}");
+    assert!(stdout.contains("1 data step(s) to run"), "{stdout}");
+    let out = ok(&dir, &["features"]);
+    assert!(out.contains("Data steps") && out.contains("retire") && out.contains("due"), "{out}");
+
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("Ran step retire: 1 row(s)."), "{out}");
+    assert_eq!(sqlite("SELECT max(id) FROM t"), 101);
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("retire") && out.contains("done "), "{out}");
+
+    // Edited after it ran: a warning, and it does not run again.
+    std::fs::write(dir.join("schema/s.hcl"), format!("{ONE_TABLE}{}", RETIRE_STEP.replace("+ 100", "+ 200")))
+        .unwrap();
+    let out = ruin(&dir, &["plan", "--detailed-exitcode"]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Warning: step retire changed after it ran on this database"), "{stdout}");
+    assert!(stdout.contains("Give it a new name to run the new SQL"), "{stdout}");
+    ok(&dir, &["apply", "--auto-approve"]);
+    assert_eq!(sqlite("SELECT max(id) FROM t"), 101);
+
+    // `ruin diff` counts the `from` side's steps as run.
+    std::fs::write(dir.join("from.hcl"), format!("{ONE_TABLE}{RETIRE_STEP}")).unwrap();
+    std::fs::write(dir.join("to.hcl"), format!("{ONE_TABLE}{RETIRE_STEP}")).unwrap();
+    let out = ok(&dir, &["diff", "from.hcl", "to.hcl"]);
+    assert!(out.contains("No changes"), "{out}");
+}
+
+const RECEIPTS: &str = r#"feature "f" { lifecycle = true }
+table "receipts" {
+  column "id" { type = int }
+  column "version" { type = int }
+  primary_key { columns = [column.id] }
+}
+
+step "receipts_reissued" {
+  feature     = f.migrate
+  verify      = sql("SELECT NOT EXISTS (SELECT 1 FROM receipts WHERE version = 1)")
+  description = "Run reissue-receipts first"
+}
+
+step "stamp" {
+  feature = f.migrate
+  sql     = "UPDATE receipts SET version = version"
+}
+
+step "keep" {
+  after = [step.stamp]
+  sql   = "UPDATE receipts SET id = id"
+}
+"#;
+
+#[test]
+fn verify_gates_block_advancing_and_finish_removes_steps() {
+    let dir = project("step-gate", &sqlite_toml("off"), RECEIPTS);
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("stamp (f.migrate): waiting: runs when f reaches migrate"), "{out}");
+    assert!(out.contains("keep: waiting: runs after step stamp"), "{out}");
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO receipts VALUES (1, 1)")
+        .unwrap();
+    ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    let out = ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    assert!(out.contains("Ran step stamp") && out.contains("Ran step keep"), "{out}");
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("blocked by verify"), "{out}");
+
+    // The gate holds f at migrate, saying which step and why.
+    let out = ok(&dir, &["feature", "advance", "f", "--plan-only"]);
+    assert!(out.contains("? verify step receipts_reissued"), "{out}");
+    assert!(
+        out.contains("To apply: these checks must pass first") && out.contains("cannot leave migrate"),
+        "{out}"
+    );
+    let out = ruin(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("step receipts_reissued: verify does not hold, so f cannot leave migrate (Run reissue-receipts first)"),
+        "{err}"
+    );
+    assert!(read(dir.join("ruin.toml")).contains("f = \"migrate\""), "ruin.toml restored");
+
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("UPDATE receipts SET version = 2")
+        .unwrap();
+    ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+
+    // Finished: the feature's steps go from the files; the rest stay, without the `after`.
+    let out = ok(&dir, &["feature", "finish", "f", "--yes"]);
+    assert!(out.contains("removes 2 data step(s)"), "{out}");
+    let schema = read(dir.join("schema/s.hcl"));
+    assert!(!schema.contains("receipts_reissued") && !schema.contains("stamp"), "{schema}");
+    assert!(schema.contains("step \"keep\" {\n  sql"), "{schema}");
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}");
+}

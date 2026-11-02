@@ -1,0 +1,15 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: step_verify_gates_leaving_its_stage(& mut * db)"
+---
+#0 ? verify step receipts_reissued  [receipts_v2]
+      SELECT NOT EXISTS (SELECT 1 FROM receipts WHERE version = 1)
+      required before receipts_v2 leaves migrate
+      the application does this step; it is done once this holds
+      # Run `tessera-api reissue-receipts` first
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 1)
+SELECT CASE WHEN (SELECT NOT EXISTS (SELECT 1 FROM receipts WHERE version = 1)) THEN 1 ELSE 0 END;

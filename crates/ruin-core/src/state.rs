@@ -191,6 +191,7 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
         rec.rendered = db.normalize_recorded_view(&rec.rendered)?;
     }
     reconcile(&mut schema, &meta);
+    schema.step_records = crate::steps::read_records(db)?;
     Ok(schema)
 }
 
@@ -313,17 +314,42 @@ fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<String>> {
     }
 }
 
-/// Executes a plan, then records how the engine rendered the plan's expressions and the
-/// lifecycle stages it moved to.
+/// Executes a plan, then records how the engine rendered the plan's expressions, runs its data
+/// steps (each recorded as it completes), and records the lifecycle stages it moved to.
 ///
 /// The record is written after the DDL commits. If writing it fails, the schema change has still
-/// happened; the next plan may show cosmetic default changes, and applying them re-records.
+/// happened; the next plan may show cosmetic default changes, and applying them re-records. A
+/// failing data step leaves the stages unrecorded, so the next apply makes the same move again
+/// (re-running its backfills, which only fill what is still missing) and resumes the step.
 pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
-    let report = db.execute(&plan.physical)?;
+    use crate::logical::LogicalOp;
+    let schema_steps = crate::physical::PhysicalPlan {
+        dialect: plan.physical.dialect.clone(),
+        steps: plan
+            .physical
+            .steps
+            .iter()
+            .filter(|s| !matches!(s.kind, crate::physical::StepKind::Data { .. }))
+            .cloned()
+            .collect(),
+    };
+    let mut report = db.execute(&schema_steps)?;
     let introspected = db.introspect()?;
     let meta = record(&plan.expression_sources, &introspected);
     let json = serde_json::to_string(&meta).expect("meta serializes");
     db.write_meta(EXPRESSIONS_KEY, &json)?;
+    for node in &plan.logical.nodes {
+        match &node.op {
+            // Its check ran (and held) with the rest of the plan.
+            LogicalOp::VerifyStep { name, verify, completes: true, .. } => {
+                crate::steps::record_checked(db, name, verify)?
+            }
+            LogicalOp::RunStep { step, key, batch_size, .. } => {
+                report.steps.push(crate::steps::run(db, step, key, *batch_size)?)
+            }
+            _ => {}
+        }
+    }
     let stages = serde_json::to_string(&plan.feature_stages).expect("stages serialize");
     db.write_meta(FEATURES_KEY, &stages)?;
     Ok(report)

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use ruin_core::{
     Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema, StepKind, Version, state,
+    steps::{StepUnit, data_step_error},
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -93,6 +94,16 @@ impl SqliteDatabase {
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
+
+    fn meta_exists(&self) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [state::META_TABLE],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
 }
 
 impl Database for SqliteDatabase {
@@ -139,6 +150,7 @@ impl Database for SqliteDatabase {
                             return Err(Error::Database(format!("{message} (check returned {got})")));
                         }
                     }
+                    StepKind::Data { .. } => return Err(data_step_error(step.node)),
                 }
             }
             let violations: i64 = tx
@@ -190,6 +202,51 @@ impl Database for SqliteDatabase {
             )
             .map_err(db_err)?;
         Ok(())
+    }
+
+    fn read_meta_prefix(&mut self, prefix: &str) -> Result<Vec<(String, String)>> {
+        if !self.meta_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM _ruin_meta WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64> {
+        self.conn.execute_batch(state::META_DDL).map_err(db_err)?;
+        let tx = self.conn.transaction().map_err(db_err)?;
+        let fail = |sql: &str| {
+            let sql = sql.to_string();
+            move |e: rusqlite::Error| Error::Database(format!("{e}\n  while running: {sql}"))
+        };
+        let rows = match unit.sql {
+            None => 0,
+            Some(sql) if unit.single => tx.execute(sql, []).map_err(fail(sql))? as u64,
+            Some(sql) => {
+                let before = tx.total_changes();
+                tx.execute_batch(sql).map_err(fail(sql))?;
+                tx.total_changes() - before
+            }
+        };
+        if let Some((query, message)) = unit.check {
+            let got: Option<Value> = tx.query_row(query, [], |r| r.get(0)).optional().map_err(fail(query))?;
+            let got = got.and_then(value_text).unwrap_or_default();
+            if got != "1" {
+                return Err(Error::Database(format!("{message} (verify returned {got})")));
+            }
+        }
+        tx.execute(
+            "INSERT INTO _ruin_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [unit.key, (unit.record)(rows).as_str()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(rows)
     }
 
     fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {

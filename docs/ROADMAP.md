@@ -123,6 +123,39 @@ ruin, instead of `dump`, hand-splitting and `dump --check`.
 - *Possible refinements:* `--split` rules from a file (globs to file names); adopting more tables
   later by moving them out of the ignore block automatically (`ruin init --add 'billing_*'`).
 
+## Done: data steps
+
+Design: [`design/data-steps.md`](design/data-steps.md). The top remaining item of the api-market
+backlog after `init --from-db` (asked for independently by three engineers): a home for one-off
+data changes that lived in an app `seed` command.
+
+- `step "<name>"` blocks: run-once `sql`, a batched in-place `set` (with `table`, `where`,
+  `batch_size`), or `verify` alone (the app does the transform). `feature = f.<stage>` runs it when
+  lifecycle feature f reaches that stage (after that apply's DDL, backfills and reference rows),
+  `feature = flag` once the flag is on, none on the next apply. `after = [step.x]` orders them
+  (else by name); unknown names and cycles are errors.
+- Recorded per database in `_ruin_meta` (`step:<name>`: definition fingerprint, times, rows,
+  batches, progress); a recorded step never runs again, and plans warn when one changed after it
+  ran. Records are part of the plan fingerprint (saved plans go stale).
+- `verify` runs after the step (false: not recorded; a `sql` step rolls back), and is a gate:
+  the feature cannot leave the step's stage until it holds (checked at plan time and first thing
+  at apply, with the step's description). Leaving a stage whose `sql`/`set` step hasn't run is
+  refused; skipping a stage skips its steps.
+- `set` batches by primary key (SQLite rowid otherwise), each batch committed with its progress,
+  so an interrupted apply resumes after the last batch; `sql` steps run in one transaction with
+  their record (MySQL: DDL inside commits on its own).
+- Plans: `> run step` with a `writes data` hazard (not destructive), steps not run listed with
+  why, pending steps count as changes (`--detailed-exitcode` 2). SQL with `DELETE`/`TRUNCATE`/
+  `DROP` (tokenized, not parsed) is DATA LOSS, gated and deferrable like drops.
+- `ruin features [--live]` lists steps per environment (pending, interrupted after batch N, done,
+  skipped, blocked by verify); `feature set/advance --plan-only` shows them and failing gates;
+  `feature finish` deletes the feature's steps; `ruin diff` treats FROM's steps as run; `dump`
+  and `init` never write steps.
+- Tested on SQLite, Postgres 14–18 and MySQL 8.0/8.4 (run-once, changed-definition warning,
+  stage timing, verify gates, resuming an interrupted batched step) and through the CLI.
+- *Possible refinements:* a `--rerun=<step>` escape hatch; batching keyless tables on
+  Postgres/MySQL by a unique column; running a skipped stage's step later.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -235,35 +268,28 @@ side by side, several people changing one schema without migration-number conten
 "No changes" as the drift and convergence proof. Where hand-written migrations were simpler:
 one-off data steps, and (before fbe0438) CHECK changes on large tables.
 
-1. **Data steps attached to lifecycle stages** (asked for independently by three engineers).
-   A home for one-off data changes that today live in an app `seed` command:
-   - run-once, recorded steps (`step "backfill_owners" { feature = x, stage = migrate,
-     sql = ..., batch_by = ... }`), resumable and shown in `ruin features`;
-   - user-defined preconditions/completion checks (`verify = sql("...")`): the app may do the
-     transform itself (side effects, audit events), and ruin refuses to advance until it holds;
-   - declared in-place transforms (`set = sql(lower(email))`) batched with a verification query.
-2. **Lifecycle stages per database.** Stages are keyed by environment *name*, so every engineer's
+1. **Lifecycle stages per database.** Stages are keyed by environment *name*, so every engineer's
    personal `dev` database shares one stage and goes stale. Record per database (ruin already
    does) with `ruin.toml` as the target, or allow per-checkout overrides.
-3. **Developer ergonomics for personal databases.**
+2. **Developer ergonomics for personal databases.**
    - A clear "your database is behind the schema files" summary with the one-line fix.
    - An opt-in env setting (e.g. `disposable = true`) that implies `--allow-destructive` for
      throwaway databases.
-4. **Constraint pre-checks with a violation report.** Count and sample rows that would violate a
+3. **Constraint pre-checks with a violation report.** Count and sample rows that would violate a
    new unique / FK / check (or a tighten) at plan time and refuse with that report.
-5. **Plans that explain linked steps and locks.** Group related steps (a replace, a rebuild, a
+4. **Plans that explain linked steps and locks.** Group related steps (a replace, a rebuild, a
    lifecycle move) and state the lock each takes and whether it blocks writes.
-6. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand
+5. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand
    today.
-7. **One flag story.** Let applications read lifecycle stages and on/off features (a documented
+6. **One flag story.** Let applications read lifecycle stages and on/off features (a documented
    `_ruin_meta` view or `ruin features --json`) so app config flags and ruin features stop being
    two mechanisms.
-8. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change.
-9. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync.
+7. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change.
+8. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync.
 
 Out of scope by design: data changes with side effects (events, emails, external calls),
 cryptographic re-keying, business-rule migrations and archival jobs belong in the application;
-ruin's part is ordering and verification (item 1).
+ruin's part is ordering and verification (data steps, above).
 
 ## Known limitations
 

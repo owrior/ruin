@@ -3,6 +3,7 @@ use crate::logical::{Hazard, LogicalOp, LogicalPlan};
 use crate::physical::{ExecReport, PhysicalPlan, Statement, Step};
 use crate::schema::Schema;
 use crate::sql::{SqlWriter, lower_standard};
+use crate::steps::StepUnit;
 use crate::types::LogicalType;
 pub use crate::validate::Rules;
 use crate::version::Version;
@@ -162,4 +163,12 @@ pub trait Database {
 
     /// Writes a value to `_ruin_meta`, creating the table on first use (see `state::META_DDL`).
     fn write_meta(&mut self, key: &str, value: &str) -> Result<()>;
+
+    /// Every `_ruin_meta` entry whose key starts with `prefix`, by key; empty if the table is
+    /// absent.
+    fn read_meta_prefix(&mut self, prefix: &str) -> Result<Vec<(String, String)>>;
+
+    /// Runs one unit of a data step in one transaction (see [`StepUnit`]), returning the rows
+    /// its SQL changed. A failing check, or any error, rolls the unit back.
+    fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64>;
 }

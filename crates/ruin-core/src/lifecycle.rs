@@ -330,6 +330,12 @@ pub fn due_verifications(
 /// The feature(s) an operation belongs to, from the bindings of the elements it touches. Table-
 /// level operations (create, drop, rebuild) pick up every binding on their table.
 pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
+    // Data steps name their feature themselves.
+    match op {
+        LogicalOp::RunStep { step, .. } => return step.when.as_ref().map(|w| w.feature().to_string()),
+        LogicalOp::VerifyStep { gate, .. } => return gate.as_ref().map(|(f, _)| f.clone()),
+        _ => {}
+    }
     let table = op.table_name();
     let column: Option<&str> = match op {
         LogicalOp::AddColumn { column, .. } | LogicalOp::DropColumn { column, .. } => Some(&column.name),

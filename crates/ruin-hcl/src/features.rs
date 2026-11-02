@@ -363,6 +363,52 @@ impl Features {
         }
     }
 
+    /// `feature = ...` of a `step` block: `<lifecycle feature>.<stage>` (the stage is required:
+    /// it says when the step runs), or an on/off feature's name.
+    pub(crate) fn step_trigger(&self, expr: &Expression, ctx: &str) -> Result<ruin_core::steps::Trigger> {
+        use ruin_core::steps::Trigger;
+        let err = || {
+            invalid(format!(
+                "{ctx}: `feature` must be <lifecycle feature>.<expand|migrate|contract> or an on/off feature's name"
+            ))
+        };
+        let path: Vec<&str> = match expr {
+            Expression::Variable(v) => vec![v.as_str()],
+            Expression::Traversal(t) => {
+                let Expression::Variable(v) = &t.expr else { return Err(err()) };
+                let mut path = vec![v.as_str()];
+                for op in &t.operators {
+                    let TraversalOperator::GetAttr(id) = op else { return Err(err()) };
+                    path.push(id.as_str());
+                }
+                path
+            }
+            _ => return Err(err()),
+        };
+        let path = match path.as_slice() {
+            ["feature", rest @ ..] if !rest.is_empty() => rest.to_vec(),
+            _ => path,
+        };
+        let name = path[0];
+        match (self.values.get(name), path.len()) {
+            (None, _) => Err(invalid(format!("{ctx}: unknown feature `{name}`"))),
+            (Some(FeatureValue::Flag(on)), 1) => {
+                Ok(Trigger::Flag { feature: name.to_string(), enabled: *on })
+            }
+            (Some(FeatureValue::Flag(_)), _) => Err(invalid(format!(
+                "{ctx}: `{name}` is an on/off feature; it has no stages: feature = {name}"
+            ))),
+            (Some(FeatureValue::Stage(_)), 1) => Err(invalid(format!(
+                "{ctx}: `{name}` is a lifecycle feature: say at which stage the step runs, e.g. feature = {name}.migrate"
+            ))),
+            (Some(FeatureValue::Stage(_)), 2) => {
+                let (feature, stage) = self.stage_ref(expr, Stage::Expand, ctx)?;
+                Ok(Trigger::Stage { feature, stage })
+            }
+            _ => Err(err()),
+        }
+    }
+
     /// `feature = <name>` in the shorthand blocks: a lifecycle feature, no stage.
     pub fn shorthand_feature(&self, body: &Body, ctx: &str) -> Result<String> {
         let Some(expr) = attr(body, "feature") else {
@@ -550,7 +596,7 @@ impl Features {
 }
 
 /// `batch_size = <positive whole number>`, if given.
-fn batch_size(body: &Body, ctx: &str) -> Result<Option<u32>> {
+pub(crate) fn batch_size(body: &Body, ctx: &str) -> Result<Option<u32>> {
     match attr(body, "batch_size") {
         None => Ok(None),
         Some(Expression::Number(n)) => match n.as_u64() {

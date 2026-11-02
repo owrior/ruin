@@ -60,6 +60,10 @@ pub struct Plan {
     /// check the fingerprint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_reads: Vec<crate::data::DataRead>,
+    /// Every declared data step and where it stands on this database (see `steps`), for plan
+    /// output; those that run are `RunStep` operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<crate::steps::StepState>,
 }
 
 /// A change that deletes data, with the lifecycle features it belongs to (none for a change no
@@ -133,6 +137,10 @@ pub enum Deferred {
         table: String,
         row: String,
     },
+    /// A data step whose SQL deletes data (or one that runs after such a step).
+    Step {
+        name: String,
+    },
 }
 
 impl fmt::Display for Deferred {
@@ -150,6 +158,7 @@ impl fmt::Display for Deferred {
                 write!(f, "change {table}.{column} from {from} to {to}")
             }
             Deferred::DeleteRow { row, .. } => write!(f, "delete row {row}"),
+            Deferred::Step { name } => write!(f, "run step {name}"),
         }
     }
 }
@@ -262,6 +271,37 @@ pub fn plan(
     let (row_ops, row_deferred) = crate::data::diff(&current.rows, desired, options.defer_destructive)?;
     logical.nodes.extend(LogicalPlan::from_ops(row_ops).nodes);
     deferred.extend(row_deferred);
+    // Data steps run last, once everything else is in place; their gates are checked first.
+    let steps = crate::steps::plan(
+        current,
+        desired,
+        dialect,
+        &options.feature_stages,
+        &options.recorded_stages,
+        options.defer_destructive,
+    )?;
+    for op in steps.runs {
+        // A step runs after the steps its `after` names that run in this plan too.
+        let deps = match &op {
+            LogicalOp::RunStep { step, .. } => logical
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| matches!(&n.op, LogicalOp::RunStep { step: s, .. } if step.after.contains(&s.name)))
+                .map(|(i, _)| i)
+                .collect(),
+            _ => Vec::new(),
+        };
+        logical.nodes.push(crate::logical::Node { op, deps, hazards: Vec::new(), feature: None });
+    }
+    deferred.extend(steps.deferred);
+    if !steps.checks.is_empty() {
+        let shift = steps.checks.len();
+        for node in &mut logical.nodes {
+            node.deps.iter_mut().for_each(|d| *d += shift);
+        }
+        logical.nodes.splice(0..0, LogicalPlan::from_ops(steps.checks).nodes);
+    }
     for node in &mut logical.nodes {
         node.hazards = dialect.hazards(&node.op);
         node.feature = label(&node.op, &options.bindings);
@@ -296,6 +336,7 @@ pub fn plan(
         bindings: options.bindings.clone(),
         identity: None,
         data_reads,
+        steps: steps.states,
     })
 }
 
@@ -470,6 +511,19 @@ impl Plan {
         let mut out = Vec::new();
         for node in &self.logical.nodes {
             let hazards: Vec<&Hazard> = node.hazards.iter().filter(|h| h.is_destructive()).collect();
+            // A data step that deletes data belongs to the lifecycle feature it is attached to.
+            if let LogicalOp::RunStep { step, .. } = &node.op {
+                let features: Vec<String> = match &step.when {
+                    Some(crate::steps::Trigger::Stage { feature, .. }) => vec![feature.clone()],
+                    _ => Vec::new(),
+                };
+                out.extend(
+                    hazards
+                        .into_iter()
+                        .map(|h| DestructiveChange { hazard: h.clone(), features: features.clone() }),
+                );
+                continue;
+            }
             let subjects = node.op.data_loss_subjects();
             // Hazards and subjects line up unless a dialect added data-loss hazards of its own;
             // then none is attributed, and only a blanket approval covers them.
