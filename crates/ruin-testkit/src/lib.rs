@@ -1188,6 +1188,70 @@ pub fn drift_is_detected(db: &mut dyn Database) {
     assert!(drops_extra, "{}", plan.logical.explain());
 }
 
+const BEHIND_BASE: &str = r#"
+enum "mood" {
+  values = ["ok", "bad"]
+}
+table "t" {
+  column "id" { type = int }
+  column "mood" { type = enum.mood }
+  primary_key { columns = [column.id] }
+}
+view "v" {
+  sql = "SELECT id FROM t"
+}
+"#;
+
+const BEHIND_FILES: &str = r#"
+table "owners" {
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+table "t" {
+  column "id" { type = int }
+  column "mood" { type = enum.mood }
+  column "owner_id" { type = int }
+  primary_key { columns = [column.id] }
+  index "t_owner_idx" { columns = [column.owner_id] }
+  foreign_key "t_owner_fk" {
+    columns    = [column.owner_id]
+    references = [table.owners.column.id]
+  }
+}
+"#;
+
+/// The one-line summary under a plan tells a database that is only behind the schema files from
+/// one with objects they don't declare, whatever operations the engine needs (SQLite rebuilds the
+/// table and recreates the view reading it; generated enum checks are not objects of their own).
+pub fn divergence_tells_behind_from_ahead(db: &mut dyn Database) {
+    use ruin_core::divergence::divergence;
+    apply_converged(db, &load_str(BEHIND_BASE), &PlanOptions::default());
+    let files = load_str(&BEHIND_BASE.replace(
+        "table \"t\" {\n  column \"id\" { type = int }\n  column \"mood\" { type = enum.mood }\n  primary_key { columns = [column.id] }\n}\n",
+        BEHIND_FILES,
+    ));
+    let current = current_state(db).unwrap();
+    let behind = plan(&current, &files, db.dialect(), &PlanOptions::default()).unwrap();
+    let d = divergence(&behind);
+    assert!(d.is_behind(), "{d:?}\n{}", behind.logical.explain());
+    assert_eq!(
+        d.describe_behind(),
+        "1 table, 1 column, 1 index, 1 constraint to add",
+        "{}",
+        behind.logical.explain()
+    );
+    apply_converged(db, &files, &PlanOptions::default());
+
+    // Another branch's table and column, made in this database.
+    db.execute_script("CREATE TABLE stray (id INT); ALTER TABLE t ADD COLUMN scratch INT").unwrap();
+    let current = current_state(db).unwrap();
+    let ahead = plan(&current, &files, db.dialect(), &PlanOptions::default()).unwrap();
+    let d = divergence(&ahead);
+    assert!(!d.is_behind(), "{d:?}");
+    assert_eq!(d.describe_extra(5), "table stray, column t.scratch", "{}", ahead.logical.explain());
+    assert_eq!(d.describe_behind(), "", "{}", ahead.logical.explain());
+}
+
 const STEP_TABLE: &str = r#"
 table "t" {
   column "id" {
@@ -1579,6 +1643,13 @@ macro_rules! fixture_tests {
         fn generated_columns_are_refused() {
             let mut db = $db;
             $crate::generated_columns_are_refused(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn divergence_tells_behind_from_ahead() {
+            let mut db = $db;
+            $crate::divergence_tells_behind_from_ahead(&mut *db);
         }
 
         #[test]

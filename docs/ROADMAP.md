@@ -187,6 +187,38 @@ rebuild had copied the table; the plan only said "may fail".
   at apply; type-change tests on MySQL and older Postgres; a `may fail` hazard on new foreign
   keys (they carry none today).
 
+## Done: personal databases
+
+Design: [`design/personal-databases.md`](design/personal-databases.md). Items 1 and 2 of the
+api-market backlog: every engineer's personal database is env `dev`, so a committed stage moved
+them all, a database two moves behind was refused, and "behind main" cost the most time.
+
+- **Per-checkout targets:** `ruin.local.toml` (next to ruin.toml, kept out of version control)
+  sets `[env.X.features]` and `disposable` for this checkout. Precedence: `-F` > ruin.local.toml
+  > ruin.toml > the schema's default; plans name the source, `ruin features` marks `(local)`, and
+  plan/apply print the local overrides in effect. Only environments ruin.toml defines; no URLs,
+  schemas or project; no environment variables (invisible, and they follow you to `-e prod`).
+  `ruin feature set/advance --local` writes there; writing ruin.toml while the local file
+  overrides the feature is refused; `feature finish` cleans both.
+- **Walking stages:** `--walk` (plan and apply) moves a feature more than one stage behind
+  through each stage in turn, one plan per stage, each run like its own apply (backfills, data
+  steps, gates, checks); a failing gate stops at a stage the database can stay at. Not the
+  default on shared environments, where the time between stages is when app versions roll
+  (the error suggests it); default for disposable ones. `plan --walk` shows the first step and
+  lists the rest; such a plan can't be saved.
+- **`disposable = true`** per environment: implies `--allow-destructive` (with a note; hazards
+  still shown) and `--walk`, not `--auto-approve`. Not when the plan carries the other-checkout
+  hazard. ruin.local.toml can set it only where ruin.toml says `allow_local_disposable = true`
+  (or `disposable = true`), so a local file can't make a shared database disposable.
+- **Behind or ahead:** `ruin plan` ends with one line: `Your database is behind the schema
+  files: 1 table, 2 columns to add; lifecycle f off -> expand. Run: ruin apply -e dev` (with the
+  flags it needs), or names the objects only in the database (`table experiments, column
+  t.scratch`: another branch, or made by hand) that applying drops, pointing at finished features
+  the database still records. From the plan's operations (`ruin_core::divergence`), SQLite
+  rebuilds read element by element; tested on SQLite, Postgres 14–18 and MySQL 8.0/8.4.
+- *Possible refinements:* `ruin init` writing `ruin.local.toml` into `.gitignore`; the summary
+  under `apply` too; saving a walk as a series of plan files.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -299,13 +331,6 @@ side by side, several people changing one schema without migration-number conten
 "No changes" as the drift and convergence proof. Where hand-written migrations were simpler:
 one-off data steps, and (before fbe0438) CHECK changes on large tables.
 
-1. **Lifecycle stages per database.** Stages are keyed by environment *name*, so every engineer's
-   personal `dev` database shares one stage and goes stale. Record per database (ruin already
-   does) with `ruin.toml` as the target, or allow per-checkout overrides.
-2. **Developer ergonomics for personal databases.**
-   - A clear "your database is behind the schema files" summary with the one-line fix.
-   - An opt-in env setting (e.g. `disposable = true`) that implies `--allow-destructive` for
-     throwaway databases.
 4. **Plans that explain linked steps and locks.** Group related steps (a replace, a rebuild, a
    lifecycle move) and state the lock each takes and whether it blocks writes.
 5. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand

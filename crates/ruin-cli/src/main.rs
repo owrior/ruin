@@ -57,6 +57,10 @@ enum Command {
         /// Allow lifecycle features to move more than one stage at once.
         #[arg(long)]
         allow_skip: bool,
+        /// Move lifecycle features more than one stage behind through each stage in turn (the
+        /// plan shows the first step). Implied for a disposable environment.
+        #[arg(long, conflicts_with = "allow_skip")]
+        walk: bool,
         /// Exit 0 when there are no changes, 2 when there are, 1 on error (for CI drift checks).
         #[arg(long)]
         detailed_exitcode: bool,
@@ -177,6 +181,11 @@ struct ApplyFlags {
     /// Allow lifecycle features to move more than one stage at once.
     #[arg(long)]
     allow_skip: bool,
+    /// Move lifecycle features more than one stage behind through each stage in turn, as
+    /// successive applies would (each stage's backfills, data steps and checks, in order).
+    /// Implied for a disposable environment.
+    #[arg(long, conflicts_with = "allow_skip")]
+    walk: bool,
     /// Apply even though the schema files describe nothing and the database has tables.
     #[arg(long)]
     allow_empty_schema: bool,
@@ -205,6 +214,9 @@ enum FeatureAction {
         /// changing ruin.toml.
         #[arg(long, conflicts_with = "auto_approve")]
         plan_only: bool,
+        /// Write the value into ruin.local.toml (this checkout only) instead of ruin.toml.
+        #[arg(long)]
+        local: bool,
         #[command(flatten)]
         flags: ApplyFlags,
     },
@@ -216,6 +228,9 @@ enum FeatureAction {
         /// changing ruin.toml.
         #[arg(long, conflicts_with = "auto_approve")]
         plan_only: bool,
+        /// Write the stage into ruin.local.toml (this checkout only) instead of ruin.toml.
+        #[arg(long)]
+        local: bool,
         #[command(flatten)]
         flags: ApplyFlags,
     },
@@ -254,6 +269,42 @@ struct EnvConfig {
     schema: PathBuf,
     #[serde(default)]
     features: BTreeMap<String, toml::Value>,
+    /// A throwaway database (a personal dev database): destructive changes apply without
+    /// `--allow-destructive`, and lifecycle features walk through the stages they are behind.
+    #[serde(default)]
+    disposable: bool,
+    /// Lets each checkout's `ruin.local.toml` mark this environment disposable. Without it, the
+    /// local file can't, so a stray local file never makes a shared database disposable.
+    #[serde(default)]
+    allow_local_disposable: bool,
+    /// This environment's section of `ruin.local.toml`, if any.
+    #[serde(skip)]
+    local: Option<LocalEnv>,
+}
+
+/// `ruin.local.toml`: per-checkout settings layered over `ruin.toml`, kept out of version
+/// control. Only what is safe to vary per checkout: feature values and `disposable`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalConfig {
+    #[serde(default)]
+    env: BTreeMap<String, LocalEnv>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalEnv {
+    #[serde(default)]
+    features: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    disposable: Option<bool>,
+}
+
+/// Which file a setting comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Committed,
+    Local,
 }
 
 fn default_schema_dir() -> PathBuf {
@@ -261,6 +312,33 @@ fn default_schema_dir() -> PathBuf {
 }
 
 impl EnvConfig {
+    /// `[env.X.features]` with this checkout's `ruin.local.toml` on top.
+    fn effective_features(&self) -> BTreeMap<String, toml::Value> {
+        let mut features = self.features.clone();
+        if let Some(local) = &self.local {
+            features.extend(local.features.clone());
+        }
+        features
+    }
+
+    /// Whether a feature's value comes from `ruin.local.toml` or `ruin.toml` (`None`: neither).
+    fn feature_source(&self, feature: &str) -> Option<Source> {
+        if self.local.as_ref().is_some_and(|l| l.features.contains_key(feature)) {
+            Some(Source::Local)
+        } else {
+            self.features.contains_key(feature).then_some(Source::Committed)
+        }
+    }
+
+    /// Whether the environment is disposable, and which file says so.
+    fn disposable(&self) -> Option<Source> {
+        match self.local.as_ref().and_then(|l| l.disposable) {
+            Some(true) => Some(Source::Local),
+            Some(false) => None,
+            None => self.disposable.then_some(Source::Committed),
+        }
+    }
+
     /// The database URL with `${VAR}` references replaced from the environment, so passwords
     /// can stay out of `ruin.toml`. Resolved only when a connection is made.
     fn resolved_url(&self, env_name: &str) -> Result<String> {
@@ -302,13 +380,100 @@ fn expand_env_vars(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result
 }
 
 impl Cli {
+    /// ruin.toml, with this checkout's ruin.local.toml (see [`Cli::local_config_path`]) attached
+    /// to its environments.
     fn config(&self) -> Result<Config> {
         if !self.config.exists() {
             return Ok(Config::default());
         }
         let text = std::fs::read_to_string(&self.config)
             .with_context(|| format!("reading {}", self.config.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", self.config.display()))
+        let mut config: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", self.config.display()))?;
+        let local_path = self.local_config_path();
+        if !local_path.exists() {
+            return Ok(config);
+        }
+        let local = local_path.display();
+        let text = std::fs::read_to_string(&local_path).with_context(|| format!("reading {local}"))?;
+        let parsed: LocalConfig = toml::from_str(&text).with_context(|| {
+            format!("parsing {local} (it may set only features and disposable, under [env.<name>])")
+        })?;
+        for (name, env) in parsed.env {
+            let Some(committed) = config.env.get_mut(&name) else {
+                let names: Vec<String> = config.env.keys().cloned().collect();
+                bail!(
+                    "{local} has [env.{name}], but {} defines no such environment (environments: {})",
+                    self.config.display(),
+                    names.join(", ")
+                );
+            };
+            if env.disposable == Some(true) && !committed.allow_local_disposable && !committed.disposable {
+                bail!(
+                    "{local} marks [env.{name}] disposable, but {config} does not allow that for {name}: a \
+                     local file must not make a shared database disposable. If {name} is a throwaway \
+                     database in every checkout, set `disposable = true` in [env.{name}] of {config}; if in \
+                     some, set `allow_local_disposable = true` there. Otherwise remove the line from {local}.",
+                    config = self.config.display()
+                );
+            }
+            committed.local = Some(env);
+        }
+        Ok(config)
+    }
+
+    /// `ruin.local.toml` next to the config (`<stem>.local.toml` for `--config <stem>.toml`).
+    fn local_config_path(&self) -> PathBuf {
+        let stem = self.config.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        self.config.with_file_name(format!("{stem}.local.toml"))
+    }
+
+    /// The local config file's name, for messages.
+    fn local_name(&self) -> String {
+        self.local_config_path().display().to_string()
+    }
+
+    /// Whether the environment in use is disposable, as `[env.dev] is disposable (ruin.toml)`.
+    /// Never with `--url` alone: the environment's settings describe its own database.
+    fn disposable(&self) -> Result<Option<String>> {
+        if !self.uses_env() {
+            return Ok(None);
+        }
+        let Some(env) = self.env_config()? else { return Ok(None) };
+        Ok(env.disposable().map(|source| {
+            let file = match source {
+                Source::Committed => self.config.display().to_string(),
+                Source::Local => self.local_name(),
+            };
+            format!("[env.{}] is disposable ({file})", self.env_name())
+        }))
+    }
+
+    /// What ruin.local.toml changes for the environment in use, printed by plan and apply so a
+    /// forgotten local override is never silent.
+    fn print_local_overrides(&self) -> Result<()> {
+        if !self.uses_env() {
+            return Ok(());
+        }
+        let Some(env) = self.env_config()? else { return Ok(()) };
+        let Some(local) = &env.local else { return Ok(()) };
+        let mut items: Vec<String> = local
+            .features
+            .iter()
+            .map(|(name, value)| match env.features.get(name) {
+                Some(committed) => {
+                    format!("{name} = {} ({} has {})", plain(value), self.config.display(), plain(committed))
+                }
+                None => format!("{name} = {}", plain(value)),
+            })
+            .collect();
+        if let Some(d) = local.disposable {
+            items.push(format!("disposable = {d}"));
+        }
+        if !items.is_empty() {
+            println!("Local overrides ({}, this checkout only): {}\n", self.local_name(), items.join(", "));
+        }
+        Ok(())
     }
 
     fn env_name(&self) -> &str {
@@ -377,10 +542,10 @@ impl Cli {
     }
 
     /// Flag overrides: the environment's `[env.X.features]` (see [`Cli::uses_env`]), then
-    /// `--feature` on top.
+    /// ruin.local.toml's, then `--feature` on top.
     fn feature_overrides(&self) -> Result<FeatureOverrides> {
         let configured = if self.uses_env() {
-            self.env_config()?.map(|e| e.features).unwrap_or_default()
+            self.env_config()?.map(|e| e.effective_features()).unwrap_or_default()
         } else {
             BTreeMap::new()
         };
@@ -403,37 +568,69 @@ impl Cli {
         }
         let overrides = self.feature_overrides()?;
         let loaded = ruin_hcl::load(path, &overrides);
-        if loaded.is_err() && self.uses_env() && self.env_config()?.is_some_and(|e| !e.features.is_empty()) {
+        if loaded.is_err() && self.uses_env() {
             // The error may come from the environment's feature settings rather than the files.
-            return loaded.with_context(|| {
-                format!(
-                    "loading {} with the features set in [env.{}.features] of {}",
-                    path.display(),
-                    self.env_name(),
-                    self.config.display()
-                )
-            });
+            let files: Vec<String> = match self.env_config()? {
+                Some(env) => [
+                    (!env.features.is_empty()).then(|| self.config.display().to_string()),
+                    env.local.as_ref().filter(|l| !l.features.is_empty()).map(|_| self.local_name()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                None => Vec::new(),
+            };
+            if !files.is_empty() {
+                return loaded.with_context(|| {
+                    format!(
+                        "loading {} with the features set in [env.{}.features] of {}",
+                        path.display(),
+                        self.env_name(),
+                        files.join(" and ")
+                    )
+                });
+            }
         }
         Ok(loaded?)
+    }
+
+    /// The schema files with lifecycle features at `stages` (a step of a walk), other settings as
+    /// for [`Cli::desired`].
+    fn desired_at(&self, stages: &lifecycle::Stages) -> Result<Loaded> {
+        let mut overrides = self.feature_overrides()?;
+        overrides.extend(stages.iter().map(|(f, s)| (f.clone(), s.to_string())));
+        Ok(ruin_hcl::load(&self.schema_path()?, &overrides)?)
     }
 
     fn desired(&self) -> Result<Loaded> {
         self.load(&self.schema_path()?)
     }
 
-    /// Where a lifecycle feature's target stage comes from, for plan output: `-F`, the
-    /// environment's `[env.X.features]`, or else the schema's default.
+    /// Where a lifecycle feature's target stage comes from, for plan output, in order of
+    /// precedence: `-F`, ruin.local.toml, the environment's `[env.X.features]` in ruin.toml, or
+    /// else the schema's default.
     fn stage_source(&self, feature: &str) -> String {
         if self.features.iter().any(|f| ruin_hcl::parse_flag(f).is_ok_and(|(name, _)| name == feature)) {
             return "-F sets".to_string();
         }
-        let configured = self.uses_env()
-            && self.env_config().ok().flatten().is_some_and(|e| e.features.contains_key(feature));
-        if configured {
-            format!("{} says", self.config.display())
+        let source = if self.uses_env() {
+            self.env_config().ok().flatten().and_then(|e| e.feature_source(feature))
         } else {
-            "the schema files say".to_string()
+            None
+        };
+        match source {
+            Some(Source::Local) => format!("{} says", self.local_name()),
+            Some(Source::Committed) => format!("{} says", self.config.display()),
+            None => "the schema files say".to_string(),
         }
+    }
+}
+
+/// A feature value from a config file as written, without TOML's quotes.
+fn plain(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(s) => s.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -460,10 +657,11 @@ fn print_features(features: &FeatureValues) {
     }
 }
 
-/// Lifecycle features this plan moves, or that are mid-migration, with what to do next.
-/// `env_flag` is the `-e <env>` to put in suggested commands (empty for the default); `source`
-/// says where a feature's target stage comes from (`ruin.toml says`).
-fn print_migrations(plan: &Plan, env_flag: &str, source: &dyn Fn(&str) -> String) {
+/// Lifecycle features this plan moves, or that are mid-migration, with what to do next (unless
+/// `next` is false: a step of a walk before its last). `env_flag` is the `-e <env>` to put in
+/// suggested commands (empty for the default); `source` says where a feature's target stage
+/// comes from (`ruin.toml says`).
+fn print_migrations(plan: &Plan, env_flag: &str, source: &dyn Fn(&str) -> String, next: bool) {
     let lines: Vec<String> = plan
         .feature_stages
         .iter()
@@ -478,7 +676,13 @@ fn print_migrations(plan: &Plan, env_flag: &str, source: &dyn Fn(&str) -> String
                 } else {
                     format!("at {to} (the database agrees)")
                 };
-                format!("  {feature}: {stage}\n    next: {}", to.guidance_after(from, feature, env_flag))
+                match next {
+                    true => format!(
+                        "  {feature}: {stage}\n    next: {}",
+                        to.guidance_after(from, feature, env_flag)
+                    ),
+                    false => format!("  {feature}: {stage}"),
+                }
             })
         })
         .collect();
@@ -541,6 +745,199 @@ fn print_steps(plan: &Plan) {
     if !warnings.is_empty() {
         println!();
     }
+}
+
+/// The lifecycle targets to apply in turn (see `lifecycle::walk`) when walking is allowed and
+/// some feature is more than one stage behind; empty when one plan does it. An empty database
+/// needs no walk (it may skip stages: there is nothing to migrate), and `--allow-skip` jumps.
+fn walk_steps(
+    recorded: &lifecycle::Stages,
+    desired: &Loaded,
+    current: &Schema,
+    allow_skip: bool,
+    walk: bool,
+) -> Vec<lifecycle::Stages> {
+    if !walk || allow_skip || current.tables.is_empty() {
+        return Vec::new();
+    }
+    lifecycle::walk(recorded, &desired.stages).unwrap_or_default()
+}
+
+/// A walk through several lifecycle stages, for output.
+struct Walk {
+    steps: Vec<lifecycle::Stages>,
+    recorded: lifecycle::Stages,
+    /// Why it walks: `--walk`, or `[env.dev] is disposable (ruin.toml)`.
+    why: String,
+}
+
+impl Walk {
+    fn new(
+        steps: &[lifecycle::Stages],
+        recorded: &lifecycle::Stages,
+        disposable: Option<&str>,
+    ) -> Option<Walk> {
+        (steps.len() > 1).then(|| Walk {
+            steps: steps.to_vec(),
+            recorded: recorded.clone(),
+            why: disposable.map_or_else(|| "--walk".to_string(), str::to_string),
+        })
+    }
+
+    fn stage(stages: &lifecycle::Stages, feature: &str) -> Stage {
+        stages.get(feature).copied().unwrap_or(Stage::Off)
+    }
+
+    /// What step `i` moves: `f: off -> expand, g: migrate -> contract`.
+    fn moves(&self, i: usize) -> String {
+        let before = if i == 0 { &self.recorded } else { &self.steps[i - 1] };
+        self.steps[i]
+            .iter()
+            .filter(|(f, s)| Self::stage(before, f) != **s)
+            .map(|(f, s)| format!("{f}: {} -> {s}", Self::stage(before, f)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn print_header(&self, i: usize) {
+        if i == 0 {
+            let last = &self.steps[self.steps.len() - 1];
+            let paths: Vec<String> = last
+                .keys()
+                .filter_map(|f| {
+                    let mut path = vec![Self::stage(&self.recorded, f)];
+                    for step in &self.steps {
+                        let s = Self::stage(step, f);
+                        if path.last() != Some(&s) {
+                            path.push(s);
+                        }
+                    }
+                    (path.len() > 2).then(|| {
+                        format!("{f} {}", path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" -> "))
+                    })
+                })
+                .collect();
+            println!(
+                "Walking {} one stage at a time, as successive applies would ({}): {} steps.\n",
+                paths.join(", "),
+                self.why,
+                self.steps.len()
+            );
+        } else {
+            println!();
+        }
+        println!("Step {} of {}: {}\n", i + 1, self.steps.len(), self.moves(i));
+    }
+
+    /// The steps after the first, for a plan that shows only the first.
+    fn print_rest(&self) {
+        let rest: Vec<String> =
+            (1..self.steps.len()).map(|i| format!("step {}: {}", i + 1, self.moves(i))).collect();
+        println!("\nThen {}. Each step is planned once the one before it is applied.", rest.join("; "));
+    }
+}
+
+/// Where a feature's target stage comes from, for step `i` of a walk (see [`Cli::stage_source`]).
+fn walk_source(cli: &Cli, walk: Option<&Walk>, i: usize, feature: &str) -> String {
+    let source = cli.stage_source(feature);
+    match walk {
+        Some(w) if i + 1 < w.steps.len() => {
+            let last = Walk::stage(&w.steps[w.steps.len() - 1], feature);
+            if Walk::stage(&w.steps[i], feature) == last {
+                source
+            } else {
+                format!("{source} {last}; step {} of the walk targets", i + 1)
+            }
+        }
+        _ => source,
+    }
+}
+
+/// The command that brings the database in line with the schema files, with the flags it needs.
+/// `covered`: the environment is disposable and the plan raised no other-checkout hazard, so
+/// data loss needs no flag.
+fn fix_command(
+    cli: &Cli,
+    plan: &Plan,
+    steps: &[lifecycle::Stages],
+    recorded: &lifecycle::Stages,
+    disposable: bool,
+    covered: bool,
+) -> String {
+    let mut cmd = format!("ruin apply{}", cli.env_flag());
+    let walking = steps.len() > 1;
+    if walking && !disposable {
+        cmd.push_str(" --walk");
+    }
+    if !covered {
+        let mut features = destructive_features(plan);
+        // A walk's contract step comes later: it needs its feature's approval too.
+        if let Some(last) = steps.last().filter(|_| walking) {
+            for (f, s) in last {
+                if *s == Stage::Contract && recorded.get(f).copied().unwrap_or(Stage::Off) < Stage::Contract {
+                    features.push(f.clone());
+                }
+            }
+        }
+        features.sort();
+        features.dedup();
+        if plan.destructive_changes().iter().any(|c| c.features.is_empty()) {
+            cmd.push_str(" --allow-destructive");
+        } else if !features.is_empty() {
+            cmd.push_str(&format!(" --allow-destructive={}", features.join(",")));
+        }
+    }
+    cmd
+}
+
+/// One line on how the database differs from the schema files: only behind them (and the
+/// command that catches up), or with objects the files don't declare, named, which applying
+/// would drop (from another branch, or made by hand).
+fn print_divergence(plan: &Plan, steps: &[lifecycle::Stages], recorded: &lifecycle::Stages, fix: &str) {
+    let d = ruin_core::divergence::divergence(plan);
+    let target = steps.last().unwrap_or(&plan.feature_stages);
+    let at = |stages: &lifecycle::Stages, f: &str| stages.get(f).copied().unwrap_or(Stage::Off);
+    let moves: Vec<String> = target
+        .iter()
+        .filter(|(f, s)| at(recorded, f) != **s)
+        .map(|(f, s)| format!("{f} {} -> {s}", at(recorded, f)))
+        .collect();
+    if d.is_empty() && moves.is_empty() {
+        return;
+    }
+    let mut behind = Vec::new();
+    let described = d.describe_behind();
+    if !described.is_empty() {
+        behind.push(described);
+    }
+    if !moves.is_empty() {
+        behind.push(format!("lifecycle {}", moves.join(", ")));
+    }
+    if d.extra.is_empty() {
+        println!("\nYour database is behind the schema files: {}. Run: {fix}", behind.join("; "));
+        return;
+    }
+    println!(
+        "\nThe database has objects the schema files don't declare: {}. They may come from another branch \
+         (applying that branch's files keeps them) or have been made by hand; applying these files drops them.",
+        d.describe_extra(8)
+    );
+    let finished: Vec<String> = recorded
+        .iter()
+        .filter(|(f, s)| **s != Stage::Off && !plan.feature_stages.contains_key(*f))
+        .map(|(f, s)| format!("{f} (at {s})"))
+        .collect();
+    if !finished.is_empty() {
+        println!(
+            "The database recorded lifecycle feature(s) {} that the schema files no longer declare (finished?): \
+             what applying drops may be the old structures left from before.",
+            finished.join(", ")
+        );
+    }
+    if !behind.is_empty() {
+        println!("It is also behind the schema files: {}.", behind.join("; "));
+    }
+    println!("To match these files: {fix}");
 }
 
 /// Planning inputs for lifecycle features: enforces the one-step rule against the stages the
@@ -950,29 +1347,67 @@ fn main() -> Result<()> {
             out,
             non_destructive,
             allow_skip,
+            walk,
             detailed_exitcode,
             allow_empty_schema,
             reclaim,
             skip_prechecks,
         } => {
             let desired = cli.desired()?;
+            let disposable = cli.disposable()?;
             let (mut db, missing) = registry::connect_for_plan(&cli.url()?)?;
-            let current = state::current_state_for(db.as_mut(), &desired.schema)?;
+            let mut current = state::current_state_for(db.as_mut(), &desired.schema)?;
             let identity = check_identity(&cli, db.as_mut(), &current, *reclaim, "plan")?;
             guard_empty_schema(&cli, &desired.schema, &current, *allow_empty_schema)?;
-            let options = plan_options(db.as_mut(), &current, &desired, *non_destructive, *allow_skip)?;
-            let mut plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
+            let recorded = state::read_feature_stages(db.as_mut())?;
+            let steps = walk_steps(&recorded, &desired, &current, *allow_skip, *walk || disposable.is_some());
+            let first = match steps.first() {
+                Some(stages) if steps.len() > 1 => {
+                    if out.is_some() {
+                        bail!(
+                            "a walk through several lifecycle stages can't be saved as one plan: each step is \
+                             planned once the one before it is applied. Apply it with `ruin apply{}{}`, or move \
+                             one stage at a time (`ruin feature advance`) and save each plan.",
+                            cli.env_flag(),
+                            if disposable.is_some() { "" } else { " --walk" }
+                        );
+                    }
+                    let first = cli.desired_at(stages)?;
+                    current.rows = ruin_core::data::read(
+                        db.as_mut(),
+                        &ruin_core::data::reads(&current, &first.schema)?,
+                    )?;
+                    first
+                }
+                _ => desired,
+            };
+            let options = plan_options(db.as_mut(), &current, &first, *non_destructive, *allow_skip)?;
+            let mut plan = ruin_core::plan(&current, &first.schema, db.dialect(), &options)?;
             plan.identity = identity.plan_identity();
             if let Some(note) = missing {
                 println!("Note: {note}\n");
             }
-            print_features(&desired.features);
-            print_warnings(&desired);
-            print_migrations(&plan, &cli.env_flag(), &|f| cli.stage_source(f));
+            print_features(&first.features);
+            print_warnings(&first);
+            cli.print_local_overrides()?;
+            let walking = Walk::new(&steps, &recorded, disposable.as_deref());
+            if let Some(w) = &walking {
+                w.print_header(0);
+            }
+            print_migrations(
+                &plan,
+                &cli.env_flag(),
+                &|f| walk_source(&cli, walking.as_ref(), 0, f),
+                walking.is_none(),
+            );
             print_steps(&plan);
             print_plan(&plan);
             print_atomicity(db.dialect(), &plan);
-            if let Some(hazard) = identity.other_checkout_hazard(&plan) {
+            if let Some(w) = &walking {
+                w.print_rest();
+            }
+            let hazard = identity.other_checkout_hazard(&plan);
+            if let Some(hazard) = &hazard {
                 println!("\n{hazard}");
             }
             let failures = failed_checks(db.as_mut(), &plan, !*skip_prechecks)?;
@@ -985,6 +1420,28 @@ fn main() -> Result<()> {
                 }
             }
             let violated = run_prechecks(db.as_mut(), &plan, &current, *skip_prechecks)?;
+            let covered = disposable.is_some() && hazard.is_none();
+            if plan.is_destructive() {
+                let features = destructive_features(&plan);
+                let scoped = if features.is_empty() {
+                    String::new()
+                } else {
+                    format!(", --allow-destructive={} (only those features' changes)", features.join(","))
+                };
+                if covered {
+                    println!(
+                        "\nThis plan deletes data. {}, so `ruin apply` applies it without --allow-destructive.",
+                        disposable.as_deref().unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "\nThis plan deletes data. `ruin apply` will refuse it unless given \
+                         --allow-destructive (apply all){scoped} or --apply-non-destructive (skip those changes)."
+                    );
+                }
+            }
+            let fix = fix_command(&cli, &plan, &steps, &recorded, disposable.is_some(), covered);
+            print_divergence(&plan, &steps, &recorded, &fix);
             if violated > 0 {
                 // Refused like an error (exit 1, with --detailed-exitcode too), and not saved:
                 // applying it would fail on these rows.
@@ -993,23 +1450,11 @@ fn main() -> Result<()> {
                      above), so applying it would fail"
                 );
             }
-            if plan.is_destructive() {
-                let features = destructive_features(&plan);
-                let scoped = if features.is_empty() {
-                    String::new()
-                } else {
-                    format!(", --allow-destructive={} (only those features' changes)", features.join(","))
-                };
-                println!(
-                    "\nThis plan deletes data. `ruin apply` will refuse it unless given \
-                     --allow-destructive (apply all){scoped} or --apply-non-destructive (skip those changes)."
-                );
-            }
             if let Some(out) = out {
                 std::fs::write(out, serde_json::to_string_pretty(&plan)?)?;
                 println!("\nSaved plan to {}. Apply it with: ruin apply {}", out.display(), out.display());
             }
-            if *detailed_exitcode && has_changes(&plan) {
+            if *detailed_exitcode && (has_changes(&plan) || walking.is_some()) {
                 std::process::exit(2);
             }
         }
@@ -1129,12 +1574,18 @@ fn main() -> Result<()> {
             table.print();
         }
 
-        Command::Feature { action: FeatureAction::Set { name, value, plan_only, flags } } => {
-            set_feature(&cli, name, Some(value), &ApplyFlags { plan_only: *plan_only, ..flags.clone() })?;
+        Command::Feature { action: FeatureAction::Set { name, value, plan_only, local, flags } } => {
+            set_feature(
+                &cli,
+                name,
+                Some(value),
+                *local,
+                &ApplyFlags { plan_only: *plan_only, ..flags.clone() },
+            )?;
         }
 
-        Command::Feature { action: FeatureAction::Advance { name, plan_only, flags } } => {
-            set_feature(&cli, name, None, &ApplyFlags { plan_only: *plan_only, ..flags.clone() })?;
+        Command::Feature { action: FeatureAction::Advance { name, plan_only, local, flags } } => {
+            set_feature(&cli, name, None, *local, &ApplyFlags { plan_only: *plan_only, ..flags.clone() })?;
         }
 
         Command::Feature { action: FeatureAction::Finish { name, yes, force, check_db } } => {
@@ -1176,7 +1627,9 @@ enum Applied {
 
 /// `ruin apply`: plans (or loads `plan_file`), shows the plan, enforces the checks and the
 /// destructive-change gate, confirms, and applies. `rerun` is the command to suggest in
-/// messages (`ruin apply`, `ruin feature advance f -e prod`).
+/// messages (`ruin apply`, `ruin feature advance f -e prod`). A lifecycle feature more than one
+/// stage behind is walked through each stage in turn (with `--walk`, or in a disposable
+/// environment): one plan per stage, each made once the one before it is applied.
 fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &str) -> Result<Applied> {
     // A saved plan was made against an existing database, unless it was planned from nothing
     // (a SQLite file that didn't exist yet); only those and a fresh apply create one.
@@ -1187,136 +1640,239 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     };
     let mut db = if creates { connect_or_create(&url)? } else { connect(&url)? };
     let mut current = state::current_state(db.as_mut())?;
-    let (plan, identity) = match plan_file {
-        Some(path) => {
-            if flags.apply_non_destructive {
-                bail!(
-                    "--apply-non-destructive cannot filter a saved plan; \
-                     re-plan with `ruin plan --non-destructive --out <file>`"
-                );
-            }
-            let plan = load_plan(path, db.dialect())?;
-            current.rows = ruin_core::data::read(db.as_mut(), &plan.data_reads)?;
-            plan.verify_against(&current)?;
-            plan.verify_stages(&state::read_feature_stages(db.as_mut())?)?;
-            let identity = match &plan.identity {
-                // Checked (or overridden with --reclaim) when the plan was made; it only has to
-                // be the same database, with the same claim, now.
-                Some(planned) => {
-                    let recorded = identity::read(db.as_mut())?;
-                    plan.verify_identity(recorded.as_ref())?;
-                    let me = current_stamp(cli, planned.target.env.clone());
-                    IdentityCheck { target: Some(planned.target.clone()), recorded, me }
-                }
-                None => check_identity(cli, db.as_mut(), &current, flags.reclaim, "apply")?,
-            };
-            (plan, identity)
-        }
-        None => {
-            let identity = check_identity(cli, db.as_mut(), &current, flags.reclaim, "apply")?;
-            let desired = cli.desired()?;
-            current.rows =
-                ruin_core::data::read(db.as_mut(), &ruin_core::data::reads(&current, &desired.schema)?)?;
-            guard_empty_schema(cli, &desired.schema, &current, flags.allow_empty_schema)?;
-            print_features(&desired.features);
-            print_warnings(&desired);
-            let options =
-                plan_options(db.as_mut(), &current, &desired, flags.apply_non_destructive, flags.allow_skip)?;
-            let mut plan = ruin_core::plan(&current, &desired.schema, db.dialect(), &options)?;
-            plan.identity = identity.plan_identity();
-            (plan, identity)
-        }
-    };
-    let source = |feature: &str| match plan_file {
-        Some(_) => "the plan targets".to_string(),
-        None => cli.stage_source(feature),
-    };
-    print_migrations(&plan, &cli.env_flag(), &source);
-    print_steps(&plan);
-    print_plan(&plan);
-    print_atomicity(db.dialect(), &plan);
-    if let Some(hazard) = identity.other_checkout_hazard(&plan) {
-        println!("\n{hazard}");
-    }
-
-    let failures = failed_checks(db.as_mut(), &plan, !flags.skip_prechecks)?;
-    if !failures.is_empty() && !flags.plan_only {
-        bail!("refusing to apply: checks fail:\n  - {}", failures.join("\n  - "));
-    }
-    // Run again for a saved plan too: the rows may have changed since it was made.
-    let violated = run_prechecks(db.as_mut(), &plan, &current, flags.skip_prechecks)?;
-    if violated > 0 && !flags.plan_only {
-        bail!(
-            "refusing to apply: existing rows violate {violated} constraint(s) the plan adds or tightens (see \
-             above); nothing was changed"
-        );
-    }
-    if flags.plan_only {
-        // Report what applying would need instead of refusing.
-        if violated > 0 {
-            println!("\nTo apply: fix the rows the pre-checks above found first.");
-        }
-        if !failures.is_empty() {
-            println!(
-                "\nTo apply: these checks must pass first (they fail against the database now):\n  - {}",
-                failures.join("\n  - ")
+    let disposable = cli.disposable()?;
+    if let Some(path) = plan_file {
+        if flags.apply_non_destructive {
+            bail!(
+                "--apply-non-destructive cannot filter a saved plan; \
+                 re-plan with `ruin plan --non-destructive --out <file>`"
             );
         }
-        if violated > 0 || !failures.is_empty() {
+        let plan = load_plan(path, db.dialect())?;
+        current.rows = ruin_core::data::read(db.as_mut(), &plan.data_reads)?;
+        plan.verify_against(&current)?;
+        plan.verify_stages(&state::read_feature_stages(db.as_mut())?)?;
+        let identity = match &plan.identity {
+            // Checked (or overridden with --reclaim) when the plan was made; it only has to
+            // be the same database, with the same claim, now.
+            Some(planned) => {
+                let recorded = identity::read(db.as_mut())?;
+                plan.verify_identity(recorded.as_ref())?;
+                let me = current_stamp(cli, planned.target.env.clone());
+                IdentityCheck { target: Some(planned.target.clone()), recorded, me }
+            }
+            None => check_identity(cli, db.as_mut(), &current, flags.reclaim, "apply")?,
+        };
+        let run =
+            Run { flags, rerun, disposable: disposable.as_deref(), saved: true, env_flag: cli.env_flag() };
+        return run.execute(
+            db.as_mut(),
+            &plan,
+            &current,
+            &identity,
+            &|_| "the plan targets".to_string(),
+            true,
+        );
+    }
+
+    let mut identity = check_identity(cli, db.as_mut(), &current, flags.reclaim, "apply")?;
+    let desired = cli.desired()?;
+    guard_empty_schema(cli, &desired.schema, &current, flags.allow_empty_schema)?;
+    let recorded = state::read_feature_stages(db.as_mut())?;
+    let steps =
+        walk_steps(&recorded, &desired, &current, flags.allow_skip, flags.walk || disposable.is_some());
+    let walking = Walk::new(&steps, &recorded, disposable.as_deref());
+    let total = steps.len().max(1);
+    let run = Run { flags, rerun, disposable: disposable.as_deref(), saved: false, env_flag: cli.env_flag() };
+    let mut outcome = Applied::NoChanges;
+    // Each step of a walk but the last targets its stages; the last, the schema files as loaded.
+    let mut last = Some(desired);
+    let targets = steps.iter().take(total - 1).map(Some).chain([None]);
+    for (i, stages) in targets.enumerate() {
+        let step = match stages {
+            Some(stages) => cli.desired_at(stages)?,
+            None => last.take().expect("one last step"),
+        };
+        if i > 0 {
+            current = state::current_state(db.as_mut())?;
+            identity.recorded = identity::read(db.as_mut())?;
+        }
+        current.rows = ruin_core::data::read(db.as_mut(), &ruin_core::data::reads(&current, &step.schema)?)?;
+        if i == 0 {
+            print_features(&step.features);
+            print_warnings(&step);
+            cli.print_local_overrides()?;
+        }
+        if let Some(w) = &walking {
+            w.print_header(i);
+        }
+        let options =
+            plan_options(db.as_mut(), &current, &step, flags.apply_non_destructive, flags.allow_skip)?;
+        let mut plan = ruin_core::plan(&current, &step.schema, db.dialect(), &options)?;
+        plan.identity = identity.plan_identity();
+        let source = |f: &str| walk_source(cli, walking.as_ref(), i, f);
+        match run.execute(db.as_mut(), &plan, &current, &identity, &source, i + 1 == total) {
+            Err(e) if i > 0 => {
+                println!(
+                    "\nThe walk stopped at step {} of {total}; the steps before it are applied, so the database \
+                     is at a stage it can stay at. Fix the cause below and run `{rerun}` again to go on.",
+                    i + 1
+                );
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+            Ok(Applied::Planned) => {
+                if let Some(w) = &walking {
+                    w.print_rest();
+                }
+                return Ok(Applied::Planned);
+            }
+            Ok(Applied::Cancelled) => return Ok(Applied::Cancelled),
+            Ok(Applied::Done) => outcome = Applied::Done,
+            Ok(Applied::NoChanges) => {}
+        }
+    }
+    Ok(outcome)
+}
+
+/// How one `apply` runs its plan(s).
+struct Run<'a> {
+    flags: &'a ApplyFlags,
+    rerun: &'a str,
+    /// `[env.dev] is disposable (ruin.toml)` when it is.
+    disposable: Option<&'a str>,
+    /// A saved plan (already reviewed: no confirmation).
+    saved: bool,
+    /// ` -e <env>` for suggested commands.
+    env_flag: String,
+}
+
+impl Run<'_> {
+    /// Shows one plan, checks it, confirms and applies it. `source` says where a feature's
+    /// target stage comes from; `last` is false for the steps of a walk before its last, whose
+    /// "next:" guidance would be premature.
+    fn execute(
+        &self,
+        db: &mut dyn Database,
+        plan: &Plan,
+        current: &Schema,
+        identity: &IdentityCheck,
+        source: &dyn Fn(&str) -> String,
+        last: bool,
+    ) -> Result<Applied> {
+        let flags = self.flags;
+        print_migrations(plan, &self.env_flag, source, last);
+        print_steps(plan);
+        print_plan(plan);
+        print_atomicity(db.dialect(), plan);
+        let hazard = identity.other_checkout_hazard(plan);
+        if let Some(hazard) = &hazard {
+            println!("\n{hazard}");
+        }
+        // A disposable environment approves data loss itself, unless the plan asked for
+        // deferral, or the database looks like someone else's.
+        let implied = self.disposable.is_some()
+            && flags.allow_destructive.is_none()
+            && !flags.apply_non_destructive
+            && hazard.is_none();
+        let approved: Option<Vec<String>> =
+            if implied { Some(Vec::new()) } else { flags.allow_destructive.clone() };
+        if plan.is_destructive()
+            && flags.allow_destructive.is_none()
+            && !flags.apply_non_destructive
+            && let Some(disposable) = self.disposable
+        {
+            if implied {
+                println!("\nNote: {disposable}: applying the data loss above without --allow-destructive.");
+            } else {
+                println!(
+                    "\nNote: {disposable}, but this database was last applied from another checkout, so its \
+                     data loss still needs --allow-destructive."
+                );
+            }
+        }
+
+        let failures = failed_checks(db, plan, !flags.skip_prechecks)?;
+        if !failures.is_empty() && !flags.plan_only {
+            bail!("refusing to apply: checks fail:\n  - {}", failures.join("\n  - "));
+        }
+        // Run again for a saved plan too (the rows may have changed since it was made), and for
+        // every step of a walk, against the database as the step before left it.
+        let violated = run_prechecks(db, plan, current, flags.skip_prechecks)?;
+        if violated > 0 && !flags.plan_only {
+            bail!(
+                "refusing to apply: existing rows violate {violated} constraint(s) the plan adds or tightens (see \
+                 above); nothing was changed"
+            );
+        }
+        if flags.plan_only {
+            // Report what applying would need instead of refusing.
+            if violated > 0 {
+                println!("\nTo apply: fix the rows the pre-checks above found first.");
+            }
+            if !failures.is_empty() {
+                println!(
+                    "\nTo apply: these checks must pass first (they fail against the database now):\n  - {}",
+                    failures.join("\n  - ")
+                );
+            }
+            if violated > 0 || !failures.is_empty() {
+                return Ok(Applied::Planned);
+            }
+            if let Err(e) = check_destructive(plan, approved.as_deref(), self.rerun) {
+                println!("\nTo apply: {e}");
+            } else if plan.is_empty() && !moves_stages(plan) {
+                println!("\nNothing to apply.");
+            }
             return Ok(Applied::Planned);
         }
-        if let Err(e) = check_destructive(&plan, flags.allow_destructive.as_deref(), rerun) {
-            println!("\nTo apply: {e}");
-        } else if plan.is_empty() && !moves_stages(&plan) {
-            println!("\nNothing to apply.");
-        }
-        return Ok(Applied::Planned);
-    }
-    check_destructive(&plan, flags.allow_destructive.as_deref(), rerun)?;
+        check_destructive(plan, approved.as_deref(), self.rerun)?;
 
-    if plan.is_empty() && !moves_stages(&plan) {
-        // Nothing to apply, but an unclaimed database is still claimed.
-        identity.record(db.as_mut(), false)?;
-        return Ok(Applied::NoChanges);
+        if plan.is_empty() && !moves_stages(plan) {
+            // Nothing to apply, but an unclaimed database is still claimed.
+            identity.record(db, false)?;
+            return Ok(Applied::NoChanges);
+        }
+        if plan.is_empty() {
+            // Nothing to run, but the stage still moves: record it, or the next move would be
+            // checked against the old stage.
+            state::apply(db, plan)?;
+            identity.record(db, true)?;
+            let stages: Vec<String> = plan
+                .feature_stages
+                .iter()
+                .filter(|(f, s)| plan.recorded_stages.get(*f).copied().unwrap_or(Stage::Off) != **s)
+                .map(|(f, s)| format!("{f} = {s}"))
+                .collect();
+            println!("\nRecorded {} (no schema changes needed).", stages.join(", "));
+            return Ok(Applied::Done);
+        }
+        // A saved plan was already reviewed when it was written.
+        if !self.saved && !flags.auto_approve && !confirm()? {
+            println!("Apply cancelled.");
+            return Ok(Applied::Cancelled);
+        }
+        let report = state::apply(db, plan)?;
+        let s = plan.logical.summary();
+        println!("\nApply complete! {}.", s.describe("added", "changed", "replaced", "destroyed", "run"));
+        identity.record(db, true)?;
+        if !plan.deferred.is_empty() {
+            println!("{} destructive change(s) deferred.", plan.deferred.len());
+        }
+        if report.rows > 0 {
+            println!("Backfilled {} row(s) in {} batch(es).", report.rows, report.batches);
+        }
+        for step in &report.steps {
+            let batches =
+                if step.batches > 1 { format!(" in {} batches", step.batches) } else { String::new() };
+            let resumed = match step.resumed_after {
+                Some(n) => format!(", resuming after batch {n}"),
+                None => String::new(),
+            };
+            println!("Ran step {}: {} row(s){batches}{resumed}.", step.name, step.rows);
+        }
+        Ok(Applied::Done)
     }
-    if plan.is_empty() {
-        // Nothing to run, but the stage still moves: record it, or the next move would be
-        // checked against the old stage.
-        state::apply(db.as_mut(), &plan)?;
-        identity.record(db.as_mut(), true)?;
-        let stages: Vec<String> = plan
-            .feature_stages
-            .iter()
-            .filter(|(f, s)| plan.recorded_stages.get(*f).copied().unwrap_or(Stage::Off) != **s)
-            .map(|(f, s)| format!("{f} = {s}"))
-            .collect();
-        println!("\nRecorded {} (no schema changes needed).", stages.join(", "));
-        return Ok(Applied::Done);
-    }
-    // A saved plan was already reviewed when it was written.
-    if plan_file.is_none() && !flags.auto_approve && !confirm()? {
-        println!("Apply cancelled.");
-        return Ok(Applied::Cancelled);
-    }
-    let report = state::apply(db.as_mut(), &plan)?;
-    let s = plan.logical.summary();
-    println!("\nApply complete! {}.", s.describe("added", "changed", "replaced", "destroyed", "run"));
-    identity.record(db.as_mut(), true)?;
-    if !plan.deferred.is_empty() {
-        println!("{} destructive change(s) deferred.", plan.deferred.len());
-    }
-    if report.rows > 0 {
-        println!("Backfilled {} row(s) in {} batch(es).", report.rows, report.batches);
-    }
-    for step in &report.steps {
-        let batches = if step.batches > 1 { format!(" in {} batches", step.batches) } else { String::new() };
-        let resumed = match step.resumed_after {
-            Some(n) => format!(", resuming after batch {n}"),
-            None => String::new(),
-        };
-        println!("Ran step {}: {} row(s){batches}{resumed}.", step.name, step.rows);
-    }
-    Ok(Applied::Done)
 }
 
 /// The lifecycle features the plan's destructive changes belong to, sorted.
@@ -1496,6 +2052,10 @@ struct FeatureTable {
     project: Option<String>,
     /// Data steps: name -> (when, state per env).
     steps: BTreeMap<String, (Option<String>, Vec<String>)>,
+    /// (feature, env index) whose value comes from ruin.local.toml.
+    local: std::collections::BTreeSet<(String, usize)>,
+    /// Disposable environments, with the file that says so.
+    disposable: Vec<(String, Source)>,
 }
 
 /// Rows of cells, left-aligned in columns.
@@ -1517,8 +2077,18 @@ impl FeatureTable {
         let mut recorded = live.then(Vec::new);
         let mut claims = Vec::new();
         let mut steps: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
+        let mut local = std::collections::BTreeSet::new();
+        let mut disposable = Vec::new();
         for (i, (env_name, env)) in config.env.iter().enumerate() {
-            let overrides = config_feature_values(&env.features, env_name)?;
+            let overrides = config_feature_values(&env.effective_features(), env_name)?;
+            for feature in overrides.keys() {
+                if env.feature_source(feature) == Some(Source::Local) {
+                    local.insert((feature.clone(), i));
+                }
+            }
+            if let Some(source) = env.disposable() {
+                disposable.push((env_name.clone(), source));
+            }
             let loaded =
                 ruin_hcl::load(&env.schema, &overrides).with_context(|| format!("environment {env_name}"))?;
             for (feature, value) in &loaded.features {
@@ -1558,7 +2128,16 @@ impl FeatureTable {
                 row.1.push(cell);
             }
         }
-        Ok(FeatureTable { envs, rows, recorded, claims, project: config.project.clone(), steps })
+        Ok(FeatureTable {
+            envs,
+            rows,
+            recorded,
+            claims,
+            project: config.project.clone(),
+            steps,
+            local,
+            disposable,
+        })
     }
 
     fn stages<'a>(&'a self, values: &'a [FeatureValue]) -> impl Iterator<Item = Stage> + 'a {
@@ -1626,6 +2205,9 @@ impl FeatureTable {
             let mut row = vec![feature.clone(), if *lifecycle { "lifecycle" } else { "flag" }.to_string()];
             for (i, value) in values.iter().enumerate() {
                 let mut cell = value.to_string();
+                if self.local.contains(&(feature.clone(), i)) {
+                    cell.push_str(" (local)");
+                }
                 if let (Some(recorded), FeatureValue::Stage(want)) = (&self.recorded, value) {
                     match &recorded[i] {
                         None => cell.push_str(" (db unreachable)"),
@@ -1644,6 +2226,24 @@ impl FeatureTable {
             grid.push(row);
         }
         print_grid(grid);
+        if !self.local.is_empty() {
+            println!("(local): set in ruin.local.toml, for this checkout only");
+        }
+        if !self.disposable.is_empty() {
+            let envs: Vec<String> = self
+                .disposable
+                .iter()
+                .map(|(env, source)| match source {
+                    Source::Committed => env.clone(),
+                    Source::Local => format!("{env} (local)"),
+                })
+                .collect();
+            println!(
+                "Disposable: {} (destructive changes apply without --allow-destructive; lifecycle features walk \
+                 through stages)",
+                envs.join(", ")
+            );
+        }
         if !self.steps.is_empty() {
             let note = if self.recorded.is_some() { "" } else { " (--live reads each database's record)" };
             println!("\nData steps{note}:");
@@ -1787,19 +2387,20 @@ fn print_diff(path: &Path, old: &str, new: &str) {
 }
 
 /// `ruin feature set` (`value` given) and `ruin feature advance` (`value` is `None`: one stage
-/// past what the database recorded). Writes the value into `[env.X.features]` of ruin.toml, then
-/// applies like `ruin apply`; ruin.toml is put back if that fails or is declined.
-fn set_feature(cli: &Cli, name: &str, value: Option<&str>, flags: &ApplyFlags) -> Result<()> {
+/// past what the database recorded). Writes the value into `[env.X.features]` of ruin.toml (or,
+/// `local`, of ruin.local.toml), then applies like `ruin apply`; the file is put back if that
+/// fails or is declined.
+fn set_feature(cli: &Cli, name: &str, value: Option<&str>, local: bool, flags: &ApplyFlags) -> Result<()> {
     let env = cli.env_name().to_string();
-    let config_path = cli.config.display().to_string();
+    let committed = cli.config.display();
     if !cli.config.exists() {
         bail!(
-            "no {config_path} found; `ruin feature set/advance` records the stage in [env.{env}.features] there"
+            "no {committed} found; `ruin feature set/advance` records the stage in [env.{env}.features] there"
         );
     }
     if !cli.config()?.env.contains_key(&env) {
         let names: Vec<String> = cli.config()?.env.keys().cloned().collect();
-        bail!("{config_path} has no [env.{env}] (environments: {}); choose one with -e", names.join(", "));
+        bail!("{committed} has no [env.{env}] (environments: {}); choose one with -e", names.join(", "));
     }
     if !cli.uses_env() {
         bail!(
@@ -1811,6 +2412,15 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, flags: &ApplyFlags) -
         if ruin_hcl::parse_flag(flag).is_ok_and(|(f, _)| f == name) {
             bail!("-F {flag} would override the value being set; drop it");
         }
+    }
+    let target = if local { cli.local_config_path() } else { cli.config.clone() };
+    let config_path = target.display().to_string();
+    if !local && cli.env_config()?.is_some_and(|e| e.feature_source(name) == Some(Source::Local)) {
+        bail!(
+            "{} sets {name} for {env}, which overrides {config_path}: pass --local to change it there, or \
+             remove it from {0} to follow {config_path}",
+            cli.local_name()
+        );
     }
 
     let desired = cli.desired()?;
@@ -1846,8 +2456,29 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, flags: &ApplyFlags) -
         }
     };
 
-    let old = std::fs::read_to_string(&cli.config).with_context(|| format!("reading {config_path}"))?;
+    let created = !target.exists();
+    let old = if created {
+        String::new()
+    } else {
+        std::fs::read_to_string(&target).with_context(|| format!("reading {config_path}"))?
+    };
     let mut doc: toml_edit::DocumentMut = old.parse().with_context(|| config_path.clone())?;
+    if local {
+        // ruin.local.toml may not have the environment's section yet.
+        let implicit = || {
+            let mut t = toml_edit::Table::new();
+            t.set_implicit(true);
+            toml_edit::Item::Table(t)
+        };
+        if doc.get("env").is_none() {
+            doc.insert("env", implicit());
+        }
+        if let Some(envs) = doc.get_mut("env").and_then(|e| e.as_table_like_mut())
+            && envs.get(&env).is_none()
+        {
+            envs.insert(&env, implicit());
+        }
+    }
     let Some(env_table) =
         doc.get_mut("env").and_then(|e| e.get_mut(&env)).and_then(|e| e.as_table_like_mut())
     else {
@@ -1865,7 +2496,7 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, flags: &ApplyFlags) -
     features.insert(name, toml_edit::Item::Value(new_value));
     let new = doc.to_string();
     if new != old {
-        std::fs::write(&cli.config, &new).with_context(|| format!("writing {config_path}"))?;
+        std::fs::write(&target, &new).with_context(|| format!("writing {config_path}"))?;
         let verb = if flags.plan_only { "Planning" } else { "Set" };
         match previous {
             Some(prev) => {
@@ -1875,16 +2506,26 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, flags: &ApplyFlags) -
             }
             None => println!("{verb} {name} = {describe} in [env.{env}.features] of {config_path}.\n"),
         }
+        if created && !flags.plan_only {
+            println!("Created {config_path}: keep it out of version control (add it to .gitignore).\n");
+        }
     }
 
+    let local_flag = if local { " --local" } else { "" };
     let rerun = match value {
-        Some(raw) => format!("ruin feature set {name} {raw}{rerun_env}"),
-        None => format!("ruin feature advance {name}{rerun_env}"),
+        Some(raw) => format!("ruin feature set {name} {raw}{rerun_env}{local_flag}"),
+        None => format!("ruin feature advance {name}{rerun_env}{local_flag}"),
     };
     let restore = || -> Result<()> {
         if new != old {
-            std::fs::write(&cli.config, &old).with_context(|| format!("restoring {config_path}"))?;
-            if !flags.plan_only {
+            if created {
+                std::fs::remove_file(&target).with_context(|| format!("removing {config_path}"))?;
+            } else {
+                std::fs::write(&target, &old).with_context(|| format!("restoring {config_path}"))?;
+            }
+            if !flags.plan_only && created {
+                println!("\n{config_path} removed again: {name} is back as it was.");
+            } else if !flags.plan_only {
                 println!("\n{config_path} restored: {name} is back as it was.");
             }
         }
@@ -1969,10 +2610,12 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
             edits.push((file, old, new));
         }
     }
-    if cli.config.exists() {
-        let old = std::fs::read_to_string(&cli.config)?;
-        let mut doc: toml_edit::DocumentMut =
-            old.parse().with_context(|| cli.config.display().to_string())?;
+    for config in [cli.config.clone(), cli.local_config_path()] {
+        if !config.exists() {
+            continue;
+        }
+        let old = std::fs::read_to_string(&config)?;
+        let mut doc: toml_edit::DocumentMut = old.parse().with_context(|| config.display().to_string())?;
         if let Some(envs) = doc.get_mut("env").and_then(|e| e.as_table_like_mut()) {
             for (_, env) in envs.iter_mut() {
                 if let Some(features) = env.get_mut("features").and_then(|f| f.as_table_like_mut()) {
@@ -1982,7 +2625,7 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         }
         let new = doc.to_string();
         if new != old {
-            edits.push((cli.config.clone(), old, new));
+            edits.push((config, old, new));
         }
     }
 
@@ -2048,6 +2691,34 @@ mod tests {
 
     fn cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("ruin").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn the_local_config_sits_next_to_the_config() {
+        assert_eq!(cli(&["plan"]).local_config_path(), PathBuf::from("ruin.local.toml"));
+        assert_eq!(
+            cli(&["--config", "deploy/app.toml", "plan"]).local_config_path(),
+            PathBuf::from("deploy/app.local.toml")
+        );
+        let err = Cli::try_parse_from(["ruin", "apply", "--walk", "--allow-skip"]).err().expect("conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn local_settings_override_and_disposable_follows_the_closest_file() {
+        let mut env: EnvConfig =
+            toml::from_str("url = \"sqlite://x\"\nfeatures = { f = \"off\", g = true }").unwrap();
+        assert_eq!(env.disposable(), None);
+        env.local = Some(toml::from_str("disposable = true\nfeatures = { f = \"expand\" }").unwrap());
+        assert_eq!(env.feature_source("f"), Some(Source::Local));
+        assert_eq!(env.feature_source("g"), Some(Source::Committed));
+        assert_eq!(env.feature_source("h"), None);
+        assert_eq!(env.effective_features()["f"].as_str(), Some("expand"));
+        assert_eq!(env.disposable(), Some(Source::Local));
+        // A local `disposable = false` opts this checkout out of a committed `true`.
+        env.disposable = true;
+        env.local = Some(toml::from_str("disposable = false").unwrap());
+        assert_eq!(env.disposable(), None);
     }
 
     #[test]

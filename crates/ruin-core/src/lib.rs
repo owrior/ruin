@@ -17,6 +17,7 @@ pub mod checks;
 pub mod data;
 pub mod dialect;
 pub mod diff;
+pub mod divergence;
 pub mod driver;
 pub mod error;
 pub mod identity;

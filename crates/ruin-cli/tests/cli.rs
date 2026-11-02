@@ -1333,3 +1333,270 @@ table "t" {
     assert!(stderr(&out).contains("existing rows violate 1 constraint(s)"), "{}", stderr(&out));
     assert!(read(dir.join("ruin.toml")).contains("f = \"migrate\""), "ruin.toml restored");
 }
+
+#[test]
+fn walk_applies_each_stage_in_turn() {
+    let dir = project("walk", &sqlite_toml("off"), RECEIPTS);
+    ok(&dir, &["apply", "--auto-approve"]);
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO receipts VALUES (1, 1)")
+        .unwrap();
+    // A teammate moved dev to contract while this database stayed at off.
+    std::fs::write(dir.join("ruin.toml"), sqlite_toml("contract")).unwrap();
+    let out = ruin(&dir, &["plan"]);
+    assert!(stderr(&out).contains("Pass --walk to apply each stage in turn"), "{}", stderr(&out));
+
+    let out = ok(&dir, &["plan", "--walk"]);
+    assert!(out.contains("Walking f off -> expand -> migrate -> contract one stage at a time"), "{out}");
+    assert!(out.contains("Step 1 of 3: f: off -> expand"), "{out}");
+    assert!(
+        out.contains(
+            "f: ruin.toml says contract; step 1 of the walk targets expand; the database recorded off"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("Then step 2: f: expand -> migrate; step 3: f: migrate -> contract."), "{out}");
+    assert!(out.contains("Run: ruin apply --walk"), "{out}");
+    let out = ruin(&dir, &["plan", "--walk", "-o", "plan.json"]);
+    assert!(stderr(&out).contains("can't be saved as one plan"), "{}", stderr(&out));
+    let out = ruin(&dir, &["plan", "--walk", "--detailed-exitcode"]);
+    assert_eq!(out.status.code(), Some(2));
+
+    // Each stage as its own apply: migrate's steps run; the verify gate stops the walk at
+    // migrate, a stage the database can stay at.
+    let out = ruin(&dir, &["apply", "--walk", "--auto-approve"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Ran step stamp") && stdout.contains("Ran step keep"), "{stdout}");
+    assert!(stdout.contains("The walk stopped at step 3 of 3"), "{stdout}");
+    assert!(stderr(&out).contains("f cannot leave migrate"), "{}", stderr(&out));
+    assert!(ok(&dir, &["features", "--live"]).contains("contract (db at migrate: apply pending)"));
+
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("UPDATE receipts SET version = 2")
+        .unwrap();
+    let out = ok(&dir, &["apply", "--walk", "--auto-approve"]);
+    assert!(!out.contains("Walking"), "one stage left: no walk\n{out}");
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+
+    // --allow-skip jumps instead, skipping the steps of the stages in between.
+    let dir = project("walk-skip", &sqlite_toml("off"), RECEIPTS);
+    ok(&dir, &["apply", "--auto-approve"]);
+    std::fs::write(dir.join("ruin.toml"), sqlite_toml("contract")).unwrap();
+    let out = ok(&dir, &["apply", "--allow-skip", "--auto-approve"]);
+    assert!(!out.contains("Ran step stamp"), "{out}");
+}
+
+#[test]
+fn local_overrides_layer_over_ruin_toml() {
+    let dir = project("local", COMMENTED_TOML, RENAME);
+    ok(&dir, &["apply", "--auto-approve"]);
+
+    // Advancing only this checkout's database: ruin.toml stays as committed.
+    let out = ok(&dir, &["feature", "advance", "er", "--local", "--auto-approve"]);
+    assert!(out.contains("Set er = \"expand\" in [env.dev.features] of ruin.local.toml."), "{out}");
+    assert!(out.contains("Created ruin.local.toml: keep it out of version control"), "{out}");
+    assert_eq!(read(dir.join("ruin.toml")), COMMENTED_TOML);
+    assert_eq!(read(dir.join("ruin.local.toml")), "[env.dev.features]\ner = \"expand\"\n");
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("Local overrides (ruin.local.toml, this checkout only): er = expand"), "{out}");
+    assert!(out.contains("er: at expand (the database agrees)"), "{out}");
+    let out = ok(&dir, &["features"]);
+    assert!(out.contains("expand (local)") && out.contains("(local): set in ruin.local.toml"), "{out}");
+
+    // Precedence: -F, then ruin.local.toml, then ruin.toml.
+    std::fs::write(dir.join("ruin.toml"), format!("{COMMENTED_TOML}[env.dev.features]\ner = \"off\"\n"))
+        .unwrap();
+    let out = ok(&dir, &["feature", "set", "er", "migrate", "--local", "--plan-only"]);
+    assert!(out.contains("er: ruin.local.toml says migrate; the database recorded expand"), "{out}");
+    assert!(out.contains("er = migrate (ruin.toml has off)"), "{out}");
+    assert_eq!(read(dir.join("ruin.local.toml")), "[env.dev.features]\ner = \"expand\"\n");
+    let out = ok(&dir, &["-F", "er=off", "plan"]);
+    assert!(out.contains("er: -F sets off"), "{out}");
+    // Writing ruin.toml would be shadowed by the local value.
+    let out = ruin(&dir, &["feature", "advance", "er", "--auto-approve"]);
+    assert!(
+        stderr(&out).contains("ruin.local.toml sets er for dev, which overrides ruin.toml"),
+        "{}",
+        stderr(&out)
+    );
+
+    // The local file holds only per-checkout settings, for environments ruin.toml defines.
+    std::fs::write(dir.join("ruin.local.toml"), "[env.dev]\nurl = \"sqlite://other.db\"\n").unwrap();
+    assert!(stderr(&ruin(&dir, &["plan"])).contains("it may set only features and disposable"));
+    std::fs::write(dir.join("ruin.local.toml"), "[env.staging.features]\ner = \"off\"\n").unwrap();
+    assert!(
+        stderr(&ruin(&dir, &["plan"]))
+            .contains("has [env.staging], but ruin.toml defines no such environment")
+    );
+
+    // finish cleans the feature out of the local file too.
+    std::fs::write(dir.join("ruin.toml"), format!("{COMMENTED_TOML}[env.dev.features]\ner = \"contract\"\n"))
+        .unwrap();
+    std::fs::write(dir.join("ruin.local.toml"), "[env.dev.features]\ner = \"contract\"\n").unwrap();
+    ok(&dir, &["feature", "finish", "er", "--yes", "--force"]);
+    assert!(!read(dir.join("ruin.local.toml")).contains("er ="));
+}
+
+#[test]
+fn disposable_environments_apply_data_loss_and_walk() {
+    let toml = |extra: &str| format!("[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n{extra}");
+    let dir = project("disposable", &toml(""), &format!("{ONE_TABLE}{OTHER_TABLE}"));
+    ok(&dir, &["apply", "--auto-approve"]);
+    std::fs::write(dir.join("schema/s.hcl"), ONE_TABLE).unwrap();
+
+    // The local file can't make an environment disposable unless ruin.toml allows it.
+    std::fs::write(dir.join("ruin.local.toml"), "[env.dev]\ndisposable = true\n").unwrap();
+    let err = stderr(&ruin(&dir, &["plan"]));
+    assert!(err.contains("must not make a shared database disposable"), "{err}");
+    std::fs::write(dir.join("ruin.toml"), toml("allow_local_disposable = true\n")).unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(
+        out.contains(
+            "[env.dev] is disposable (ruin.local.toml), so `ruin apply` applies it without --allow-destructive"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("The database has objects the schema files don't declare: table u."), "{out}");
+    assert!(out.contains("To match these files: ruin apply\n"), "{out}");
+    // Deferring still defers when asked.
+    let out = ok(&dir, &["apply", "--auto-approve", "--apply-non-destructive"]);
+    assert!(out.contains("Deferred destructive changes") && out.contains("drop table u"), "{out}");
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("Note: [env.dev] is disposable (ruin.local.toml): applying the data loss"), "{out}");
+    assert!(out.contains("1 destroyed"), "{out}");
+
+    // Committed `disposable = true` walks lifecycle features without --walk.
+    let stage = |s: &str| format!("{}disposable = true\n[env.dev.features]\ner = \"{s}\"\n", toml(""));
+    let dir = project("disposable-walk", &stage("off"), RENAME);
+    ok(&dir, &["apply", "--auto-approve"]);
+    std::fs::write(dir.join("ruin.toml"), stage("contract")).unwrap();
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(
+        out.contains("as successive applies would ([env.dev] is disposable (ruin.toml)): 3 steps"),
+        "{out}"
+    );
+    assert!(out.contains("Step 3 of 3: er: migrate -> contract"), "{out}");
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+    let out = ok(&dir, &["features"]);
+    assert!(out.contains("Disposable: dev"), "{out}");
+}
+
+#[test]
+fn disposable_does_not_cover_another_checkouts_database() {
+    let mine = project("disposable-mine", "", ONE_TABLE);
+    let db = mine.join("dev.db");
+    std::fs::write(mine.join("ruin.toml"), claimed_toml("tessera", &db)).unwrap();
+    std::fs::write(mine.join("schema/s.hcl"), format!("{ONE_TABLE}{OTHER_TABLE}")).unwrap();
+    ok(&mine, &["apply", "--auto-approve"]);
+
+    let theirs = project("disposable-theirs", "", ONE_TABLE);
+    let toml = claimed_toml("tessera", &db).replace("[env.prod]", "disposable = true\n[env.prod]");
+    std::fs::write(theirs.join("ruin.toml"), toml).unwrap();
+    let out = ruin(&theirs, &["apply", "--auto-approve"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout
+            .contains("last applied from another checkout, so its data loss still needs --allow-destructive"),
+        "{stdout}"
+    );
+    assert!(stderr(&out).contains("refusing to apply: the plan deletes data"), "{}", stderr(&out));
+}
+
+#[test]
+fn plans_say_whether_the_database_is_behind_or_ahead() {
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n";
+    let dir = project("behind", toml, ONE_TABLE);
+    ok(&dir, &["apply", "--auto-approve"]);
+    std::fs::write(dir.join("schema/s.hcl"), format!("{ONE_TABLE}{OTHER_TABLE}")).unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(
+        out.contains("\nYour database is behind the schema files: 1 table to add. Run: ruin apply\n"),
+        "{out}"
+    );
+    let out = ok(&dir, &["-e", "dev", "plan"]);
+    assert!(out.contains("Run: ruin apply -e dev\n"), "{out}");
+    ok(&dir, &["apply", "--auto-approve"]);
+    assert!(!ok(&dir, &["plan"]).contains("behind"));
+
+    // Objects only in the database are named, with the flag dropping them needs.
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("CREATE TABLE experiments (id INT); ALTER TABLE t ADD COLUMN scratch TEXT")
+        .unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(
+        out.contains(
+            "The database has objects the schema files don't declare: table experiments, column t.scratch."
+        ),
+        "{out}"
+    );
+    assert!(out.contains("To match these files: ruin apply --allow-destructive\n"), "{out}");
+    assert!(!out.contains("behind"), "{out}");
+}
+
+#[test]
+fn plans_point_at_finished_features_left_in_the_database() {
+    let dir = project("behind-finished", &sqlite_toml("expand").replace("f = ", "er = "), RENAME);
+    ok(&dir, &["-F", "er=off", "apply", "--auto-approve"]);
+    ok(&dir, &["-F", "er=expand", "apply", "--auto-approve"]);
+    // A teammate finished er; this database is still at expand.
+    std::fs::write(dir.join("ruin.toml"), "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n")
+        .unwrap();
+    std::fs::write(
+        dir.join("schema/s.hcl"),
+        RENAME
+            .replace("feature \"er\" { lifecycle = true }\n", "")
+            .replace("    replaces {\n      column  = column.email\n      feature = er\n    }\n", ""),
+    )
+    .unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("column users.email"), "{out}");
+    assert!(
+        out.contains("recorded lifecycle feature(s) er (at expand) that the schema files no longer declare"),
+        "{out}"
+    );
+}
+
+#[test]
+fn walks_run_the_prechecks_of_every_step() {
+    let dir = project(
+        "walk-precheck",
+        &sqlite_toml("off"),
+        r#"feature "f" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "a" {
+    type  = text
+    until = f
+  }
+  column "b" {
+    type = text
+    null = false
+    from {
+      feature  = f.expand
+      backfill = column.a
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#,
+    );
+    ok(&dir, &["apply", "--auto-approve"]);
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO t (id, a) VALUES (1, 'x'), (7, NULL)")
+        .unwrap();
+    std::fs::write(dir.join("ruin.toml"), sqlite_toml("contract")).unwrap();
+    // Only contract's NOT NULL meets the row the backfills leave NULL: the walk's last step.
+    let out = ruin(&dir, &["apply", "--walk", "--auto-approve", "--allow-destructive=f"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("FAILS  t: b NOT NULL: 1 row is NULL"), "{stdout}");
+    assert!(stdout.contains("The walk stopped at step 3 of 3"), "{stdout}");
+    assert!(stderr(&out).contains("existing rows violate 1 constraint(s)"), "{}", stderr(&out));
+    assert!(ok(&dir, &["features", "--live"]).contains("contract (db at migrate: apply pending)"));
+}

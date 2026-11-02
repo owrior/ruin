@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates.
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind.
 ---
 
 # ruin
@@ -61,6 +61,44 @@ the environment, plus who last applied (env, `user@host`, the ruin.toml path, ti
 - Saved plans carry the claim; applying one refuses if the claim changed since.
 - No `project`: nothing is checked or recorded (a note if the database has a claim).
 
+### Personal databases (`ruin.local.toml`, `disposable`)
+
+When each engineer has their own database under one env name (`dev`, URL from `${VAR}`):
+
+```toml
+# ruin.toml (committed)
+[env.dev]
+url        = "${DEV_DATABASE_URL}"
+disposable = true                 # throwaway: data loss needs no flag, stages walk (below)
+# allow_local_disposable = true   # instead: let each checkout's ruin.local.toml decide
+```
+
+```toml
+# ruin.local.toml (this checkout only; add it to .gitignore)
+[env.dev.features]
+latency_rename = "migrate"        # try a stage on my database without touching ruin.toml
+[env.dev]
+disposable = true                 # refused unless ruin.toml allows it for dev
+```
+
+- Feature precedence: `-F` > ruin.local.toml > ruin.toml > the schema's default. Plans say which
+  (`f: ruin.local.toml says migrate; ...`) and print `Local overrides (...)` while any apply;
+  `ruin features` marks them `(local)`. The local file may set only `features` and `disposable`,
+  for environments ruin.toml defines.
+- `ruin feature advance f --local` / `feature set f S --local` write ruin.local.toml instead of
+  ruin.toml. Without `--local`, changing ruin.toml for a feature the local file overrides is
+  refused (it would have no effect). `feature finish` cleans both files.
+- **`disposable`** implies `--allow-destructive` (a `Note:` says so; hazards are still listed;
+  `--apply-non-destructive` still defers) and `--walk`. It does **not** skip the confirmation
+  (`--auto-approve` as usual), and it does not cover a plan flagged "is this the right database?"
+  (last applied from another checkout). `ruin features` lists `Disposable:` environments.
+- **Behind or ahead:** `ruin plan` ends with one line. `Your database is behind the schema
+  files: 1 table, 2 columns to add; lifecycle f off -> expand. Run: ruin apply -e dev` means
+  applying only catches up (the command includes any flag it needs). `The database has objects
+  the schema files don't declare: table experiments, column t.scratch` means applying drops
+  them: usually another branch's work (apply that branch's files to keep them) or a hand edit;
+  it also points at finished features the database still records.
+
 Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, `verify-ca`,
 `verify-full`, plus `sslrootcert=path`). MySQL URLs take the driver's TLS options
 (`root_cert_path=...`, `danger_accept_invalid_certs=true` for self-signed test servers).
@@ -69,8 +107,8 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 
 | Command | Does |
 |---|---|
-| `ruin plan [-o plan.json] [--non-destructive] [--allow-skip] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL); optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
-| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--allow-skip] [--skip-prechecks]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. Re-runs the constraint pre-checks first. |
+| `ruin plan [-o plan.json] [--non-destructive] [--walk \| --allow-skip] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL), ending with whether the database is behind the files or has objects they don't; optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
+| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--walk \| --allow-skip] [--skip-prechecks]` | Apply. Refuses data loss unless told how to handle it (or the env is `disposable`). A saved plan refuses to run if the database changed since. Re-runs the constraint pre-checks first (each step of a walk). |
 | `ruin init --from-db URL [--project P] [--dir D] [--table GLOB]... [--exclude GLOB]... [--split table\|prefix\|none] [--force]` | Adopt an existing database: write `ruin.toml` (password as `${VAR}`) and split schema files with an `ignore` block, then check they plan clean (exit 0, else 2). Read-only. See "Adopting an existing database". |
 | `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
 | `ruin dump --data TABLE` | Print a `data` block holding TABLE's current rows (keyed by its primary key, else first unique key), to adopt reference data. Repeatable. |
@@ -80,6 +118,7 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 | `ruin feature advance NAME [-e ENV] [apply flags]` | Move a lifecycle feature one stage past what the env's database recorded: writes it into ruin.toml, then applies. |
 | `ruin feature set NAME VALUE [-e ENV] [apply flags]` | Set a stage (or on/off) in ruin.toml, then apply. ruin.toml is restored if the apply fails or is declined. |
 | `ruin feature advance/set ... --plan-only` | Preview the move: plan, checks and the approval it needs (`--allow-destructive=NAME`); nothing applied, ruin.toml unchanged. For pipelines' review step. |
+| `ruin feature advance/set ... --local` | Write the stage into ruin.local.toml (this checkout's database only) instead of ruin.toml. |
 | `ruin feature finish NAME [--yes] [--force] [--check-db]` | Clean up a lifecycle feature once it is at contract everywhere. |
 
 `-F name=value` overrides a feature for one run (`-F comments=off`, `-F email_rename=migrate`).
@@ -90,7 +129,14 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 - On a new SQLite project, `plan` plans from empty without creating the file (a note says
   `apply` will create it). `dump` and other read-only commands error on a missing file.
 - `plan --detailed-exitcode` doesn't relax planning: a lifecycle stage skip is still an error
-  (exit 1), since apply would refuse it too. Add `--allow-skip` to only report.
+  (exit 1), since apply would refuse it too. Add `--walk` (or `--allow-skip`) to only report.
+- **A database more than one stage behind** (a teammate advanced `dev` twice): `ruin apply
+  --walk` applies each stage in turn, as successive applies would (pre-checks, backfills, data steps, verify
+  gates and checks of every stage, each step planned, shown and confirmed after the one before
+  ran); a failing gate stops it at a stage the database can stay at. Default in `disposable`
+  envs; elsewhere explicit, since the pause between stages is when app versions roll.
+  `--allow-skip` instead jumps straight there, skipping the data steps in between. `plan
+  --walk` shows step 1 and lists the rest (can't be saved with `-o`).
 
 ## Schema syntax
 

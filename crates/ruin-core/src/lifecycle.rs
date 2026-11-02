@@ -267,12 +267,58 @@ pub fn transitions<'a>(
             return Err(Error::Schema(format!(
                 "feature {feature}: cannot move from {from} to {to} in one apply. Stages advance one at a \
                  time (off -> expand -> migrate -> contract) so each step stays compatible with the app \
-                 versions running; pass --allow-skip to override"
+                 versions running. Pass --walk to apply each stage in turn now (as successive applies \
+                 would: each stage's backfills, data steps and checks), or --allow-skip to jump straight \
+                 to {to} (skipping the data steps of the stages in between)"
             )));
         }
         out.push(Transition { feature, from, to });
     }
     Ok(out)
+}
+
+/// The stage targets to apply in turn to bring `recorded` to `target` one stage at a time, when
+/// some feature is more than one stage behind its target: each step moves every such feature one
+/// stage forward (and every other feature straight to its target, which is at most one step),
+/// the last step is `target` itself. `None` when one apply suffices, or when a feature would have
+/// to move backwards more than one step, which no walk makes safe (see [`transitions`]).
+///
+/// Walking is what successive applies would do, minus the time between them: every stage's
+/// backfills, data steps, gates and checks run in order, and a failing gate or check stops the
+/// walk at a stage the database can stay at.
+pub fn walk(recorded: &Stages, target: &Stages) -> Option<Vec<Stages>> {
+    let behind = |from: Stage, to: Stage| to > from && from.next() != Some(to);
+    let at = |stages: &Stages, f: &str| stages.get(f).copied().unwrap_or(Stage::Off);
+    let mut needed = false;
+    for (feature, &to) in target {
+        let from = at(recorded, feature);
+        if behind(from, to) {
+            needed = true;
+        } else if to < from && !(from == Stage::Expand && to == Stage::Off) {
+            return None;
+        }
+    }
+    if !needed {
+        return None;
+    }
+    let mut steps = Vec::new();
+    let mut now = recorded.clone();
+    loop {
+        let step: Stages = target
+            .iter()
+            .map(|(feature, &to)| {
+                let from = at(&now, feature);
+                let next = if behind(from, to) { from.next().unwrap_or(to) } else { to };
+                (feature.clone(), next)
+            })
+            .collect();
+        let done = &step == target;
+        now = step.clone();
+        steps.push(step);
+        if done {
+            return Some(steps);
+        }
+    }
 }
 
 /// Backfills to run for these transitions: on entering `expand` (fill existing rows as soon as
@@ -458,6 +504,36 @@ mod tests {
         let err = transitions(&recorded, &stages(&[("f", Stage::Contract)]), false, false).unwrap_err();
         assert!(err.to_string().contains("cannot move from expand to contract"), "{err}");
         assert!(transitions(&recorded, &stages(&[("f", Stage::Contract)]), false, true).is_ok());
+    }
+
+    #[test]
+    fn walks_go_one_stage_at_a_time() {
+        let recorded = stages(&[("f", Stage::Off), ("g", Stage::Migrate), ("h", Stage::Expand)]);
+        // Within one step of the target everywhere: no walk.
+        let target = stages(&[("f", Stage::Expand), ("g", Stage::Contract), ("h", Stage::Off)]);
+        assert_eq!(walk(&recorded, &target), None);
+        // f is three stages behind: three steps, g and h moving in the first.
+        let target = stages(&[("f", Stage::Contract), ("g", Stage::Contract), ("h", Stage::Off)]);
+        let steps = walk(&recorded, &target).unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                stages(&[("f", Stage::Expand), ("g", Stage::Contract), ("h", Stage::Off)]),
+                stages(&[("f", Stage::Migrate), ("g", Stage::Contract), ("h", Stage::Off)]),
+                target.clone(),
+            ]
+        );
+        for pair in std::iter::once(&recorded).chain(&steps).collect::<Vec<_>>().windows(2) {
+            assert!(transitions(pair[0], pair[1], false, false).is_ok());
+        }
+        // A feature not recorded at all starts from off.
+        let steps = walk(&Stages::new(), &stages(&[("f", Stage::Migrate)])).unwrap();
+        assert_eq!(steps.len(), 2);
+        // Backwards past expand -> off is never walked.
+        let recorded = stages(&[("f", Stage::Off), ("g", Stage::Contract)]);
+        assert_eq!(walk(&recorded, &stages(&[("f", Stage::Contract), ("g", Stage::Expand)])), None);
+        let err = transitions(&recorded, &stages(&[("f", Stage::Migrate)]), false, false).unwrap_err();
+        assert!(err.to_string().contains("--walk"), "{err}");
     }
 
     #[test]
