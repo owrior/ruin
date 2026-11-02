@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::{Cells, Value, row_label};
 use crate::lifecycle::{BackfillSource, Stage};
-use crate::schema::{Check, Column, Enum, ForeignKey, Index, PrimaryKey, SyncTrigger, Table, Unique, View};
+use crate::schema::{
+    Check, Column, Enum, ForeignKey, Index, PrimaryKey, Role, SyncTrigger, Table, Unique, View,
+};
 use crate::steps::{Action, DataStep, KeyColumn};
 use crate::types::LogicalType;
 
@@ -269,6 +271,41 @@ pub enum LogicalOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
+    /// Create a role, which this database then manages (see `roles`).
+    CreateRole {
+        role: Role,
+    },
+    /// Manage a role created outside ruin from now on, setting `login` where it differs
+    /// (`from_login`).
+    AdoptRole {
+        role: Role,
+        from_login: bool,
+    },
+    AlterRole {
+        name: String,
+        login: bool,
+    },
+    /// Drop a managed role the schema files no longer declare (after revoking its privileges
+    /// here).
+    DropRole {
+        role: Role,
+    },
+    /// Stop managing a role the schema files no longer declare without dropping it, because
+    /// something outside the plan still uses it (`why`). Its privileges here are revoked.
+    ReleaseRole {
+        name: String,
+        why: Vec<String>,
+    },
+    GrantPrivileges {
+        role: String,
+        object: String,
+        privileges: Vec<String>,
+    },
+    RevokePrivileges {
+        role: String,
+        object: String,
+        privileges: Vec<String>,
+    },
 }
 
 /// A column converted by `RecreateEnum`, with the default to restore afterwards.
@@ -294,6 +331,8 @@ pub enum Hazard {
     Fills(String),
     /// A data step changes rows (not destructive: plain `apply` runs it).
     WritesData(String),
+    /// A role loses privileges: whatever uses it may stop working (not destructive).
+    RevokesAccess(String),
 }
 
 impl Hazard {
@@ -310,6 +349,7 @@ impl fmt::Display for Hazard {
             Hazard::MayFail(d) => write!(f, "may fail: {d}"),
             Hazard::Fills(d) => write!(f, "fills existing rows: {d}"),
             Hazard::WritesData(d) => write!(f, "writes data: {d}"),
+            Hazard::RevokesAccess(d) => write!(f, "revokes access: {d}"),
         }
     }
 }
@@ -429,6 +469,11 @@ impl LogicalOp {
                 _ => &step.name,
             },
             LogicalOp::VerifyStep { name, .. } => name,
+            LogicalOp::CreateRole { role }
+            | LogicalOp::AdoptRole { role, .. }
+            | LogicalOp::DropRole { role } => &role.name,
+            LogicalOp::AlterRole { name, .. } | LogicalOp::ReleaseRole { name, .. } => name,
+            LogicalOp::GrantPrivileges { object, .. } | LogicalOp::RevokePrivileges { object, .. } => object,
             LogicalOp::RenameColumn { table, .. }
             | LogicalOp::Backfill { table, .. }
             | LogicalOp::RewriteValues { table, .. }
@@ -533,6 +578,14 @@ impl LogicalOp {
             LogicalOp::DeleteRow { table, key } => {
                 vec![Hazard::DataLoss(format!("deletes row {} (prune = true)", row_label(table, key)))]
             }
+            LogicalOp::DropRole { role } => vec![Hazard::DataLoss(format!(
+                "drops role {}: whatever connects as it stops working, and a password set outside ruin is lost",
+                role.name
+            ))],
+            LogicalOp::RevokePrivileges { role, object, privileges } => vec![Hazard::RevokesAccess(format!(
+                "{role} can no longer {} {object}; whatever relies on it fails",
+                privilege_verbs(privileges)
+            ))],
             LogicalOp::RunStep { step, batch_size, .. } => match &step.action {
                 Action::Sql { sql } => {
                     let mut hazards = Vec::new();
@@ -692,6 +745,8 @@ impl LogicalOp {
             | LogicalOp::CreateView { .. }
             | LogicalOp::CreateEnum { .. }
             | LogicalOp::AddEnumValue { .. }
+            | LogicalOp::CreateRole { .. }
+            | LogicalOp::GrantPrivileges { .. }
             | LogicalOp::InsertRow { .. } => '+',
             LogicalOp::DropTable { .. }
             | LogicalOp::DropColumn { .. }
@@ -702,6 +757,8 @@ impl LogicalOp {
             | LogicalOp::DropSync { .. }
             | LogicalOp::DropView { .. }
             | LogicalOp::DropEnum { .. }
+            | LogicalOp::DropRole { .. }
+            | LogicalOp::RevokePrivileges { .. }
             | LogicalOp::DeleteRow { .. } => '-',
             LogicalOp::AlterColumn { .. }
             | LogicalOp::SetPrimaryKey { .. }
@@ -712,6 +769,9 @@ impl LogicalOp {
             | LogicalOp::RenameEnumValue { .. }
             | LogicalOp::RewriteValues { .. }
             | LogicalOp::UpdateRow { .. }
+            | LogicalOp::AdoptRole { .. }
+            | LogicalOp::AlterRole { .. }
+            | LogicalOp::ReleaseRole { .. }
             | LogicalOp::ReplaceCheck { widening: true, .. } => '~',
             LogicalOp::VerifyFilled { .. }
             | LogicalOp::VerifyEvaluates { .. }
@@ -792,6 +852,33 @@ impl LogicalOp {
                 (format!("verify step {name}"), lines)
             }
             LogicalOp::RenameTable { from, to } => (format!("rename table {from} -> {to}"), Vec::new()),
+            LogicalOp::CreateRole { role } => {
+                (format!("create role {}", role.name), vec![login_line(role.login)])
+            }
+            LogicalOp::AdoptRole { role, from_login } => {
+                let mut lines =
+                    vec!["exists, created outside ruin: this database manages it from now on".to_string()];
+                if *from_login != role.login {
+                    lines.push(format!("login {from_login} -> {}", role.login));
+                }
+                (format!("adopt role {}", role.name), lines)
+            }
+            LogicalOp::AlterRole { name, login } => {
+                (format!("alter role {name}"), vec![format!("login {} -> {login}", !login)])
+            }
+            LogicalOp::DropRole { role } => (format!("drop role {}", role.name), Vec::new()),
+            LogicalOp::ReleaseRole { name, why } => {
+                let mut lines = vec!["no longer declared; not dropped, because it".to_string()];
+                lines.extend(why.iter().map(|w| format!("  {w}")));
+                lines.push("this database stops managing it".into());
+                (format!("release role {name}"), lines)
+            }
+            LogicalOp::GrantPrivileges { role, object, privileges } => {
+                (format!("grant {} on {object} to {role}", privileges.join(", ")), Vec::new())
+            }
+            LogicalOp::RevokePrivileges { role, object, privileges } => {
+                (format!("revoke {} on {object} from {role}", privileges.join(", ")), Vec::new())
+            }
             LogicalOp::Backfill { table, column, source, batch_size, .. } => (
                 format!("backfill {table}.{column}"),
                 vec![match source {
@@ -1007,6 +1094,24 @@ impl LogicalOp {
 /// Plan detail for constraints added `NOT VALID` and validated afterwards.
 const VALIDATED_SEPARATELY: &str =
     "existing rows validated afterwards, without blocking writes (outside the plan's transaction)";
+
+fn login_line(login: bool) -> String {
+    if login { "login (no password: set one outside ruin)".into() } else { "no login".into() }
+}
+
+/// `select from, insert into` for a hazard line.
+fn privilege_verbs(privileges: &[String]) -> String {
+    let verbs: Vec<String> = privileges
+        .iter()
+        .map(|p| match p.as_str() {
+            "select" | "delete" => format!("{p} from"),
+            "insert" => "insert into".to_string(),
+            "update" | "truncate" => p.clone(),
+            other => format!("use {other} on"),
+        })
+        .collect();
+    verbs.join(" or ")
+}
 
 fn enum_name(c: &Column) -> Option<&str> {
     match &c.ty {

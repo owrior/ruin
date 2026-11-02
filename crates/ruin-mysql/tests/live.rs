@@ -59,6 +59,10 @@ impl Database for TempDb {
     fn run_step_unit(&mut self, unit: &ruin_core::steps::StepUnit<'_>) -> Result<u64> {
         self.db.run_step_unit(unit)
     }
+
+    fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
+        self.db.read_roles(managed)
+    }
 }
 
 impl Drop for TempDb {

@@ -68,6 +68,10 @@ pub struct Plan {
     /// value changes, lifecycle features whose stage moves, and features without a row yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feature_changes: Vec<crate::features::Change>,
+    /// What the plan leaves out of the schema files and why (role and grant blocks on an engine
+    /// without roles).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// A change that deletes data, with the lifecycle features it belongs to (none for a change no
@@ -151,6 +155,10 @@ pub enum Deferred {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         reason: String,
     },
+    /// A managed role the schema files no longer declare.
+    DropRole {
+        role: String,
+    },
 }
 
 impl fmt::Display for Deferred {
@@ -170,6 +178,7 @@ impl fmt::Display for Deferred {
             Deferred::DeleteRow { row, .. } => write!(f, "delete row {row}"),
             Deferred::Step { name, reason } if reason.is_empty() => write!(f, "run step {name}"),
             Deferred::Step { name, reason } => write!(f, "run step {name} ({reason})"),
+            Deferred::DropRole { role } => write!(f, "drop role {role}"),
         }
     }
 }
@@ -292,6 +301,34 @@ pub fn plan(
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
     crate::ignore::check_plan(&logical, &current_n.unmanaged)?;
+    // Roles and privileges once the tables and views are in place.
+    let mut notes = Vec::new();
+    if dialect.capabilities().roles {
+        let roles = crate::roles::plan(
+            &current_n,
+            &desired_n,
+            desired,
+            &logical,
+            dialect,
+            options.defer_destructive,
+        )?;
+        deferred.extend(roles.deferred);
+        for op in roles.ops {
+            logical.nodes.push(crate::logical::Node {
+                op,
+                deps: Vec::new(),
+                hazards: Vec::new(),
+                feature: None,
+            });
+            let i = logical.nodes.len() - 1;
+            logical.nodes[i].deps = crate::roles::deps(&logical.nodes, i);
+        }
+    } else if !desired.roles.is_empty() || !desired.grants.is_empty() {
+        notes.push(format!(
+            "role and grant blocks are left out: {} has no roles or privileges",
+            dialect.name()
+        ));
+    }
     // Rows go in once the schema is in its final shape (see `data::diff` for their own order).
     let (row_ops, row_deferred) = crate::data::diff(&current.rows, desired, options.defer_destructive)?;
     logical.nodes.extend(LogicalPlan::from_ops(row_ops).nodes);
@@ -382,6 +419,7 @@ pub fn plan(
         identity: None,
         data_reads,
         steps: steps.states,
+        notes,
     })
 }
 
@@ -513,8 +551,19 @@ fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dial
     deferred
 }
 
+/// What a saved plan checks has not changed. Roles this database does not manage (the server's
+/// others, which come and go with other databases) and their privileges are left out: a plan
+/// that adopts or creates one fails at apply if it changed, without harm.
 pub fn fingerprint(schema: &Schema) -> String {
-    let json = serde_json::to_vec(schema).expect("schema serializes");
+    let mut schema = std::borrow::Cow::Borrowed(schema);
+    if schema.roles.values().any(|r| !r.managed) {
+        let s = schema.to_mut();
+        s.roles.retain(|_, r| r.managed);
+        let roles = std::mem::take(&mut s.roles);
+        s.grants.retain(|g| roles.contains_key(&g.role));
+        s.roles = roles;
+    }
+    let json = serde_json::to_vec(&*schema).expect("schema serializes");
     Sha256::digest(&json).iter().map(|b| format!("{b:02x}")).collect()
 }
 

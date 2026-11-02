@@ -1339,6 +1339,9 @@ fn print_plan(plan: &Plan, dialect: &dyn Dialect) {
             print!("{}", plan.physical.to_sql());
         }
     }
+    for note in &plan.notes {
+        println!("\nNote: {note}.");
+    }
     if !plan.deferred.is_empty() {
         println!("\nDeferred destructive changes (not in this plan):");
         for d in &plan.deferred {

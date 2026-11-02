@@ -63,6 +63,10 @@ impl Database for TempDb {
     fn run_step_unit(&mut self, unit: &ruin_core::steps::StepUnit<'_>) -> Result<u64> {
         self.db.run_step_unit(unit)
     }
+
+    fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
+        self.db.read_roles(managed)
+    }
 }
 
 impl Drop for TempDb {
@@ -177,7 +181,9 @@ fn adopt(legacy: &str) -> String {
     use ruin_core::{PlanOptions, plan};
     let (db, schema) = introspect_legacy(legacy);
     let schema = schema.unwrap_or_else(|e| panic!("{e}"));
-    let dumped = ruin_hcl::to_hcl(&schema);
+    // The server's roles are not this database's (`dump` writes only those it manages).
+    let dumped =
+        ruin_hcl::to_hcl(&Schema { roles: Default::default(), grants: Default::default(), ..schema.clone() });
     let desired = ruin_hcl::parse_str(&dumped).unwrap_or_else(|e| panic!("{e}\n{dumped}"));
     let replan = plan(&schema, &desired, db.dialect(), &PlanOptions::default()).unwrap();
     assert!(replan.is_empty(), "dump does not match its database:\n{}\n{dumped}", replan.logical.explain());
@@ -585,6 +591,12 @@ fn init_adopts_a_legacy_database() {
            SELECT e.id, u.email FROM legacy_events e JOIN users u ON u.id = e.user_id;",
     )
     .unwrap();
+    // A read-only role made by hand, as deploy scripts do: init points it out, and leaves it alone.
+    let reader = format!("ruin_init_reader_{}", std::process::id());
+    db.execute_script(&format!(
+        "CREATE ROLE \"{reader}\" LOGIN; GRANT SELECT ON users, orders TO \"{reader}\""
+    ))
+    .unwrap();
     let password = url_password(&url);
     let secret = format!(":{password}@");
 
@@ -620,6 +632,7 @@ fn init_adopts_a_legacy_database() {
     assert!(stderr.contains("index users.users_email_lower"), "{stderr}");
     assert!(stdout.contains("Other migration tools: Alembic (alembic_version)"), "{stdout}");
     assert!(stdout.contains("(\"No changes\")"), "{stdout}");
+    assert!(stdout.contains(&format!("  - {reader}: select on orders, users")), "{stdout}");
 
     // Read-only: not claimed, no ruin table.
     assert_eq!(
@@ -637,6 +650,7 @@ fn init_adopts_a_legacy_database() {
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     let version = db.query_scalar("SELECT version_num FROM alembic_version").unwrap();
     assert_eq!(version.as_deref(), Some("ae1027a6acf"));
+    db.execute_script(&format!("DROP OWNED BY \"{reader}\"; DROP ROLE \"{reader}\"")).unwrap();
 }
 
 /// From Postgres 16 the values a type change would fail on are counted beforehand
@@ -741,58 +755,101 @@ fn declared_locks_match_pg_locks() {
                 }
                 _ => {}
             }
-            // Names as they were before the statement (it may drop or rename the relation).
-            let names = db
-                .query_rows(
-                    "SELECT oid::text, relname FROM pg_class WHERE relkind IN ('r', 'v') \
-                     AND relnamespace = current_schema()::regnamespace",
-                )
-                .unwrap();
-            db.execute_script("BEGIN").unwrap();
-            match step.kind {
-                StepKind::Check { .. } => {
-                    db.query_scalar(&step.sql).unwrap_or_else(|e| panic!("{name}: {}: {e}", step.sql));
-                }
-                _ => db.execute_script(&step.sql).unwrap_or_else(|e| panic!("{name}: {}: {e}", step.sql)),
-            }
-            let held = db
-                .query_rows(
-                    "SELECT relation::oid::text, mode FROM pg_locks \
-                     WHERE pid = pg_backend_pid() AND granted AND relation IS NOT NULL",
-                )
-                .unwrap();
-            db.execute_script("COMMIT").unwrap();
-            let held: Vec<(String, String)> = held
-                .into_iter()
-                .filter_map(|r| {
-                    let name = names.iter().find(|n| n[0] == r[0])?[1].clone()?;
-                    Some((name, r[1].clone()?))
-                })
-                .collect();
-            for lock in &step.locks {
-                let (mode, _) = pg_lock_mode(&lock.mode);
-                assert!(
-                    held.contains(&(lock.table.clone(), mode.clone())),
-                    "{name}: `{}` declares {mode} on {} but holds {held:?}",
-                    step.sql,
-                    lock.table
-                );
-            }
-            for (table, mode) in held.iter().filter(|(t, _)| existing.contains(t)) {
-                let strength = PG_MODES.iter().position(|m| m == mode).unwrap();
-                let declared =
-                    step.locks.iter().filter(|l| &l.table == table).map(|l| pg_lock_mode(&l.mode).1).max();
-                // Reading and writing rows (up to ROW EXCLUSIVE) waits for no one at the table
-                // level; reference rows don't declare it.
-                assert!(
-                    strength <= 2 || declared.is_some_and(|d| d >= strength),
-                    "{name}: `{}` holds {mode} on {table} but declares {:?}",
-                    step.sql,
-                    step.locks
-                );
-            }
+            check_locks(&mut *db, &name, step, &existing);
             checked += 1;
         }
     }
     assert!(checked > 50, "only {checked} statements checked");
+}
+
+/// Runs `step` in a transaction of its own: Postgres holds the locks it declares, and on the
+/// tables and views in `existing` none stronger than the strongest it declares there (row reads
+/// and writes aside).
+fn check_locks(db: &mut dyn Database, name: &str, step: &ruin_core::Step, existing: &[String]) {
+    use ruin_core::physical::StepKind;
+    // Names as they were before the statement (it may drop or rename the relation).
+    let names = db
+        .query_rows(
+            "SELECT oid::text, relname FROM pg_class WHERE relkind IN ('r', 'v') \
+             AND relnamespace = current_schema()::regnamespace",
+        )
+        .unwrap();
+    db.execute_script("BEGIN").unwrap();
+    match step.kind {
+        StepKind::Check { .. } => {
+            db.query_scalar(&step.sql).unwrap_or_else(|e| panic!("{name}: {}: {e}", step.sql));
+        }
+        _ => db.execute_script(&step.sql).unwrap_or_else(|e| panic!("{name}: {}: {e}", step.sql)),
+    }
+    let held = db
+        .query_rows(
+            "SELECT relation::oid::text, mode FROM pg_locks \
+             WHERE pid = pg_backend_pid() AND granted AND relation IS NOT NULL",
+        )
+        .unwrap();
+    db.execute_script("COMMIT").unwrap();
+    let held: Vec<(String, String)> = held
+        .into_iter()
+        .filter_map(|r| {
+            let name = names.iter().find(|n| n[0] == r[0])?[1].clone()?;
+            Some((name, r[1].clone()?))
+        })
+        .collect();
+    for lock in &step.locks {
+        let (mode, _) = pg_lock_mode(&lock.mode);
+        assert!(
+            held.contains(&(lock.table.clone(), mode.clone())),
+            "{name}: `{}` declares {mode} on {} but holds {held:?}",
+            step.sql,
+            lock.table
+        );
+    }
+    for (table, mode) in held.iter().filter(|(t, _)| existing.contains(t)) {
+        let strength = PG_MODES.iter().position(|m| m == mode).unwrap();
+        let declared = step.locks.iter().filter(|l| &l.table == table).map(|l| pg_lock_mode(&l.mode).1).max();
+        // Reading and writing rows (up to ROW EXCLUSIVE) waits for no one at the table
+        // level; reference rows don't declare it.
+        assert!(
+            strength <= 2 || declared.is_some_and(|d| d >= strength),
+            "{name}: `{}` holds {mode} on {table} but declares {:?}",
+            step.sql,
+            step.locks
+        );
+    }
+}
+
+/// Granting and revoking, on a table and a view, take the locks they declare (none before
+/// Postgres 18, `ACCESS SHARE` from 18), and creating and dropping a role none.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn role_and_grant_locks_match_pg_locks() {
+    use ruin_core::{PlanOptions, plan};
+    let mut db = fresh_db();
+    let role = format!("ruin_locks_{}", std::process::id());
+    let base =
+        "table \"t\" {\n  column \"id\" { type = int }\n}\nview \"v\" {\n  sql = \"SELECT id FROM t\"\n}\n";
+    let with = |privileges: Option<&str>| {
+        let mut src = base.to_string();
+        if let Some(privileges) = privileges {
+            src.push_str(&format!(
+                "role \"{role}\" {{\n  login = false\n}}\n\
+                 grant {{\n  role = role.{role}\n  privileges = [{privileges}]\n  on = [table.t, view.v]\n}}\n"
+            ));
+        }
+        ruin_hcl::parse_str(&src).unwrap()
+    };
+    ruin_testkit::apply_converged(&mut *db, &with(None), &PlanOptions::default());
+    let mut checked = 0;
+    for desired in [with(Some("\"select\", \"insert\"")), with(Some("\"select\"")), with(None)] {
+        let current = ruin_core::state::current_state_for(&mut *db, &desired).unwrap();
+        let existing: Vec<String> = current.tables.keys().chain(current.views.keys()).cloned().collect();
+        let plan = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+        for step in &plan.physical.steps {
+            check_locks(&mut *db, "roles", step, &existing);
+            checked += 1;
+        }
+        // Recorded, as an apply would.
+        ruin_core::roles::record(&mut *db, &plan.logical).unwrap();
+    }
+    assert_eq!(checked, 8, "create role, 2 grants; 2 revokes; 2 revokes, drop role");
 }

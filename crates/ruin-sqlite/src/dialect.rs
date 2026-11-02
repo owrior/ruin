@@ -244,6 +244,8 @@ impl Dialect for SqliteDialect {
             rename_rewrites_checks: true,
             rename_constraint: false,
             validate_constraints_separately: false,
+            roles: false,
+            grants_follow_objects: false,
         }
     }
 
@@ -295,6 +297,14 @@ impl Dialect for SqliteDialect {
             | LogicalOp::AddEnumValue { .. }
             | LogicalOp::RecreateEnum { .. }
             | LogicalOp::RenameEnumValue { .. } => true,
+            // Never planned: SQLite has no roles.
+            LogicalOp::CreateRole { .. }
+            | LogicalOp::AdoptRole { .. }
+            | LogicalOp::AlterRole { .. }
+            | LogicalOp::DropRole { .. }
+            | LogicalOp::ReleaseRole { .. }
+            | LogicalOp::GrantPrivileges { .. }
+            | LogicalOp::RevokePrivileges { .. } => true,
             // https://www.sqlite.org/lang_altertable.html#altertabaddcol
             LogicalOp::AddColumn { column, .. } => {
                 !column.identity

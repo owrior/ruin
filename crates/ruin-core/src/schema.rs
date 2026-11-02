@@ -49,6 +49,58 @@ pub struct Schema {
     /// the fingerprint, so a saved plan goes stale when a flag is flipped in between.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub feature_records: BTreeMap<String, crate::features::Record>,
+    /// Desired state: roles declared in `role` blocks. Current state: every role (Postgres) or
+    /// `'name'@'%'` account (MySQL) on the server, those this database manages marked
+    /// [`Role::managed`] (see [`crate::roles`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, Role>,
+    /// Desired state: privileges declared in `grant` blocks. Current state: privileges held on
+    /// this database's tables and views by any role but the object's owner.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub grants: std::collections::BTreeSet<Grant>,
+    /// Current state: why roles could not be read (MySQL without access to the `mysql` schema),
+    /// in which case `roles` and `grants` are empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles_unreadable: Option<String>,
+}
+
+/// A database role (Postgres) or account (MySQL, `'name'@'%'`). Roles belong to the server, not
+/// one database: ruin manages a role from each database whose schema files declare it, and drops
+/// one only where nothing outside its plan depends on it (see [`crate::roles`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Role {
+    pub name: String,
+    /// May log in (Postgres `LOGIN`; MySQL: an unlocked account). Passwords are not managed:
+    /// ruin creates a login role with none usable, to be set outside ruin.
+    pub login: bool,
+    /// Current state: this database's `_ruin_meta` records that ruin created or adopted it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
+    /// Current state: why ruin must never alter or drop it (a superuser, the user ruin connects
+    /// as).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<String>,
+    /// Current state, for managed roles: what outside the tables and views ruin manages here
+    /// depends on it (privileges or objects in other databases, ...), which dropping it would
+    /// break or the engine refuses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_by: Vec<String>,
+}
+
+impl Role {
+    pub fn new(name: impl Into<String>, login: bool) -> Self {
+        Role { name: name.into(), login, managed: false, protected: None, held_by: Vec::new() }
+    }
+}
+
+/// One privilege of a role on a table or view: `select`, `insert`, ... (lowercase, as the
+/// engine names it).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Grant {
+    pub role: String,
+    /// The table or view.
+    pub object: String,
+    pub privilege: String,
 }
 
 /// Keeps a column added by a lifecycle feature in step with the column it replaces while old and
@@ -471,6 +523,7 @@ impl Schema {
         }
         problems.extend(crate::ignore::declared_and_ignored(self));
         problems.extend(crate::data::validate(self));
+        problems.extend(crate::roles::validate(self));
         problems.extend(crate::validate::neutral_problems(self));
         if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
     }

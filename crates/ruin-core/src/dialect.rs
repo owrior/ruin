@@ -28,6 +28,13 @@ pub struct Capabilities {
     /// Check and foreign key constraints can be added without checking existing rows and
     /// validated afterwards without blocking writes (Postgres `NOT VALID` + `VALIDATE`).
     pub validate_constraints_separately: bool,
+    /// Roles and table privileges (`role` and `grant` blocks). Without them (SQLite) those blocks
+    /// are left out of plans, with a note.
+    pub roles: bool,
+    /// Privileges belong to the object, not its name: they follow a renamed table and go with a
+    /// dropped one (Postgres). Where they belong to the name (MySQL), a rename leaves them on the
+    /// old name and a drop leaves them behind for a table created under that name later.
+    pub grants_follow_objects: bool,
 }
 
 /// Pure translation layer for one SQL engine *at one version*. No I/O happens here, so
@@ -222,4 +229,11 @@ pub trait Database {
     /// Runs one unit of a data step in one transaction (see [`StepUnit`]), returning the rows
     /// its SQL changed. A failing check, or any error, rolls the unit back.
     fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64>;
+
+    /// The server's roles and the privileges on this database's tables and views (see
+    /// [`crate::roles`]), with what depends on each role in `managed` outside them. Engines
+    /// without roles have none.
+    fn read_roles(&mut self, _managed: &[String]) -> Result<crate::roles::RoleState> {
+        Ok(crate::roles::RoleState::default())
+    }
 }

@@ -1805,3 +1805,54 @@ fn a_lifecycle_enum_value_rename_walks_and_finishes() {
     assert!(!written.contains("rename_values") && !written.contains("feature"), "{written}");
     assert!(ok(&dir, &["plan"]).contains("No changes"));
 }
+
+const STATUS_ROLE: &str = r#"
+role "status_page" {
+  login = true
+}
+grant {
+  role       = role.status_page
+  privileges = ["select"]
+  on         = [table.t]
+}
+"#;
+
+/// SQLite has no roles: role and grant blocks are left out of its plans, with a note, and do not
+/// count as changes.
+#[test]
+fn roles_on_sqlite_are_left_out_with_a_note() {
+    let dir = project("roles-sqlite", PLAIN_TOML, &format!("{ONE_TABLE}{STATUS_ROLE}"));
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(
+        out.contains("Note: role and grant blocks are left out: sqlite has no roles or privileges."),
+        "{out}"
+    );
+    assert!(!out.contains("create role"), "{out}");
+    let out = ruin(&dir, &["plan", "--detailed-exitcode"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("No changes") && stdout.contains("left out"), "{stdout}");
+}
+
+/// `ruin diff` takes FROM's roles as managed: changing a grant is a revoke and a grant, not an
+/// adoption.
+#[test]
+fn diff_plans_role_changes() {
+    let dir = project("roles-diff", PLAIN_TOML, &format!("{ONE_TABLE}{STATUS_ROLE}"));
+    std::fs::create_dir_all(dir.join("next")).unwrap();
+    std::fs::write(
+        dir.join("next/s.hcl"),
+        format!(
+            "{ONE_TABLE}{}",
+            STATUS_ROLE.replace("[\"select\"]", "[\"insert\"]").replace("login = true", "login = false")
+        ),
+    )
+    .unwrap();
+    let out = ok(&dir, &["diff", "schema", "next", "--dialect", "postgres"]);
+    assert!(out.contains("~ alter role status_page"), "{out}");
+    assert!(out.contains("- revoke select on t from status_page"), "{out}");
+    assert!(out.contains("! revokes access: status_page can no longer select from t"), "{out}");
+    assert!(out.contains("+ grant insert on t to status_page"), "{out}");
+    assert!(out.contains("REVOKE SELECT ON \"t\" FROM \"status_page\";"), "{out}");
+    assert!(!out.contains("adopt"), "{out}");
+}

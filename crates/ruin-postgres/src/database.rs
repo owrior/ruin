@@ -111,6 +111,10 @@ impl Database for PostgresDatabase {
         introspect(&mut self.client, &self.dialect)
     }
 
+    fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
+        crate::introspect::read_roles(&mut self.client, managed)
+    }
+
     /// Runs consecutive transactional steps in one transaction each run; a non-transactional
     /// step (e.g. `CREATE INDEX CONCURRENTLY`, or a batched backfill whose batches commit one at a
     /// time) commits what came before and runs on its own.

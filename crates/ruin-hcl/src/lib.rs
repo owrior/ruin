@@ -20,6 +20,20 @@
 //! HCL identifiers: `column["sel ect"]`, `enum["Mood"]`,
 //! `references = [table["Order Items"].column["ID"]]`. The string form `"table.column"` is kept
 //! for two-part names only; with a dot inside a name it is ambiguous and refused.
+//!
+//! Roles and their privileges on tables and views (Postgres and MySQL):
+//!
+//! ```hcl
+//! role "status_page" {
+//!   login = true
+//! }
+//!
+//! grant {
+//!   role       = role.status_page
+//!   privileges = ["select"]
+//!   on         = [table.calls, view.daily_stats]
+//! }
+//! ```
 
 mod data;
 mod edit;
@@ -39,8 +53,8 @@ use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
 use ruin_core::ignore::{Ignore, ObjectKind};
 use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stage, Stages};
 use ruin_core::schema::{
-    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique,
-    ValueRename, View,
+    Check, Column, Enum, ForeignKey, Grant, Index, PrimaryKey, ReferentialAction, Role, Schema, Table,
+    Unique, ValueRename, View,
 };
 use ruin_core::types::{Family, LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
 
@@ -180,6 +194,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         carried: Vec::new(),
     };
     let mut data_sets = Vec::new();
+    let mut grant_blocks = Vec::new();
     for (file, body) in &bodies {
         for block in body.blocks() {
             match block.identifier.as_str() {
@@ -196,6 +211,9 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
                 "view" => parser.view(block, file)?,
                 "enum" => parser.enumeration(block, file)?,
                 "ignore" => parse_ignore(block, file, &mut parser.schema.ignore)?,
+                "role" => parser.role(block, file)?,
+                // Once every table and view is known.
+                "grant" => grant_blocks.push((*file, block)),
                 "step" => {
                     let step =
                         steps::parse_block(block, &features).map_err(|e| invalid(format!("{file}: {e}")))?;
@@ -207,6 +225,9 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
                 other => return Err(invalid(format!("{file}: unknown block `{other}`"))),
             }
         }
+    }
+    for (file, block) in grant_blocks {
+        parser.grant(block, file)?;
     }
     parser.carry_constraints();
     parser.inherit_lifecycle();
@@ -1163,6 +1184,78 @@ impl Parser<'_> {
         }
     }
 
+    /// `role "status_page" { login = true }`
+    fn role(&mut self, block: &Block, file: &str) -> Result<()> {
+        let name = label(block)?;
+        let ctx = format!("role {name}");
+        check_attrs(&block.body, &ctx, &["login"])?;
+        if let Some(inner) = block.body.blocks().next() {
+            return Err(invalid(format!("{ctx}: unexpected block `{}`", inner.identifier.as_str())));
+        }
+        let login = bool_attr(&block.body, "login", false, &ctx)?;
+        if self.schema.roles.insert(name.clone(), Role::new(name.clone(), login)).is_some() {
+            return Err(invalid(format!("{file}: role `{name}` defined twice")));
+        }
+        Ok(())
+    }
+
+    /// `grant { role = role.x, privileges = ["select"], on = [table.a, view.b] }`. Tables and
+    /// views switched off by a flag or absent at this lifecycle stage are left out: the privilege
+    /// follows the object.
+    fn grant(&mut self, block: &Block, file: &str) -> Result<()> {
+        let ctx = format!("{file}: grant");
+        check_attrs(&block.body, &ctx, &["role", "privileges", "on"])?;
+        if !block.labels.is_empty() {
+            return Err(invalid(format!("{ctx}: a grant block takes no label")));
+        }
+        let role = match attr(&block.body, "role") {
+            Some(Expression::String(s)) => s.clone(),
+            Some(expr) => {
+                single_ref(expr, "role").ok_or_else(|| invalid(format!("{ctx}: expected role.<name>")))?
+            }
+            None => return Err(invalid(format!("{ctx}: missing `role`"))),
+        };
+        let ctx = format!("{ctx} to {role}");
+        if !self.schema.roles.contains_key(&role) {
+            return Err(invalid(format!("{ctx}: role {role} is not declared")));
+        }
+        let privileges: Vec<String> = string_list_attr(&block.body, "privileges", &ctx)?
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .collect();
+        if privileges.is_empty() {
+            return Err(invalid(format!("{ctx}: `privileges` is empty")));
+        }
+        if let Some(p) = privileges.iter().find(|p| !ruin_core::roles::PRIVILEGES.contains(&p.as_str())) {
+            return Err(invalid(format!(
+                "{ctx}: unknown privilege {p:?} (one of {})",
+                ruin_core::roles::PRIVILEGES.join(", ")
+            )));
+        }
+        let Some(Expression::Array(items)) = attr(&block.body, "on") else {
+            return Err(invalid(format!("{ctx}: `on` must be a list of table.<name> or view.<name>")));
+        };
+        for item in items {
+            let object = single_ref(item, "table").or_else(|| single_ref(item, "view")).ok_or_else(|| {
+                invalid(format!("{ctx}: `on` must be a list of table.<name> or view.<name>"))
+            })?;
+            if !self.schema.tables.contains_key(&object) && !self.schema.views.contains_key(&object) {
+                if self.disabled.contains_key(&object) || self.lifecycle_absent.contains(&object) {
+                    continue;
+                }
+                return Err(invalid(format!("{ctx}: no table or view `{object}`")));
+            }
+            for privilege in &privileges {
+                self.schema.grants.insert(Grant {
+                    role: role.clone(),
+                    object: object.clone(),
+                    privilege: privilege.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn view(&mut self, block: &Block, file: &str) -> Result<()> {
         let name = label(block)?;
         let ctx = format!("view {name}");
@@ -1938,8 +2031,56 @@ pub fn to_hcl(schema: &Schema) -> String {
         }
         out.push_str("}\n");
     }
+    write_roles(&mut out, schema);
     write_ignore(&mut out, schema);
     out
+}
+
+/// The `role` and `grant` blocks of `schema` alone (for a file of their own).
+pub fn roles_to_hcl(schema: &Schema) -> String {
+    let mut out = String::new();
+    write_roles(&mut out, schema);
+    out
+}
+
+/// `role` blocks, then one `grant` block per role and set of privileges. Privileges on objects
+/// the schema does not hold are left out.
+fn write_roles(out: &mut String, schema: &Schema) {
+    for role in schema.roles.values() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        writeln!(out, "role {} {{\n  login = {}\n}}", quote(&role.name), role.login).unwrap();
+        let mut by_privileges: BTreeMap<Vec<&str>, Vec<&str>> = BTreeMap::new();
+        let mut objects: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for g in schema.grants.iter().filter(|g| g.role == role.name) {
+            objects.entry(&g.object).or_default().push(&g.privilege);
+        }
+        for (object, mut privileges) in objects {
+            if !schema.tables.contains_key(object) && !schema.views.contains_key(object) {
+                continue;
+            }
+            let rank =
+                |p: &&str| ruin_core::roles::PRIVILEGES.iter().position(|k| k == p).unwrap_or(usize::MAX);
+            privileges.sort_by_key(rank);
+            by_privileges.entry(privileges).or_default().push(object);
+        }
+        for (privileges, objects) in by_privileges {
+            let privileges: Vec<String> = privileges.iter().map(|p| quote(p)).collect();
+            let objects: Vec<String> = objects
+                .iter()
+                .map(|o| name_ref(if schema.views.contains_key(*o) { "view" } else { "table" }, &[o]))
+                .collect();
+            writeln!(
+                out,
+                "\ngrant {{\n  role       = {}\n  privileges = [{}]\n  on         = [{}]\n}}",
+                name_ref("role", &[&role.name]),
+                privileges.join(", "),
+                objects.join(", ")
+            )
+            .unwrap();
+        }
+    }
 }
 
 /// `index "name" { ... }`, indented for a table body.
@@ -3242,5 +3383,104 @@ table "accounts" {
         let hcl = to_hcl(&schema);
         assert!(hcl.contains("    # is partitioned\n    \"measurements\",\n"), "{hcl}");
         assert_eq!(parse_str(&hcl).unwrap().ignore, schema.ignore, "{hcl}");
+    }
+
+    const ROLES: &str = r#"
+feature "billing" {
+  default = false
+}
+table "calls" {
+  column "id" { type = int }
+}
+table "invoices" {
+  enabled = feature.billing
+  column "id" { type = int }
+}
+view "slow_calls" {
+  sql = "SELECT id FROM calls"
+}
+role "status_page" {
+  login = true
+}
+role "Reports" {}
+grant {
+  role       = role.status_page
+  privileges = ["SELECT", "insert"]
+  on         = [table.calls, view.slow_calls, table.invoices]
+}
+grant {
+  role       = role["Reports"]
+  privileges = ["select"]
+  on         = [table.calls]
+}
+"#;
+
+    #[test]
+    fn roles_and_grants_parse() {
+        let schema = parse_str(ROLES).unwrap();
+        assert_eq!(schema.roles["status_page"], Role::new("status_page", true));
+        assert_eq!(schema.roles["Reports"], Role::new("Reports", false));
+        let grants: Vec<String> =
+            schema.grants.iter().map(|g| format!("{} {} {}", g.role, g.privilege, g.object)).collect();
+        // A table switched off by a flag takes its privileges with it.
+        assert_eq!(
+            grants,
+            [
+                "Reports select calls",
+                "status_page insert calls",
+                "status_page select calls",
+                "status_page insert slow_calls",
+                "status_page select slow_calls",
+            ]
+        );
+    }
+
+    #[test]
+    fn roles_and_grants_round_trip() {
+        let schema = parse_str(ROLES).unwrap();
+        let hcl = to_hcl(&schema);
+        assert!(
+            hcl.contains(
+                "grant {\n  role       = role.status_page\n  privileges = [\"select\", \"insert\"]\n  on         = \
+                 [table.calls, view.slow_calls]\n}"
+            ),
+            "{hcl}"
+        );
+        assert!(hcl.contains("role \"Reports\" {\n  login = false\n}"), "{hcl}");
+        assert!(hcl.contains("role       = role.Reports"), "{hcl}");
+        let back = parse_str(&hcl).unwrap();
+        assert_eq!((back.roles, back.grants), (schema.roles, schema.grants), "{hcl}");
+    }
+
+    #[test]
+    fn grant_blocks_are_checked() {
+        let base = "table \"t\" {\n  column \"id\" { type = int }\n}\nrole \"r\" {}\n";
+        let err = |src: &str| parse_str(&format!("{base}{src}")).unwrap_err().to_string();
+        assert!(
+            err("grant \"x\" {\n  role = role.r\n  privileges = [\"select\"]\n  on = [table.t]\n}")
+                .contains("takes no label")
+        );
+        assert!(
+            err("grant {\n  role = role.r\n  privileges = []\n  on = [table.t]\n}")
+                .contains("`privileges` is empty")
+        );
+        assert!(
+            err("grant {\n  role = role.r\n  privileges = [\"select\"]\n  on = [table.nope]\n}")
+                .contains("no table or view `nope`")
+        );
+        assert!(
+            err("grant {\n  role = role.r\n  privileges = [\"select\"]\n  on = table.t\n}")
+                .contains("must be a list")
+        );
+        assert!(
+            err("grant {\n  role = role.ghost\n  privileges = [\"select\"]\n  on = [table.t]\n}")
+                .contains("role ghost is not declared")
+        );
+        assert!(
+            err("grant {\n  role = role.r\n  privileges = [\"drop\"]\n  on = [table.t]\n}")
+                .contains("unknown privilege \"drop\"")
+        );
+        assert!(err("role \"r\" {}\n").contains("role `r` defined twice"));
+        assert!(err("role \"q\" {\n  password = \"x\"\n}\n").contains("unknown attribute `password`"));
     }
 }

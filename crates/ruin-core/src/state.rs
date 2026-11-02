@@ -193,6 +193,7 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     reconcile(&mut schema, &meta);
     schema.step_records = crate::steps::read_records(db)?;
     schema.feature_records = crate::features::read(db)?;
+    crate::roles::read(db, &mut schema)?;
     Ok(schema)
 }
 
@@ -213,6 +214,12 @@ pub fn dump_state(db: &mut dyn Database) -> Result<Schema> {
     let mut schema = current_state(db)?;
     let meta = read_expression_meta(db)?;
     restore_enums(&mut schema, &meta, db.dialect());
+    // The roles this database manages, with their privileges; the server's others are not its.
+    schema.roles.retain(|_, r| r.managed);
+    let roles = std::mem::take(&mut schema.roles);
+    schema.grants.retain(|g| roles.contains_key(&g.role));
+    schema.roles =
+        roles.into_iter().map(|(name, r)| (name, crate::schema::Role::new(r.name, r.login))).collect();
     // What ruin can't model goes into the dump's `ignore` block, and out of the schema along with
     // what depends on it, so the dump plans clean against the database it came from.
     let rules = crate::ignore::Ignore::for_refused(&schema.unmanaged);
@@ -349,6 +356,7 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     let meta = record(&plan.expression_sources, &introspected);
     let json = serde_json::to_string(&meta).expect("meta serializes");
     db.write_meta(EXPRESSIONS_KEY, &json)?;
+    crate::roles::record(db, &plan.logical)?;
     for node in &plan.logical.nodes {
         match &node.op {
             // Its check ran (and held) with the rest of the plan.

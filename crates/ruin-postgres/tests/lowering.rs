@@ -222,3 +222,16 @@ fn non_destructive_defers_lossy_type_changes() {
         .collect();
     assert_eq!(changed, ["n", "code", "wide"]);
 }
+
+/// Roles and privileges in every state (see `ruin_testkit::roles_lowering_case`).
+#[test]
+fn roles_and_grants() {
+    let (current, desired) = ruin_testkit::roles_lowering_case();
+    let dialect = PostgresDialect::default();
+    let plan = plan(&current, &desired, &dialect, &PlanOptions::default()).unwrap();
+    let explained = plan.explain(ruin_core::Dialect::capabilities(&dialect).transactional_ddl);
+    insta::assert_snapshot!(
+        "roles_and_grants",
+        format!("{explained}\n\n{}", plan.physical.to_sql_with_locks())
+    );
+}

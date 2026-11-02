@@ -60,12 +60,16 @@ enum Feature {
     ExecuteFunction,
     /// `pg_input_is_valid(text, type)`: whether a value would convert, without an error.
     InputIsValid,
+    /// `GRANT`/`REVOKE` on a table lock it (`ACCESS SHARE`, observed in `pg_locks`); before 18
+    /// they only update the catalog.
+    GrantLocksTable,
 }
 
 const FEATURES: FeatureTable<Feature> = FeatureTable(&[
     (Feature::FastColumnDefault, Version::new(11, 0, 0)),
     (Feature::ExecuteFunction, Version::new(11, 0, 0)),
     (Feature::InputIsValid, Version::new(16, 0, 0)),
+    (Feature::GrantLocksTable, Version::new(18, 0, 0)),
 ]);
 
 #[derive(Debug, Clone, Copy)]
@@ -394,6 +398,8 @@ impl Dialect for PostgresDialect {
             rename_rewrites_checks: true,
             rename_constraint: true,
             validate_constraints_separately: true,
+            roles: true,
+            grants_follow_objects: true,
         }
     }
 
@@ -698,6 +704,11 @@ impl Dialect for PostgresDialect {
                 locks
             }
             LogicalOp::RenameTable { from, .. } => brief(from),
+            LogicalOp::GrantPrivileges { object, .. } | LogicalOp::RevokePrivileges { object, .. }
+                if self.supports(Feature::GrantLocksTable) =>
+            {
+                vec![Lock::table(object, "ACCESS SHARE", Blocks::Nothing, Brief)]
+            }
             LogicalOp::AddColumn { table, column } => vec![self.add_column_lock(table, column)],
             LogicalOp::AlterColumn { table, from, to } => {
                 // Asked about one change at a time; `alter_column_all` lowers the real thing.

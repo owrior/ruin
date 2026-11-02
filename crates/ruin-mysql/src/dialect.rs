@@ -2,7 +2,7 @@ use ruin_core::lifecycle::BackfillSource;
 use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::{Hazard, LogicalOp};
 use ruin_core::physical::{Statement, StepKind};
-use ruin_core::schema::{Column, ForeignKey, Index, ReferentialAction, Schema, SyncTrigger, Unique};
+use ruin_core::schema::{Column, ForeignKey, Index, ReferentialAction, Role, Schema, SyncTrigger, Unique};
 use ruin_core::sql::{SqlWriter, lower_standard, strip_wrapping_parens};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
 use ruin_core::version::Version;
@@ -164,6 +164,26 @@ impl SqlWriter for MysqlDialect {
 
     fn quote_literal(&self, value: &str) -> String {
         format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+    }
+
+    /// Roles are accounts from any host: `'name'@'%'`.
+    fn role_name(&self, name: &str) -> String {
+        format!("{}@'%'", self.quote_literal(name))
+    }
+
+    /// A random password nobody learns, so an account that may log in can't with an empty one;
+    /// one that may not is locked (as `CREATE ROLE` makes it).
+    fn create_role(&self, role: &Role) -> String {
+        let lock = if role.login { "" } else { " ACCOUNT LOCK" };
+        format!("CREATE USER {} IDENTIFIED BY RANDOM PASSWORD{lock}", self.role_name(&role.name))
+    }
+
+    fn alter_role_login(&self, name: &str, login: bool) -> String {
+        format!("ALTER USER {} ACCOUNT {}", self.role_name(name), if login { "UNLOCK" } else { "LOCK" })
+    }
+
+    fn drop_role(&self, name: &str) -> String {
+        format!("DROP USER {}", self.role_name(name))
     }
 
     /// `TIMESTAMP` is reported in the session's time zone; epoch seconds are not.
@@ -347,6 +367,8 @@ impl Dialect for MysqlDialect {
             rename_rewrites_checks: false,
             rename_constraint: false,
             validate_constraints_separately: false,
+            roles: true,
+            grants_follow_objects: false,
         }
     }
 
@@ -439,6 +461,19 @@ impl Dialect for MysqlDialect {
     }
 
     fn validate_schema(&self, schema: &Schema) -> Result<()> {
+        if let Some(role) = schema.roles.values().find(|r| r.name.chars().count() > 32) {
+            return Err(Error::Schema(format!(
+                "role {}: MySQL account names have at most 32 characters",
+                role.name
+            )));
+        }
+        if let Some(g) = schema.grants.iter().find(|g| g.privilege == "truncate") {
+            return Err(Error::Schema(format!(
+                "grant on {} to {}: MySQL has no TRUNCATE privilege (TRUNCATE TABLE needs DROP, which ruin does \
+                 not grant)",
+                g.object, g.role
+            )));
+        }
         for table in schema.tables.values() {
             let keyed = table
                 .indexes

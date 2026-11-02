@@ -1813,6 +1813,273 @@ pub fn batched_step_resumes(db: &mut dyn Database) {
     assert!(plan(&after, &desired, db.dialect(), &PlanOptions::default()).unwrap().is_empty());
 }
 
+static NEXT_ROLE_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Drops roles left by an earlier run (or this one): on Postgres, their privileges here first.
+fn drop_roles(db: &mut dyn Database, names: &[&str]) {
+    let existing: Vec<String> = db.read_roles(&[]).unwrap().roles.into_iter().map(|r| r.name).collect();
+    for name in names.iter().filter(|n| existing.iter().any(|e| e == *n)) {
+        let sql = match db.dialect().name() {
+            "postgres" => format!("DROP OWNED BY \"{name}\"; DROP ROLE \"{name}\""),
+            _ => format!("DROP USER '{name}'@'%'"),
+        };
+        db.execute_script(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+const ROLES_BASE: &str = r#"
+table "calls" {
+  column "id" { type = int }
+  column "ms" { type = int }
+  primary_key { columns = [column.id] }
+}
+table "receipts" {
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+view "slow_calls" {
+  sql = "SELECT id FROM calls WHERE ms > 1000"
+}
+"#;
+
+fn role_block(name: &str, login: bool, grants: &[(&str, &str)]) -> String {
+    let mut src = format!("role \"{name}\" {{\n  login = {login}\n}}\n");
+    for (privileges, on) in grants {
+        src.push_str(&format!(
+            "grant {{\n  role       = role.{name}\n  privileges = [{privileges}]\n  on         = [{on}]\n}}\n"
+        ));
+    }
+    src
+}
+
+/// A database with roles in every state, and schema files that change all of them: for the
+/// dialects' lowering snapshots (no database needed). Returns (current, desired).
+///
+/// The database has `status` (managed, no login; `select` on calls, `insert` on receipts),
+/// `legacy` (managed, no longer declared: dropped), `shared` (managed, no longer declared, used in
+/// another database: released), `adoptme` (made by hand, now declared) and `hand` (made by hand,
+/// not declared: left alone). The files rename `calls` to `api_calls`, change the view, let
+/// `status` log in, add `reporting`, and grant `adoptme` what it has plus nothing else.
+pub fn roles_lowering_case() -> (Schema, Schema) {
+    use ruin_core::{Grant, Role};
+    let mut current = load_str(ROLES_BASE);
+    let managed = |name: &str, login: bool| Role { managed: true, ..Role::new(name, login) };
+    for role in [
+        managed("status", false),
+        managed("legacy", false),
+        Role { held_by: vec!["has privileges in database billing".into()], ..managed("shared", false) },
+        Role::new("adoptme", true),
+        Role::new("hand", true),
+    ] {
+        current.roles.insert(role.name.clone(), role);
+    }
+    for (role, object, privilege) in [
+        ("status", "calls", "select"),
+        ("status", "receipts", "insert"),
+        ("status", "slow_calls", "select"),
+        ("legacy", "calls", "select"),
+        ("shared", "receipts", "select"),
+        ("adoptme", "receipts", "select"),
+        ("adoptme", "receipts", "delete"),
+        ("hand", "receipts", "select"),
+    ] {
+        current.grants.insert(Grant {
+            role: role.into(),
+            object: object.into(),
+            privilege: privilege.into(),
+        });
+    }
+    let desired = load_str(&format!(
+        "{}{}{}{}",
+        ROLES_BASE
+            .replace("table \"calls\" {", "table \"api_calls\" {\n  renamed_from = [\"calls\"]")
+            .replace("SELECT id FROM calls WHERE ms > 1000", "SELECT id, ms FROM api_calls WHERE ms > 2000"),
+        role_block("status", true, &[("\"select\"", "table.api_calls, view.slow_calls, table.receipts")]),
+        role_block("reporting", true, &[("\"select\"", "table.api_calls")]),
+        role_block("adoptme", false, &[("\"select\"", "table.receipts")]),
+    ));
+    (current, desired)
+}
+
+/// Roles and privileges: created, granted, revoked, granted again on a recreated view, kept
+/// across a table rename, adopted, released and dropped, with roles ruin does not manage left
+/// alone. Engines without roles leave the blocks out with a note.
+pub fn roles_and_grants(db: &mut dyn Database) {
+    let tag =
+        format!("{}_{}", std::process::id(), NEXT_ROLE_SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let [status, adopted, shared, hand] =
+        ["status", "adopted", "shared", "hand"].map(|r| format!("ruin_{r}_{tag}"));
+    let ops = |plan: &Plan| -> Vec<String> { plan.logical.ops().map(LogicalOp::headline).collect() };
+    let has = |s: &Schema, role: &str, object: &str, privilege: &str| {
+        s.grants.contains(&ruin_core::Grant {
+            role: role.into(),
+            object: object.into(),
+            privilege: privilege.into(),
+        })
+    };
+
+    if !db.dialect().capabilities().roles {
+        let desired =
+            load_str(&format!("{ROLES_BASE}{}", role_block(&status, true, &[("\"select\"", "table.calls")])));
+        let plan = apply_converged(db, &desired, &PlanOptions::default());
+        assert_eq!(ops(&plan), ["create table calls", "create table receipts", "create view slow_calls"]);
+        assert_eq!(plan.notes, ["role and grant blocks are left out: sqlite has no roles or privileges"]);
+        return;
+    }
+    drop_roles(db, &[&status, &adopted, &shared, &hand]);
+
+    // A role nobody declares, with a privilege here: never touched.
+    apply_converged(db, &load_str(ROLES_BASE), &PlanOptions::default());
+    let by_hand = [
+        db.dialect().create_role(&ruin_core::Role::new(hand.clone(), false)),
+        db.dialect().grant(&hand, "receipts", &["select".into()]),
+    ];
+    for sql in &by_hand {
+        db.execute_script(sql).unwrap();
+    }
+
+    let status_v1 = role_block(
+        &status,
+        true,
+        &[("\"select\"", "table.calls, view.slow_calls"), ("\"select\", \"insert\"", "table.receipts")],
+    );
+    let plan = apply_converged(db, &load_str(&format!("{ROLES_BASE}{status_v1}")), &PlanOptions::default());
+    assert_eq!(
+        ops(&plan),
+        [
+            format!("create role {status}"),
+            format!("grant select on calls to {status}"),
+            format!("grant select, insert on receipts to {status}"),
+            format!("grant select on slow_calls to {status}"),
+        ]
+    );
+    let current = current_state(db).unwrap();
+    assert!(current.roles[&status].managed && current.roles[&status].login);
+    assert!(!current.roles[&hand].managed);
+    assert!(has(&current, &hand, "receipts", "select"), "hand-made privilege lost");
+
+    // A privilege taken away: revoked, not destructive, with its hazard.
+    let status_v2 =
+        role_block(&status, true, &[("\"select\"", "table.calls, view.slow_calls, table.receipts")]);
+    let plan = apply_converged(db, &load_str(&format!("{ROLES_BASE}{status_v2}")), &PlanOptions::default());
+    assert_eq!(ops(&plan), [format!("revoke insert on receipts from {status}")]);
+    assert!(!plan.is_destructive());
+    assert!(plan.hazards().iter().any(|h| matches!(h, ruin_core::Hazard::RevokesAccess(_))));
+
+    // The view recreated and the table renamed: the privileges follow (granted again where the
+    // engine drops them with the view, moved where they stay on the old name).
+    let base = ROLES_BASE
+        .replace("table \"calls\" {", "table \"api_calls\" {\n  renamed_from = [\"calls\"]")
+        .replace("SELECT id FROM calls WHERE ms > 1000", "SELECT id, ms FROM api_calls WHERE ms > 2000");
+    let status_v3 =
+        role_block(&status, true, &[("\"select\"", "table.api_calls, view.slow_calls, table.receipts")]);
+    let plan = apply_converged(db, &load_str(&format!("{base}{status_v3}")), &PlanOptions::default());
+    let privileges: Vec<String> =
+        ops(&plan).into_iter().filter(|o| o.starts_with("grant") || o.starts_with("revoke")).collect();
+    if db.dialect().capabilities().grants_follow_objects {
+        assert_eq!(privileges, [format!("grant select on slow_calls to {status}")]);
+    } else {
+        assert_eq!(
+            privileges,
+            [
+                format!("revoke select on calls from {status}"),
+                format!("grant select on api_calls to {status}")
+            ]
+        );
+    }
+
+    // Roles made by hand, then declared: adopted (and their privileges here managed from then on).
+    let made = [
+        db.dialect().create_role(&ruin_core::Role::new(adopted.clone(), true)),
+        db.dialect().create_role(&ruin_core::Role::new(shared.clone(), false)),
+        db.dialect().grant(&adopted, "receipts", &["select".into(), "delete".into()]),
+    ];
+    for sql in &made {
+        db.execute_script(sql).unwrap();
+    }
+    let adopted_v1 = role_block(&adopted, false, &[("\"select\"", "table.receipts")]);
+    let shared_v1 = role_block(&shared, false, &[("\"select\"", "table.receipts")]);
+    let plan = apply_converged(
+        db,
+        &load_str(&format!("{base}{status_v3}{adopted_v1}{shared_v1}")),
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        ops(&plan),
+        [
+            format!("adopt role {adopted}"),
+            format!("adopt role {shared}"),
+            format!("revoke delete on receipts from {adopted}"),
+            format!("grant select on receipts to {shared}"),
+        ]
+    );
+    assert!(!current_state(db).unwrap().roles[&adopted].login);
+    let mut recorded = ruin_core::roles::recorded(db).unwrap();
+    recorded.sort();
+    let mut expected = vec![status.clone(), adopted.clone(), shared.clone()];
+    expected.sort();
+    assert_eq!(recorded, expected);
+
+    // Something outside the plan uses `shared`: no longer declared, it is released, not dropped.
+    let elsewhere = match db.dialect().name() {
+        "postgres" => {
+            let here = db.query_scalar("SELECT current_database()").unwrap().unwrap();
+            format!("GRANT CONNECT ON DATABASE \"{here}\" TO \"{shared}\"")
+        }
+        _ => {
+            let here = db.query_scalar("SELECT DATABASE()").unwrap().unwrap();
+            format!("GRANT SELECT ON `{here}`.* TO '{shared}'@'%'")
+        }
+    };
+    db.execute_script(&elsewhere).unwrap();
+    let plan =
+        apply_converged(db, &load_str(&format!("{base}{status_v3}{adopted_v1}")), &PlanOptions::default());
+    assert_eq!(
+        ops(&plan),
+        [format!("revoke select on receipts from {shared}"), format!("release role {shared}")]
+    );
+    assert!(!plan.is_destructive(), "{}", plan.logical.explain());
+    let current = current_state(db).unwrap();
+    assert!(current.roles.contains_key(&shared) && !current.roles[&shared].managed);
+
+    // A declared role ruin must not take over: the one it connects as.
+    let me = db.query_scalar("SELECT current_user").unwrap().unwrap();
+    let me = me.split('@').next().unwrap().to_string();
+    let mine = load_str(&format!("{ROLES_BASE}{}", role_block(&me, true, &[])));
+    let current = current_state_for(db, &mine).unwrap();
+    let err =
+        ruin_core::plan(&current, &mine, db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
+    assert!(err.contains("ruin manages only roles for applications"), "{err}");
+
+    // `status` and `adopted` no longer declared: held back by a non-destructive plan (privileges
+    // and all), dropped by a full one after their privileges here are revoked.
+    let last = load_str(&base);
+    let current = current_state_for(db, &last).unwrap();
+    let held = ruin_core::plan(&current, &last, db.dialect(), &PlanOptions::non_destructive()).unwrap();
+    let deferred: Vec<String> = held.deferred.iter().map(ToString::to_string).collect();
+    assert_eq!(deferred, [format!("drop role {adopted}"), format!("drop role {status}")]);
+    assert!(held.is_empty(), "{}", held.logical.explain());
+    let plan = apply_converged(db, &last, &PlanOptions::default());
+    assert!(plan.is_destructive());
+    assert_eq!(
+        ops(&plan),
+        [
+            format!("revoke select on receipts from {adopted}"),
+            format!("revoke select on api_calls from {status}"),
+            format!("revoke select on receipts from {status}"),
+            format!("revoke select on slow_calls from {status}"),
+            format!("drop role {adopted}"),
+            format!("drop role {status}"),
+        ]
+    );
+    let current = current_state(db).unwrap();
+    assert!(!current.roles.contains_key(&status) && !current.roles.contains_key(&adopted));
+    assert!(has(&current, &hand, "receipts", "select"), "hand-made privilege lost");
+    assert!(ruin_core::roles::recorded(db).unwrap().is_empty());
+
+    drop_roles(db, &[&status, &adopted, &shared, &hand]);
+}
+
 /// Generates the shared test suite for a dialect. `$db` must evaluate to a fresh, empty
 /// `Box<dyn Database>` each time; any attributes (e.g. `#[ignore = "..."]`) apply to every
 /// database-backed test.
@@ -2095,6 +2362,13 @@ macro_rules! fixture_tests {
         fn batched_step_resumes() {
             let mut db = $db;
             $crate::batched_step_resumes(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn roles_and_grants() {
+            let mut db = $db;
+            $crate::roles_and_grants(&mut *db);
         }
 
         #[test]

@@ -33,6 +33,7 @@ pub mod physical;
 pub mod planner;
 pub mod prechecks;
 pub mod renames;
+pub mod roles;
 pub mod schema;
 pub mod sql;
 pub mod state;
@@ -50,8 +51,8 @@ pub use logical::{Hazard, LogicalOp, LogicalPlan, NodeId};
 pub use physical::{ExecReport, PhysicalPlan, Statement, Step, StepKind};
 pub use planner::{Deferred, DestructiveChange, Plan, PlanOptions, plan};
 pub use schema::{
-    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, SyncReverse, SyncTrigger,
-    Table, Unique, ValueRename, ValueRewrite, View,
+    Check, Column, Enum, ForeignKey, Grant, Index, PrimaryKey, ReferentialAction, Role, Schema, SyncReverse,
+    SyncTrigger, Table, Unique, ValueRename, ValueRewrite, View,
 };
 pub use sql::SqlWriter;
 pub use types::LogicalType;

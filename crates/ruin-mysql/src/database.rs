@@ -77,6 +77,10 @@ impl Database for MysqlDatabase {
         introspect(&mut self.conn, &self.dialect)
     }
 
+    fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
+        crate::introspect::read_roles(&mut self.conn, managed)
+    }
+
     /// Views were once recorded with every table qualified by the database name.
     fn normalize_recorded_view(&mut self, sql: &str) -> Result<String> {
         let database: Option<String> = self.conn.query_first("SELECT DATABASE()").map_err(my_err)?;

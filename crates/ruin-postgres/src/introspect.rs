@@ -427,3 +427,73 @@ fn introspect_table(
 
     Ok(Table { columns, primary_key, indexes, foreign_keys, checks, uniques, ..Table::new(name) })
 }
+
+/// Every role but the built-in `pg_*` ones: login, and why ruin must never alter or drop it.
+const ROLES: &str = "SELECT rolname, rolcanlogin, rolsuper, rolname = current_user FROM pg_roles \
+     WHERE rolname !~ '^pg_' ORDER BY rolname";
+
+/// Privileges on the current schema's tables and views, of every role but the owner (`PUBLIC`,
+/// grantee 0, has no role row).
+const GRANTS: &str = "SELECT r.rolname, c.relname, lower(a.privilege_type) \
+     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee \
+     WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'v', 'p', 'm') \
+       AND a.grantee <> c.relowner \
+     ORDER BY 1, 2, 3";
+
+/// What depends on each role in `$1` beyond its privileges on the current schema's tables and
+/// views: what it owns anywhere, and its privileges elsewhere (other databases, this database's
+/// schemas and sequences, the database itself), one line per kind of object and database.
+const ROLE_DEPENDENCIES: &str = "WITH here AS (SELECT oid FROM pg_database WHERE datname = current_database()) \
+     SELECT DISTINCT r.rolname, \
+       CASE s.deptype WHEN 'o' THEN 'owns' WHEN 'a' THEN 'has privileges on' ELSE 'is used by' END || ' ' || \
+       CASE \
+         WHEN s.classid = 'pg_database'::regclass \
+           THEN 'database ' || coalesce((SELECT datname FROM pg_database WHERE oid = s.objid), '?') \
+         WHEN s.classid = 'pg_tablespace'::regclass THEN 'a tablespace' \
+         WHEN s.dbid = (SELECT oid FROM here) THEN \
+           CASE \
+             WHEN s.classid = 'pg_namespace'::regclass \
+               THEN 'schema ' || coalesce((SELECT nspname FROM pg_namespace WHERE oid = s.objid), '?') \
+             WHEN s.classid = 'pg_class'::regclass \
+               THEN coalesce((SELECT relname FROM pg_class WHERE oid = s.objid), '?') \
+             ELSE 'other objects' \
+           END || ' in this database' \
+         ELSE 'objects in database ' || coalesce(d.datname, '?') \
+       END \
+     FROM pg_shdepend s \
+     JOIN pg_roles r ON r.oid = s.refobjid \
+     LEFT JOIN pg_database d ON d.oid = s.dbid \
+     WHERE s.refclassid = 'pg_authid'::regclass AND r.rolname = ANY($1) \
+       AND NOT (s.deptype = 'a' AND s.dbid = (SELECT oid FROM here) AND s.classid = 'pg_class'::regclass \
+         AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = s.objid \
+           AND c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'v', 'p', 'm'))) \
+     ORDER BY 1, 2";
+
+/// The server's roles and the privileges on this schema's tables and views (see
+/// `ruin_core::roles`).
+pub fn read_roles(client: &mut Client, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
+    let mut state = ruin_core::roles::RoleState::default();
+    let mut held: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    if !managed.is_empty() {
+        for row in client.query(ROLE_DEPENDENCIES, &[&managed]).map_err(pg_err)? {
+            held.entry(row.get(0)).or_default().push(row.get(1));
+        }
+    }
+    for row in client.query(ROLES, &[]).map_err(pg_err)? {
+        let name: String = row.get(0);
+        let mut role = ruin_core::Role::new(name.clone(), row.get(1));
+        role.protected = if row.get::<_, bool>(2) {
+            Some("is a superuser".into())
+        } else if row.get::<_, bool>(3) {
+            Some("is the user ruin connects as".into())
+        } else {
+            None
+        };
+        role.held_by = held.remove(&name).unwrap_or_default();
+        state.roles.push(role);
+    }
+    for row in client.query(GRANTS, &[]).map_err(pg_err)? {
+        state.grants.push(ruin_core::Grant { role: row.get(0), object: row.get(1), privilege: row.get(2) });
+    }
+    Ok(state)
+}

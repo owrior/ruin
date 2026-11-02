@@ -194,6 +194,9 @@ pub fn split_files(schema: &Schema, split: Split) -> Vec<SchemaFile> {
         if !schema.views.is_empty() {
             holds.push(plural(schema.views.len(), "view"));
         }
+        if !schema.roles.is_empty() {
+            holds.push(plural(schema.roles.len(), "role"));
+        }
         if !schema.ignore.is_empty() {
             holds.push("the ignore block".into());
         }
@@ -223,7 +226,8 @@ pub fn split_files(schema: &Schema, split: Split) -> Vec<SchemaFile> {
         }
     }
 
-    let mut taken: BTreeSet<String> = ["enums", "views", "ignore"].into_iter().map(String::from).collect();
+    let mut taken: BTreeSet<String> =
+        ["enums", "views", "roles", "ignore"].into_iter().map(String::from).collect();
     let mut files = Vec::new();
     for (key, members) in &groups {
         let name = unique_file_name(key, &mut taken);
@@ -247,6 +251,13 @@ pub fn split_files(schema: &Schema, split: Split) -> Vec<SchemaFile> {
         let hcl = only(&|s| s.views = schema.views.clone());
         files.push(SchemaFile { name: "views.hcl".into(), hcl, holds: plural(schema.views.len(), "view") });
     }
+    if !schema.roles.is_empty() {
+        files.push(SchemaFile {
+            name: "roles.hcl".into(),
+            hcl: ruin_hcl::roles_to_hcl(schema),
+            holds: format!("{} and their privileges", plural(schema.roles.len(), "role")),
+        });
+    }
     if !schema.ignore.is_empty() {
         let hcl = only(&|s| {
             s.ignore = schema.ignore.clone();
@@ -260,6 +271,37 @@ pub fn split_files(schema: &Schema, split: Split) -> Vec<SchemaFile> {
         });
     }
     files
+}
+
+/// Roles the database does not manage holding privileges on the adopted tables and views, as
+/// `name: select on a, b; insert on c` (superusers and the like left out).
+fn hand_made_roles(db: &mut dyn ruin_core::Database, schema: &Schema) -> Result<Vec<String>> {
+    if !db.dialect().capabilities().roles {
+        return Ok(Vec::new());
+    }
+    let state = db.read_roles(&[])?;
+    let mut by_role: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    for g in &state.grants {
+        let mine = schema.roles.contains_key(&g.role)
+            || state.roles.iter().any(|r| r.name == g.role && r.protected.is_some());
+        if mine || (!schema.tables.contains_key(&g.object) && !schema.views.contains_key(&g.object)) {
+            continue;
+        }
+        by_role
+            .entry(g.role.clone())
+            .or_default()
+            .entry(g.privilege.clone())
+            .or_default()
+            .push(g.object.clone());
+    }
+    Ok(by_role
+        .into_iter()
+        .map(|(role, privileges)| {
+            let parts: Vec<String> =
+                privileges.into_iter().map(|(p, objects)| format!("{p} on {}", objects.join(", "))).collect();
+            format!("{role}: {}", parts.join("; "))
+        })
+        .collect())
 }
 
 /// A path for messages, without a leading `./`.
@@ -551,6 +593,7 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
 
     let dumped = state::dump_state(db.as_mut())?;
     let adoption = adopt(dumped, args.tables, args.exclude);
+    let hand_made = hand_made_roles(db.as_mut(), &adoption.schema)?;
     let files = split_files(&adoption.schema, args.split);
 
     let url = redact_url(&sqlite_url_for(args.from_db, dir), &password_var(&env));
@@ -641,6 +684,13 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
         for u in &listed {
             println!("  - {u}");
         }
+    }
+    if !hand_made.is_empty() {
+        println!(
+            "\nRoles made outside ruin hold privileges on adopted tables (ruin leaves them alone):\n{}\nTo manage one, \
+             declare it with `role` and `grant` blocks (in schema/roles.hcl, say); the next apply adopts it.",
+            hand_made.iter().map(|r| format!("  - {r}")).collect::<Vec<_>>().join("\n")
+        );
     }
     if !adoption.tools.is_empty() {
         let mut by_tool: BTreeMap<&str, Vec<&str>> = BTreeMap::new();

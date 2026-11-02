@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, rename_values), ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports.
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, rename_values), ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
 ---
 
 # ruin
@@ -201,6 +201,38 @@ Notes per engine:
   referenced.
 - MySQL commits DDL statement by statement, so a failed apply leaves earlier steps done.
 - Enums are native on Postgres, and a generated `CHECK` elsewhere.
+
+## Roles and privileges (`role`, `grant`)
+
+For roles applications log in as (a status page's read-only role, a reporting user), on Postgres
+and MySQL. Don't create them in deploy scripts; declare them:
+
+```hcl
+role "status_page" {
+  login = true          # default false. No passwords in ruin: set one outside it
+}                       # (ALTER ROLE ... PASSWORD / your secret manager)
+
+grant {
+  role       = role.status_page
+  privileges = ["select"]          # select insert update delete truncate(PG) references trigger
+  on         = [table.calls, view.daily_latency]
+}
+```
+
+- Roles are server-wide; each database records in `_ruin_meta` the roles ruin manages *from it*.
+  Roles it doesn't manage are never touched, whatever their privileges.
+- A declared role that already exists (made by hand) is **adopted**: from then on its table
+  privileges here follow the files (undeclared ones are revoked). `ruin init --from-db` lists
+  such roles; declare them to adopt them. Superusers and ruin's own user are refused.
+- Removing a managed role **drops** it (DATA LOSS: needs `--allow-destructive`) after revoking its
+  privileges here, or **releases** it (revokes here, stops managing, keeps it) when it is used
+  outside this database's plan (other databases, `GRANT CONNECT`, owned objects): the plan says
+  why. Two databases on one server can declare the same role.
+- Revokes show `! revokes access:` (not destructive, but the app using it may break).
+- Privileges follow renames and recreated views automatically. MySQL accounts are `'name'@'%'`;
+  ruin needs `SELECT` on the `mysql` schema there.
+- SQLite plans leave the blocks out with a note. Out of scope: passwords, default privileges,
+  schema `USAGE`/database `CONNECT`, column privileges, role membership.
 
 ## Reference data (`data` blocks)
 

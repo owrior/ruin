@@ -348,6 +348,8 @@ mod tests {
                 rename_rewrites_checks: true,
                 rename_constraint: true,
                 validate_constraints_separately: false,
+                roles: false,
+                grants_follow_objects: true,
             }
         }
         fn parse_native_type(&self, native: &str) -> LogicalType {

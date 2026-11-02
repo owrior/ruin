@@ -339,6 +339,115 @@ fn strip_introducers(code: &str) -> String {
     }
 }
 
+/// The server's `'name'@'%'` accounts and their privileges on this database's tables and views
+/// (see `ruin_core::roles`). Reading them needs `SELECT` on the `mysql` schema; without it the
+/// state says why, and roles are left alone unless the schema files declare some.
+pub fn read_roles(conn: &mut Conn, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
+    let mut state = ruin_core::roles::RoleState::default();
+    let accounts: Vec<(String, String, String, i64)> = match conn.query(
+        "SELECT User, account_locked, Super_priv, CONCAT(User, '@', Host) = CURRENT_USER() \
+         FROM mysql.user WHERE Host = '%' ORDER BY User",
+    ) {
+        Ok(rows) => rows,
+        Err(e) => {
+            state.unreadable = Some(format!(
+                "reading mysql.user failed ({}); ruin's user needs SELECT on the mysql schema",
+                my_err(e)
+            ));
+            return Ok(state);
+        }
+    };
+    let quoted: Vec<String> = managed.iter().map(|m| literal(m)).collect();
+    let mut held: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !quoted.is_empty() {
+        let names = quoted.join(", ");
+        let definers = quoted.iter().map(|q| format!("CONCAT({q}, '@%')")).collect::<Vec<_>>().join(", ");
+        let queries = [
+            format!(
+                "SELECT DISTINCT User, CASE WHEN Db = DATABASE() THEN 'has database-wide privileges on this database' \
+                 ELSE CONCAT('has privileges on database ', Db) END FROM mysql.db WHERE Host = '%' AND User IN ({names})"
+            ),
+            format!(
+                "SELECT DISTINCT User, CONCAT('has privileges in database ', Db) FROM mysql.tables_priv \
+                 WHERE Host = '%' AND User IN ({names}) AND Db <> DATABASE()"
+            ),
+            format!(
+                "SELECT DISTINCT User, CONCAT('has column privileges in database ', Db) FROM mysql.columns_priv \
+                 WHERE Host = '%' AND User IN ({names})"
+            ),
+            format!(
+                "SELECT DISTINCT User, CONCAT('has routine privileges in database ', Db) FROM mysql.procs_priv \
+                 WHERE Host = '%' AND User IN ({names})"
+            ),
+            format!(
+                "SELECT DISTINCT FROM_USER, CONCAT('is granted to ', TO_USER, '@', TO_HOST) FROM mysql.role_edges \
+                 WHERE FROM_HOST = '%' AND FROM_USER IN ({names})"
+            ),
+            format!(
+                "SELECT User, 'has global privileges' FROM mysql.user WHERE Host = '%' AND User IN ({names}) \
+                 AND 'Y' IN (Select_priv, Insert_priv, Update_priv, Delete_priv, Create_priv, Drop_priv, Alter_priv, \
+                 Index_priv, Execute_priv, Create_view_priv, Show_view_priv, Trigger_priv, Event_priv)"
+            ),
+            format!(
+                "SELECT DISTINCT SUBSTRING_INDEX(DEFINER, '@', 1), CONCAT('is the definer of view ', TABLE_SCHEMA, \
+                 '.', TABLE_NAME) FROM information_schema.VIEWS WHERE DEFINER IN ({definers})"
+            ),
+            format!(
+                "SELECT DISTINCT SUBSTRING_INDEX(DEFINER, '@', 1), CONCAT('is the definer of routine ', \
+                 ROUTINE_SCHEMA, '.', ROUTINE_NAME) FROM information_schema.ROUTINES WHERE DEFINER IN ({definers})"
+            ),
+            format!(
+                "SELECT DISTINCT SUBSTRING_INDEX(DEFINER, '@', 1), CONCAT('is the definer of trigger ', \
+                 TRIGGER_SCHEMA, '.', TRIGGER_NAME) FROM information_schema.TRIGGERS WHERE DEFINER IN ({definers})"
+            ),
+        ];
+        for sql in &queries {
+            let rows: Vec<(String, String)> = conn.query(sql).map_err(my_err)?;
+            for (user, why) in rows {
+                held.entry(user).or_default().push(why);
+            }
+        }
+    }
+    for (name, locked, superuser, current) in accounts {
+        let mut role = ruin_core::Role::new(name.clone(), locked != "Y");
+        role.protected = if name.starts_with("mysql.") || name == "root" {
+            Some("is a system account".into())
+        } else if superuser == "Y" {
+            Some("has the SUPER privilege".into())
+        } else if current == 1 {
+            Some("is the user ruin connects as".into())
+        } else {
+            None
+        };
+        let mut why = held.remove(&name).unwrap_or_default();
+        why.sort();
+        why.dedup();
+        role.held_by = why;
+        state.roles.push(role);
+    }
+    let privileges: Vec<(String, String, String)> = conn
+        .query(
+            "SELECT User, Table_name, Table_priv FROM mysql.tables_priv \
+             WHERE Host = '%' AND Db = DATABASE() ORDER BY User, Table_name",
+        )
+        .map_err(my_err)?;
+    for (role, object, set) in privileges {
+        for privilege in set.split(',').filter(|p| !p.is_empty()) {
+            state.grants.push(ruin_core::Grant {
+                role: role.clone(),
+                object: object.clone(),
+                privilege: privilege.to_ascii_lowercase(),
+            });
+        }
+    }
+    Ok(state)
+}
+
+/// A string literal (`NO_BACKSLASH_ESCAPES` off, the default).
+fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

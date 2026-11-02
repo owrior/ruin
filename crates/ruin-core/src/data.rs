@@ -952,8 +952,12 @@ fn sort_rows(rows: &mut [Row]) {
 }
 
 /// For offline plans (`ruin diff`): takes `current`'s own data blocks as the rows its database
-/// holds, for every read planning `desired` would make.
+/// holds, for every read planning `desired` would make, and its roles as ones the database
+/// manages (see `roles`).
 pub fn assume_applied(current: &mut Schema, desired: &Schema) -> Result<()> {
+    for role in current.roles.values_mut() {
+        role.managed = true;
+    }
     for r in reads(current, desired)? {
         let mut rows = match current.data.get(&r.source) {
             Some(set) => desired_rows(current, set).map_err(|p| Error::Schema(p.join("\n")))?,

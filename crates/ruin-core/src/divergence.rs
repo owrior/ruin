@@ -24,6 +24,8 @@ pub enum Kind {
     View,
     Enum,
     Row,
+    Role,
+    Privilege,
 }
 
 impl Kind {
@@ -43,6 +45,10 @@ impl Kind {
             (Kind::Enum, false) => "enums",
             (Kind::Row, true) => "reference row",
             (Kind::Row, false) => "reference rows",
+            (Kind::Role, true) => "role",
+            (Kind::Role, false) => "roles",
+            (Kind::Privilege, true) => "privilege",
+            (Kind::Privilege, false) => "privileges",
         }
     }
 }
@@ -322,6 +328,22 @@ pub fn divergence(plan: &Plan) -> Divergence {
             LogicalOp::InsertRow { table, .. } => tally.create(Kind::Row, table.clone()),
             LogicalOp::UpdateRow { table, .. } => tally.change(Kind::Row, table.clone()),
             LogicalOp::DeleteRow { table, .. } => tally.drop(Kind::Row, table.clone()),
+            LogicalOp::CreateRole { role } => tally.create(Kind::Role, role.name.clone()),
+            LogicalOp::DropRole { role } => tally.drop(Kind::Role, role.name.clone()),
+            LogicalOp::AdoptRole { role, .. } => tally.change(Kind::Role, role.name.clone()),
+            LogicalOp::AlterRole { name, .. } | LogicalOp::ReleaseRole { name, .. } => {
+                tally.change(Kind::Role, name.clone())
+            }
+            LogicalOp::GrantPrivileges { role, object, privileges } => {
+                for p in privileges {
+                    tally.create(Kind::Privilege, format!("{p} on {object} to {role}"));
+                }
+            }
+            LogicalOp::RevokePrivileges { role, object, privileges } => {
+                for p in privileges {
+                    tally.drop(Kind::Privilege, format!("{p} on {object} from {role}"));
+                }
+            }
             // Lifecycle machinery and checks: not objects of their own.
             LogicalOp::Backfill { .. }
             | LogicalOp::CreateSync { .. }

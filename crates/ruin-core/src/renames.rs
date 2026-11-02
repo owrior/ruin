@@ -82,6 +82,12 @@ fn rename_table(schema: &mut Schema, old: &str, new: &str) {
             *dep = new.to_string();
         }
     }
+    // As on Postgres, where privileges follow the table (`roles::plan` puts them back on the old
+    // name where they don't).
+    schema.grants = std::mem::take(&mut schema.grants)
+        .into_iter()
+        .map(|g| if g.object == old { crate::schema::Grant { object: new.to_string(), ..g } } else { g })
+        .collect();
 }
 
 fn rename_column(schema: &mut Schema, table_name: &str, old: &str, new: &str) {

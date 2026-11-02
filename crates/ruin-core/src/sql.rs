@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::lifecycle::BackfillSource;
 use crate::logical::LogicalOp;
 use crate::physical::{Statement, StepKind};
-use crate::schema::{Check, Column, Enum, ForeignKey, Index, ReferentialAction, Table, Unique, View};
+use crate::schema::{Check, Column, Enum, ForeignKey, Index, ReferentialAction, Role, Table, Unique, View};
 use crate::types::LogicalType;
 
 pub trait SqlWriter {
@@ -394,6 +394,54 @@ pub trait SqlWriter {
         format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote_ident(table), self.quote_ident(&check.name))
     }
 
+    /// A role as statements name it: `"name"` (MySQL: the account `'name'@'%'`).
+    fn role_name(&self, name: &str) -> String {
+        self.quote_ident(name)
+    }
+
+    /// A role without a password: one that logs in gets it from outside ruin.
+    fn create_role(&self, role: &Role) -> String {
+        format!("CREATE ROLE {} {}", self.role_name(&role.name), if role.login { "LOGIN" } else { "NOLOGIN" })
+    }
+
+    fn alter_role_login(&self, name: &str, login: bool) -> String {
+        format!("ALTER ROLE {} {}", self.role_name(name), if login { "LOGIN" } else { "NOLOGIN" })
+    }
+
+    fn drop_role(&self, name: &str) -> String {
+        format!("DROP ROLE {}", self.role_name(name))
+    }
+
+    /// `SELECT, INSERT`: privileges as statements name them.
+    fn privilege_list(&self, privileges: &[String]) -> String {
+        let names: Vec<String> = privileges
+            .iter()
+            .map(|p| match p.as_str() {
+                "grant" => "GRANT OPTION".to_string(),
+                other => other.to_ascii_uppercase(),
+            })
+            .collect();
+        names.join(", ")
+    }
+
+    fn grant(&self, role: &str, object: &str, privileges: &[String]) -> String {
+        format!(
+            "GRANT {} ON {} TO {}",
+            self.privilege_list(privileges),
+            self.quote_ident(object),
+            self.role_name(role)
+        )
+    }
+
+    fn revoke(&self, role: &str, object: &str, privileges: &[String]) -> String {
+        format!(
+            "REVOKE {} ON {} FROM {}",
+            self.privilege_list(privileges),
+            self.quote_ident(object),
+            self.role_name(role)
+        )
+    }
+
     fn drop_foreign_key(&self, table: &str, fk: &ForeignKey) -> String {
         format!(
             "ALTER TABLE {} DROP CONSTRAINT {}",
@@ -524,6 +572,20 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::InsertRow { table, key, values } => vec![(d.insert_row(table, key, values), None)],
         LogicalOp::UpdateRow { table, key, set, .. } => vec![(d.update_row(table, key, set), None)],
         LogicalOp::DeleteRow { table, key } => vec![(d.delete_row(table, key), None)],
+        LogicalOp::CreateRole { role } => vec![(d.create_role(role), None)],
+        LogicalOp::AdoptRole { role, from_login } if *from_login != role.login => {
+            vec![(d.alter_role_login(&role.name, role.login), None)]
+        }
+        // Recorded as managed after the apply; nothing to run.
+        LogicalOp::AdoptRole { .. } | LogicalOp::ReleaseRole { .. } => Vec::new(),
+        LogicalOp::AlterRole { name, login } => vec![(d.alter_role_login(name, *login), None)],
+        LogicalOp::DropRole { role } => vec![(d.drop_role(&role.name), None)],
+        LogicalOp::GrantPrivileges { role, object, privileges } => {
+            vec![(d.grant(role, object, privileges), None)]
+        }
+        LogicalOp::RevokePrivileges { role, object, privileges } => {
+            vec![(d.revoke(role, object, privileges), None)]
+        }
         LogicalOp::RebuildTable { .. }
         | LogicalOp::AddEnumValue { .. }
         | LogicalOp::RecreateEnum { .. }

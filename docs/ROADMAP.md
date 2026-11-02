@@ -304,6 +304,35 @@ backlog: renaming a value was a removal plus an addition, failing on the rows st
 - *Possible refinements:* translating `data` block values per stage; rewriting hand-written
   checks that name the old value.
 
+## Done: roles and grants
+
+Design: [`design/roles-and-grants.md`](design/roles-and-grants.md). Item 5 of the api-market
+backlog: the status page's read-only role was a `psql` heredoc in `deploy.sh`, invisible to
+`ruin plan` and kept in step by re-running it after every schema step.
+
+- `role "name" { login = true }` and `grant { role = role.x, privileges = ["select"], on =
+  [table.a, view.b] }` (table-level `select`/`insert`/`update`/`delete`/`truncate`/`references`/
+  `trigger`). Objects switched off by a flag or absent at a stage take their privileges with them.
+- Passwords are out of scope: login roles are created without a usable one (MySQL: a discarded
+  random password), to be set outside ruin; nothing secret is in files, plans or SQL.
+- Roles are the server's, so each database records the roles it manages (`_ruin_meta` key
+  `roles`); every other role is left alone. A declared role made by hand is adopted; a managed
+  role no longer declared is dropped (DATA LOSS, gated and deferrable) after its privileges here
+  are revoked, or released (privileges revoked, kept, not managed) when something outside the
+  plan depends on it (`pg_shdepend`; MySQL database/column/routine/global privileges, role
+  grants, definers). Superusers, system accounts and ruin's own user are never adopted.
+- Privileges compared for managed and declared roles on managed objects; revokes carry a
+  `revokes access` hazard. Postgres privileges follow renames and go with dropped views (granted
+  again after a recreated view); MySQL's stay on the name (moved on rename, leftovers revoked).
+  Postgres 18 `GRANT`/`REVOKE` declare `ACCESS SHARE` (14–17 take no relation lock).
+- SQLite leaves the blocks out with a note. `dump`/`init --from-db` write managed roles
+  (`schema/roles.hcl`); init lists hand-made roles holding privileges on adopted tables.
+- Tested on SQLite, Postgres 14–18 and MySQL 8.0/8.4 (create, grant, revoke, recreated view,
+  rename, adopt, release, protected roles, deferred and full drop, locks against `pg_locks`),
+  lowering snapshots for both engines, and through the CLI.
+- *Possible refinements:* MySQL hosts other than `%`; role attributes and settings; default
+  privileges, schema `USAGE`, database `CONNECT`; column privileges.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -416,8 +445,6 @@ side by side, several people changing one schema without migration-number conten
 "No changes" as the drift and convergence proof. Where hand-written migrations were simpler:
 one-off data steps, and (before fbe0438) CHECK changes on large tables.
 
-5. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand
-   today.
 8. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync.
 
 Out of scope by design: data changes with side effects (events, emails, external calls),

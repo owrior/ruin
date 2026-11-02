@@ -671,6 +671,14 @@ fn change_phase(op: &LogicalOp) -> u8 {
         LogicalOp::InsertRow { .. } | LogicalOp::UpdateRow { .. } | LogicalOp::DeleteRow { .. } => 10,
         // Likewise data steps, after the rows.
         LogicalOp::RunStep { .. } => 11,
+        // And roles and privileges, after the schema changes.
+        LogicalOp::CreateRole { .. }
+        | LogicalOp::AdoptRole { .. }
+        | LogicalOp::AlterRole { .. }
+        | LogicalOp::DropRole { .. }
+        | LogicalOp::ReleaseRole { .. }
+        | LogicalOp::GrantPrivileges { .. }
+        | LogicalOp::RevokePrivileges { .. } => 10,
     }
 }
 

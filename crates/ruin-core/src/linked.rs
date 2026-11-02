@@ -174,6 +174,65 @@ pub fn find(plan: &LogicalPlan, dialect: &dyn Dialect, recorded: &Stages, target
         groups.push(Group { title, why, nodes });
     }
 
+    // A role dropped or released, with its privileges revoked first.
+    for (i, op) in ops.iter().enumerate() {
+        let (name, why) = match op {
+            LogicalOp::DropRole { role } => (
+                &role.name,
+                format!(
+                    "the schema files no longer declare it: its privileges here are revoked, then it is dropped{}",
+                    if dialect.capabilities().grants_follow_objects {
+                        format!(" ({engine} refuses to drop a role that still holds privileges)")
+                    } else {
+                        String::new()
+                    }
+                ),
+            ),
+            LogicalOp::ReleaseRole { name, .. } => (
+                name,
+                "the schema files no longer declare it, but it is still used outside this plan: its privileges \
+                 here are revoked and this database stops managing it, without dropping it"
+                    .to_string(),
+            ),
+            _ => continue,
+        };
+        let mut nodes: Vec<NodeId> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| matches!(o, LogicalOp::RevokePrivileges { role, .. } if role == name))
+            .map(|(r, _)| r)
+            .collect();
+        if nodes.is_empty() {
+            continue;
+        }
+        nodes.push(i);
+        groups.push(Group { title: op.headline(), why, nodes });
+    }
+
+    // Privileges granted again on a view the plan recreates, where they go with a dropped object.
+    if dialect.capabilities().grants_follow_objects {
+        for (d, c, name) in view_pairs(&ops) {
+            let grants: Vec<NodeId> = ops
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| matches!(o, LogicalOp::GrantPrivileges { object, .. } if *object == name))
+                .map(|(g, _)| g)
+                .collect();
+            if grants.is_empty() {
+                continue;
+            }
+            let mut nodes = vec![d, c];
+            nodes.extend(grants);
+            groups.push(Group {
+                title: format!("privileges on view {name}"),
+                why: format!(
+                    "{engine} drops a view's privileges with the view: the view created again gets them back"
+                ),
+                nodes,
+            });
+        }
+    }
+
     // One operation, several statements: the dialect says why.
     for (i, op) in ops.iter().enumerate() {
         if taken.contains(&i) {
