@@ -120,6 +120,8 @@ END";
 
 /// `rt_other_schema` names the referenced table's schema when it isn't the referencing one's.
 /// `{set_cols}` is whether `ON DELETE SET NULL (cols)` lists columns (15+), else `false`.
+/// A `NOT VALID` key (left by a failed validation, see the dialect's `add_validated_separately`)
+/// is treated as absent, like an INVALID index: the next plan drops and adds it again.
 const FOREIGN_KEYS: &str = r"
 SELECT c.conname::text,
        rt.relname::text,
@@ -145,7 +147,7 @@ FROM pg_constraint c
 JOIN pg_class t ON t.oid = c.conrelid
 JOIN pg_class rt ON rt.oid = c.confrelid
 JOIN pg_namespace rn ON rn.oid = rt.relnamespace
-WHERE c.conrelid = $1 AND c.contype = 'f'
+WHERE c.conrelid = $1 AND c.contype = 'f' AND c.convalidated
 ORDER BY c.conname";
 
 /// Primary key, unique and exclusion constraints with a property ruin can't represent: what it
@@ -205,13 +207,14 @@ FROM pg_constraint c
 WHERE c.conrelid = $1 AND c.contype = 'u'
 ORDER BY c.conname";
 
+/// `NOT VALID` checks are treated as absent, as `NOT VALID` foreign keys are.
 const CHECKS: &str = r"
 SELECT c.conname::text, pg_get_constraintdef(c.oid)
 FROM pg_constraint c
-WHERE c.conrelid = $1 AND c.contype = 'c'
+WHERE c.conrelid = $1 AND c.contype = 'c' AND c.convalidated
 ORDER BY c.conname";
 
-/// `CHECK ((x > 0)) NOT VALID` → `(x > 0)`. Whether the constraint is validated is not modelled.
+/// `CHECK ((x > 0)) NO INHERIT` → `(x > 0)`.
 fn check_expr(def: &str) -> String {
     let def = def.strip_prefix("CHECK ").unwrap_or(def);
     let def = def.strip_suffix(" NOT VALID").unwrap_or(def);

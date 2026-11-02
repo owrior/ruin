@@ -192,10 +192,28 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
 
     for check in want.checks.values() {
         match have.checks.get(&check.name) {
-            None => ops.push(LogicalOp::AddCheck { table: table.clone(), check: check.clone() }),
+            None => ops.push(LogicalOp::AddCheck {
+                table: table.clone(),
+                check: check.clone(),
+                validate_separately: false,
+            }),
             Some(old) if dialect.normalize_check(&old.expr) != dialect.normalize_check(&check.expr) => {
-                ops.push(LogicalOp::DropCheck { table: table.clone(), check: old.clone() });
-                ops.push(LogicalOp::AddCheck { table: table.clone(), check: check.clone() });
+                if replaceable_in_place(have, want, old, check, dialect) {
+                    ops.push(LogicalOp::ReplaceCheck {
+                        table: table.clone(),
+                        from: old.clone(),
+                        to: check.clone(),
+                        widening: crate::checks::widens(dialect, &old.expr, &check.expr),
+                        validate_separately: false,
+                    });
+                } else {
+                    ops.push(LogicalOp::DropCheck { table: table.clone(), check: old.clone() });
+                    ops.push(LogicalOp::AddCheck {
+                        table: table.clone(),
+                        check: check.clone(),
+                        validate_separately: false,
+                    });
+                }
             }
             Some(_) => {}
         }
@@ -225,7 +243,11 @@ fn diff_foreign_keys(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mu
             Some(i) => {
                 let old = unmatched.remove(i);
                 ops.push(LogicalOp::DropForeignKey { table: table.clone(), fk: old.clone() });
-                ops.push(LogicalOp::AddForeignKey { table: table.clone(), fk: fk.clone() });
+                ops.push(LogicalOp::AddForeignKey {
+                    table: table.clone(),
+                    fk: fk.clone(),
+                    validate_separately: false,
+                });
             }
             None => wanted.push(fk),
         }
@@ -245,14 +267,48 @@ fn diff_foreign_keys(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mu
             }),
             Some(old) => {
                 ops.push(LogicalOp::DropForeignKey { table: table.clone(), fk: old.clone() });
-                ops.push(LogicalOp::AddForeignKey { table: table.clone(), fk: fk.clone() });
+                ops.push(LogicalOp::AddForeignKey {
+                    table: table.clone(),
+                    fk: fk.clone(),
+                    validate_separately: false,
+                });
             }
-            None => ops.push(LogicalOp::AddForeignKey { table: table.clone(), fk: fk.clone() }),
+            None => ops.push(LogicalOp::AddForeignKey {
+                table: table.clone(),
+                fk: fk.clone(),
+                validate_separately: false,
+            }),
         }
     }
     for fk in unmatched {
         ops.push(LogicalOp::DropForeignKey { table: table.clone(), fk: fk.clone() });
     }
+}
+
+/// Whether a changed check can be replaced as one step, after the table's columns are in their
+/// final shape. Not when the old expression reads a column being dropped or retyped (the old
+/// check must go before that change: dropping the column may take the check with it, and a
+/// retype re-checks it), nor when either expression can't be parsed (which columns it reads is
+/// then unknown).
+fn replaceable_in_place(
+    have: &Table,
+    want: &Table,
+    old: &crate::schema::Check,
+    new: &crate::schema::Check,
+    dialect: &dyn Dialect,
+) -> bool {
+    let parses = |expr: &str| crate::views::canonical_expr(&dialect.normalize_check(expr)).is_some();
+    if !parses(&old.expr) || !parses(&new.expr) {
+        return false;
+    }
+    let reads = crate::views::referenced_columns(&dialect.normalize_check(&old.expr));
+    let reshaped = |name: &str| {
+        have.columns
+            .values()
+            .filter(|c| c.name.eq_ignore_ascii_case(name))
+            .any(|c| want.columns.get(&c.name).is_none_or(|w| !dialect.types_equivalent(&c.ty, &w.ty)))
+    };
+    !reads.iter().any(|r| reshaped(r))
 }
 
 /// Whether the desired table declares a foreign key under `fk`'s name (so `fk` is not renamed).

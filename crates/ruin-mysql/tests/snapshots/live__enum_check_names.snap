@@ -2,35 +2,20 @@
 source: crates/ruin-mysql/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (enum_check_names))"
 ---
-#0 - drop check a_b_c_enum_662f0bbb on a
-#1 - drop check a_b_c_enum_0c1d18f5 on a_b
-#2 - drop check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20 on tttttttttttttttttttttttttttttttttttttttt
-#3 + add check a_b_c_enum_662f0bbb on a  (after #0)
-      `b_c` IN ('a', 'b', 'c')
-      ! may fail: a: fails if existing rows violate check a_b_c_enum_662f0bbb
-#4 + add check a_b_c_enum_0c1d18f5 on a_b  (after #1)
-      `c` IN ('a', 'b', 'c')
-      ! may fail: a_b: fails if existing rows violate check a_b_c_enum_0c1d18f5
-#5 + add check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20 on tttttttttttttttttttttttttttttttttttttttt  (after #2)
-      `ccccccccccccccccccccccccc` IN ('a', 'b', 'c')
-      ! may fail: tttttttttttttttttttttttttttttttttttttttt: fails if existing rows violate check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20
+#0 ~ widen check a_b_c_enum_662f0bbb on a
+      `b_c` IN ('a', 'b') -> `b_c` IN ('a', 'b', 'c')
+#1 ~ widen check a_b_c_enum_0c1d18f5 on a_b
+      `c` IN ('a', 'b') -> `c` IN ('a', 'b', 'c')
+#2 ~ widen check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20 on tttttttttttttttttttttttttttttttttttttttt
+      `ccccccccccccccccccccccccc` IN ('a', 'b') -> `ccccccccccccccccccccccccc` IN ('a', 'b', 'c')
 
-Plan: 0 to add, 0 to change, 3 to replace, 0 to destroy.
+Plan: 0 to add, 3 to change, 0 to destroy.
 
 -- #0
-ALTER TABLE `a` DROP CHECK `a_b_c_enum_662f0bbb`;
+ALTER TABLE `a` DROP CHECK `a_b_c_enum_662f0bbb`, ADD CONSTRAINT `a_b_c_enum_662f0bbb` CHECK (`b_c` IN ('a', 'b', 'c'));
 
 -- #1
-ALTER TABLE `a_b` DROP CHECK `a_b_c_enum_0c1d18f5`;
+ALTER TABLE `a_b` DROP CHECK `a_b_c_enum_0c1d18f5`, ADD CONSTRAINT `a_b_c_enum_0c1d18f5` CHECK (`c` IN ('a', 'b', 'c'));
 
 -- #2
-ALTER TABLE `tttttttttttttttttttttttttttttttttttttttt` DROP CHECK `tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20`;
-
--- #3
-ALTER TABLE `a` ADD CONSTRAINT `a_b_c_enum_662f0bbb` CHECK (`b_c` IN ('a', 'b', 'c'));
-
--- #4
-ALTER TABLE `a_b` ADD CONSTRAINT `a_b_c_enum_0c1d18f5` CHECK (`c` IN ('a', 'b', 'c'));
-
--- #5
-ALTER TABLE `tttttttttttttttttttttttttttttttttttttttt` ADD CONSTRAINT `tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20` CHECK (`ccccccccccccccccccccccccc` IN ('a', 'b', 'c'));
+ALTER TABLE `tttttttttttttttttttttttttttttttttttttttt` DROP CHECK `tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20`, ADD CONSTRAINT `tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20` CHECK (`ccccccccccccccccccccccccc` IN ('a', 'b', 'c'));

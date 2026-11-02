@@ -10,6 +10,7 @@ expression: "$crate :: non_destructive_defers_drops(& mut * db)"
       default none -> 'untitled'
       ! may fail: posts.title: fails if any row is NULL
 #2 + add foreign key posts_user_fk on posts(user_id) -> users(id)  (after #0, #1)
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
 
 Plan: 1 to add, 2 to change, 0 to destroy.
 
@@ -21,4 +22,10 @@ ALTER TABLE "posts" ALTER COLUMN "title" SET DEFAULT 'untitled';
 ALTER TABLE "posts" ALTER COLUMN "title" SET NOT NULL;
 
 -- #2
-ALTER TABLE "posts" ADD CONSTRAINT "posts_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id");
+ALTER TABLE "posts" DROP CONSTRAINT IF EXISTS "posts_user_fk";
+ALTER TABLE "posts" ADD CONSTRAINT "posts_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id") NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_user_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "posts" DROP CONSTRAINT "posts_user_fk"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass AND conname = 'posts_user_fk';

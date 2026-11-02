@@ -76,6 +76,10 @@ pub enum LogicalOp {
     AddForeignKey {
         table: String,
         fk: ForeignKey,
+        /// Add without checking existing rows, then check them in a separate step that doesn't
+        /// block writes (Postgres `NOT VALID` + `VALIDATE CONSTRAINT`). Set by the optimizer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        validate_separately: bool,
     },
     DropForeignKey {
         table: String,
@@ -99,10 +103,25 @@ pub enum LogicalOp {
     AddCheck {
         table: String,
         check: Check,
+        /// As for `AddForeignKey`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        validate_separately: bool,
     },
     DropCheck {
         table: String,
         check: Check,
+    },
+    /// Changes the expression of a check, keeping its name. The table is never without a check:
+    /// the new one is in place before the old one goes, where the engine allows.
+    ReplaceCheck {
+        table: String,
+        from: Check,
+        to: Check,
+        /// `to` admits every row `from` does (see `checks::widens`): it cannot fail.
+        widening: bool,
+        /// As for `AddForeignKey`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        validate_separately: bool,
     },
     CreateEnum {
         r#enum: Enum,
@@ -270,7 +289,7 @@ impl LogicalOp {
             format!("foreign key {table}({}) -> {}", fk.columns.join(", "), fk.ref_table)
         };
         match self {
-            LogicalOp::AddForeignKey { table, fk } => {
+            LogicalOp::AddForeignKey { table, fk, .. } => {
                 return vec![
                     (true, format!("foreign key {table}.{}", fk.display_name(table))),
                     (true, fk_columns(table, fk)),
@@ -291,7 +310,7 @@ impl LogicalOp {
         match self {
             LogicalOp::CreateView { view } => Some((true, format!("view {}", view.name))),
             LogicalOp::DropView { view } => Some((false, format!("view {}", view.name))),
-            LogicalOp::AddCheck { table, check } => Some((true, format!("check {table}.{}", check.name))),
+            LogicalOp::AddCheck { table, check, .. } => Some((true, format!("check {table}.{}", check.name))),
             LogicalOp::AddUnique { table, unique } => Some((true, format!("unique {table}.{}", unique.name))),
             LogicalOp::DropUnique { table, unique } => {
                 Some((false, format!("unique {table}.{}", unique.name)))
@@ -358,6 +377,7 @@ impl LogicalOp {
             | LogicalOp::DropUnique { table, .. }
             | LogicalOp::AddCheck { table, .. }
             | LogicalOp::DropCheck { table, .. }
+            | LogicalOp::ReplaceCheck { table, .. }
             | LogicalOp::InsertRow { table, .. }
             | LogicalOp::UpdateRow { table, .. }
             | LogicalOp::DeleteRow { table, .. } => table,
@@ -419,8 +439,14 @@ impl LogicalOp {
                 }
                 hazards
             }
-            LogicalOp::AddCheck { table, check } => {
+            LogicalOp::AddCheck { table, check, .. } => {
                 vec![Hazard::MayFail(format!("{table}: fails if existing rows violate check {}", check.name))]
+            }
+            LogicalOp::ReplaceCheck { table, to, widening: false, .. } => {
+                vec![Hazard::MayFail(format!(
+                    "{table}: fails if existing rows violate the new check {}",
+                    to.name
+                ))]
             }
             LogicalOp::CreateSync { sync } => {
                 let transform = |v: Option<&BackfillSource>| matches!(v, Some(BackfillSource::Sql(_)));
@@ -494,7 +520,7 @@ impl LogicalOp {
                 };
                 let looser = |c: &crate::schema::Check| {
                     let widened = from.checks.get(&c.name).is_some_and(|old| {
-                        old.expr == c.expr || crate::views::in_list_widens(&old.expr, &c.expr)
+                        old.expr == c.expr || crate::checks::widens_as_written(&old.expr, &c.expr)
                     });
                     let reads = crate::views::referenced_columns(&c.expr);
                     widened || (!reads.is_empty() && reads.iter().all(|r| added_null(r)))
@@ -569,9 +595,12 @@ impl LogicalOp {
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::RenameForeignKey { .. }
             | LogicalOp::Backfill { .. }
-            | LogicalOp::UpdateRow { .. } => '~',
+            | LogicalOp::UpdateRow { .. }
+            | LogicalOp::ReplaceCheck { widening: true, .. } => '~',
             LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => '?',
-            LogicalOp::RebuildTable { .. } | LogicalOp::RecreateEnum { .. } => '±',
+            LogicalOp::RebuildTable { .. }
+            | LogicalOp::RecreateEnum { .. }
+            | LogicalOp::ReplaceCheck { widening: false, .. } => '±',
         }
     }
 
@@ -657,8 +686,20 @@ impl LogicalOp {
                 lines.extend(columns.iter().map(|c| format!("converts {}.{}", c.table, c.column)));
                 (format!("recreate enum {}", to.name), lines)
             }
-            LogicalOp::AddCheck { table, check } => {
-                (format!("add check {} on {table}", check.name), vec![check.expr.clone()])
+            LogicalOp::AddCheck { table, check, validate_separately } => {
+                let mut lines = vec![check.expr.clone()];
+                if *validate_separately {
+                    lines.push(VALIDATED_SEPARATELY.into());
+                }
+                (format!("add check {} on {table}", check.name), lines)
+            }
+            LogicalOp::ReplaceCheck { table, from, to, widening, validate_separately } => {
+                let mut lines = vec![format!("{} -> {}", from.expr, to.expr)];
+                if *validate_separately {
+                    lines.push(VALIDATED_SEPARATELY.into());
+                }
+                let verb = if *widening { "widen" } else { "replace" };
+                (format!("{verb} check {} on {table}", to.name), lines)
             }
             LogicalOp::AddUnique { table, unique } => {
                 (format!("add unique {} on {table} ({})", unique.name, unique.columns.join(", ")), Vec::new())
@@ -696,7 +737,7 @@ impl LogicalOp {
             LogicalOp::DropIndex { table, index, .. } => {
                 (format!("drop index {} on {table}", index.name), Vec::new())
             }
-            LogicalOp::AddForeignKey { table, fk } => (
+            LogicalOp::AddForeignKey { table, fk, validate_separately } => (
                 format!(
                     "add foreign key {} on {table}({}) -> {}({})",
                     fk.display_name(table),
@@ -704,7 +745,7 @@ impl LogicalOp {
                     fk.ref_table,
                     fk.ref_columns.join(", ")
                 ),
-                Vec::new(),
+                if *validate_separately { vec![VALIDATED_SEPARATELY.into()] } else { Vec::new() },
             ),
             LogicalOp::DropForeignKey { table, fk } => (
                 format!(
@@ -783,6 +824,10 @@ impl LogicalOp {
         }
     }
 }
+
+/// Plan detail for constraints added `NOT VALID` and validated afterwards.
+const VALIDATED_SEPARATELY: &str =
+    "existing rows validated afterwards, without blocking writes (outside the plan's transaction)";
 
 fn enum_name(c: &Column) -> Option<&str> {
     match &c.ty {
@@ -873,6 +918,10 @@ impl LogicalPlan {
             if is_replaced(op)
                 || matches!(op, LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. })
             {
+                continue;
+            }
+            if let LogicalOp::ReplaceCheck { widening: false, .. } = op {
+                s.replace += 1;
                 continue;
             }
             match op.symbol() {

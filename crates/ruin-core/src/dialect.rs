@@ -23,6 +23,9 @@ pub struct Capabilities {
     /// `ALTER TABLE ... RENAME CONSTRAINT` renames a foreign key in place. Without it a renamed
     /// foreign key is dropped and added again.
     pub rename_constraint: bool,
+    /// Check and foreign key constraints can be added without checking existing rows and
+    /// validated afterwards without blocking writes (Postgres `NOT VALID` + `VALIDATE`).
+    pub validate_constraints_separately: bool,
 }
 
 /// Pure translation layer for one SQL engine *at one version*. No I/O happens here, so
@@ -55,6 +58,13 @@ pub trait Dialect: SqlWriter {
     fn normalize_check(&self, expr: &str) -> String {
         let stripped = crate::sql::strip_wrapping_parens(expr.trim());
         crate::views::canonical_expr(stripped).unwrap_or_else(|| stripped.to_string())
+    }
+
+    /// Whether [`Dialect::normalize_check`] keeps string literals as written. Where it doesn't
+    /// (MySQL lowercases the whole expression), normalised checks cannot tell `'A'` from `'a'`,
+    /// so they are not used to decide a check change is a widening.
+    fn check_normalization_preserves_case(&self) -> bool {
+        true
     }
 
     /// Canonical form of a view query: whitespace collapsed, trailing `;` removed.

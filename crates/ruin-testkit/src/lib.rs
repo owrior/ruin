@@ -24,6 +24,8 @@ use ruin_core::{Database, ExecReport, LogicalOp, Plan, PlanOptions, Schema, plan
 pub const FIXTURES: &[&str] = &[
     "add_column_in_place",
     "check_constraints",
+    "check_replace_expression",
+    "check_widen_in_list",
     "create_from_empty",
     "data_escaping",
     "data_link_prune",
@@ -926,6 +928,54 @@ pub fn enum_values_are_enforced(db: &mut dyn Database) {
     );
 }
 
+fn kind_check(values: &str) -> Schema {
+    load_str(&format!(
+        r#"
+table "t" {{
+  column "id" {{ type = int }}
+  column "kind" {{ type = varchar(10) }}
+  primary_key {{ columns = [column.id] }}
+  check "t_kind_known" {{
+    expr = sql("kind IN ({values})")
+  }}
+}}
+"#
+    ))
+}
+
+/// Narrowing a check is a replacement that may fail. When existing rows violate the new
+/// expression the apply fails and leaves the old check enforcing exactly what it did (nothing
+/// half-done that would reject writes the old check allows); once the rows are fixed, the same
+/// change applies and converges.
+pub fn narrowing_a_check_may_fail(db: &mut dyn Database) {
+    apply_converged(db, &kind_check("'a', 'b', 'c'"), &PlanOptions::default());
+    db.execute_script("INSERT INTO t (id, kind) VALUES (1, 'a'), (2, 'c')").unwrap();
+
+    let narrow = kind_check("'a', 'b'");
+    let current = current_state_for(db, &narrow).unwrap();
+    let p = plan(&current, &narrow, db.dialect(), &PlanOptions::default()).unwrap();
+    let explained = p.logical.explain();
+    assert!(explained.contains("may fail"), "{explained}");
+    assert!(!explained.contains("widen check"), "{explained}");
+    let err = apply(db, &p).expect_err("rows violate the narrowed check").to_string();
+    assert!(err.contains("t_kind_known") || err.contains("check"), "{err}");
+
+    // The old check still decides: 'c' is accepted, 'z' is not.
+    db.execute_script("INSERT INTO t (id, kind) VALUES (3, 'c')").unwrap();
+    assert!(db.execute_script("INSERT INTO t (id, kind) VALUES (4, 'z')").is_err(), "the old check is gone");
+    let again =
+        plan(&current_state_for(db, &narrow).unwrap(), &narrow, db.dialect(), &PlanOptions::default())
+            .unwrap();
+    assert!(!again.is_empty(), "a failed narrowing must be planned again");
+
+    db.execute_script("DELETE FROM t WHERE kind = 'c'").unwrap();
+    apply_converged(db, &narrow, &PlanOptions::default());
+    assert!(
+        db.execute_script("INSERT INTO t (id, kind) VALUES (5, 'c')").is_err(),
+        "the new check is not enforced"
+    );
+}
+
 /// Changes made outside ruin show up in the next plan.
 pub fn drift_is_detected(db: &mut dyn Database) {
     let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
@@ -957,6 +1007,8 @@ macro_rules! fixture_tests {
         $crate::fixture_tests!(@each $db, [$(#[$attr])*],
             add_column_in_place,
             check_constraints,
+            check_replace_expression,
+            check_widen_in_list,
             create_from_empty,
             data_escaping,
             data_link_prune,
@@ -1120,6 +1172,13 @@ macro_rules! fixture_tests {
         fn enum_values_are_enforced() {
             let mut db = $db;
             $crate::enum_values_are_enforced(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn narrowing_a_check_may_fail() {
+            let mut db = $db;
+            $crate::narrowing_a_check_may_fail(&mut *db);
         }
 
         #[test]

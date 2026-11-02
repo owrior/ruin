@@ -13,8 +13,10 @@ expression: "$crate :: replaces_carries_constraints(& mut * db)"
       ! may fail: users: fails if existing rows have duplicate (email_address)
 #4 + add check email_address_has_at on users  (after #0, #1)  [er]
       email_address LIKE '%@%'
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows violate check email_address_has_at
 #5 + add foreign key users_email_address_fk on users(email_address) -> allowed(addr)  (after #0, #1)  [er]
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
 #6 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1)  [er]
       writes to email fill email_address
       writes to email_address fill email
@@ -37,5 +39,6 @@ Plan: 6 to add, 2 to change, 0 to destroy.
 #8 - drop column users.email  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       ! DATA LOSS: drops column users.email
 #9 + add foreign key invites_user_fk on invites(user_email) -> users(email_address)  (after #7)  [er]
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
 
 Plan: 0 to add, 1 to change, 1 to replace, 6 to destroy.

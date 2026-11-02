@@ -1,0 +1,23 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (check_widen_in_list))"
+---
+#0 ± rebuild table orders
+      + check orders_priority_known: priority IN (1, 2, 3)
+      + check orders_status_known: status IN ('new', 'paid', 'shipped')
+      ! table rewrite: orders is recreated and its rows copied
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_orders" (
+  "id" INTEGER NOT NULL,
+  "status" VARCHAR(20),
+  "priority" INTEGER,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "orders_priority_known" CHECK (priority IN (1, 2, 3)),
+  CONSTRAINT "orders_status_known" CHECK (status IN ('new', 'paid', 'shipped'))
+);
+INSERT INTO "_ruin_new_orders" ("id", "status", "priority") SELECT "id", "status", "priority" FROM "orders";
+DROP TABLE "orders";
+ALTER TABLE "_ruin_new_orders" RENAME TO "orders";

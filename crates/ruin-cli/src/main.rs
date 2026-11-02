@@ -1283,10 +1283,12 @@ fn load_plan(path: &Path, dialect: &dyn Dialect) -> Result<Plan> {
 }
 
 /// A plan file is only data: its hazards are worked out again from its operations, so the
-/// destructive-change gate can't be bypassed by editing them, and its SQL must be exactly what
-/// the operations lower to, so edited SQL (or steps pointing at the wrong operation) is refused.
+/// destructive-change gate can't be bypassed by editing them (nor by marking a check change a
+/// widening), and its SQL must be exactly what the operations lower to, so edited SQL (or steps
+/// pointing at the wrong operation) is refused.
 fn rederive(plan: &mut Plan, dialect: &dyn Dialect) -> Result<()> {
     for node in &mut plan.logical.nodes {
+        ruin_core::checks::refresh_widening(&mut node.op, dialect);
         node.hazards = dialect.hazards(&node.op);
     }
     if dialect.lower(&plan.logical)? != plan.physical {
@@ -1751,6 +1753,7 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruin_core::{Hazard, LogicalOp};
 
     #[test]
     fn config_urls_expand_environment_variables() {
@@ -1846,5 +1849,31 @@ mod tests {
         edited.physical.steps[0].sql = "DROP TABLE important".into();
         let err = rederive(&mut edited, dialect.as_ref()).unwrap_err().to_string();
         assert!(err.contains("does not match its operations"), "{err}");
+    }
+
+    /// Whether a check change is a widening (no hazard) is worked out again too.
+    #[test]
+    fn saved_plans_recheck_widening() {
+        let dialect = registry::dialect("postgres").unwrap();
+        let schema = |values: &str| {
+            ruin_hcl::parse_str(&format!(
+                "table \"t\" {{\n  column \"k\" {{ type = text }}\n  check \"k_known\" {{ expr = sql(\"k IN ({values})\") }}\n}}\n"
+            ))
+            .unwrap()
+        };
+        let plan =
+            ruin_core::plan(&schema("'a', 'b'"), &schema("'a'"), dialect.as_ref(), &PlanOptions::default())
+                .unwrap();
+        assert!(plan.hazards().iter().any(|h| matches!(h, Hazard::MayFail(_))), "{}", plan.logical.explain());
+
+        let mut edited: Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        for node in &mut edited.logical.nodes {
+            if let LogicalOp::ReplaceCheck { widening, .. } = &mut node.op {
+                *widening = true;
+            }
+            node.hazards.clear();
+        }
+        rederive(&mut edited, dialect.as_ref()).unwrap();
+        assert_eq!(edited, plan);
     }
 }

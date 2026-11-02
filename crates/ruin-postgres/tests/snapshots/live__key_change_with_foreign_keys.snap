@@ -14,6 +14,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_forei
 #4 + add unique t_a_key on t (a)
       ! may fail: t: fails if existing rows have duplicate (a)
 #5 + add foreign key r_t_fk on r(a) -> t(a)  (after #1, #4)
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
 
 Plan: 1 to add, 3 to change, 1 to replace, 0 to destroy.
 
@@ -34,4 +35,10 @@ ALTER TABLE "user_tags" ALTER COLUMN "tag_id" TYPE bigint USING "tag_id"::bigint
 ALTER TABLE "t" ADD CONSTRAINT "t_a_key" UNIQUE ("a");
 
 -- #5
-ALTER TABLE "r" ADD CONSTRAINT "r_t_fk" FOREIGN KEY ("a") REFERENCES "t" ("a");
+ALTER TABLE "r" DROP CONSTRAINT IF EXISTS "r_t_fk";
+ALTER TABLE "r" ADD CONSTRAINT "r_t_fk" FOREIGN KEY ("a") REFERENCES "t" ("a") NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "r" VALIDATE CONSTRAINT "r_t_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "r" DROP CONSTRAINT "r_t_fk"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"r"'::regclass AND conname = 'r_t_fk';

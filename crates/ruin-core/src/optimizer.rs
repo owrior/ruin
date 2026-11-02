@@ -26,6 +26,7 @@ pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
         Box::new(ConcurrentIndexes),
         Box::new(RecreateChecksAroundRenames),
         Box::new(RecreateForeignKeysAroundKeyChanges),
+        Box::new(ValidateConstraintsSeparately),
         Box::new(DependencyOrder),
     ]
 }
@@ -120,10 +121,14 @@ impl OptimizerRule for RecreateForeignKeysAroundKeyChanges {
                     .and_then(|t| t.foreign_keys.iter().find(|f| f.same_shape(fk)));
                 if let Some(want) = wanted {
                     let added = ops.iter().any(|op| {
-                        matches!(op, LogicalOp::AddForeignKey { table: t, fk: f } if t == name && f.same_shape(want))
+                        matches!(op, LogicalOp::AddForeignKey { table: t, fk: f, .. } if t == name && f.same_shape(want))
                     });
                     if !added {
-                        ops.push(LogicalOp::AddForeignKey { table: name.clone(), fk: want.clone() });
+                        ops.push(LogicalOp::AddForeignKey {
+                            table: name.clone(),
+                            fk: want.clone(),
+                            validate_separately: false,
+                        });
                     }
                 }
             }
@@ -301,6 +306,49 @@ impl OptimizerRule for ConcurrentIndexes {
     }
 }
 
+/// On engines that can, adds checks and foreign keys to existing tables without checking the
+/// existing rows under the lock the addition takes, and checks them in a later step that doesn't
+/// block writes (Postgres: `ADD ... NOT VALID`, then `VALIDATE CONSTRAINT` outside the plan's
+/// transaction, which would otherwise hold the `ADD`'s lock through the scan). Tables created,
+/// rebuilt or dropped in the same plan have nothing to scan.
+pub struct ValidateConstraintsSeparately;
+
+impl OptimizerRule for ValidateConstraintsSeparately {
+    fn name(&self) -> &'static str {
+        "validate_constraints_separately"
+    }
+
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        if !ctx.dialect.capabilities().validate_constraints_separately {
+            return Ok(plan);
+        }
+        let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        let reshaped: BTreeSet<String> = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    LogicalOp::CreateTable { .. }
+                        | LogicalOp::RebuildTable { .. }
+                        | LogicalOp::DropTable { .. }
+                )
+            })
+            .map(|op| op.table_name().to_string())
+            .collect();
+        for op in &mut ops {
+            if let LogicalOp::AddCheck { table, validate_separately, .. }
+            | LogicalOp::ReplaceCheck { table, validate_separately, .. }
+            | LogicalOp::AddForeignKey { table, validate_separately, .. } = op
+                && ctx.current.tables.contains_key(table.as_str())
+                && !reshaped.contains(table.as_str())
+            {
+                *validate_separately = true;
+            }
+        }
+        Ok(LogicalPlan::from_ops(ops))
+    }
+}
+
 /// Where `RENAME COLUMN` does not rewrite check constraints (MySQL refuses the rename), drops
 /// the checks that mention a renamed column before the rename and recreates them after.
 pub struct RecreateChecksAroundRenames;
@@ -335,11 +383,19 @@ impl OptimizerRule for RecreateChecksAroundRenames {
                 if !mentions || handled {
                     continue;
                 }
+                // A replacement can't wait for the rename: the old check has to go first.
+                ops.retain(|op| {
+                    !matches!(op, LogicalOp::ReplaceCheck { table: t, from, .. } if *t == table && from.name == check.name)
+                });
                 ops.push(LogicalOp::DropCheck { table: table.clone(), check: check.clone() });
                 if let Some(want) = ctx.desired.tables.get(&table).and_then(|t| t.checks.get(&check.name))
-                    && !ops.iter().any(|op| matches!(op, LogicalOp::AddCheck { table: t, check: c } if *t == table && c.name == want.name))
+                    && !ops.iter().any(|op| matches!(op, LogicalOp::AddCheck { table: t, check: c, .. } if *t == table && c.name == want.name))
                 {
-                    ops.push(LogicalOp::AddCheck { table: table.clone(), check: want.clone() });
+                    ops.push(LogicalOp::AddCheck {
+                        table: table.clone(),
+                        check: want.clone(),
+                        validate_separately: false,
+                    });
                 }
             }
         }
@@ -589,6 +645,7 @@ fn change_phase(op: &LogicalOp) -> u8 {
         LogicalOp::CreateIndex { .. }
         | LogicalOp::AddForeignKey { .. }
         | LogicalOp::AddCheck { .. }
+        | LogicalOp::ReplaceCheck { .. }
         | LogicalOp::AddUnique { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
         LogicalOp::CreateSync { .. } => 5,
@@ -780,7 +837,7 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         // Replacing a check with the same name.
         (DropCheck { check: old, .. }, AddCheck { check: new, .. }) => old.name == new.name,
         // New checks need their columns in final shape.
-        (AddColumn { .. } | AlterColumn { .. }, AddCheck { .. }) => true,
+        (AddColumn { .. } | AlterColumn { .. }, AddCheck { .. } | ReplaceCheck { .. }) => true,
         // Replacing an index with the same name.
         (DropIndex { index: old, .. }, CreateIndex { index: new, .. }) => old.name == new.name,
         // New indexes and keys need their columns in final shape.

@@ -1,0 +1,25 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (check_replace_expression))"
+---
+#0 ± rebuild table items
+      + check items_price_sane: price >= 0 AND price < 1000000
+      + check items_qty_positive: qty >= 1
+      ! table rewrite: items is recreated and its rows copied
+      ! may fail: items: fails if existing rows violate check items_price_sane
+      ! may fail: items: fails if existing rows violate check items_qty_positive
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_items" (
+  "id" INTEGER NOT NULL,
+  "price" INTEGER,
+  "qty" INTEGER,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "items_price_sane" CHECK (price >= 0 AND price < 1000000),
+  CONSTRAINT "items_qty_positive" CHECK (qty >= 1)
+);
+INSERT INTO "_ruin_new_items" ("id", "price", "qty") SELECT "id", "price", "qty" FROM "items";
+DROP TABLE "items";
+ALTER TABLE "_ruin_new_items" RENAME TO "items";

@@ -237,6 +237,7 @@ impl Dialect for SqliteDialect {
             native_enums: false,
             rename_rewrites_checks: true,
             rename_constraint: false,
+            validate_constraints_separately: false,
         }
     }
 
@@ -300,6 +301,7 @@ impl Dialect for SqliteDialect {
             | LogicalOp::RenameForeignKey { .. }
             | LogicalOp::AddCheck { .. }
             | LogicalOp::DropCheck { .. }
+            | LogicalOp::ReplaceCheck { .. }
             | LogicalOp::AddUnique { .. }
             | LogicalOp::DropUnique { .. } => false,
         }

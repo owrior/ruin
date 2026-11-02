@@ -78,6 +78,29 @@ fn not_null_columns_without_default_say_what_mysql_fills() {
     );
 }
 
+/// MySQL refuses to rename a column a check mentions, so a check replaced in the same plan is
+/// split back into a drop before the rename and an add after it.
+#[test]
+fn checks_replaced_around_a_rename_are_dropped_first() {
+    let schema = |column: &str, renamed: &str, values: &str| {
+        ruin_hcl::parse_str(&format!(
+            "table \"t\" {{\n  column \"{column}\" {{\n    type = varchar(10)\n{renamed}  }}\n  \
+             check \"t_known\" {{\n    expr = sql(\"{column} IN ({values})\")\n  }}\n}}\n"
+        ))
+        .unwrap()
+    };
+    let from = schema("kind", "", "'a'");
+    let to = schema("sort", "    renamed_from = \"kind\"\n", "'a', 'b'");
+    let plan = plan(&from, &to, &MysqlDialect::default(), &PlanOptions::default()).unwrap();
+    let explained = plan.logical.explain();
+    assert!(
+        explained.starts_with("#0 - drop check t_known on t\n#1 ~ rename column t.kind -> sort"),
+        "{explained}"
+    );
+    assert!(explained.contains("+ add check t_known on t"), "{explained}");
+    assert!(!explained.contains("widen check"), "{explained}");
+}
+
 #[test]
 fn text_columns_cannot_be_indexed() {
     let src = "table \"t\" {\n  column \"body\" { type = text }\n  index \"t_body_idx\" { columns = [column.body] }\n}\n";

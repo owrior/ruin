@@ -491,26 +491,6 @@ pub fn canonical_expr(expr: &str) -> Option<String> {
         .map(|e| e.to_string())
 }
 
-/// Whether `to` only admits more than `from`: both are `x IN (...)` on the same operand and
-/// every value of `from` is in `to` (an enum gaining values). Rows passing `from` then pass `to`.
-pub fn in_list_widens(from: &str, to: &str) -> bool {
-    let parse = |s: &str| {
-        let dialects: [&dyn ParserDialect; 3] =
-            [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
-        dialects.iter().find_map(|d| Parser::new(*d).try_with_sql(s).and_then(|mut p| p.parse_expr()).ok())
-    };
-    match (parse(from), parse(to)) {
-        (
-            Some(Expr::InList { expr: a, list: from_list, negated: false }),
-            Some(Expr::InList { expr: b, list: to_list, negated: false }),
-        ) => {
-            a.to_string() == b.to_string()
-                && from_list.iter().all(|v| to_list.iter().any(|w| w.to_string() == v.to_string()))
-        }
-        _ => false,
-    }
-}
-
 /// Renames column references in an expression (`email LIKE '%@%'` → `email_address LIKE ...`).
 /// `None` if it cannot be parsed.
 pub fn rename_column_in_expr(expr: &str, old: &str, new: &str) -> Option<String> {

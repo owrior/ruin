@@ -344,7 +344,9 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
         LogicalOp::AddUnique { unique, .. } | LogicalOp::DropUnique { unique, .. } => {
             Some(unique.name.clone())
         }
-        LogicalOp::AddCheck { check, .. } | LogicalOp::DropCheck { check, .. } => Some(check.name.clone()),
+        LogicalOp::AddCheck { check, .. }
+        | LogicalOp::DropCheck { check, .. }
+        | LogicalOp::ReplaceCheck { to: check, .. } => Some(check.name.clone()),
         LogicalOp::AddForeignKey { fk, .. }
         | LogicalOp::DropForeignKey { fk, .. }
         | LogicalOp::RenameForeignKey { fk, .. } => Some(fk.display_name(table)),

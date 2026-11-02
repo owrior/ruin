@@ -322,6 +322,7 @@ impl Dialect for MysqlDialect {
             native_enums: false,
             rename_rewrites_checks: false,
             rename_constraint: false,
+            validate_constraints_separately: false,
         }
     }
 
@@ -381,6 +382,11 @@ impl Dialect for MysqlDialect {
             "NOW()" | "CURRENT_TIMESTAMP()" => "CURRENT_TIMESTAMP".into(),
             _ => canonical_number(&s).unwrap_or(s),
         }
+    }
+
+    /// [`Dialect::normalize_check`] lowercases string literals too.
+    fn check_normalization_preserves_case(&self) -> bool {
+        false
     }
 
     fn normalize_check(&self, expr: &str) -> String {
@@ -541,6 +547,14 @@ impl Dialect for MysqlDialect {
                     Statement::from("DEALLOCATE PREPARE ruin_ddl".to_string()),
                 ])
             }
+            // One statement: MySQL commits each DDL statement, and between two the table would
+            // run without the check.
+            LogicalOp::ReplaceCheck { table, from, to, .. } => Ok(vec![Statement::from(format!(
+                "ALTER TABLE {} DROP CHECK {}, ADD {}",
+                self.quote_ident(table),
+                self.quote_ident(&from.name),
+                self.check_clause(to)
+            ))]),
             LogicalOp::CreateSync { sync } => {
                 Ok(self.create_sync(sync)?.into_iter().map(Statement::from).collect())
             }

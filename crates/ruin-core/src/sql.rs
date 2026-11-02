@@ -408,7 +408,7 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         }
         LogicalOp::CreateIndex { table, index, .. } => vec![d.create_index(table, index)],
         LogicalOp::DropIndex { table, index, .. } => vec![d.drop_index(table, index)],
-        LogicalOp::AddForeignKey { table, fk } => vec![d.add_foreign_key(table, fk)],
+        LogicalOp::AddForeignKey { table, fk, .. } => vec![d.add_foreign_key(table, fk)],
         LogicalOp::DropForeignKey { table, fk } => vec![d.drop_foreign_key(table, fk)],
         LogicalOp::RenameForeignKey { table, from, fk } => vec![format!(
             "ALTER TABLE {} RENAME CONSTRAINT {} TO {}",
@@ -418,7 +418,11 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         )],
         LogicalOp::AddUnique { table, unique } => vec![d.add_unique(table, unique)],
         LogicalOp::DropUnique { table, unique } => vec![d.drop_unique(table, unique)],
-        LogicalOp::AddCheck { table, check } => vec![d.add_check(table, check)],
+        LogicalOp::AddCheck { table, check, .. } => vec![d.add_check(table, check)],
+        // Engines that can do better (one statement, or the new check in place first) override it.
+        LogicalOp::ReplaceCheck { table, from, to, .. } => {
+            vec![d.drop_check(table, from), d.add_check(table, to)]
+        }
         LogicalOp::CreateView { view } => vec![d.create_view(view)],
         LogicalOp::CreateEnum { r#enum } => vec![d.create_enum(r#enum)],
         LogicalOp::DropEnum { r#enum } => vec![d.drop_enum(r#enum)],

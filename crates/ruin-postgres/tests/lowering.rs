@@ -123,6 +123,26 @@ fn rename_foreign_key() {
     run("rename_foreign_key");
 }
 
+/// Widened checks are swapped in without a hazard: added NOT VALID under a temporary name,
+/// validated outside the transaction (without blocking writes), then renamed over the old one.
+#[test]
+fn check_widen_in_list() {
+    run("check_widen_in_list");
+}
+
+/// A changed check is replaced the same way, with a may-fail hazard; one reading a retyped
+/// column is dropped first and added (NOT VALID, then validated) after.
+#[test]
+fn check_replace_expression() {
+    run("check_replace_expression");
+}
+
+/// Foreign keys re-added to an existing table are validated separately too.
+#[test]
+fn key_change_with_foreign_keys() {
+    run("key_change_with_foreign_keys");
+}
+
 #[test]
 fn data_upsert() {
     run("data_upsert");

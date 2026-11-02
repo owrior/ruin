@@ -221,6 +221,17 @@ table rewrite, may fail).
   depends on the old name.
 - **On/off features:** `feature "x" { default = false }` plus `enabled = feature.x` on an
   element, for work in progress kept out of some environments.
+- **Changing a check** (same name, new `expr`) is one step. Widening a list of values
+  (`kind IN ('a', 'b')` to `kind IN ('a', 'b', 'c')`, also `OR` chains of `=`) is
+  `~ widen check` with no hazard; any other change is `± replace check` with "may fail".
+  Postgres adds the new expression `NOT VALID` under `<name>__ruin_new`, validates it without
+  blocking writes, then swaps it in, so the old check holds until the new one is proven; MySQL
+  uses one `ALTER TABLE`; SQLite rebuilds. Write the list as plain literals against a bare
+  column, or ruin can't tell it's a widening.
+- **Postgres checks and foreign keys added to existing tables** are added `NOT VALID` and
+  validated outside the plan's transaction (plan line: "existing rows validated afterwards,
+  without blocking writes"). Such a plan, like one building indexes concurrently, is not one
+  transaction: if validation fails, earlier steps stay applied and the constraint is not added.
 - **Foreign key names count:** renaming a `foreign_key` block renames the key (Postgres) or
   drops and re-adds it (MySQL, SQLite rebuild). A SQLite key declared without a name matches any.
 - **Adopting an existing database:** see below.

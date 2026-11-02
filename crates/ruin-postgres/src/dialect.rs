@@ -1,8 +1,8 @@
 use ruin_core::lifecycle::BackfillSource;
 use ruin_core::logical::{Hazard, LogicalOp};
-use ruin_core::physical::Statement;
+use ruin_core::physical::{Statement, StepKind};
 use ruin_core::schema::SyncTrigger;
-use ruin_core::schema::{Column, Schema};
+use ruin_core::schema::{Check, Column, Schema};
 use ruin_core::sql::lower_standard;
 use ruin_core::sql::{SqlWriter, strip_wrapping_parens};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
@@ -150,6 +150,46 @@ impl PostgresDialect {
         FEATURES.supports(feature, self.version)
     }
 
+    /// Adds a check or foreign key (`clause`, named `name`) without scanning existing rows under
+    /// the lock the `ADD` takes (`ACCESS EXCLUSIVE` for a check), then scans them with `VALIDATE
+    /// CONSTRAINT`, whose lock lets writes through. The validation runs outside the plan's
+    /// transaction: inside it, the `ADD`'s lock would be held through the scan.
+    ///
+    /// Rows that violate the constraint make the validation drop it again (a `NOT VALID`
+    /// constraint still checks new writes, which the failed change must not leave behind), and
+    /// the step after it fail the apply with `failure`. A validation that stops otherwise
+    /// (cancelled, timed out) can leave the constraint `NOT VALID`; introspection treats that as
+    /// absent, so the next plan drops it before adding it again.
+    fn add_validated_separately(
+        &self,
+        table: &str,
+        name: &str,
+        clause: &str,
+        failure: String,
+    ) -> Vec<Statement> {
+        let t = self.quote_ident(table);
+        let n = self.quote_ident(name);
+        let body = format!(
+            "BEGIN ALTER TABLE {t} VALIDATE CONSTRAINT {n}; EXCEPTION WHEN check_violation OR \
+             foreign_key_violation THEN ALTER TABLE {t} DROP CONSTRAINT {n}; END"
+        );
+        let tag = dollar_tag(&body);
+        vec![
+            Statement::from(format!("ALTER TABLE {t} DROP CONSTRAINT IF EXISTS {n}")),
+            Statement::from(format!("ALTER TABLE {t} ADD {clause} NOT VALID")),
+            Statement::non_transactional(format!("DO {tag} {body} {tag}")),
+            Statement {
+                sql: format!(
+                    "SELECT count(*) FROM pg_constraint WHERE conrelid = {}::regclass AND conname = {}",
+                    self.quote_literal(&t),
+                    self.quote_literal(name)
+                ),
+                transactional: false,
+                kind: StepKind::Check { expect: "1".into(), message: failure },
+            },
+        ]
+    }
+
     /// Every change to one column, ordered so each statement can succeed:
     ///
     /// - Removing identity also drops the default: a `serial` column reads as identity, and its
@@ -286,6 +326,7 @@ impl Dialect for PostgresDialect {
             native_enums: true,
             rename_rewrites_checks: true,
             rename_constraint: true,
+            validate_constraints_separately: true,
         }
     }
 
@@ -434,6 +475,45 @@ impl Dialect for PostgresDialect {
             LogicalOp::DropIndex { index, concurrently: true, .. } => Ok(vec![Statement::non_transactional(
                 format!("DROP INDEX CONCURRENTLY {}", self.quote_ident(&index.name)),
             )]),
+            LogicalOp::AddCheck { table, check, validate_separately: true } => {
+                let failure = format!(
+                    "{table}: existing rows violate check {}, so it was not added. Fix those rows (or the check) \
+                     and apply again",
+                    check.name
+                );
+                Ok(self.add_validated_separately(table, &check.name, &self.check_clause(check), failure))
+            }
+            LogicalOp::AddForeignKey { table, fk, validate_separately: true } => {
+                let name = fk.display_name(table);
+                let failure = format!(
+                    "{table}: existing rows violate foreign key {name} ({}) -> {}, so it was not added. Fix those \
+                     rows and apply again",
+                    fk.columns.join(", "),
+                    fk.ref_table
+                );
+                Ok(self.add_validated_separately(table, &name, &self.foreign_key_clause(table, fk), failure))
+            }
+            // The new expression goes in under a temporary name and is validated before the old
+            // check is dropped and the new one renamed (one transaction), so the table is always
+            // covered by a validated check. A failed validation leaves the old check in place.
+            LogicalOp::ReplaceCheck { table, from, to, validate_separately: true, .. } => {
+                let temp = fit_identifier(&to.name, "__ruin_new");
+                let clause = self.check_clause(&Check { name: temp.clone(), expr: to.expr.clone() });
+                let failure = format!(
+                    "{table}: existing rows violate the new expression of check {}; the old one is still in \
+                     place. Fix those rows (or the check) and apply again",
+                    to.name
+                );
+                let mut out = self.add_validated_separately(table, &temp, &clause, failure);
+                out.push(Statement::from(self.drop_check(table, from)));
+                out.push(Statement::from(format!(
+                    "ALTER TABLE {} RENAME CONSTRAINT {} TO {}",
+                    self.quote_ident(table),
+                    self.quote_ident(&temp),
+                    self.quote_ident(&to.name)
+                )));
+                Ok(out)
+            }
             LogicalOp::CreateSync { sync } => {
                 Ok(self.create_sync(sync)?.into_iter().map(Statement::from).collect())
             }

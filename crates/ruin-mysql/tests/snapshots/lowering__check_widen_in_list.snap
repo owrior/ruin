@@ -1,0 +1,16 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 ~ widen check orders_priority_known on orders
+      priority = 1 OR priority = 2 -> priority IN (1, 2, 3)
+#1 ~ widen check orders_status_known on orders
+      status IN ('new', 'paid') -> status IN ('new', 'paid', 'shipped')
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `orders` DROP CHECK `orders_priority_known`, ADD CONSTRAINT `orders_priority_known` CHECK (priority IN (1, 2, 3));
+
+-- #1
+ALTER TABLE `orders` DROP CHECK `orders_status_known`, ADD CONSTRAINT `orders_status_known` CHECK (status IN ('new', 'paid', 'shipped'));

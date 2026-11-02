@@ -129,6 +129,44 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
   false` opts out), and `feature finish` writes them out.
 - **E5** (optional, Postgres only): versioned view schemas.
 
+## Done: check changes on live tables
+
+From a team on a live system: a widened `IN` list was planned as a drop and an add far apart,
+both "may fail"; on Postgres the add scanned the table under `ACCESS EXCLUSIVE`, and on MySQL
+the table ran without the check between the two statements.
+
+- A check whose expression changes under the same name is one `ReplaceCheck`, run with the
+  other additions (after column changes on its table). It falls back to drop + add when the old
+  expression reads a column being dropped or retyped, or either expression doesn't parse.
+- **Widening** (`checks::widens`): one plain column against string or number literals (`IN`,
+  `OR` chains of `=`, Postgres' stored `= ANY (ARRAY[...])` through casts to unbounded
+  text/varchar, MySQL `_utf8mb4` introducers), where the new list contains the old one. Plans
+  say `~ widen check` with no hazard (counted under "to change"); anything else is
+  `± replace check` with "may fail" ("to replace"). NULL in a list, `NOT IN`, qualified
+  columns, functions, other casts, escapes or trailing tokens are not recognised; quoted and
+  bare names match only when certainly the same column on every engine. Compared as written,
+  then in the dialect's normalised form if that keeps literals' case (MySQL's doesn't). Saved
+  plans recompute the flag, so editing the file can't hide the hazard. Also used by the SQLite
+  rebuild hazard (replacing `views::in_list_widens`, which missed `OR` chains).
+- **Postgres** (10+): checks added to, or replaced on, existing tables, and new foreign keys on
+  existing tables, are added `NOT VALID` (a brief lock) and validated outside the plan's
+  transaction (`VALIDATE CONSTRAINT` doesn't block writes; inside the transaction the `ADD`'s
+  `ACCESS EXCLUSIVE` lock would be held through the scan). A replacement adds the new
+  expression under `<name>__ruin_new`, validates it, then drops the old one and renames the
+  new one in one transaction: the table is always covered by a validated check. Rows that fail
+  validation make it drop the new constraint again (a `NOT VALID` constraint still checks new
+  writes) and the apply fail with a message, leaving the old check. A leftover `NOT VALID`
+  check or key (validation cancelled or timed out) is read as absent, like an INVALID index,
+  and the next plan drops it first. *Trade-off:* like concurrent index builds, such a plan is
+  not one transaction: what ran before the validation stays applied if it fails.
+- **MySQL**: one `ALTER TABLE ... DROP CHECK c, ADD CONSTRAINT c CHECK (...)` (8.0 and 8.4),
+  so the table never runs without the check. Around a column rename MySQL refuses while the
+  check exists, the replacement is split back into drop before and add after.
+- **SQLite**: still a table rebuild.
+- *Possible refinements:* other widenings (a looser bound, `x > 0` to `x >= 0`); a leftover
+  `NOT VALID` constraint that the schema no longer declares is not dropped (it is invisible to
+  ruin, like an INVALID index).
+
 ## M4: MySQL and Postgres extras
 
 Done:

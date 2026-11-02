@@ -1,0 +1,44 @@
+---
+source: crates/ruin-postgres/tests/lowering.rs
+expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+---
+#0 - drop check items_qty_positive on items
+#1 ~ alter column items.qty  (after #0)
+      type int -> bigint
+      ! table rewrite: items.qty: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
+#2 ± replace check items_price_sane on items  (after #1)
+      price >= 0 -> price >= 0 AND price < 1000000
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      ! may fail: items: fails if existing rows violate the new check items_price_sane
+#3 + add check items_qty_positive on items  (after #1, #0)
+      qty >= 1
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      ! may fail: items: fails if existing rows violate check items_qty_positive
+
+Plan: 0 to add, 1 to change, 2 to replace, 0 to destroy.
+
+-- #0
+ALTER TABLE "items" DROP CONSTRAINT "items_qty_positive";
+
+-- #1
+ALTER TABLE "items" ALTER COLUMN "qty" TYPE bigint USING "qty"::bigint;
+
+-- #2
+ALTER TABLE "items" DROP CONSTRAINT IF EXISTS "items_price_sane__ruin_new";
+ALTER TABLE "items" ADD CONSTRAINT "items_price_sane__ruin_new" CHECK (price >= 0 AND price < 1000000) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "items" VALIDATE CONSTRAINT "items_price_sane__ruin_new"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "items" DROP CONSTRAINT "items_price_sane__ruin_new"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"items"'::regclass AND conname = 'items_price_sane__ruin_new';
+ALTER TABLE "items" DROP CONSTRAINT "items_price_sane";
+ALTER TABLE "items" RENAME CONSTRAINT "items_price_sane__ruin_new" TO "items_price_sane";
+
+-- #3
+ALTER TABLE "items" DROP CONSTRAINT IF EXISTS "items_qty_positive";
+ALTER TABLE "items" ADD CONSTRAINT "items_qty_positive" CHECK (qty >= 1) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "items" VALIDATE CONSTRAINT "items_qty_positive"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "items" DROP CONSTRAINT "items_qty_positive"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"items"'::regclass AND conname = 'items_qty_positive';
