@@ -158,6 +158,35 @@ data changes that lived in an app `seed` command.
 - *Possible refinements:* a `--rerun=<step>` escape hatch; batching keyless tables on
   Postgres/MySQL by a unique column; running a skipped stage's step later.
 
+## Done: constraint pre-checks
+
+Design: [`design/constraint-prechecks.md`](design/constraint-prechecks.md). Item 3 of the
+api-market backlog: a plan adding a constraint on a table with rows used to learn at apply time
+whether the rows satisfied it, failing midway (MySQL, Postgres `VALIDATE`) or after a SQLite
+rebuild had copied the table; the plan only said "may fail".
+
+- `plan` counts the existing rows each new or tightened constraint would reject and refuses the
+  plan with a report (exit 1, also with `--detailed-exitcode`; `--out` not written): the
+  constraint, the count and up to 5 rows by primary key with the offending values, plus a hint.
+  `apply` runs them again before changing anything (saved plans too; rows may have changed).
+- Covered: unique constraints, unique indexes and primary keys (duplicate groups, NULLs
+  distinct), foreign keys (orphans; NULL keys pass; a parent the plan creates is empty), new and
+  narrowed checks (`NOT (expr)`, NULL passes; widenings skipped), NOT NULL tightened (including
+  lifecycle contract verifications, reported once with the rows), new NOT NULL columns without a
+  default (not MySQL, which fills them), removed Postgres enum values, and type changes where a
+  safe test exists (Postgres 16+ `pg_input_is_valid`, for string and numeric sources).
+- One derived mechanism: computed from the plan's operations and the current schema each time,
+  renames mapped back to today's names; nothing new in the plan file. Constraints on rows the
+  plan changes first (columns it adds, backfills or converts) are listed as checked at apply;
+  type changes with no safe test as not pre-checked.
+- `--skip-prechecks` (`plan`, `apply`, `feature set/advance`) for tables too large to scan twice.
+- Tested on SQLite, Postgres 14–18 and MySQL 8.0/8.4 (a shared fixture whose report must match on
+  every engine and whose apply the engine must refuse; every fixture's plan must pass its
+  pre-checks) and through the CLI.
+- *Possible refinements:* a per-environment opt-out; reports with rows for constraints checked
+  at apply; type-change tests on MySQL and older Postgres; a `may fail` hazard on new foreign
+  keys (they carry none today).
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -277,8 +306,6 @@ one-off data steps, and (before fbe0438) CHECK changes on large tables.
    - A clear "your database is behind the schema files" summary with the one-line fix.
    - An opt-in env setting (e.g. `disposable = true`) that implies `--allow-destructive` for
      throwaway databases.
-3. **Constraint pre-checks with a violation report.** Count and sample rows that would violate a
-   new unique / FK / check (or a tighten) at plan time and refuse with that report.
 4. **Plans that explain linked steps and locks.** Group related steps (a replace, a rebuild, a
    lifecycle move) and state the lock each takes and whether it blocks writes.
 5. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand

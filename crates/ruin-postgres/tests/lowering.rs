@@ -99,6 +99,26 @@ fn narrow_types() {
 }
 
 #[test]
+fn precheck_violations() {
+    run("precheck_violations");
+}
+
+/// Conversions are pre-checked with `pg_input_is_valid` (16+) only where reparsing the value's
+/// text is what the cast does.
+#[test]
+fn cast_prechecks_need_16_and_a_reparsing_cast() {
+    use ruin_core::{Dialect, LogicalType as T, Version};
+    let at = |major| PostgresDialect::new(Version::new(major, 0, 0)).unwrap();
+    assert_eq!(
+        at(16).cast_fails("\"n\"", &T::Text, &T::Int { bits: 32 }).as_deref(),
+        Some("NOT pg_input_is_valid(CAST(\"n\" AS text), 'integer')")
+    );
+    assert_eq!(at(15).cast_fails("\"n\"", &T::Text, &T::Int { bits: 32 }), None);
+    assert!(at(16).cast_fails("\"n\"", &T::Int { bits: 64 }, &T::Int { bits: 16 }).is_some());
+    assert_eq!(at(16).cast_fails("\"n\"", &T::Bool, &T::Int { bits: 32 }), None);
+}
+
+#[test]
 fn enum_to_other_enum() {
     run("enum_to_other_enum");
 }

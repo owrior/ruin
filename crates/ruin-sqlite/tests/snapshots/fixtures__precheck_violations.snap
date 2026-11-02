@@ -1,0 +1,45 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (precheck_violations))"
+---
+#0 ± rebuild table users
+      ~ email: set not null
+      + unique users_email_key (email)
+      + check users_age_non_negative: age >= 0
+      + check users_id_positive: id > 0
+      ! table rewrite: users is recreated and its rows copied
+      ! may fail: users.email: fails if any row is NULL
+      ! may fail: users: fails if existing rows violate check users_age_non_negative
+      ! may fail: users: fails if existing rows violate check users_id_positive
+      ! may fail: users: fails if existing rows have duplicate (email)
+#1 ± rebuild table orders  (after #0)
+      + foreign key (user_id) -> users(id)
+      ! table rewrite: orders is recreated and its rows copied
+      ! may fail: orders: fails if existing rows violate foreign key (user_id) -> users
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_users" (
+  "id" INTEGER NOT NULL,
+  "email" VARCHAR(255) NOT NULL,
+  "age" INTEGER,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_email_key" UNIQUE ("email"),
+  CONSTRAINT "users_age_non_negative" CHECK (age >= 0),
+  CONSTRAINT "users_id_positive" CHECK (id > 0)
+);
+INSERT INTO "_ruin_new_users" ("id", "email", "age") SELECT "id", "email", "age" FROM "users";
+DROP TABLE "users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+
+-- #1
+CREATE TABLE "_ruin_new_orders" (
+  "id" INTEGER NOT NULL,
+  "user_id" INTEGER,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "orders_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+);
+INSERT INTO "_ruin_new_orders" ("id", "user_id") SELECT "id", "user_id" FROM "orders";
+DROP TABLE "orders";
+ALTER TABLE "_ruin_new_orders" RENAME TO "orders";

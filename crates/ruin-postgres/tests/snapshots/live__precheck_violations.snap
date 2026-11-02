@@ -1,0 +1,54 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (precheck_violations))"
+---
+#0 ~ alter column users.email
+      set not null
+      ! may fail: users.email: fails if any row is NULL
+#1 + add unique users_email_key on users (email)  (after #0)
+      ! may fail: users: fails if existing rows have duplicate (email)
+#2 + add foreign key orders_user_fk on orders(user_id) -> users(id)  (after #0, #1)
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+#3 + add check users_age_non_negative on users  (after #0)
+      age >= 0
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      ! may fail: users: fails if existing rows violate check users_age_non_negative
+#4 + add check users_id_positive on users  (after #0)
+      id > 0
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      ! may fail: users: fails if existing rows violate check users_id_positive
+
+Plan: 4 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "users" ALTER COLUMN "email" SET NOT NULL;
+
+-- #1
+ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE ("email");
+
+-- #2
+ALTER TABLE "orders" DROP CONSTRAINT IF EXISTS "orders_user_fk";
+ALTER TABLE "orders" ADD CONSTRAINT "orders_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id") NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_user_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "orders" DROP CONSTRAINT "orders_user_fk"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"orders"'::regclass AND conname = 'orders_user_fk';
+
+-- #3
+ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_age_non_negative";
+ALTER TABLE "users" ADD CONSTRAINT "users_age_non_negative" CHECK (age >= 0) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_age_non_negative"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_age_non_negative"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_age_non_negative';
+
+-- #4
+ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_id_positive";
+ALTER TABLE "users" ADD CONSTRAINT "users_id_positive" CHECK (id > 0) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_id_positive"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_id_positive"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_id_positive';

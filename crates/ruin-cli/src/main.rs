@@ -10,7 +10,9 @@ use clap::{Parser, Subcommand};
 use registry::{connect, connect_or_create};
 use ruin_core::identity::{self, Claim, Identity, Mismatch, PlanIdentity, Stamp};
 use ruin_core::lifecycle::{self, Stage};
-use ruin_core::{Database, DestructiveChange, Dialect, Plan, PlanOptions, Schema, StepKind, state};
+use ruin_core::{
+    Database, DestructiveChange, Dialect, Plan, PlanOptions, Schema, StepKind, prechecks, state,
+};
 use ruin_hcl::{FeatureOverrides, FeatureValue, FeatureValues, Loaded};
 use serde::Deserialize;
 
@@ -65,6 +67,10 @@ enum Command {
         /// records it as this one's.
         #[arg(long)]
         reclaim: bool,
+        /// Don't count the existing rows that would violate constraints the plan adds or
+        /// tightens (each is a scan of its table; the engine still checks them when applying).
+        #[arg(long)]
+        skip_prechecks: bool,
     },
     /// Apply a saved plan, or plan and apply in one go.
     ///
@@ -178,6 +184,10 @@ struct ApplyFlags {
     /// ruin.toml), recording it as this one's.
     #[arg(long)]
     reclaim: bool,
+    /// Don't count the existing rows that would violate constraints the plan adds or tightens
+    /// before applying (each is a scan of its table; the engine still checks them).
+    #[arg(long)]
+    skip_prechecks: bool,
     /// Show the plan and stop (set by `feature set/advance --plan-only`).
     #[arg(skip)]
     plan_only: bool,
@@ -869,10 +879,16 @@ fn print_plan(plan: &Plan) {
 }
 
 /// Runs the plan's checks (e.g. "column has no NULL rows" before contract) against the
-/// database now, returning the failures. Apply runs them again inside the plan.
-fn failed_checks(db: &mut dyn Database, plan: &Plan) -> Result<Vec<String>> {
+/// database now, returning the failures. Apply runs them again inside the plan. With
+/// `prechecked`, the NOT NULL verifications are left to the constraint pre-checks, which report
+/// them with the offending rows (and know when this plan fills the column first).
+fn failed_checks(db: &mut dyn Database, plan: &Plan, prechecked: bool) -> Result<Vec<String>> {
     let mut failures = Vec::new();
     for step in &plan.physical.steps {
+        let op = plan.logical.nodes.get(step.node).map(|n| &n.op);
+        if prechecked && matches!(op, Some(ruin_core::LogicalOp::VerifyFilled { .. })) {
+            continue;
+        }
         if let StepKind::Check { expect, message } = &step.kind {
             match db.query_scalar(&step.sql) {
                 Ok(got) if got.as_deref().unwrap_or_default() == expect => {}
@@ -882,6 +898,31 @@ fn failed_checks(db: &mut dyn Database, plan: &Plan) -> Result<Vec<String>> {
         }
     }
     Ok(failures)
+}
+
+/// Counts the existing rows that would violate the constraints the plan adds or tightens (see
+/// `ruin_core::prechecks`) and prints the report. Returns how many constraints are violated.
+fn run_prechecks(db: &mut dyn Database, plan: &Plan, current: &Schema, skip: bool) -> Result<usize> {
+    if skip {
+        let n = prechecks::derive(&plan.logical, current, db.dialect(), 0).len();
+        if n > 0 {
+            println!(
+                "\nConstraint pre-checks skipped (--skip-prechecks): {n} constraint(s) not checked against \
+                 existing rows; the engine checks them when applying."
+            );
+        }
+        return Ok(0);
+    }
+    let report = prechecks::run(db, &plan.logical, current, prechecks::DEFAULT_SAMPLE)?;
+    if report.is_empty() {
+        return Ok(0);
+    }
+    print!("\n{report}");
+    let violated = report.violations().len();
+    if violated > 0 {
+        println!("\n{}", prechecks::HINT);
+    }
+    Ok(violated)
 }
 
 fn confirm() -> Result<bool> {
@@ -912,6 +953,7 @@ fn main() -> Result<()> {
             detailed_exitcode,
             allow_empty_schema,
             reclaim,
+            skip_prechecks,
         } => {
             let desired = cli.desired()?;
             let (mut db, missing) = registry::connect_for_plan(&cli.url()?)?;
@@ -933,7 +975,7 @@ fn main() -> Result<()> {
             if let Some(hazard) = identity.other_checkout_hazard(&plan) {
                 println!("\n{hazard}");
             }
-            let failures = failed_checks(db.as_mut(), &plan)?;
+            let failures = failed_checks(db.as_mut(), &plan, !*skip_prechecks)?;
             if !failures.is_empty() {
                 println!(
                     "\nThese checks fail against the database now, so `ruin apply` would stop before changing anything:"
@@ -941,6 +983,15 @@ fn main() -> Result<()> {
                 for f in &failures {
                     println!("  - {f}");
                 }
+            }
+            let violated = run_prechecks(db.as_mut(), &plan, &current, *skip_prechecks)?;
+            if violated > 0 {
+                // Refused like an error (exit 1, with --detailed-exitcode too), and not saved:
+                // applying it would fail on these rows.
+                bail!(
+                    "refusing the plan: existing rows violate {violated} constraint(s) it adds or tightens (see \
+                     above), so applying it would fail"
+                );
             }
             if plan.is_destructive() {
                 let features = destructive_features(&plan);
@@ -1188,18 +1239,33 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         println!("\n{hazard}");
     }
 
-    let failures = failed_checks(db.as_mut(), &plan)?;
+    let failures = failed_checks(db.as_mut(), &plan, !flags.skip_prechecks)?;
     if !failures.is_empty() && !flags.plan_only {
         bail!("refusing to apply: checks fail:\n  - {}", failures.join("\n  - "));
     }
+    // Run again for a saved plan too: the rows may have changed since it was made.
+    let violated = run_prechecks(db.as_mut(), &plan, &current, flags.skip_prechecks)?;
+    if violated > 0 && !flags.plan_only {
+        bail!(
+            "refusing to apply: existing rows violate {violated} constraint(s) the plan adds or tightens (see \
+             above); nothing was changed"
+        );
+    }
     if flags.plan_only {
         // Report what applying would need instead of refusing.
+        if violated > 0 {
+            println!("\nTo apply: fix the rows the pre-checks above found first.");
+        }
         if !failures.is_empty() {
             println!(
                 "\nTo apply: these checks must pass first (they fail against the database now):\n  - {}",
                 failures.join("\n  - ")
             );
-        } else if let Err(e) = check_destructive(&plan, flags.allow_destructive.as_deref(), rerun) {
+        }
+        if violated > 0 || !failures.is_empty() {
+            return Ok(Applied::Planned);
+        }
+        if let Err(e) = check_destructive(&plan, flags.allow_destructive.as_deref(), rerun) {
             println!("\nTo apply: {e}");
         } else if plan.is_empty() && !moves_stages(&plan) {
             println!("\nNothing to apply.");

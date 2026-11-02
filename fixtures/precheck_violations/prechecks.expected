@@ -1,0 +1,14 @@
+Constraint pre-checks against existing rows:
+  FAILS  users: email NOT NULL: 2 rows are NULL
+           id = 3
+           id = 7
+  FAILS  users: unique users_email_key (email): 2 duplicated values across 5 rows
+           email = 'a@example.com' (3 rows)
+           email = 'b@example.com' (2 rows)
+  FAILS  users: check users_age_non_negative (age >= 0): 2 rows violate it
+           id = 2: age = -1
+           id = 5: age = -5
+  ok     users: check users_id_positive (id > 0)
+  FAILS  orders: foreign key orders_user_fk (user_id) -> users (id): 2 rows with no matching users row
+           id = 2: user_id = 99
+           id = 4: user_id = 98

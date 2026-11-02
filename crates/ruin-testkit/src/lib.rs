@@ -9,6 +9,9 @@
 //!   that exercise new defaults or identity columns)
 //! - `check.sql` + `check.expected` (optional): query run after migrating and its expected
 //!   output; `check.<dialect>.sql` overrides `check.sql` where SQL differs
+//! - `prechecks.expected` + `fix.sql` (optional): the constraint pre-check report for planning
+//!   `to` right after the seed (whose rows violate it), and statements that fix those rows
+//!   before the migration runs; `prechecks.<dialect>.expected` overrides
 //!
 //! For every fixture the plan from `from` to `to` is applied and then re-planned: a converged
 //! database must produce an empty plan. Dialect test suites call [`fixture_tests!`].
@@ -44,6 +47,7 @@ pub const FIXTURES: &[&str] = &[
     "literal_defaults",
     "long_enum_name_value_removed",
     "narrow_types",
+    "precheck_violations",
     "rebuild_preserves_rows",
     "rename_column_with_rebuild",
     "rename_foreign_key",
@@ -79,6 +83,13 @@ pub fn load(path: &Path) -> Schema {
 pub fn apply_converged(db: &mut dyn Database, desired: &Schema, options: &PlanOptions) -> Plan {
     let current = current_state_for(db, desired).unwrap();
     let plan = plan(&current, desired, db.dialect(), options).unwrap();
+    // Every plan that applies passes its pre-checks, and their queries run on this engine.
+    let report = ruin_core::prechecks::run(db, &plan.logical, &current, 5).unwrap();
+    assert!(
+        report.checked.iter().all(|(_, found)| found.as_ref().is_ok_and(|f| f.rows == 0)),
+        "pre-checks reject a plan that applies:\n{report}\n{}",
+        plan.logical.explain()
+    );
     apply(db, &plan).unwrap_or_else(|e| panic!("{e}\n\n{}", plan.physical.to_sql()));
 
     let after = current_state_for(db, desired).unwrap();
@@ -105,6 +116,9 @@ pub fn run_fixture(db: &mut dyn Database, name: &str) -> String {
     if let Ok(seed) = std::fs::read_to_string(dir.join("seed.sql")) {
         db.execute_script(&seed).unwrap();
     }
+    if let Some(expected) = dialect_file(&dir, "prechecks", "expected", db.dialect().name()) {
+        check_prechecks(db, name, &dir, &expected);
+    }
 
     let plan = apply_converged(db, &load(&dir.join("to.hcl")), &PlanOptions::default());
     if let Ok(after) = std::fs::read_to_string(dir.join("after.sql")) {
@@ -120,6 +134,34 @@ pub fn run_fixture(db: &mut dyn Database, name: &str) -> String {
         assert_eq!(got.trim(), expected.trim(), "check query for {name}");
     }
     snapshot(&plan)
+}
+
+/// `<stem>.<dialect>.<ext>` if the fixture has one, else `<stem>.<ext>`, read.
+fn dialect_file(dir: &Path, stem: &str, ext: &str, dialect: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(format!("{stem}.{dialect}.{ext}")))
+        .or_else(|_| std::fs::read_to_string(dir.join(format!("{stem}.{ext}"))))
+        .ok()
+}
+
+/// A fixture with `prechecks.expected`: its seeded rows violate constraints `to.hcl` adds. The
+/// pre-check report must match, the engine must agree (applying fails), and once `fix.sql` has
+/// fixed the rows the pre-checks pass (the fixture then applies and converges as usual).
+fn check_prechecks(db: &mut dyn Database, name: &str, dir: &Path, expected: &str) {
+    use ruin_core::prechecks::{DEFAULT_SAMPLE, run};
+    let desired = load(&dir.join("to.hcl"));
+    let current = current_state_for(db, &desired).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let report = run(db, &p.logical, &current, DEFAULT_SAMPLE).unwrap();
+    assert_eq!(report.to_string().trim(), expected.trim(), "pre-check report for {name}");
+    assert!(report.has_violations(), "{name}: the seeded rows should violate something");
+    assert!(apply(db, &p).is_err(), "{name}: the engine accepted rows the pre-checks reject");
+
+    let fix = std::fs::read_to_string(dir.join("fix.sql")).expect("fix.sql next to prechecks.expected");
+    db.execute_script(&fix).unwrap_or_else(|e| panic!("fix.sql for {name}: {e}"));
+    let current = current_state_for(db, &desired).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let report = run(db, &p.logical, &current, DEFAULT_SAMPLE).unwrap();
+    assert!(!report.has_violations(), "{name}: still violated after fix.sql:\n{report}");
 }
 
 /// Deferring destructive changes keeps doomed tables and columns (with their data) and applies
@@ -354,6 +396,17 @@ pub fn contract_verification_blocks_unfilled_rows(db: &mut dyn Database) {
     // Neither column has a value: nothing to backfill from. The batch loop must still end.
     db.execute_script("INSERT INTO users (id) VALUES (2)").unwrap();
     stage(db, Stage::Migrate).unwrap();
+
+    // The pre-checks report it with the row, once (the contract's verification and the NOT NULL
+    // it guards are the same constraint).
+    let (p, _) = plan_stage(db, LIFECYCLE_RENAME, "email_rename", Stage::Contract).unwrap();
+    let current = current_state(db).unwrap();
+    let report = ruin_core::prechecks::run(db, &p.logical, &current, 5).unwrap().to_string();
+    assert!(
+        report.contains("FAILS  users: email_address NOT NULL: 1 row is NULL\n           id = 2\n"),
+        "{report}"
+    );
+    assert_eq!(report.matches("email_address NOT NULL").count(), 1, "{report}");
 
     let err = stage(db, Stage::Contract).unwrap_err().to_string();
     assert!(err.contains("users.email_address still has rows with NULL"), "{err}");
@@ -988,6 +1041,135 @@ pub fn narrowing_a_check_may_fail(db: &mut dyn Database) {
     );
 }
 
+/// The pre-check report for planning `desired` against the database now.
+fn precheck_report(db: &mut dyn Database, desired: &Schema) -> ruin_core::prechecks::Report {
+    let current = current_state_for(db, desired).unwrap();
+    let p = plan(&current, desired, db.dialect(), &PlanOptions::default()).unwrap();
+    ruin_core::prechecks::run(db, &p.logical, &current, 5).unwrap()
+}
+
+/// Pre-checks query the names the database has now: a column renamed in the same plan that adds
+/// a unique constraint and a check on it is checked (and shown) under its old name.
+pub fn prechecks_follow_renames(db: &mut dyn Database) {
+    let from = r#"
+table "t" {
+  column "id" { type = int }
+  column "mail" { type = varchar(50) }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let to = r#"
+table "t" {
+  column "id" { type = int }
+  column "email" {
+    type         = varchar(50)
+    renamed_from = "mail"
+  }
+  primary_key { columns = [column.id] }
+  unique "t_email_key" { columns = [column.email] }
+  check "t_email_set" { expr = sql("email <> ''") }
+}
+"#;
+    apply_converged(db, &load_str(from), &PlanOptions::default());
+    db.execute_script("INSERT INTO t (id, mail) VALUES (1, 'x'), (2, 'x'), (3, ''), (4, 'y')").unwrap();
+    let report = precheck_report(db, &load_str(to)).to_string();
+    assert!(
+        report.contains(
+            "FAILS  t: unique t_email_key (email): 1 duplicated value across 2 rows\n           mail = 'x' (2 rows)\n"
+        ),
+        "{report}"
+    );
+    assert!(report.contains("FAILS  t: check t_email_set (email <> ''): 1 row violates it"), "{report}");
+    assert!(report.contains("id = 3: mail = ''"), "{report}");
+
+    db.execute_script("UPDATE t SET mail = 'z' WHERE id = 2; UPDATE t SET mail = 'w' WHERE id = 3").unwrap();
+    assert!(!precheck_report(db, &load_str(to)).has_violations());
+    apply_converged(db, &load_str(to), &PlanOptions::default());
+}
+
+/// A constraint on rows the plan itself changes first (here, a column it adds with a default) is
+/// left to the apply and listed as such; a new NOT NULL column without a default needs an empty
+/// table, except on MySQL, which fills it (a hazard of its own).
+pub fn prechecks_defer_what_the_plan_fills(db: &mut dyn Database) {
+    let from = r#"
+table "t" {
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+"#;
+    apply_converged(db, &load_str(from), &PlanOptions::default());
+    db.execute_script("INSERT INTO t (id) VALUES (1), (2)").unwrap();
+
+    let with_default = r#"
+table "t" {
+  column "id" { type = int }
+  column "b" {
+    type    = int
+    null    = false
+    default = 0
+  }
+  primary_key { columns = [column.id] }
+  check "t_b_positive" { expr = sql("b > 0") }
+}
+"#;
+    let report = precheck_report(db, &load_str(with_default));
+    assert!(!report.has_violations(), "{report}");
+    let text = report.to_string();
+    assert!(
+        text.contains("Checked when applied (this plan changes the rows first):\n  -      t: check t_b_positive (b > 0): b is added by this plan"),
+        "{text}"
+    );
+
+    let without_default = r#"
+table "t" {
+  column "id" { type = int }
+  column "c" {
+    type = int
+    null = false
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let report = precheck_report(db, &load_str(without_default));
+    if db.dialect().name() == "mysql" {
+        assert!(report.is_empty(), "{report}");
+    } else {
+        let text = report.to_string();
+        assert!(
+            text.contains(
+                "FAILS  t: new column c, NOT NULL without a default: the table has 2 rows and no value to give them\n           id = 1\n           id = 2\n"
+            ),
+            "{text}"
+        );
+    }
+}
+
+/// Removing an enum value that rows still use is found on every engine: a recreated type on
+/// Postgres, a narrowed generated check elsewhere.
+pub fn prechecks_find_removed_enum_values(db: &mut dyn Database) {
+    let schema = |values: &str| {
+        load_str(&format!(
+            r#"
+enum "status" {{
+  values = [{values}]
+}}
+table "posts" {{
+  column "id" {{ type = int }}
+  column "status" {{ type = enum.status }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+        ))
+    };
+    apply_converged(db, &schema(r#""draft", "published", "archived""#), &PlanOptions::default());
+    db.execute_script("INSERT INTO posts (id, status) VALUES (1, 'draft'), (2, 'archived'), (3, NULL)")
+        .unwrap();
+    let report = precheck_report(db, &schema(r#""draft", "published""#));
+    let text = report.to_string();
+    assert_eq!(report.violations().len(), 1, "{text}");
+    assert!(text.contains("           id = 2: status = 'archived'\n"), "{text}");
+}
+
 /// Changes made outside ruin show up in the next plan.
 pub fn drift_is_detected(db: &mut dyn Database) {
     let desired = load(&fixtures_dir().join("create_from_empty/to.hcl"));
@@ -1362,6 +1544,7 @@ macro_rules! fixture_tests {
             literal_defaults,
             long_enum_name_value_removed,
             narrow_types,
+            precheck_violations,
             rebuild_preserves_rows,
             rename_column_with_rebuild,
             rename_foreign_key,
@@ -1403,6 +1586,27 @@ macro_rules! fixture_tests {
         fn ignored_tables_are_left_alone() {
             let mut db = $db;
             $crate::ignored_tables_are_left_alone(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn prechecks_follow_renames() {
+            let mut db = $db;
+            $crate::prechecks_follow_renames(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn prechecks_defer_what_the_plan_fills() {
+            let mut db = $db;
+            $crate::prechecks_defer_what_the_plan_fills(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn prechecks_find_removed_enum_values() {
+            let mut db = $db;
+            $crate::prechecks_find_removed_enum_values(&mut *db);
         }
 
         #[test]

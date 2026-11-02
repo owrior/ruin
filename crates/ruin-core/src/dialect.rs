@@ -108,6 +108,15 @@ pub trait Dialect: SqlWriter {
         op.hazards()
     }
 
+    /// A condition, true for a non-NULL value of `column` (an SQL expression) that changing the
+    /// column's type from `from` to `to` would fail on, evaluated without the conversion itself
+    /// (which would stop the query at the first such value). Used to count those values before
+    /// a type change (see `prechecks`). `None`: no such test on this engine; the change is not
+    /// pre-checked.
+    fn cast_fails(&self, _column: &str, _from: &LogicalType, _to: &LogicalType) -> Option<String> {
+        None
+    }
+
     /// Statements for one operation. Override to handle dialect-only operations (e.g. table
     /// rebuilds) and delegate the rest to [`lower_standard`].
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {

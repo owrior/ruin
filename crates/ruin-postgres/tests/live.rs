@@ -635,3 +635,41 @@ fn init_adopts_a_legacy_database() {
     let version = db.query_scalar("SELECT version_num FROM alembic_version").unwrap();
     assert_eq!(version.as_deref(), Some("ae1027a6acf"));
 }
+
+/// From Postgres 16 the values a type change would fail on are counted beforehand
+/// (`pg_input_is_valid`), and shown; before 16 the change is listed as not pre-checked.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn type_changes_are_prechecked_from_16() {
+    use ruin_core::PlanOptions;
+    let schema = |ty: &str| {
+        ruin_hcl::parse_str(&format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{ type = {ty} }}\n  \
+             primary_key {{ columns = [column.id] }}\n}}\n"
+        ))
+        .unwrap()
+    };
+    let mut db = fresh_db();
+    ruin_testkit::apply_converged(&mut *db, &schema("text"), &PlanOptions::default());
+    db.execute_script("INSERT INTO t VALUES (1, '42'), (2, 'forty'), (3, NULL), (4, ' 7 ')").unwrap();
+
+    let desired = schema("int");
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let plan = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let report = ruin_core::prechecks::run(&mut *db, &plan.logical, &current, 5).unwrap();
+    let text = report.to_string();
+    if db.dialect().version().major >= 16 {
+        assert!(
+            text.contains(
+                "FAILS  t: n from text to int: 1 value does not convert\n           id = 2: n = 'forty'\n"
+            ),
+            "{text}"
+        );
+        let err = ruin_core::state::apply(&mut *db, &plan).unwrap_err().to_string();
+        assert!(err.contains("forty"), "the engine fails on the same value: {err}");
+        db.execute_script("UPDATE t SET n = '40' WHERE id = 2").unwrap();
+        ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+    } else {
+        assert!(text.contains("Not pre-checked:\n  -      t: n from text to int: postgres"), "{text}");
+    }
+}

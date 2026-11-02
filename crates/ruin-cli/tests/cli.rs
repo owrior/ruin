@@ -1238,3 +1238,98 @@ fn verify_gates_block_advancing_and_finish_removes_steps() {
     let out = ok(&dir, &["plan"]);
     assert!(out.contains("No changes"), "{out}");
 }
+
+const USERS: &str = r#"table "users" {
+  column "id" { type = int }
+  column "email" { type = text }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+#[test]
+fn constraint_prechecks_refuse_plans_and_applies_with_a_report() {
+    let dir = project("prechecks", PLAIN_TOML, USERS);
+    ok(&dir, &["apply", "--auto-approve"]);
+    let db = || rusqlite::Connection::open(dir.join("dev.db")).unwrap();
+    db().execute_batch("INSERT INTO users VALUES (1, 'a'), (2, 'a'), (3, 'b')").unwrap();
+    let unique = USERS.replace(
+        "primary_key { columns = [column.id] }",
+        "primary_key { columns = [column.id] }\n  unique \"users_email_key\" { columns = [column.email] }",
+    );
+    std::fs::write(dir.join("schema/s.hcl"), &unique).unwrap();
+
+    // Refused like an error (exit 1, even with --detailed-exitcode), with the report, unsaved.
+    let out = ruin(&dir, &["plan", "--detailed-exitcode", "--out", "plan.json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "  FAILS  users: unique users_email_key (email): 1 duplicated value across 2 rows\n           email = 'a' (2 rows)\n"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("with a data step"), "{stdout}");
+    let err = stderr(&out);
+    assert!(err.contains("refusing the plan: existing rows violate 1 constraint(s)"), "{err}");
+    assert!(!dir.join("plan.json").exists(), "a refused plan was saved");
+
+    // Opting out plans as before; a plan saved that way is checked again when applied.
+    let out = ruin(&dir, &["plan", "--skip-prechecks", "--detailed-exitcode", "--out", "plan.json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Constraint pre-checks skipped (--skip-prechecks): 1 constraint(s)"), "{stdout}");
+    let out = ruin(&dir, &["apply", "plan.json"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("refusing to apply: existing rows violate 1 constraint(s) the plan adds or tightens"),
+        "{err}"
+    );
+
+    // Fixed rows pass; the saved plan (still current: rows are not part of it) applies.
+    db().execute_batch("UPDATE users SET email = 'c' WHERE id = 2").unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("  ok     users: unique users_email_key (email)\n"), "{out}");
+    ok(&dir, &["apply", "plan.json"]);
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+}
+
+#[test]
+fn contract_lists_the_rows_a_tighten_would_reject() {
+    let dir = project(
+        "precheck-contract",
+        &sqlite_toml("off"),
+        r#"feature "f" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "nick" {
+    type = text
+    null = false
+    tighten {
+      feature = f
+      fill    = "x"
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#,
+    );
+    ok(&dir, &["apply", "--auto-approve"]);
+    ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    // An old app instance still writing rows without a value after the migrate backfill.
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO t (id) VALUES (7)")
+        .unwrap();
+
+    let out = ok(&dir, &["feature", "advance", "f", "--plan-only"]);
+    assert!(out.contains("  FAILS  t: nick NOT NULL: 1 row is NULL\n           id = 7\n"), "{out}");
+    assert!(out.contains("To apply: fix the rows the pre-checks above found first."), "{out}");
+    // Reported once, by the pre-checks, not again as a failing check.
+    assert!(!out.contains("still has rows with NULL"), "{out}");
+
+    let out = ruin(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    assert!(stderr(&out).contains("existing rows violate 1 constraint(s)"), "{}", stderr(&out));
+    assert!(read(dir.join("ruin.toml")).contains("f = \"migrate\""), "ruin.toml restored");
+}

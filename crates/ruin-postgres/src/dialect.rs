@@ -57,11 +57,14 @@ enum Feature {
     FastColumnDefault,
     /// `CREATE TRIGGER ... EXECUTE FUNCTION` (before 11: `EXECUTE PROCEDURE`).
     ExecuteFunction,
+    /// `pg_input_is_valid(text, type)`: whether a value would convert, without an error.
+    InputIsValid,
 }
 
 const FEATURES: FeatureTable<Feature> = FeatureTable(&[
     (Feature::FastColumnDefault, Version::new(11, 0, 0)),
     (Feature::ExecuteFunction, Version::new(11, 0, 0)),
+    (Feature::InputIsValid, Version::new(16, 0, 0)),
 ]);
 
 #[derive(Debug, Clone, Copy)]
@@ -529,6 +532,43 @@ impl Dialect for PostgresDialect {
             }
             _ => lower_standard(self, op),
         }
+    }
+
+    /// `pg_input_is_valid` (16+) tests a value's text against a type's input function without
+    /// raising. That is exactly the conversion `USING col::type` does from a string type (and
+    /// from an enum, which converts through text), and gives the same answer for integers and
+    /// decimals to a narrower integer or decimal (their text is a valid literal of the target).
+    /// Other conversions (`bool` to `int`, say) are casts of their own, not reparsing.
+    fn cast_fails(&self, column: &str, from: &LogicalType, to: &LogicalType) -> Option<String> {
+        use LogicalType as T;
+        if !self.supports(Feature::InputIsValid) {
+            return None;
+        }
+        let stringly = matches!(from, T::Text | T::Varchar { .. } | T::Char { .. } | T::Enum { .. });
+        let numeric = matches!(from, T::Int { .. } | T::Decimal { .. })
+            && matches!(to, T::Int { .. } | T::Decimal { .. });
+        let target = matches!(
+            to,
+            T::Int { .. }
+                | T::Float { .. }
+                | T::Decimal { .. }
+                | T::Varchar { .. }
+                | T::Char { .. }
+                | T::Bool
+                | T::Date
+                | T::Time
+                | T::Timestamp { .. }
+                | T::Uuid
+                | T::Json
+                | T::Enum { .. }
+        );
+        if !(stringly || numeric) || !target {
+            return None;
+        }
+        Some(format!(
+            "NOT pg_input_is_valid(CAST({column} AS text), {})",
+            self.quote_literal(&self.render_type(to))
+        ))
     }
 
     fn hazards(&self, op: &LogicalOp) -> Vec<Hazard> {

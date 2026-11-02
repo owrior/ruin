@@ -69,8 +69,8 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 
 | Command | Does |
 |---|---|
-| `ruin plan [-o plan.json] [--non-destructive] [--allow-skip] [--detailed-exitcode] [--reclaim]` | Show changes (and SQL); optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks). |
-| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--allow-skip]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. |
+| `ruin plan [-o plan.json] [--non-destructive] [--allow-skip] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL); optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
+| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--allow-skip] [--skip-prechecks]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. Re-runs the constraint pre-checks first. |
 | `ruin init --from-db URL [--project P] [--dir D] [--table GLOB]... [--exclude GLOB]... [--split table\|prefix\|none] [--force]` | Adopt an existing database: write `ruin.toml` (password as `${VAR}`) and split schema files with an `ignore` block, then check they plan clean (exit 0, else 2). Read-only. See "Adopting an existing database". |
 | `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
 | `ruin dump --data TABLE` | Print a `data` block holding TABLE's current rows (keyed by its primary key, else first unique key), to adopt reference data. Repeatable. |
@@ -301,6 +301,20 @@ table rewrite, may fail).
   validated outside the plan's transaction (plan line: "existing rows validated afterwards,
   without blocking writes"). Such a plan, like one building indexes concurrently, is not one
   transaction: if validation fails, earlier steps stay applied and the constraint is not added.
+- **Constraint pre-checks.** When a plan adds or tightens a constraint on a table with rows
+  (unique, unique index, primary key, foreign key, new or narrowed check, NOT NULL including
+  lifecycle contract, a new NOT NULL column without a default, a removed Postgres enum value, a
+  type change on Postgres 16+), `plan` counts the rows that would violate it and, if any,
+  refuses with a report (exit 1, also under `--detailed-exitcode`; `--out` not saved):
+  `FAILS  users: unique users_email_key (email): 2 duplicated values across 5 rows`, then up to
+  5 rows by primary key with the offending values (current column names). `ok` lines for those
+  that hold. `apply` checks again before changing anything (saved plans too). Fix the rows (by
+  hand, or a data step applied *before* the change: steps run after the DDL of the same apply;
+  for NOT NULL use `tighten { fill }`), or change the constraint. Constraints on rows the plan
+  changes first (a column it adds, backfills or converts) are listed as "Checked when applied";
+  type changes with no safe test (MySQL, Postgres < 16) as "Not pre-checked". Each check is a
+  table scan: `--skip-prechecks` (plan, apply, feature set/advance) skips them; the engine still
+  enforces the constraints. NULLs pass (unique: distinct; FK: no reference; check: unknown).
 - **Foreign key names count:** renaming a `foreign_key` block renames the key (Postgres) or
   drops and re-adds it (MySQL, SQLite rebuild). A SQLite key declared without a name matches any.
 - **Adopting an existing database:** see below.
@@ -435,8 +449,9 @@ What each stage does:
   new app instances are both writing. Other constraints stay enforced, and they follow their
   columns' stage. Backfills existing rows and installs sync triggers.
 - **migrate:** a catch-up backfill.
-- **contract:** checks that tightened columns have no NULLs (and refuses otherwise), drops the
-  old structures, and switches views to the new columns, keeping the views' output names.
+- **contract:** checks that tightened columns have no NULLs (refusing otherwise, listing the
+  rows), drops the old structures, and switches views to the new columns, keeping the views'
+  output names.
   Needs `--allow-destructive=email_rename` (approves only this feature's drops).
 - **finish:** once every environment is at contract, `ruin feature finish email_rename`
   rewrites the files into the final shape (carried constraints and moved foreign keys written
