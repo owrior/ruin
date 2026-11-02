@@ -730,13 +730,10 @@ fn drops_in_a_database_another_checkout_applied_are_flagged() {
     std::fs::write(theirs.join("ruin.toml"), claimed_toml("tessera", &db)).unwrap();
     let out = ok(&theirs, &["plan"]);
     let mine_toml = std::fs::canonicalize(mine.join("ruin.toml")).unwrap();
-    assert!(
-        out.contains(&format!(
-            "! This plan drops or rebuilds objects in a database created and last applied from {} by ",
-            mine_toml.display()
-        )),
-        "{out}"
-    );
+    // "created and last applied from X" when both applies share a timestamp, otherwise
+    // "created from X ...; last applied from X": the two applies above may cross a second.
+    assert!(out.contains("! This plan drops or rebuilds objects in a database created"), "{out}");
+    assert!(out.contains(&format!("last applied from {} by ", mine_toml.display())), "{out}");
     assert!(out.contains("is this the right database?"), "{out}");
     // Only additions: nothing to warn about.
     std::fs::write(theirs.join("schema/s.hcl"), format!("{ONE_TABLE}{OTHER_TABLE}")).unwrap();
