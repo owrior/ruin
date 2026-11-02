@@ -347,6 +347,14 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
                 changed
                     .insert((table.clone(), column.clone()), format!("{column} is backfilled by this plan"));
             }
+            LogicalOp::CopyAcross { link, .. } => {
+                for (_, column) in &link.columns {
+                    changed.insert(
+                        (link.to.clone(), column.clone()),
+                        format!("{column} is copied from {} by this plan", link.from),
+                    );
+                }
+            }
             LogicalOp::AlterColumn { table, from, to }
                 if !dialect.types_equivalent(&from.ty, &to.ty)
                     && classify_cast(&from.ty, &to.ty) != CastSafety::Safe =>

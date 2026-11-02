@@ -1,0 +1,27 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+assertion_line: 19
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
+---
+#0 + create table user_profiles
+      user_id bigint not null
+      bio text
+#1 + create sync trigger _ruin_sync_users_bio_55cfb84c on users  (after #0)
+      writes to users.{bio} are written to the same user_profiles row (inserted if missing and there is a value)
+      lock: metadata lock on users: reads and writes wait, briefly
+
+Plan: 2 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE `user_profiles` (
+  `user_id` BIGINT NOT NULL,
+  `bio` TEXT,
+  PRIMARY KEY (`user_id`),
+  CONSTRAINT `user_profiles_user_id_fkey` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+);
+
+-- #1
+-- lock: metadata lock on users: reads and writes wait, briefly
+CREATE TRIGGER `_ruin_sync_users_bio_55cfb84c_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN UPDATE `user_profiles` SET `user_profiles`.`bio` = NEW.`bio` WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> NEW.`bio`); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`) VALUES (NEW.`id`, NEW.`bio`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END;
+-- lock: metadata lock on users: reads and writes wait, briefly
+CREATE TRIGGER `_ruin_sync_users_bio_55cfb84c_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN IF NOT (NEW.`bio` <=> OLD.`bio`) THEN UPDATE `user_profiles` SET `user_profiles`.`bio` = NEW.`bio` WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> NEW.`bio`); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`) VALUES (NEW.`id`, NEW.`bio`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END IF; END;

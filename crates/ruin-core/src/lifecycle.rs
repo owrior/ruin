@@ -186,6 +186,20 @@ pub fn sync_stem(table: &str, column: &str) -> String {
     stem
 }
 
+/// Name for a cross-table sync trigger on `table` (a table split or merge, see
+/// `table_moves`): like [`sync_name`], `column` being the first moved column of `table`, hashing
+/// the link.
+pub fn link_sync_name(table: &str, column: &str, link: &crate::schema::TableLink) -> String {
+    use sha2::{Digest, Sha256};
+    let definition = serde_json::json!({ "table": table, "column": column, "link": link });
+    let hash: String = Sha256::digest(definition.to_string().as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
+}
+
 /// Longest name [`carried_name`] produces: Postgres' 63-byte identifier limit, which is also
 /// within MySQL's 64 characters.
 pub const MAX_CARRIED_NAME_BYTES: usize = 63;
@@ -231,6 +245,11 @@ pub struct Backfill {
     pub source: BackfillSource,
     #[serde(default)]
     pub batch_size: Option<u32>,
+    /// Columns moved from another table (a table split or merge): the rows are copied across by
+    /// key instead (`table`, `column` and `source` name the first moved column's destination and
+    /// origin). See `table_moves`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub across: Option<crate::schema::TableLink>,
 }
 
 /// A column that must have no NULL rows before its feature's contract tightens it.
@@ -413,6 +432,7 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
         LogicalOp::AlterColumn { to, .. } => Some(&to.name),
         LogicalOp::RenameColumn { to, .. } => Some(to),
         LogicalOp::Backfill { column, .. } | LogicalOp::VerifyFilled { column, .. } => Some(column),
+        LogicalOp::CopyAcross { link, .. } => link.columns.first().map(|(_, to)| to.as_str()),
         LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => Some(&sync.column),
         _ => None,
     };
@@ -647,6 +667,7 @@ mod tests {
             column: "new".into(),
             source: BackfillSource::Column("old".into()),
             batch_size: None,
+            across: None,
         };
         let backfills = [fill];
         let start = [Transition { feature: "f", from: Stage::Off, to: Stage::Expand }];

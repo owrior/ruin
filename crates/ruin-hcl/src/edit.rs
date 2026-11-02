@@ -25,6 +25,9 @@ pub struct FinishInputs {
     /// Data steps attached to the feature: finishing deletes them (they have run everywhere; their
     /// records stay in the databases) and drops them from other steps' `after`.
     pub steps: BTreeSet<String>,
+    /// Columns the feature moves to another table, as `(table, column)`: finishing deletes their
+    /// old declarations (and the constraints on them), as for a column a `replaces` replaced.
+    pub moved_out: BTreeSet<(String, String)>,
 }
 
 /// [`FinishInputs`] for `feature`, from the schema files loaded with it at contract.
@@ -48,6 +51,12 @@ pub fn finish_inputs(at_contract: &Loaded, feature: &str) -> FinishInputs {
             _ => {}
         }
     }
+    inputs.moved_out = at_contract
+        .moves
+        .iter()
+        .filter(|m| m.feature == feature)
+        .map(|m| (m.from_table.clone(), m.from_column.clone()))
+        .collect();
     inputs.carried = at_contract.carried.iter().filter(|c| c.feature == feature).cloned().collect();
     inputs.steps = schema
         .steps
@@ -138,7 +147,13 @@ pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result
             *attr.value_mut() = heredoc(sql)?;
             report.switched_views.push(path.clone());
         }
-        if clean(&mut block.body, feature, &path, &mut report) {
+        let moved_out: Vec<String> = inputs
+            .moved_out
+            .iter()
+            .filter(|(t, _)| kind == "table" && *t == name)
+            .map(|(_, c)| c.clone())
+            .collect();
+        if clean(&mut block.body, feature, &path, &moved_out, &mut report) {
             remove.push(i);
             continue;
         }
@@ -190,7 +205,14 @@ fn drop_finished_steps(body: &mut Body, finished: &BTreeSet<String>) {
 }
 
 /// Cleans one element's body; returns true if the element itself should be deleted.
-fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) -> bool {
+/// `moved_out` names columns of this table that the feature moved to another table.
+fn clean(
+    body: &mut Body,
+    feature: &str,
+    path: &str,
+    moved_out: &[String],
+    report: &mut FinishReport,
+) -> bool {
     if binds(body, "until", feature) {
         report.removed.push(path.to_string());
         return true;
@@ -213,7 +235,7 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
     let mut remove = Vec::new();
     let mut removed_columns = Vec::new();
     // Old columns named by finished `replaces` blocks (declared ones are removed below).
-    let mut replaced = Vec::new();
+    let mut replaced = moved_out.to_vec();
     for (i, mut structure) in body.iter_mut().enumerate() {
         let Some(child) = structure.as_block_mut() else { continue };
         let Some(label) = child.labels.first().map(|l| l.as_str().to_string()) else { continue };
@@ -225,7 +247,7 @@ fn clean(body: &mut Body, feature: &str, path: &str, report: &mut FinishReport) 
             child.body.remove_blocks("replaces");
             report.made_permanent.push(child_path.clone());
         }
-        if clean(&mut child.body, feature, &child_path, report) {
+        if clean(&mut child.body, feature, &child_path, &[], report) {
             remove.push(i);
             if child.ident.as_str() == "column" {
                 removed_columns.push(label);

@@ -2,7 +2,7 @@ use ruin_core::lifecycle::BackfillSource;
 use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::LogicalOp;
 use ruin_core::physical::Statement;
-use ruin_core::schema::{Column, Schema, SyncTrigger, Table};
+use ruin_core::schema::{Column, Schema, SyncTrigger, Table, TableLink};
 use ruin_core::sql::{SqlWriter, lower_standard};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
 use ruin_core::version::{FeatureTable, Version};
@@ -281,6 +281,7 @@ impl Dialect for SqliteDialect {
             | LogicalOp::DropView { .. }
             | LogicalOp::RebuildTable { .. }
             | LogicalOp::Backfill { .. }
+            | LogicalOp::CopyAcross { .. }
             | LogicalOp::VerifyFilled { .. }
             | LogicalOp::VerifyEvaluates { .. }
             | LogicalOp::CreateSync { .. }
@@ -337,7 +338,9 @@ impl Dialect for SqliteDialect {
         let duration = match op {
             LogicalOp::DropColumn { .. } | LogicalOp::RebuildTable { .. } => Rewrite,
             LogicalOp::CreateIndex { .. } => Build,
-            LogicalOp::Backfill { .. } | LogicalOp::RewriteValues { .. } => Rows,
+            LogicalOp::Backfill { .. } | LogicalOp::RewriteValues { .. } | LogicalOp::CopyAcross { .. } => {
+                Rows
+            }
             LogicalOp::RunStep { step, .. }
                 if matches!(step.action, ruin_core::steps::Action::Set { .. }) =>
             {
@@ -499,6 +502,9 @@ impl SqliteDialect {
                 ),
             ]);
         }
+        if let Some(link) = &sync.link {
+            return Ok(self.create_link_sync(sync, link));
+        }
         let Some(source) = &sync.source else {
             return Err(Error::Schema(format!("{}: sync trigger without a source", sync.name)));
         };
@@ -566,6 +572,73 @@ impl SqliteDialect {
             ));
         }
         Ok(sql)
+    }
+}
+
+impl SqliteDialect {
+    /// A table move's triggers (see `ruin_core::table_moves`): after an insert (`_ins`), or an
+    /// update of the moved columns (`_fwd`), the other table's row is updated where it differs
+    /// (so its own trigger writing back changes nothing), and into a child table inserted if
+    /// missing and there is a value. Into a parent, deleting the child row clears the copies
+    /// (`_rev`, the suffix free on a cross-table sync).
+    fn create_link_sync(&self, sync: &SyncTrigger, link: &TableLink) -> Vec<String> {
+        let q = |c: &str| self.quote_ident(c);
+        let (t, to) = (q(&sync.table), q(&link.to));
+        let row = |rec: &str| {
+            link.key
+                .iter()
+                .map(|(f, k)| format!("{} = {rec}.{}", q(k), q(f)))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
+        let sets: Vec<String> =
+            link.columns.iter().map(|(f, c)| format!("{} = NEW.{}", q(c), q(f))).collect();
+        let differ: Vec<String> =
+            link.columns.iter().map(|(f, c)| format!("{} IS NOT NEW.{}", q(c), q(f))).collect();
+        let mut write = format!(
+            "UPDATE {to} SET {} WHERE {} AND ({});",
+            sets.join(", "),
+            row("NEW"),
+            differ.join(" OR ")
+        );
+        if link.to_child {
+            let cols: Vec<&(String, String)> = link.key.iter().chain(&link.columns).collect();
+            let any: Vec<String> =
+                link.columns.iter().map(|(f, _)| format!("NEW.{} IS NOT NULL", q(f))).collect();
+            write.push_str(&format!(
+                " INSERT INTO {to} ({}) SELECT {} WHERE ({}) AND NOT EXISTS (SELECT 1 FROM {to} WHERE {});",
+                cols.iter().map(|(_, c)| q(c)).collect::<Vec<_>>().join(", "),
+                cols.iter().map(|(f, _)| format!("NEW.{}", q(f))).collect::<Vec<_>>().join(", "),
+                any.join(" OR "),
+                row("NEW")
+            ));
+        }
+        let of: Vec<String> = link.columns.iter().map(|(f, _)| q(f)).collect();
+        let changed: Vec<String> =
+            link.columns.iter().map(|(f, _)| format!("NEW.{0} IS NOT OLD.{0}", q(f))).collect();
+        let mut sql = vec![
+            format!("CREATE TRIGGER {} AFTER INSERT ON {t} BEGIN {write} END", name("_ins")),
+            format!(
+                "CREATE TRIGGER {} AFTER UPDATE OF {} ON {t} WHEN {} BEGIN {write} END",
+                name("_fwd"),
+                of.join(", "),
+                changed.join(" OR ")
+            ),
+        ];
+        if !link.to_child {
+            let clear: Vec<String> = link.columns.iter().map(|(_, c)| format!("{} = NULL", q(c))).collect();
+            let set: Vec<String> =
+                link.columns.iter().map(|(_, c)| format!("{} IS NOT NULL", q(c))).collect();
+            sql.push(format!(
+                "CREATE TRIGGER {} AFTER DELETE ON {t} BEGIN UPDATE {to} SET {} WHERE {} AND ({}); END",
+                name("_rev"),
+                clear.join(", "),
+                row("OLD"),
+                set.join(" OR ")
+            ));
+        }
+        sql
     }
 }
 

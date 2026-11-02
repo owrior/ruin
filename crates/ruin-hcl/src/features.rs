@@ -114,6 +114,12 @@ pub(crate) struct Presence {
     pub reverse: Option<String>,
     /// `replaces { column = column.x }`: the old column this one replaces.
     pub replaces: Option<String>,
+    /// `replaces { column = table.t.column.x }`: the column of another table this one takes
+    /// over from (a table split or merge, see `ruin_core::table_moves`), as `(table, column)`.
+    pub moves_from: Option<(String, String)>,
+    /// How a moved column's two copies are kept in step (`None`: they are not), whatever the
+    /// stage.
+    pub move_sync: Option<SyncMode>,
     /// `from { backfill = column.x }`: the column this one replaces, at any stage. Views reading
     /// whichever of the pair is absent are switched to the other.
     pub copy_of: Option<String>,
@@ -123,6 +129,22 @@ pub(crate) struct Presence {
     /// Absent because of a lifecycle stage (not an on/off flag). References to such elements are
     /// dropped along with them rather than reported as errors.
     pub absent_by_lifecycle: bool,
+}
+
+/// What a `replaces` takes over from.
+enum Replaced {
+    /// A column of the same table.
+    Column(String),
+    /// A column of another table, and how the two copies are kept in step.
+    Across { table: String, column: String, sync: Option<SyncMode> },
+}
+
+/// `table.<t>.column.<c>` (or with index syntax): a column of another table.
+pub(crate) fn other_table_column(expr: &Expression) -> Option<(String, String)> {
+    match crate::ref_path(expr, "table")?.as_slice() {
+        [t, kw, c] if kw == "column" => Some((t.clone(), c.clone())),
+        _ => None,
+    }
 }
 
 /// `sync = "bidirectional"`: writes to either column fill the other. `"forward"`: only writes to
@@ -433,8 +455,8 @@ impl Features {
     }
 
     /// `replaces { column = column.old, feature = f, using = sql(..), reverse = sql(..), sync = .., batch_size = n }`
-    /// as the equivalent `from` spec, plus the old column's name.
-    fn replaces_spec(&self, body: &Body, ctx: &str) -> Result<Option<(LifecycleSpec, String)>> {
+    /// as the equivalent `from` spec, plus the old column.
+    fn replaces_spec(&self, body: &Body, ctx: &str) -> Result<Option<(LifecycleSpec, Replaced)>> {
         let Some(block) = body.blocks().find(|b| b.identifier.as_str() == "replaces") else {
             return Ok(None);
         };
@@ -444,8 +466,14 @@ impl Features {
             &rctx,
             &["column", "feature", "using", "reverse", "sync", "batch_size", "carry_constraints"],
         )?;
+        if let Some((table, column)) = attr(&block.body, "column").and_then(other_table_column) {
+            return self.move_spec(&block.body, &rctx, table, column).map(Some);
+        }
         let Some(old) = attr(&block.body, "column").and_then(|e| single_ref(e, "column")) else {
-            return Err(invalid(format!("{rctx}: `column` must be column.<name>")));
+            return Err(invalid(format!(
+                "{rctx}: `column` must be column.<name> (a column of this table) or table.<table>.column.<name> \
+                 (one moving here from another table)"
+            )));
         };
         let feature = self.shorthand_feature(&block.body, &rctx)?;
         let using = attr(&block.body, "using").map(|e| backfill_source(e, &rctx)).transpose()?;
@@ -474,7 +502,56 @@ impl Features {
         };
         let batch_size = batch_size(&block.body, &rctx)?;
         let backfill = Some(using.unwrap_or(BackfillSource::Column(old.clone())));
-        Ok(Some((LifecycleSpec { feature, stage: Stage::Expand, backfill, batch_size, sync, reverse }, old)))
+        Ok(Some((
+            LifecycleSpec { feature, stage: Stage::Expand, backfill, batch_size, sync, reverse },
+            Replaced::Column(old),
+        )))
+    }
+
+    /// `replaces { column = table.<t>.column.<c>, feature = f, sync = .., batch_size = n }`: a
+    /// column moving here from table `t` (a split or merge). The values are copied as they are.
+    fn move_spec(
+        &self,
+        body: &Body,
+        rctx: &str,
+        table: String,
+        column: String,
+    ) -> Result<(LifecycleSpec, Replaced)> {
+        for key in ["using", "reverse"] {
+            if attr(body, key).is_some() {
+                return Err(invalid(format!(
+                    "{rctx}: `{key}` does not apply to a column moving from another table: its values are copied \
+                     as they are. Move it first, then change it with a replaces on this table"
+                )));
+            }
+        }
+        if attr(body, "carry_constraints").is_some() {
+            return Err(invalid(format!(
+                "{rctx}: `carry_constraints` does not apply to a column moving from another table: constraints do \
+                 not follow it across; declare the ones it should have here"
+            )));
+        }
+        let feature = self.shorthand_feature(body, rctx)?;
+        let sync = match attr(body, "sync") {
+            None => Some(SyncMode::Bidirectional),
+            Some(Expression::String(s)) if s == "bidirectional" => Some(SyncMode::Bidirectional),
+            Some(Expression::String(s)) if s == "forward" => Some(SyncMode::Forward),
+            Some(Expression::String(s)) if s == "none" => None,
+            Some(_) => {
+                return Err(invalid(format!(
+                    "{rctx}: `sync` must be \"bidirectional\", \"forward\" or \"none\""
+                )));
+            }
+        };
+        let spec = LifecycleSpec {
+            feature,
+            stage: Stage::Expand,
+            backfill: None,
+            batch_size: batch_size(body, rctx)?,
+            sync: None,
+            reverse: None,
+        };
+        Ok((spec, Replaced::Across { table, column, sync }))
     }
 
     /// `tighten { feature = f, fill = "..." | 0 | sql("...") | column.x, batch_size = n }`.
@@ -522,8 +599,13 @@ impl Features {
                 return Err(invalid(format!("{ctx}: use either `from` or `replaces`, not both")));
             }
             (Some(spec), None) => Some(spec),
-            (None, Some((spec, old))) => {
+            (None, Some((spec, Replaced::Column(old)))) => {
                 p.replaces = Some(old);
+                Some(spec)
+            }
+            (None, Some((spec, Replaced::Across { table, column, sync }))) => {
+                p.moves_from = Some((table, column));
+                p.move_sync = sync;
                 Some(spec)
             }
             (None, None) => None,

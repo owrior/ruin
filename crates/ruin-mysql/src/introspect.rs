@@ -64,9 +64,11 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         )
         .map_err(my_err)?;
     for (name, table) in triggers {
-        // One sync trigger is two MySQL triggers (insert, update).
-        let base = ["_ins", "_upd"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
-        schema.syncs.insert(base.to_string(), SyncTrigger::named(base, table));
+        // One sync trigger is two MySQL triggers (insert, update), or three for a cross-table
+        // sync writing a parent row (and delete).
+        let base = ["_ins", "_upd", "_del"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
+        let sync = schema.syncs.entry(base.to_string()).or_insert_with(|| SyncTrigger::named(base, table));
+        sync.on_delete |= name.ends_with("_del");
     }
     schema.unmanaged = refused;
     Ok(schema)

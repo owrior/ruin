@@ -54,6 +54,8 @@ pub const FIXTURES: &[&str] = &[
     "rename_foreign_key",
     "rename_table_and_column",
     "rename_table_with_rebuild",
+    "table_merge",
+    "table_split",
     "tables_named_like_internals",
     "type_and_default_change",
     "unique_constraints",
@@ -692,6 +694,323 @@ pub fn enum_rename_rolls_back(db: &mut dyn Database) {
     let status = db.query_scalar("SELECT status FROM accounts WHERE id = 2").unwrap();
     assert_eq!(status.as_deref(), Some("active"));
     assert!(db.execute_script("INSERT INTO accounts (id, status) VALUES (3, 'enabled')").is_err());
+}
+
+/// A table split: users.bio and users.avatar move to user_profiles, keyed one to one by users'
+/// primary key. `SYNC` is replaced per engine (see [`move_sync`]).
+pub const TABLE_SPLIT: &str = r#"
+feature "profile_split" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  column "email" { type = text }
+
+  primary_key { columns = [column.id] }
+}
+
+table "user_profiles" {
+  from { feature = profile_split }
+
+  column "user_id" { type = int }
+  column "bio" {
+    type = text
+    replaces {
+      column     = table.users.column.bio
+      feature    = profile_split
+      batch_size = 2
+      sync       = "SYNC"
+    }
+  }
+  column "avatar" {
+    type = text
+    replaces {
+      column     = table.users.column.avatar
+      feature    = profile_split
+      batch_size = 2
+      sync       = "SYNC"
+    }
+  }
+
+  primary_key { columns = [column.user_id] }
+  foreign_key "user_profiles_user_id_fkey" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+
+/// The inverse: user_profiles.bio moves into users, and user_profiles goes at contract.
+pub const TABLE_MERGE: &str = r#"
+feature "profile_merge" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  column "bio" {
+    type = text
+    replaces {
+      column  = table.user_profiles.column.bio
+      feature = profile_merge
+      sync    = "SYNC"
+    }
+  }
+
+  primary_key { columns = [column.id] }
+}
+
+table "user_profiles" {
+  until = profile_merge
+
+  column "user_id" { type = int }
+
+  primary_key { columns = [column.user_id] }
+  foreign_key "user_profiles_user_id_fkey" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+
+/// Moved columns sync both ways, except on MySQL, which refuses that (a trigger cannot write the
+/// table whose statement fired it) and syncs forward only.
+fn move_sync(db: &dyn Database, schema: &str) -> (String, bool) {
+    let both = db.dialect().name() != "mysql";
+    (schema.replace("\"SYNC\"", if both { "\"bidirectional\"" } else { "\"forward\"" }), both)
+}
+
+/// Deletes cascade on every engine (SQLite enforces foreign keys only when asked).
+fn enforce_foreign_keys(db: &mut dyn Database) {
+    if db.dialect().name() == "sqlite" {
+        db.execute_script("PRAGMA foreign_keys = ON").unwrap();
+    }
+}
+
+/// Walks a table split through every stage while old and new app versions write, and returns the
+/// expand and contract plans as snapshot text.
+pub fn table_split_lifecycle(db: &mut dyn Database) -> String {
+    enforce_foreign_keys(db);
+    let (schema, both) = move_sync(db, TABLE_SPLIT);
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_split", s).unwrap();
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
+    let profile = |db: &mut dyn Database, id: u32| {
+        db.query_scalar(&format!("SELECT coalesce(bio, '-') FROM user_profiles WHERE user_id = {id}"))
+            .unwrap()
+    };
+    if !both {
+        let refused = TABLE_SPLIT.replace("\"SYNC\"", "\"bidirectional\"");
+        apply_stage(db, &refused, "profile_split", Stage::Off).unwrap();
+        let err = plan_stage(db, &refused, "profile_split", Stage::Expand).unwrap_err().to_string();
+        assert!(err.contains("MySQL cannot keep users and user_profiles in step both ways"), "{err}");
+    }
+
+    stage(db, Stage::Off);
+    db.execute_script(
+        "INSERT INTO users (id, email, bio, avatar) VALUES (1, 'a', 'a', NULL), (2, 'b', NULL, NULL), \
+         (3, 'c', 'c', 'c.png'), (4, 'd', NULL, 'd.png')",
+    )
+    .unwrap();
+
+    let (expand, report) = stage(db, Stage::Expand);
+    // Rows with a value are copied, two at a time; a user with nothing to move gets no row.
+    assert_eq!(report, ExecReport { rows: 3, batches: 2, ..ExecReport::default() });
+    assert_eq!(value(db, "SELECT count(*) FROM user_profiles").as_deref(), Some("3"));
+    assert_eq!(profile(db, 2), None);
+    assert_eq!(value(db, "SELECT avatar FROM user_profiles WHERE user_id = 3").as_deref(), Some("c.png"));
+
+    // The old app version writes users only.
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (5, 'e', 'e')").unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (6, 'f')").unwrap();
+    db.execute_script("UPDATE users SET bio = 'b' WHERE id = 2").unwrap();
+    db.execute_script("UPDATE users SET bio = 'a2' WHERE id = 1").unwrap();
+    assert_eq!(profile(db, 5).as_deref(), Some("e"), "a row inserted with a value gets its profile");
+    assert_eq!(profile(db, 6), None, "no profile row is invented for nothing");
+    assert_eq!(profile(db, 2).as_deref(), Some("b"), "the missing row is inserted on update");
+    assert_eq!(profile(db, 1).as_deref(), Some("a2"));
+    db.execute_script("UPDATE users SET bio = NULL WHERE id = 1").unwrap();
+    assert_eq!(profile(db, 1).as_deref(), Some("-"), "the row stays, the value follows");
+
+    // The new app version inserts the user, then its own profile row (none was made for it).
+    db.execute_script("INSERT INTO users (id, email) VALUES (7, 'g')").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (7, 'g')").unwrap();
+    if both {
+        assert_eq!(value(db, "SELECT bio FROM users WHERE id = 7").as_deref(), Some("g"), "written back");
+        db.execute_script("UPDATE user_profiles SET avatar = 'a.png' WHERE user_id = 1").unwrap();
+        assert_eq!(value(db, "SELECT avatar FROM users WHERE id = 1").as_deref(), Some("a.png"));
+        // Deleting a profile row reads as NULL for the old version.
+        db.execute_script("DELETE FROM user_profiles WHERE user_id = 3").unwrap();
+        assert_eq!(
+            value(db, "SELECT count(*) FROM users WHERE id = 3 AND bio IS NULL AND avatar IS NULL")
+                .as_deref(),
+            Some("1")
+        );
+    }
+    // Deleting a user deletes its profile (the foreign key cascades).
+    db.execute_script("DELETE FROM users WHERE id = 5").unwrap();
+    assert_eq!(profile(db, 5), None);
+
+    // An unrelated change to the new table mid-migration (a rebuild on SQLite, which drops and
+    // re-creates the trigger on users naming it) keeps the copies in step.
+    let with_check = schema.replace(
+        "  primary_key { columns = [column.user_id] }",
+        "  primary_key { columns = [column.user_id] }\n  check \"user_id_positive\" { expr = sql(\"user_id > 0\") }",
+    );
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &with_check, "profile_split", s).unwrap();
+    stage(db, Stage::Expand);
+    db.execute_script("UPDATE users SET bio = 'b3' WHERE id = 2").unwrap();
+    assert_eq!(profile(db, 2).as_deref(), Some("b3"));
+    db.execute_script("UPDATE users SET bio = 'b' WHERE id = 2").unwrap();
+
+    stage(db, Stage::Migrate);
+    let (contract, _) = stage(db, Stage::Contract);
+    let after = current_state(db).unwrap();
+    assert!(after.syncs.is_empty(), "sync triggers left behind after contract");
+    assert!(!after.tables["users"].columns.contains_key("bio"));
+    assert_eq!(profile(db, 2).as_deref(), Some("b"));
+    assert_eq!(profile(db, 7).as_deref(), Some("g"));
+    format!(
+        "=== expand\n{}\n\n{}\n=== contract\n{}\n\n{}",
+        explain(&expand, db),
+        expand.physical.to_sql(),
+        explain(&contract, db),
+        contract.physical.to_sql()
+    )
+}
+
+/// Walks a table merge through every stage while old and new app versions write, and returns the
+/// expand and contract plans as snapshot text.
+pub fn table_merge_lifecycle(db: &mut dyn Database) -> String {
+    enforce_foreign_keys(db);
+    let (schema, both) = move_sync(db, TABLE_MERGE);
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_merge", s).unwrap();
+    let bio = |db: &mut dyn Database, id: u32| {
+        db.query_scalar(&format!("SELECT bio FROM users WHERE id = {id}")).unwrap()
+    };
+    let profile = |db: &mut dyn Database, id: u32| {
+        db.query_scalar(&format!("SELECT coalesce(bio, '-') FROM user_profiles WHERE user_id = {id}"))
+            .unwrap()
+    };
+
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id) VALUES (1), (2), (3), (4)").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (1, 'a'), (3, 'c'), (4, NULL)")
+        .unwrap();
+
+    let (expand, report) = stage(db, Stage::Expand);
+    assert_eq!(report.rows, 2, "rows with a value are copied");
+    assert_eq!(bio(db, 1).as_deref(), Some("a"));
+    assert_eq!(bio(db, 4), None);
+
+    // The old app version writes user_profiles only.
+    db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (2, 'b')").unwrap();
+    db.execute_script("UPDATE user_profiles SET bio = 'a2' WHERE user_id = 1").unwrap();
+    db.execute_script("DELETE FROM user_profiles WHERE user_id = 3").unwrap();
+    assert_eq!(bio(db, 2).as_deref(), Some("b"));
+    assert_eq!(bio(db, 1).as_deref(), Some("a2"));
+    assert_eq!(bio(db, 3), None, "a deleted profile reads as NULL");
+
+    if both {
+        // The new app version writes users only.
+        db.execute_script("UPDATE users SET bio = 'b2' WHERE id = 2").unwrap();
+        db.execute_script("INSERT INTO users (id, bio) VALUES (6, 'f')").unwrap();
+        db.execute_script("INSERT INTO users (id) VALUES (7)").unwrap();
+        assert_eq!(profile(db, 2).as_deref(), Some("b2"));
+        assert_eq!(
+            profile(db, 6).as_deref(),
+            Some("f"),
+            "a missing profile is inserted when there is a value"
+        );
+        assert_eq!(profile(db, 7), None);
+        db.execute_script("UPDATE users SET bio = 'd' WHERE id = 4").unwrap();
+        assert_eq!(profile(db, 4).as_deref(), Some("d"));
+    }
+
+    stage(db, Stage::Migrate);
+    let (contract, _) = stage(db, Stage::Contract);
+    let after = current_state(db).unwrap();
+    assert!(!after.tables.contains_key("user_profiles"));
+    assert!(after.syncs.is_empty(), "sync triggers left behind after contract");
+    assert_eq!(bio(db, 1).as_deref(), Some("a2"));
+    format!(
+        "=== expand\n{}\n\n{}\n=== contract\n{}\n\n{}",
+        explain(&expand, db),
+        expand.physical.to_sql(),
+        explain(&contract, db),
+        contract.physical.to_sql()
+    )
+}
+
+/// Rolling a split back from expand to off drops the new table; with two-way sync the old
+/// columns hold what the new app version wrote.
+pub fn table_split_rolls_back(db: &mut dyn Database) {
+    let (schema, both) = move_sync(db, TABLE_SPLIT);
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_split", s).unwrap().0;
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (1, 'a', 'a')").unwrap();
+    stage(db, Stage::Expand);
+    db.execute_script("INSERT INTO users (id, email) VALUES (2, 'b')").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (2, 'b')").unwrap();
+    let back = stage(db, Stage::Off);
+    assert!(
+        back.logical
+            .ops()
+            .any(|op| matches!(op, LogicalOp::DropTable { table } if table.name == "user_profiles")),
+        "{}",
+        back.logical.explain()
+    );
+    let after = current_state(db).unwrap();
+    assert!(!after.tables.contains_key("user_profiles"));
+    assert!(after.syncs.is_empty());
+    if both {
+        assert_eq!(db.query_scalar("SELECT bio FROM users WHERE id = 2").unwrap().as_deref(), Some("b"));
+    }
+}
+
+/// Privileges on the tables of a split or merge follow them through the stages: a grant on a
+/// split's new table is made once the table exists (expand), and a grant on a merge's `until`
+/// table goes with it at contract, while the plans keep converging.
+pub fn table_moves_keep_grants(db: &mut dyn Database) {
+    if !db.dialect().capabilities().roles {
+        return;
+    }
+    let tag =
+        format!("{}_{}", std::process::id(), NEXT_ROLE_SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let reader = format!("ruin_mover_{tag}");
+    drop_roles(db, &[&reader]);
+    let granted = |db: &mut dyn Database, table: &str| {
+        current_state(db).unwrap().grants.contains(&ruin_core::Grant {
+            role: reader.clone(),
+            object: table.into(),
+            privilege: "select".into(),
+        })
+    };
+
+    let (split, _) = move_sync(db, TABLE_SPLIT);
+    let split = format!(
+        "{split}{}",
+        role_block(&reader, false, &[("\"select\"", "table.users, table.user_profiles")])
+    );
+    apply_stage(db, &split, "profile_split", Stage::Off).unwrap();
+    assert!(granted(db, "users") && !granted(db, "user_profiles"));
+    apply_stage(db, &split, "profile_split", Stage::Expand).unwrap();
+    assert!(granted(db, "user_profiles"), "granted once the split's table exists");
+    apply_stage(db, &split, "profile_split", Stage::Migrate).unwrap();
+    apply_stage(db, &split, "profile_split", Stage::Contract).unwrap();
+    assert!(granted(db, "users") && granted(db, "user_profiles"));
+
+    // The same tables, merged back (another feature).
+    let (merge, _) = move_sync(db, TABLE_MERGE);
+    let merge = format!(
+        "{merge}{}",
+        role_block(&reader, false, &[("\"select\"", "table.users, table.user_profiles")])
+    );
+    apply_stage(db, &merge, "profile_merge", Stage::Off).unwrap();
+    assert!(granted(db, "user_profiles"));
+    apply_stage(db, &merge, "profile_merge", Stage::Expand).unwrap();
+    apply_stage(db, &merge, "profile_merge", Stage::Migrate).unwrap();
+    apply_stage(db, &merge, "profile_merge", Stage::Contract).unwrap();
+    assert!(granted(db, "users") && !granted(db, "user_profiles"), "the privilege went with the table");
+    drop_roles(db, &[&reader]);
 }
 
 /// Position of the first node matching `pred` in a plan.
@@ -2120,6 +2439,8 @@ macro_rules! fixture_tests {
             rename_foreign_key,
             rename_table_and_column,
             rename_table_with_rebuild,
+            table_merge,
+            table_split,
             tables_named_like_internals,
             type_and_default_change,
             unique_constraints,
@@ -2254,6 +2575,34 @@ macro_rules! fixture_tests {
         fn enum_rename_rolls_back() {
             let mut db = $db;
             $crate::enum_rename_rolls_back(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_split_lifecycle() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("table_split_lifecycle", $crate::table_split_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_merge_lifecycle() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("table_merge_lifecycle", $crate::table_merge_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_moves_keep_grants() {
+            let mut db = $db;
+            $crate::table_moves_keep_grants(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_split_rolls_back() {
+            let mut db = $db;
+            $crate::table_split_rolls_back(&mut *db);
         }
 
         #[test]

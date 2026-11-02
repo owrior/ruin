@@ -2,8 +2,8 @@ use ruin_core::lifecycle::BackfillSource;
 use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::{Hazard, LogicalOp};
 use ruin_core::physical::{Statement, StepKind};
-use ruin_core::schema::SyncTrigger;
 use ruin_core::schema::{Check, Column, Schema};
+use ruin_core::schema::{SyncTrigger, TableLink};
 use ruin_core::sql::lower_standard;
 use ruin_core::sql::{SqlWriter, strip_wrapping_parens};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
@@ -85,6 +85,9 @@ impl PostgresDialect {
         if let Some(rewrite) = &sync.rewrite {
             return Ok(self.create_rewrite_sync(sync, &rewrite.values));
         }
+        if let Some(link) = &sync.link {
+            return Ok(self.create_link_sync(sync, link));
+        }
         let q = |c: &str| self.quote_ident(c);
         let on_new = |source: &BackfillSource| -> Result<String> {
             match source {
@@ -155,6 +158,80 @@ impl PostgresDialect {
             .collect();
         let body = format!("BEGIN\n  {}\n  END IF;\n  RETURN NEW;\nEND", branches.join("\n  "));
         self.trigger_function(sync, &body)
+    }
+
+    /// A table move's trigger (see `ruin_core::table_moves`): an `AFTER` row trigger writing the
+    /// moved columns to the same row of the other table, only where they differ (so the other
+    /// table's trigger writing back changes nothing, and stops there). Into a child table a
+    /// missing row is inserted when there is a value; deleting a child row clears the parent's
+    /// copies.
+    fn create_link_sync(&self, sync: &SyncTrigger, link: &TableLink) -> Vec<String> {
+        let q = |c: &str| self.quote_ident(c);
+        let to = q(&link.to);
+        let row = |rec: &str| {
+            link.key
+                .iter()
+                .map(|(f, t)| format!("{} = {rec}.{}", q(t), q(f)))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let sets: Vec<String> =
+            link.columns.iter().map(|(f, t)| format!("{} = NEW.{}", q(t), q(f))).collect();
+        let differ: Vec<String> = link
+            .columns
+            .iter()
+            .map(|(f, t)| format!("{to}.{} IS DISTINCT FROM NEW.{}", q(t), q(f)))
+            .collect();
+        let unchanged: Vec<String> =
+            link.columns.iter().map(|(f, _)| format!("NEW.{0} IS NOT DISTINCT FROM OLD.{0}", q(f))).collect();
+        let mut body = Vec::new();
+        if !link.to_child {
+            let clear: Vec<String> = link.columns.iter().map(|(_, t)| format!("{} = NULL", q(t))).collect();
+            let set: Vec<String> =
+                link.columns.iter().map(|(_, t)| format!("{to}.{} IS NOT NULL", q(t))).collect();
+            body.push(format!(
+                "IF TG_OP = 'DELETE' THEN\n    UPDATE {to} SET {} WHERE {} AND ({});\n    RETURN NULL;\n  END IF;",
+                clear.join(", "),
+                row("OLD"),
+                set.join(" OR ")
+            ));
+        }
+        body.push(format!(
+            "IF TG_OP = 'UPDATE' AND {} THEN\n    RETURN NULL;\n  END IF;",
+            unchanged.join(" AND ")
+        ));
+        body.push(format!(
+            "UPDATE {to} SET {} WHERE {} AND ({});",
+            sets.join(", "),
+            row("NEW"),
+            differ.join(" OR ")
+        ));
+        if link.to_child {
+            let cols: Vec<&(String, String)> = link.key.iter().chain(&link.columns).collect();
+            let any: Vec<String> =
+                link.columns.iter().map(|(f, _)| format!("NEW.{} IS NOT NULL", q(f))).collect();
+            body.push(format!(
+                "IF NOT FOUND AND ({}) THEN\n    INSERT INTO {to} ({}) VALUES ({}) ON CONFLICT DO NOTHING;\n  END IF;",
+                any.join(" OR "),
+                cols.iter().map(|(_, t)| q(t)).collect::<Vec<_>>().join(", "),
+                cols.iter().map(|(f, _)| format!("NEW.{}", q(f))).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        body.push("RETURN NULL;".into());
+        let body = format!("BEGIN\n  {}\nEND", body.join("\n  "));
+        let events = if link.to_child { "INSERT OR UPDATE" } else { "INSERT OR UPDATE OR DELETE" };
+        let f = q(&sync.name);
+        let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
+        let tag = dollar_tag(&body);
+        vec![
+            format!(
+                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS {tag}\n{body}\n{tag}"
+            ),
+            format!(
+                "CREATE TRIGGER {f} AFTER {events} ON {} FOR EACH ROW EXECUTE {execute} {f}()",
+                q(&sync.table)
+            ),
+        ]
     }
 
     /// The function with `body` and the row trigger calling it, both named after the sync.
@@ -768,6 +845,11 @@ impl Dialect for PostgresDialect {
             LogicalOp::Backfill { table, .. } | LogicalOp::RewriteValues { table, .. } => vec![
                 Lock::table(table, "ROW EXCLUSIVE", Blocks::Writes, Rows)
                     .with_note("one batch at a time, each committed on its own"),
+            ],
+            LogicalOp::CopyAcross { link, .. } => vec![
+                Lock::table(&link.to, "ROW EXCLUSIVE", Blocks::Writes, Rows)
+                    .with_note("one batch at a time, each committed on its own"),
+                Lock::table(&link.from, "ACCESS SHARE", Blocks::Nothing, Rows).during(&link.to),
             ],
             LogicalOp::VerifyFilled { table, .. } | LogicalOp::VerifyEvaluates { table, .. } => {
                 vec![Lock::table(table, "ACCESS SHARE", Blocks::Nothing, Scan)]

@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-sqlite/tests/fixtures.rs
+assertion_line: 12
 expression: "$crate :: replaces_carries_constraints(& mut * db)"
 ---
 === expand
@@ -42,7 +43,7 @@ Plan: 1 to add, 2 to change, 0 to destroy.
       ! DATA LOSS: drops column users.email
       ! may fail: users.email_address: fails if any row is NULL
       lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
-#3 ± rebuild table invites  (after #2)  [er]
+#3 ± rebuild table invites  (after #2, #1)  [er]
       + foreign key (user_email) -> users(email_address)
       - foreign key (user_email) -> users
       ! table rewrite: invites is recreated and its rows copied

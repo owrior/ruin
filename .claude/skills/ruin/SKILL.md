@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, rename_values), ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
 ---
 
 # ruin
@@ -639,6 +639,53 @@ enum "account_status" {
   the one-shot `renamed_values` is instant there, at the cost of the overlap.
 - **expand -> off** rewrites rows written with the new value back to the old one. `feature
   finish` removes the `rename_values` block. Not destructive: no `--allow-destructive` needed.
+
+**Table split and merge** (moving columns between two tables keyed one to one; design:
+`docs/design/table-split-merge.md`): `replaces` names a column of the other table. Files show
+the final shape; the old column is derived when not declared (declare it, or keep its
+constraints declared, as for a same-table `replaces`).
+
+```hcl
+# Split: users.bio moves to user_profiles (a merge is the same with the roles swapped:
+# users.bio replaces table.user_profiles.column.bio, and user_profiles gets until = f).
+table "user_profiles" {
+  from { feature = profile_split }          # optional: the table appears at expand
+  column "user_id" { type = bigint }
+  column "bio" {
+    type = text
+    replaces {
+      column  = table.users.column.bio
+      feature = profile_split
+      # sync = "forward" | "none"            (default "bidirectional"; MySQL: forward only)
+      # batch_size = 1000
+    }
+  }
+  primary_key { columns = [column.user_id] }
+  foreign_key "user_profiles_user_id_fkey" {
+    columns    = [column.user_id]            # the child's whole primary key...
+    references = [table.users.column.id]     # ...referencing the parent's: required
+    on_delete  = cascade                     # required while the columns move
+  }
+}
+```
+
+- A missing child row reads as NULL in every moved column: rows are copied (and created by the
+  triggers) only where some moved column has a value. So the new app version inserts the parent,
+  then its own child row; it should upsert child rows (`ON CONFLICT` / `ON DUPLICATE KEY`) and
+  read them with a LEFT JOIN, since an old version's write may have created the row already.
+- expand: copy across in batches (`copy bio from users to user_profiles`), triggers on both
+  tables (MySQL: on the old side only; it refuses triggers writing back, so `sync =
+  "bidirectional"` is refused there with a message). Deleting a child row clears the parent's
+  copies; deleting a parent cascades. migrate: catch-up copy. contract: triggers dropped, old
+  columns (split) or the old table (merge, `until`) dropped: `--allow-destructive=<feature>`.
+- Not supported (refused with a message): `using`/`reverse`/`carry_constraints` across tables,
+  moving key columns, moving both ways at once, one pair of tables under two features. Views
+  are not rewritten across tables: a view reading the moved column fails at the stage that
+  lacks it, saying so; declare the view twice under one name (`until = f` / `from { feature =
+  f.contract }`). Constraints on the old column don't follow it (plans warn). Moving rows to an
+  archive table (a horizontal split) or merging two same-shaped tables is out of scope.
+- `feature finish` removes the `replaces` blocks, the old columns (declared ones too) with their
+  constraints, and an `until` table.
 
 `ruin features` shows where each environment is. Plans label operations `[feature]`, say where
 each stage stands (`f: ruin.toml says expand; the database recorded off: applying moves it to

@@ -259,12 +259,18 @@ pub fn plan(
             .unwrap_or_default()
     };
     logical.nodes.extend(
-        LogicalPlan::from_ops(options.backfills.iter().map(|b| LogicalOp::Backfill {
-            table: b.table.clone(),
-            column: b.column.clone(),
-            source: b.source.clone(),
-            key: key_of(&b.table),
-            batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
+        LogicalPlan::from_ops(options.backfills.iter().map(|b| match &b.across {
+            Some(link) => LogicalOp::CopyAcross {
+                link: link.clone(),
+                batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
+            },
+            None => LogicalOp::Backfill {
+                table: b.table.clone(),
+                column: b.column.clone(),
+                source: b.source.clone(),
+                key: key_of(&b.table),
+                batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
+            },
         }))
         .nodes,
     );

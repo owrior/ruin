@@ -2,8 +2,8 @@
 
 Status: **E1–E4 implemented**: lifecycle features, stage tracking, batched backfill,
 verification before contract, dual-write triggers, automatic view switching, shorthands
-(`replaces`, `tighten`), `ruin features` and `ruin feature finish`. Splitting a table and E5
-remain. A runnable example is in
+(`replaces`, `tighten`), `ruin features` and `ruin feature finish`; table splits and merges
+([design](table-split-merge.md)). E5 remains. A runnable example is in
 [`examples/rename-column`](../../examples/rename-column).
 
 ## Problem
@@ -397,9 +397,7 @@ Afterwards, `ruin plan` in each environment shows no changes.
 
 ### Splitting a table
 
-Moving columns into a new table needs an `INSERT ... SELECT` backfill (one row per parent row)
-and sync triggers that write across tables. That is a different mechanism from the
-column-level shorthands, so it is left for later.
+Done: `replaces` naming a column of another table, see [table split and merge](table-split-merge.md).
 
 ### E5: versioned view schemas (optional, Postgres only)
 
@@ -411,4 +409,3 @@ shows its own shape, so apps don't need to know about both columns.
 - Should reaching contract count as approval for that feature's own drops? For now the approval
   is explicit but can be scoped: `--allow-destructive=<feature>`.
 - How should two lifecycle features touching the same column interact? Probably reject it.
-- Splitting a table needs an `INSERT ... SELECT` backfill.

@@ -1,0 +1,20 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+assertion_line: 12
+expression: "$crate :: run_fixture(& mut * db, stringify! (table_merge))"
+---
+#0 + add column users.bio
+      bio text
+#1 + create sync trigger _ruin_sync_user_profiles_bio_479db7b7 on user_profiles  (after #0)
+      writes to user_profiles.{bio} are written to the same users row
+      deleting a user_profiles row clears them in users
+
+Plan: 2 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "users" ADD COLUMN "bio" TEXT;
+
+-- #1
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_479db7b7_ins" AFTER INSERT ON "user_profiles" BEGIN UPDATE "users" SET "bio" = NEW."bio" WHERE "id" = NEW."user_id" AND ("bio" IS NOT NEW."bio"); END;
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_479db7b7_fwd" AFTER UPDATE OF "bio" ON "user_profiles" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "users" SET "bio" = NEW."bio" WHERE "id" = NEW."user_id" AND ("bio" IS NOT NEW."bio"); END;
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_479db7b7_rev" AFTER DELETE ON "user_profiles" BEGIN UPDATE "users" SET "bio" = NULL WHERE "id" = OLD."user_id" AND ("bio" IS NOT NULL); END;

@@ -1,0 +1,37 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+assertion_line: 102
+expression: "$crate :: run_fixture(& mut * db, stringify! (table_split))"
+---
+#0 + create table user_profiles
+      user_id bigint not null
+      bio text
+      lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
+#1 + create sync trigger _ruin_sync_users_bio_55cfb84c on users  (after #0)
+      writes to users.{bio} are written to the same user_profiles row (inserted if missing and there is a value)
+      lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
+
+Plan: 2 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "user_profiles" (
+  "user_id" bigint NOT NULL,
+  "bio" text,
+  PRIMARY KEY ("user_id"),
+  CONSTRAINT "user_profiles_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE CASCADE
+);
+
+-- #1
+CREATE OR REPLACE FUNCTION "_ruin_sync_users_bio_55cfb84c"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+BEGIN
+  IF TG_OP = 'UPDATE' AND NEW."bio" IS NOT DISTINCT FROM OLD."bio" THEN
+    RETURN NULL;
+  END IF;
+  UPDATE "user_profiles" SET "bio" = NEW."bio" WHERE "user_id" = NEW."id" AND ("user_profiles"."bio" IS DISTINCT FROM NEW."bio");
+  IF NOT FOUND AND (NEW."bio" IS NOT NULL) THEN
+    INSERT INTO "user_profiles" ("user_id", "bio") VALUES (NEW."id", NEW."bio") ON CONFLICT DO NOTHING;
+  END IF;
+  RETURN NULL;
+END
+$ruin$;
+CREATE TRIGGER "_ruin_sync_users_bio_55cfb84c" AFTER INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_bio_55cfb84c"();

@@ -189,6 +189,14 @@ pub enum LogicalOp {
         key: Vec<String>,
         batch_size: u32,
     },
+    /// Copy moved columns across to the table they move to (a table split or merge, see
+    /// `table_moves`), for rows that do not have them yet, in batches of `batch_size` rows: into
+    /// a child table, insert the missing rows that have a value; into a parent table, fill the
+    /// rows whose moved columns are all NULL.
+    CopyAcross {
+        link: crate::schema::TableLink,
+        batch_size: u32,
+    },
     /// Install dual-write triggers for a lifecycle migration.
     CreateSync {
         sync: SyncTrigger,
@@ -460,6 +468,7 @@ impl LogicalOp {
             LogicalOp::RenameTable { to, .. } => to,
             LogicalOp::CreateView { view } | LogicalOp::DropView { view } => &view.name,
             LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => &sync.table,
+            LogicalOp::CopyAcross { link, .. } => &link.to,
             LogicalOp::CreateEnum { r#enum } | LogicalOp::DropEnum { r#enum } => &r#enum.name,
             LogicalOp::AddEnumValue { name, .. } => name,
             LogicalOp::RecreateEnum { to, .. } => &to.name,
@@ -766,6 +775,7 @@ impl LogicalOp {
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::RenameForeignKey { .. }
             | LogicalOp::Backfill { .. }
+            | LogicalOp::CopyAcross { .. }
             | LogicalOp::RenameEnumValue { .. }
             | LogicalOp::RewriteValues { .. }
             | LogicalOp::UpdateRow { .. }
@@ -890,6 +900,45 @@ impl LogicalOp {
                     }
                 }],
             ),
+            LogicalOp::CopyAcross { link, batch_size } => {
+                let cols: Vec<String> = link.columns.iter().map(|(from, _)| from.clone()).collect();
+                let key = |pairs: &[(String, String)]| {
+                    pairs
+                        .iter()
+                        .map(|(f, t)| format!("{}.{t} = {}.{f}", link.to, link.from))
+                        .collect::<Vec<_>>()
+                };
+                let how = if link.to_child {
+                    format!("inserts the missing {} rows of {} rows with a value to move", link.to, link.from)
+                } else {
+                    format!(
+                        "fills the {} rows whose moved columns are all null, from {} rows with a value",
+                        link.to, link.from
+                    )
+                };
+                (
+                    format!("copy {} from {} to {}", cols.join(", "), link.from, link.to),
+                    vec![
+                        format!("{how}, {batch_size} rows at a time"),
+                        format!("by {}", key(&link.key).join(", ")),
+                    ],
+                )
+            }
+            LogicalOp::CreateSync { sync } if sync.link.is_some() => {
+                let link = sync.link.as_ref().expect("checked");
+                let cols: Vec<String> = link.columns.iter().map(|(from, _)| from.clone()).collect();
+                let mut lines = vec![format!(
+                    "writes to {}.{{{}}} are written to the same {} row{}",
+                    link.from,
+                    cols.join(", "),
+                    link.to,
+                    if link.to_child { " (inserted if missing and there is a value)" } else { "" }
+                )];
+                if !link.to_child {
+                    lines.push(format!("deleting a {} row clears them in {}", link.from, link.to));
+                }
+                (format!("create sync trigger {} on {}", sync.name, sync.table), lines)
+            }
             LogicalOp::CreateSync { sync } => {
                 let mut lines = vec![match &sync.source {
                     Some(crate::lifecycle::BackfillSource::Column(c)) => {

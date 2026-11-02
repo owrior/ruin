@@ -1856,3 +1856,62 @@ fn diff_plans_role_changes() {
     assert!(out.contains("REVOKE SELECT ON \"t\" FROM \"status_page\";"), "{out}");
     assert!(!out.contains("adopt"), "{out}");
 }
+
+#[test]
+fn a_table_split_walks_and_finishes() {
+    let schema = r#"feature "f" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  # Moves to user_profiles.
+  column "bio" { type = text }
+  index "users_bio_idx" { columns = [column.bio] }
+
+  primary_key { columns = [column.id] }
+}
+
+table "user_profiles" {
+  from { feature = f }
+
+  column "user_id" { type = int }
+  column "bio" {
+    type = text
+    replaces {
+      column  = table.users.column.bio
+      feature = f
+    }
+  }
+
+  primary_key { columns = [column.user_id] }
+  foreign_key "user_profiles_user_id_fkey" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+    let dir = project("table-split", &sqlite_toml("off"), schema);
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("users_bio_idx on column bio is removed with it"), "{out}");
+    rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO users VALUES (1, 'a'), (2, NULL)")
+        .unwrap();
+    std::fs::write(dir.join("ruin.toml"), sqlite_toml("contract")).unwrap();
+    let out = ok(&dir, &["apply", "--walk", "--auto-approve", "--allow-destructive=f"]);
+    assert!(out.contains("copy bio from users to user_profiles") && out.contains("[f]"), "{out}");
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+    let bio: String = rusqlite::Connection::open(dir.join("dev.db"))
+        .unwrap()
+        .query_row("SELECT bio FROM user_profiles WHERE user_id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bio, "a");
+
+    ok(&dir, &["feature", "finish", "f", "--yes"]);
+    let written = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    for gone in ["replaces", "feature", "users_bio_idx", "column \"bio\" { type = text }", "Moves to"] {
+        assert!(!written.contains(gone), "{gone}:\n{written}");
+    }
+    assert!(written.contains("column \"bio\" {\n    type = text\n  }"), "{written}");
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+}

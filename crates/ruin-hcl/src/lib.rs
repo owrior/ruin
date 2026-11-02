@@ -96,6 +96,19 @@ pub struct Loaded {
     /// Constraints `replaces` carries from old columns to new ones, at every stage (whether
     /// present at this one or not), for `feature finish` to write into the files.
     pub carried: Vec<CarriedConstraint>,
+    /// Columns moving from one table to another (a table split or merge), at every stage.
+    pub moves: Vec<ColumnMove>,
+}
+
+/// A column moving to another table: `replaces { column = table.<from>.column.<c> }` on a column
+/// of `to_table` (see `ruin_core::table_moves`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnMove {
+    pub feature: String,
+    pub from_table: String,
+    pub from_column: String,
+    pub to_table: String,
+    pub to_column: String,
 }
 
 /// A constraint that `replaces` carried from the old column to the new one.
@@ -192,6 +205,8 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         constraint_sources: BTreeMap::new(),
         constraint_names: BTreeMap::new(),
         carried: Vec::new(),
+        declared_columns: BTreeSet::new(),
+        moves: scan_moves(&bodies, &features)?,
     };
     let mut data_sets = Vec::new();
     let mut grant_blocks = Vec::new();
@@ -229,6 +244,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
     for (file, block) in grant_blocks {
         parser.grant(block, file)?;
     }
+    parser.resolve_moves()?;
     parser.carry_constraints();
     parser.inherit_lifecycle();
     parser.switch_views()?;
@@ -256,6 +272,17 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         existing_columns: parser.existing_columns,
         warnings: parser.warnings,
         carried: parser.carried,
+        moves: parser
+            .moves
+            .iter()
+            .map(|m| ColumnMove {
+                feature: m.feature.clone(),
+                from_table: m.from.clone(),
+                from_column: m.from_column.clone(),
+                to_table: m.to.clone(),
+                to_column: m.to_column.clone(),
+            })
+            .collect(),
     })
 }
 
@@ -328,6 +355,73 @@ struct Parser<'a> {
     /// names are the same in every environment.
     constraint_names: BTreeMap<String, BTreeSet<String>>,
     carried: Vec<CarriedConstraint>,
+    /// Every column block, as `(table, column)`, whatever its flags or stage.
+    declared_columns: BTreeSet<(String, String)>,
+    /// Every `replaces` naming a column of another table, at any stage, found before the tables
+    /// are read: their old columns go at contract (whether declared or derived).
+    moves: Vec<MoveDecl>,
+}
+
+/// `column "new" { replaces { column = table.<from>.column.<old>, feature = f } }` on table `to`:
+/// a column moving from another table.
+#[derive(Debug, Clone)]
+struct MoveDecl {
+    feature: String,
+    from: String,
+    from_column: String,
+    to: String,
+    to_column: String,
+    sync: Option<SyncMode>,
+    batch_size: Option<u32>,
+    /// The new column as declared (the old one is derived from it when not declared).
+    column: Column,
+    /// Names the `replaces` in errors.
+    ctx: String,
+}
+
+/// Every `replaces` naming a column of another table, read before any table (and whether or
+/// not its own table is present at this stage), so that each table knows which of its columns
+/// go at contract.
+fn scan_moves(bodies: &[(&str, Body)], features: &Features) -> Result<Vec<MoveDecl>> {
+    let mut out: Vec<MoveDecl> = Vec::new();
+    for (_, body) in bodies {
+        for table in body.blocks().filter(|b| b.identifier.as_str() == "table") {
+            let to = label(table)?;
+            let tctx = format!("table {to}");
+            for column in table.body.blocks().filter(|b| b.identifier.as_str() == "column") {
+                let to_column = label(column)?;
+                let cctx = format!("{tctx}, column {to_column}");
+                let presence = features.presence(&column.body, &cctx, None)?;
+                let (Some((from, from_column)), Some(feature)) = (presence.moves_from, presence.from_feature)
+                else {
+                    continue;
+                };
+                let ctx = format!("{cctx}, replaces");
+                if from == to {
+                    return Err(invalid(format!(
+                        "{ctx}: {from}.{from_column} is a column of this table: write column.{from_column}"
+                    )));
+                }
+                if out.iter().any(|m| m.from == from && m.from_column == from_column) {
+                    return Err(invalid(format!(
+                        "{ctx}: column {from}.{from_column} is moved by more than one column; each column moves once"
+                    )));
+                }
+                out.push(MoveDecl {
+                    feature,
+                    from,
+                    from_column,
+                    to: to.clone(),
+                    to_column,
+                    sync: presence.move_sync,
+                    batch_size: presence.batch_size,
+                    column: parse_column(column, &tctx)?,
+                    ctx,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `column "new" { replaces { column = column.old, feature = f } }` on `table`.
@@ -526,6 +620,10 @@ impl Parser<'_> {
             .filter_map(|b| label(b).ok())
             .collect();
         let mut replaced_by: BTreeMap<String, String> = BTreeMap::new();
+        // Columns moving to another table go at contract too.
+        for m in self.moves.iter().filter(|m| m.from == name) {
+            replaced_by.insert(m.from_column.clone(), m.feature.clone());
+        }
         for column in block.body.blocks().filter(|b| b.identifier.as_str() == "column") {
             let Some(rep) = column.body.blocks().find(|b| b.identifier.as_str() == "replaces") else {
                 continue;
@@ -576,6 +674,9 @@ impl Parser<'_> {
 
             let child_name = label(child)?;
             let cctx = format!("{ctx}, {kind} {child_name}");
+            if kind == "column" {
+                self.declared_columns.insert((name.clone(), child_name.clone()));
+            }
             let allowed_blocks: &[&str] =
                 if kind == "column" { &["from", "until", "replaces", "tighten"] } else { &["from", "until"] };
             if let Some(nested) =
@@ -666,6 +767,7 @@ impl Parser<'_> {
                             column: col.name.clone(),
                             source: source.clone(),
                             batch_size: presence.batch_size,
+                            across: None,
                         });
                     }
                     if table.columns.insert(col.name.clone(), col).is_some() {
@@ -716,6 +818,180 @@ impl Parser<'_> {
         }
         table.columns.insert(col.name.clone(), col);
         Ok(())
+    }
+
+    /// Columns moving between tables (`replaces { column = table.<t>.column.<c> }`, see
+    /// `ruin_core::table_moves`): the old column of each is derived from the new one when not
+    /// declared (and goes at contract like any replaced column); while both copies exist, the
+    /// tables' key is worked out, and the rows are copied across and kept in step.
+    fn resolve_moves(&mut self) -> Result<()> {
+        let moves = self.moves.clone();
+        // One feature and one direction per pair of tables, with one sync and batch size.
+        for m in &moves {
+            for other in &moves {
+                if other.from == m.to && other.to == m.from {
+                    return Err(invalid(format!(
+                        "{}: columns move both from {} to {} and back; move them one way at a time",
+                        m.ctx, m.from, m.to
+                    )));
+                }
+                if other.from == m.from && other.to == m.to {
+                    if other.feature != m.feature {
+                        return Err(invalid(format!(
+                            "{}: columns moving from {} to {} belong to {} and {}; move them with one feature (or \
+                             one after the other)",
+                            m.ctx, m.from, m.to, m.feature, other.feature
+                        )));
+                    }
+                    if other.sync != m.sync || other.batch_size != m.batch_size {
+                        return Err(invalid(format!(
+                            "{}: every column moving from {} to {} needs the same `sync` and `batch_size` (the rows \
+                             move together)",
+                            m.ctx, m.from, m.to
+                        )));
+                    }
+                }
+            }
+        }
+        let declared_table = |p: &Self, t: &str| {
+            p.schema.tables.contains_key(t) || p.lifecycle_absent.contains(t) || p.disabled.contains_key(t)
+        };
+        for m in &moves {
+            if !declared_table(self, &m.from) {
+                return Err(invalid(format!(
+                    "{}: table {} is not declared; declare it (with until = {} if it goes once the columns have \
+                     moved)",
+                    m.ctx, m.from, m.feature
+                )));
+            }
+            if let Some(pk) = self.schema.tables.get(&m.from).and_then(|t| t.primary_key.as_ref())
+                && pk.columns.contains(&m.from_column)
+            {
+                return Err(invalid(format!(
+                    "{}: {}.{} is part of {}'s primary key, which stays; only other columns can move",
+                    m.ctx, m.from, m.from_column, m.from
+                )));
+            }
+            // The old column, derived from the new one when the files do not declare it.
+            if !self.declared_columns.contains(&(m.from.clone(), m.from_column.clone())) {
+                let presence = self.features.until_presence(&m.feature);
+                let element = Element::Column { table: m.from.clone(), column: m.from_column.clone() };
+                self.bind(&presence, element);
+                let key = format!("{}.{}", m.from, m.from_column);
+                self.column_features.insert(key.clone(), presence.bound_by.clone());
+                if presence.present {
+                    if let Some(table) = self.schema.tables.get_mut(&m.from) {
+                        let mut col = m.column.clone();
+                        col.name = m.from_column.clone();
+                        col.renamed_from.clear();
+                        if presence.relax_not_null && !col.identity {
+                            col.nullable = true;
+                        }
+                        table.columns.insert(col.name.clone(), col);
+                        self.existing_columns.push((
+                            m.feature.clone(),
+                            m.from.clone(),
+                            m.from_column.clone(),
+                        ));
+                    }
+                } else {
+                    self.lifecycle_absent.insert(key);
+                }
+            }
+        }
+        // Tables keyed one to one wherever both exist; copies and triggers while both copies of
+        // the columns do.
+        let mut pairs: Vec<(String, String)> = moves.iter().map(|m| (m.from.clone(), m.to.clone())).collect();
+        pairs.sort();
+        pairs.dedup();
+        for (from, to) in pairs {
+            let group: Vec<&MoveDecl> = moves.iter().filter(|m| m.from == from && m.to == to).collect();
+            let first = group[0];
+            if !(self.schema.tables.contains_key(&from) && self.schema.tables.contains_key(&to)) {
+                continue;
+            }
+            let both: Vec<(String, String)> = group
+                .iter()
+                .filter(|m| {
+                    self.schema.tables[&from].columns.contains_key(&m.from_column)
+                        && self.schema.tables[&to].columns.contains_key(&m.to_column)
+                })
+                .map(|m| (m.from_column.clone(), m.to_column.clone()))
+                .collect();
+            let link = ruin_core::table_moves::link(&self.schema, &first.feature, &from, &to, both.clone())
+                .map_err(|e| invalid(format!("{}: {e}", first.ctx)))?;
+            if both.is_empty() {
+                continue;
+            }
+            let stage = self.features.stage(&first.feature).unwrap_or(Stage::Off);
+            if !(Stage::Expand..Stage::Contract).contains(&stage) {
+                continue;
+            }
+            if let Some(mode) = first.sync {
+                for sync in ruin_core::table_moves::syncs(&link, mode == SyncMode::Bidirectional) {
+                    self.schema.syncs.insert(sync.name.clone(), sync);
+                }
+            }
+            self.backfills.push(Backfill {
+                feature: first.feature.clone(),
+                table: to.clone(),
+                column: both[0].1.clone(),
+                source: BackfillSource::Column(both[0].0.clone()),
+                batch_size: first.batch_size,
+                across: Some(link),
+            });
+        }
+        self.warn_moved_constraints(&moves);
+        Ok(())
+    }
+
+    /// Constraints do not follow a column to another table: those on (or referencing) a moving
+    /// column go with it at contract. Warns about each with no equivalent on the new column.
+    fn warn_moved_constraints(&mut self, moves: &[MoveDecl]) {
+        for m in moves {
+            let targets = self.constraint_sources.get(&m.to).cloned().unwrap_or_default();
+            for c in self.constraint_sources.get(&m.from).cloned().unwrap_or_default() {
+                if !c.columns().contains(&m.from_column) {
+                    continue;
+                }
+                let equivalent = c.columns().len() == 1
+                    && c.moved(&m.from_column, &m.to_column)
+                        .is_some_and(|moved| targets.iter().any(|t| t.equivalent(&moved)));
+                if !equivalent {
+                    self.warnings.push(format!(
+                        "table {}: {} {} on column {} is removed with it when {} reaches contract ({0}.{3} moves to \
+                         {}.{}), and constraints do not follow a column to another table; declare one on {5}.{6} if it \
+                         should stay",
+                        m.from,
+                        c.kind(),
+                        c.name(&m.from),
+                        m.from_column,
+                        m.feature,
+                        m.to,
+                        m.to_column
+                    ));
+                }
+            }
+            for table in self.schema.tables.values() {
+                for fk in table
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| fk.ref_table == m.from && fk.ref_columns.contains(&m.from_column))
+                {
+                    self.warnings.push(format!(
+                        "table {}: foreign_key {} references {}.{}, which moves to {}.{} and is removed when {} reaches \
+                         contract; the foreign key is dropped with it",
+                        table.name,
+                        fk.display_name(&table.name),
+                        m.from,
+                        m.from_column,
+                        m.to,
+                        m.to_column,
+                        m.feature
+                    ));
+                }
+            }
+        }
     }
 
     /// `replaces` carries the old column's constraints to the new one (unless
@@ -1036,6 +1312,23 @@ impl Parser<'_> {
                     view.name, swap.old, swap.table
                 )));
             }
+            if let Some((m, read)) = out.unresolved.iter().find_map(|u| {
+                self.moves
+                    .iter()
+                    .find(|m| {
+                        *u == format!("{}.{}", m.from, m.from_column)
+                            || *u == format!("{}.{}", m.to, m.to_column)
+                    })
+                    .map(|m| (m, u))
+            }) {
+                return Err(invalid(format!(
+                    "view {}: reads {read}, which is absent at this stage: {}.{} moves to {}.{} ({}), and ruin does not \
+                     rewrite a view to read another table. Declare the view twice under the same name: one reading \
+                     {1}.{2} with until = {5}, and one reading {3}.{4} (joining {3}) with from {{ feature = \
+                     {5}.contract }}",
+                    view.name, m.from, m.from_column, m.to, m.to_column, m.feature
+                )));
+            }
             if !out.unresolved.is_empty() {
                 return Err(invalid(format!(
                     "view {}: reads {}, which is absent at this stage and has no column-copy replacement to \
@@ -1060,7 +1353,7 @@ impl Parser<'_> {
     }
 
     fn check_backfills(&self) -> Result<()> {
-        for b in &self.backfills {
+        for b in self.backfills.iter().filter(|b| b.across.is_none()) {
             if let BackfillSource::Column(source) = &b.source {
                 let table = &self.schema.tables[&b.table];
                 if !table.columns.contains_key(source) {
@@ -1696,6 +1989,8 @@ fn build_sync(
         key: table.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default(),
         columns: table.columns.keys().cloned().collect(),
         rewrite: None,
+        link: None,
+        on_delete: false,
     })
 }
 
@@ -2558,6 +2853,7 @@ table "users" {
                 column: "email_address".into(),
                 source: BackfillSource::Column("email".into()),
                 batch_size: None,
+                across: None,
             }]
         );
         let constraint =
@@ -3482,5 +3778,134 @@ grant {
         );
         assert!(err("role \"r\" {}\n").contains("role `r` defined twice"));
         assert!(err("role \"q\" {\n  password = \"x\"\n}\n").contains("unknown attribute `password`"));
+    }
+
+    const SPLIT: &str = r#"
+feature "profile_split" { lifecycle = true }
+
+table "users" {
+  column "id" { type = bigint }
+  column "email" { type = text }
+  primary_key { columns = [column.id] }
+  index "users_bio_idx" { columns = [column.bio] }
+}
+
+table "user_profiles" {
+  from { feature = profile_split }
+  column "user_id" { type = bigint }
+  column "bio" {
+    type = text
+    null = false
+    replaces {
+      column  = table.users.column.bio
+      feature = profile_split
+    }
+  }
+  primary_key { columns = [column.user_id] }
+  foreign_key "user_profiles_user_id_fkey" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+
+    fn split_at(src: &str, stage: &str) -> Loaded {
+        parse_str_with(src, &flags(&[("profile_split", stage)])).unwrap_or_else(|e| panic!("{stage}: {e}"))
+    }
+
+    #[test]
+    fn a_split_moves_columns_through_the_stages() {
+        let off = split_at(SPLIT, "off");
+        assert!(off.schema.tables["users"].columns.contains_key("bio"));
+        assert!(!off.schema.tables["users"].columns["bio"].nullable, "the derived old column as declared");
+        assert!(!off.schema.tables.contains_key("user_profiles"));
+        assert!(off.schema.syncs.is_empty() && off.backfills.is_empty());
+
+        let expand = split_at(SPLIT, "expand");
+        assert!(expand.schema.tables["users"].columns["bio"].nullable);
+        assert!(expand.schema.tables["user_profiles"].columns["bio"].nullable);
+        assert_eq!(expand.schema.syncs.len(), 2, "both ways by default");
+        let link = expand.backfills[0].across.as_ref().expect("a copy across");
+        assert!(link.to_child);
+        assert_eq!(link.key, vec![("id".to_string(), "user_id".to_string())]);
+        assert_eq!(expand.existing_columns, vec![("profile_split".into(), "users".into(), "bio".into())]);
+        assert!(
+            expand.warnings.iter().any(|w| w.contains("users_bio_idx") && w.contains("another table")),
+            "{:?}",
+            expand.warnings
+        );
+
+        let contract = split_at(SPLIT, "contract");
+        assert!(!contract.schema.tables["users"].columns.contains_key("bio"));
+        assert!(!contract.schema.tables["users"].indexes.contains_key("users_bio_idx"));
+        assert!(!contract.schema.tables["user_profiles"].columns["bio"].nullable);
+        assert!(contract.schema.syncs.is_empty() && contract.backfills.is_empty());
+        assert!(
+            contract
+                .bindings
+                .iter()
+                .any(|b| b.element == Element::Column { table: "users".into(), column: "bio".into() })
+        );
+    }
+
+    #[test]
+    fn a_merge_is_a_move_into_the_parent() {
+        let merge = r#"
+feature "profile_merge" { lifecycle = true }
+table "users" {
+  column "id" { type = bigint }
+  column "bio" {
+    type = text
+    replaces {
+      column  = table.user_profiles.column.bio
+      feature = profile_merge
+      sync    = "forward"
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+table "user_profiles" {
+  until = profile_merge
+  column "user_id" { type = bigint }
+  primary_key { columns = [column.user_id] }
+  foreign_key "fk" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+        let expand = split_at(&merge.replace("profile_merge", "profile_split"), "expand");
+        assert_eq!(expand.schema.syncs.len(), 1);
+        let sync = expand.schema.syncs.values().next().unwrap();
+        assert_eq!(sync.table, "user_profiles");
+        assert!(!sync.link.as_ref().unwrap().to_child);
+        let contract = split_at(&merge.replace("profile_merge", "profile_split"), "contract");
+        assert!(!contract.schema.tables.contains_key("user_profiles"));
+        assert!(contract.schema.tables["users"].columns.contains_key("bio"));
+    }
+
+    #[test]
+    fn moves_must_make_sense() {
+        let err = |src: String| {
+            parse_str_with(&src, &flags(&[("profile_split", "expand")])).unwrap_err().to_string()
+        };
+        let e = err(SPLIT.replace("on_delete  = cascade", "on_delete  = restrict"));
+        assert!(e.contains("on_delete = cascade"), "{e}");
+        let e = err(SPLIT.replace("  primary_key { columns = [column.user_id] }\n", ""));
+        assert!(e.contains("keyed one to one"), "{e}");
+        let e = err(SPLIT.replace(
+            "feature = profile_split\n    }",
+            "feature = profile_split\n      using = sql(\"x\")\n    }",
+        ));
+        assert!(e.contains("`using` does not apply"), "{e}");
+        let e = err(SPLIT.replace("table.users.column.bio", "table.users.column.id"));
+        assert!(e.contains("primary key"), "{e}");
+        let e = err(SPLIT.replace("table.users.column.bio", "table.accounts.column.bio"));
+        assert!(e.contains("table accounts is not declared"), "{e}");
+        let view = format!("{SPLIT}\nview \"bios\" {{\n  sql = \"SELECT id, bio FROM users\"\n}}\n");
+        let e = parse_str_with(&view, &flags(&[("profile_split", "contract")])).unwrap_err().to_string();
+        assert!(e.contains("moves to user_profiles.bio") && e.contains("Declare the view twice"), "{e}");
     }
 }

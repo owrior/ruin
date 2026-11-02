@@ -158,7 +158,9 @@ pub fn find(plan: &LogicalPlan, dialect: &dyn Dialect, recorded: &Stages, target
         let renames_values = nodes.iter().any(
             |&n| matches!(&plan.nodes[n].op, LogicalOp::RewriteValues { feature: Some(f), .. } if f == label),
         );
-        let copies = nodes.iter().any(|&n| matches!(plan.nodes[n].op, LogicalOp::Backfill { .. }));
+        let copies = nodes
+            .iter()
+            .any(|&n| matches!(plan.nodes[n].op, LogicalOp::Backfill { .. } | LogicalOp::CopyAcross { .. }));
         let (title, why) = match target.get(label).copied() {
             Some(to) if to != from && renames_values => {
                 let values = value_rename_move(from, to);

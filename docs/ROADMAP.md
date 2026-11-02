@@ -333,6 +333,38 @@ backlog: the status page's read-only role was a `psql` heredoc in `deploy.sh`, i
 - *Possible refinements:* MySQL hosts other than `%`; role attributes and settings; default
   privileges, schema `USAGE`, database `CONNECT`; column privileges.
 
+## Done: table split and merge
+
+Design: [`design/table-split-merge.md`](design/table-split-merge.md). Item 8 of the api-market
+backlog: moving columns to another table meant a hand-written `INSERT ... SELECT`, cross-table
+triggers and a careful drop.
+
+- `replaces { column = table.users.column.bio, feature = f }` on a column of another table: the
+  column moves between two tables keyed one to one (one's primary key a foreign key to the
+  other's, `on_delete = cascade`, both required and checked). A split moves parent columns into
+  a child table (new, with a table-level `from`, or existing); a merge moves child columns into
+  the parent (the child usually `until = f`). The old column is derived when not declared, and
+  goes at contract.
+- expand copies rows across by key in batches (`CopyAcross`, resumable), and triggers keep both
+  copies in step (`sync = "bidirectional"` by default, `"forward"`, `"none"`); migrate copies
+  again; contract drops the triggers and the old columns or table (destructive, per feature);
+  expand -> off drops the new structures. A missing child row reads as NULL: child rows are
+  created only where there is a value, so the new app version can insert its own.
+- Postgres: `AFTER` plpgsql triggers with `ON CONFLICT DO NOTHING`; SQLite: `AFTER` triggers per
+  event, re-created around rebuilds of the other table; MySQL: `AFTER` triggers, one way only
+  (two-way sync is refused with a message: MySQL forbids a trigger writing the table whose
+  statement fired it).
+- Refused: transforms across tables, moving key columns, both directions at once, a pair under
+  two features. Views are not rewritten across tables (a clear error suggests declaring the view
+  twice, `until`/`from ... .contract`); constraints don't follow (plans warn). `feature finish`
+  removes the blocks, the old columns and the `until` table. Out of scope: merging same-shaped
+  tables, horizontal splits (archival).
+- Tested on SQLite, Postgres 14–18 and MySQL 8.0/8.4 (two fixtures at expand, split and merge
+  lifecycle walks with old and new writers and a mid-migration rebuild, a rollback) and through
+  the CLI (`--walk` and `feature finish`).
+- *Possible refinements:* syncing child key changes; a declared "every parent has a child row"
+  mode; rewriting simple views into joins.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -354,8 +386,7 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
   `tighten` (add `NOT NULL`), both handled by `feature finish`. Instant renames now rewrite check
   expressions, so checks no longer churn. Views are recreated only when a column's type changes,
   not its nullability. Example: `examples/shorthands`.
-  - *Deferred:* splitting a table, which needs an `INSERT ... SELECT` backfill and cross-table
-    sync triggers.
+  - Splitting a table: done later, see "Done: table split and merge".
 - **Usability** (done): one keyword names the feature everywhere (`from { feature = ... }`,
   `replaces`/`tighten { feature = ... }`, `until = ...`), each with a single form;
   `ruin feature set` / `ruin feature advance` write the stage into ruin.toml and apply it
@@ -445,7 +476,7 @@ side by side, several people changing one schema without migration-number conten
 "No changes" as the drift and convergence proof. Where hand-written migrations were simpler:
 one-off data steps, and (before fbe0438) CHECK changes on large tables.
 
-8. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync.
+Every item of this backlog is done (see the "Done" sections above).
 
 Out of scope by design: data changes with side effects (events, emails, external calls),
 cryptographic re-keying, business-rule migrations and archival jobs belong in the application;

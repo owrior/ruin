@@ -146,6 +146,69 @@ pub trait SqlWriter {
         }
     }
 
+    /// Copies a table move's columns across (see `table_moves`), one batch of at most
+    /// `batch_size` rows per execution (the driver repeats it until no rows change). Into a child
+    /// table: inserts the rows it lacks that have a value in some moved column. Into a parent:
+    /// fills rows whose moved columns are all NULL from a child row with a value. Either way a
+    /// copied row no longer qualifies, so the loop terminates.
+    fn copy_across(&self, link: &crate::schema::TableLink, batch_size: u32) -> Statement {
+        let q = |c: &str| self.quote_ident(c);
+        let (from, to) = (q(&link.from), q(&link.to));
+        let matching = |src: &str, dst: &str| {
+            link.key
+                .iter()
+                .map(|(f, t)| format!("{src}.{} = {dst}.{}", q(f), q(t)))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let any_value = |alias: &str, side: fn(&(String, String)) -> &String| {
+            let cols: Vec<String> =
+                link.columns.iter().map(|c| format!("{alias}.{} IS NOT NULL", q(side(c)))).collect();
+            format!("({})", cols.join(" OR "))
+        };
+        let sql = if link.to_child {
+            let cols: Vec<&(String, String)> = link.key.iter().chain(&link.columns).collect();
+            format!(
+                "INSERT INTO {to} ({}) SELECT {} FROM {from} AS _s WHERE {} AND NOT EXISTS (SELECT 1 FROM {to} AS _t WHERE {}) LIMIT {batch_size}",
+                cols.iter().map(|(_, t)| q(t)).collect::<Vec<_>>().join(", "),
+                cols.iter().map(|(f, _)| format!("_s.{}", q(f))).collect::<Vec<_>>().join(", "),
+                any_value("_s", |c| &c.0),
+                matching("_s", "_t"),
+            )
+        } else {
+            self.copy_into_parent(link, &any_value("_s", |c| &c.0), &matching("_s", &to), batch_size)
+        };
+        Statement { sql, transactional: false, kind: StepKind::Batched, locks: Vec::new() }
+    }
+
+    /// The `UPDATE` of [`SqlWriter::copy_across`] into a parent table: batched by its key, like a
+    /// backfill. `any_value` and `matching` are conditions on the child row `_s` (matching the
+    /// updated row, named by the table).
+    fn copy_into_parent(
+        &self,
+        link: &crate::schema::TableLink,
+        any_value: &str,
+        matching: &str,
+        batch_size: u32,
+    ) -> String {
+        let q = |c: &str| self.quote_ident(c);
+        let (from, to) = (q(&link.from), q(&link.to));
+        let sets: Vec<String> = link
+            .columns
+            .iter()
+            .map(|(f, t)| format!("{} = (SELECT _s.{} FROM {from} AS _s WHERE {matching})", q(t), q(f)))
+            .collect();
+        let empty: Vec<String> = link.columns.iter().map(|(_, t)| format!("{to}.{} IS NULL", q(t))).collect();
+        let keys: Vec<String> = link.key.iter().map(|(_, t)| format!("{to}.{}", q(t))).collect();
+        let target = if keys.len() == 1 { keys[0].clone() } else { format!("({})", keys.join(", ")) };
+        format!(
+            "UPDATE {to} SET {} WHERE {target} IN (SELECT {} FROM {to} WHERE {} AND EXISTS (SELECT 1 FROM {from} AS _s WHERE {matching} AND {any_value}) LIMIT {batch_size})",
+            sets.join(", "),
+            keys.join(", "),
+            empty.join(" AND "),
+        )
+    }
+
     /// Rewrites rows of `column` holding `from` to `to` (an enum value rename), batched like
     /// [`SqlWriter::backfill`]: rewritten rows no longer match, so the loop terminates.
     fn rewrite_value(
@@ -460,6 +523,9 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::Backfill { table, column, source, key, batch_size } => {
             return Ok(vec![locked(d.backfill(table, column, source, key, *batch_size))]);
         }
+        LogicalOp::CopyAcross { link, batch_size } => {
+            return Ok(vec![locked(d.copy_across(link, *batch_size))]);
+        }
         LogicalOp::RewriteValues { table, column, values, key, batch_size, .. } => {
             return Ok(values
                 .iter()
@@ -593,6 +659,7 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
         LogicalOp::Backfill { .. }
+        | LogicalOp::CopyAcross { .. }
         | LogicalOp::RewriteValues { .. }
         | LogicalOp::VerifyFilled { .. }
         | LogicalOp::VerifyEvaluates { .. }

@@ -434,6 +434,19 @@ impl OptimizerRule for RestoreTriggersAfterRebuild {
                 ops.push(LogicalOp::CreateSync { sync: sync.clone() });
             }
         }
+        // A cross-table trigger (a table move) names the other table in its body: when that
+        // table is rebuilt, the trigger is dropped before and created again after, so it never
+        // names a table that was dropped (whatever checks a SQLite version makes when the new
+        // table is renamed into place).
+        for sync in ctx.desired.syncs.values() {
+            let Some(link) = &sync.link else { continue };
+            if rebuilt.contains(&link.to) && !rebuilt.contains(&sync.table) && !created.contains(&sync.name) {
+                if ctx.current.syncs.contains_key(&sync.name) {
+                    ops.push(LogicalOp::DropSync { sync: sync.clone() });
+                }
+                ops.push(LogicalOp::CreateSync { sync: sync.clone() });
+            }
+        }
         Ok(LogicalPlan::from_ops(ops))
     }
 }
@@ -542,6 +555,7 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
             | LogicalOp::RecreateEnum { .. }
             | LogicalOp::RenameEnumValue { .. }
             | LogicalOp::Backfill { .. }
+            | LogicalOp::CopyAcross { .. }
             | LogicalOp::RewriteValues { .. }
             | LogicalOp::VerifyFilled { .. }
             | LogicalOp::VerifyEvaluates { .. }
@@ -665,7 +679,7 @@ fn change_phase(op: &LogicalOp) -> u8 {
         // source): they may run outside the transaction, batch by batch, and views recreated
         // around the plan's DDL should be back before that starts rather than missing until the
         // backfill ends.
-        LogicalOp::Backfill { .. } => 8,
+        LogicalOp::Backfill { .. } | LogicalOp::CopyAcross { .. } => 8,
         LogicalOp::DropEnum { .. } => 9,
         // Never ordered here: the planner appends row operations after the optimized plan.
         LogicalOp::InsertRow { .. } | LogicalOp::UpdateRow { .. } | LogicalOp::DeleteRow { .. } => 10,
@@ -791,7 +805,7 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     if let CreateView { view } = b {
         let after = match a {
             // Backfills change rows, not shape: the view can be back before they start.
-            DropView { .. } | Backfill { .. } => false,
+            DropView { .. } | Backfill { .. } | CopyAcross { .. } => false,
             _ => view.depends_on.iter().any(|d| d == a.table_name()),
         };
         if after {
@@ -837,6 +851,50 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         )
         && fk.ref_table == b.table_name()
     {
+        return true;
+    }
+
+    // A table move (see `table_moves`) works across two tables: its triggers write the other
+    // table and its copy reads it.
+    let shapes = |op: &LogicalOp, table: &str| {
+        matches!(op, CreateTable { .. } | RebuildTable { .. } | AddColumn { .. } | RenameColumn { .. })
+            && op.table_name() == table
+    };
+    if let CreateSync { sync: crate::schema::SyncTrigger { link: Some(link), .. } } = b
+        && shapes(a, &link.to)
+    {
+        return true;
+    }
+    if let CopyAcross { link, .. } = b {
+        if shapes(a, &link.from) || shapes(a, &link.to) {
+            return true;
+        }
+        if let CreateSync { sync } = a
+            && (sync.table == link.from || sync.table == link.to)
+        {
+            return true;
+        }
+    }
+    if let CopyAcross { link, .. } = a {
+        match b {
+            AlterColumn { table, to, .. }
+                if *table == link.to && link.columns.iter().any(|(_, c)| *c == to.name) =>
+            {
+                return true;
+            }
+            DropColumn { table, .. } | AlterColumn { table, .. } if *table == link.from => return true,
+            DropTable { table } | RebuildTable { to: table, .. } if table.name == link.from => return true,
+            _ => {}
+        }
+    }
+    // A sync trigger comes out before columns or tables change anywhere: one read back from the
+    // database cannot say which other table a cross-table trigger writes.
+    if matches!(a, DropSync { .. })
+        && matches!(b, DropColumn { .. } | AlterColumn { .. } | RenameColumn { .. } | DropTable { .. })
+    {
+        return true;
+    }
+    if matches!(a, DropSync { .. }) && matches!(b, RebuildTable { .. }) && !same_table {
         return true;
     }
 

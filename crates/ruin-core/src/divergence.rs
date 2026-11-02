@@ -346,6 +346,7 @@ pub fn divergence(plan: &Plan) -> Divergence {
             }
             // Lifecycle machinery and checks: not objects of their own.
             LogicalOp::Backfill { .. }
+            | LogicalOp::CopyAcross { .. }
             | LogicalOp::CreateSync { .. }
             | LogicalOp::DropSync { .. }
             | LogicalOp::VerifyFilled { .. }

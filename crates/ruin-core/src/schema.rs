@@ -133,6 +133,54 @@ pub struct SyncTrigger {
     /// `source` and `reverse` are unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite: Option<ValueRewrite>,
+    /// A cross-table trigger instead (a table split or merge, see [`crate::table_moves`]): writes
+    /// to this table's moved columns are written to the same row of the other table. `column` is
+    /// the first moved column of this table (it names the trigger and labels it); `source` and
+    /// `reverse` are unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<TableLink>,
+    /// Introspection found a delete trigger among its parts (MySQL's `_del`, which only
+    /// cross-table syncs have), so dropping it drops that too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_delete: bool,
+}
+
+/// Columns moving between two tables keyed one to one (a table split or merge, see
+/// [`crate::table_moves`]): what is copied from `from` to `to`, and how the two rows match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableLink {
+    /// The lifecycle feature moving the columns (for plan labels).
+    pub feature: String,
+    pub from: String,
+    pub to: String,
+    /// `(from column, to column)` pairs identifying the same row: the parent's primary key and
+    /// the child's, which references it.
+    pub key: Vec<(String, String)>,
+    /// `(from column, to column)` for each moved column.
+    pub columns: Vec<(String, String)>,
+    /// `to` is the child (the table whose primary key references the other's): a missing row is
+    /// inserted when there is a value to put in it. Otherwise `to` is the parent, whose row
+    /// always exists, and is updated.
+    pub to_child: bool,
+    /// Writes go both ways: the other table has a trigger writing back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub both_ways: bool,
+}
+
+impl TableLink {
+    /// The same link the other way round.
+    pub fn reversed(&self) -> TableLink {
+        let flip = |pairs: &[(String, String)]| pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+        TableLink {
+            feature: self.feature.clone(),
+            from: self.to.clone(),
+            to: self.from.clone(),
+            key: flip(&self.key),
+            columns: flip(&self.columns),
+            to_child: !self.to_child,
+            both_ways: self.both_ways,
+        }
+    }
 }
 
 /// What a value-translating sync trigger does: on insert and update, a value of the column
@@ -158,6 +206,8 @@ impl SyncTrigger {
             key: Vec::new(),
             columns: Vec::new(),
             rewrite: None,
+            link: None,
+            on_delete: false,
         }
     }
 

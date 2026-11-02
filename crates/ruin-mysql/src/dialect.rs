@@ -308,6 +308,31 @@ impl SqlWriter for MysqlDialect {
         }
     }
 
+    /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n` (the subqueries read the other
+    /// table, which MySQL allows).
+    fn copy_into_parent(
+        &self,
+        link: &ruin_core::TableLink,
+        any_value: &str,
+        matching: &str,
+        batch_size: u32,
+    ) -> String {
+        let q = |c: &str| self.quote_ident(c);
+        let (from, to) = (q(&link.from), q(&link.to));
+        let sets: Vec<String> = link
+            .columns
+            .iter()
+            .map(|(f, t)| format!("{} = (SELECT _s.{} FROM {from} AS _s WHERE {matching})", q(t), q(f)))
+            .collect();
+        let empty: Vec<String> = link.columns.iter().map(|(_, t)| format!("{to}.{} IS NULL", q(t))).collect();
+        format!(
+            "UPDATE {to} SET {} WHERE {} AND EXISTS (SELECT 1 FROM {from} AS _s WHERE {matching} AND {any_value}) \
+             LIMIT {batch_size}",
+            sets.join(", "),
+            empty.join(" AND "),
+        )
+    }
+
     /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n`.
     fn rewrite_value(
         &self,
@@ -474,6 +499,7 @@ impl Dialect for MysqlDialect {
                 g.object, g.role
             )));
         }
+        self.validate_moves(schema)?;
         for table in schema.tables.values() {
             let keyed = table
                 .indexes
@@ -643,6 +669,13 @@ impl Dialect for MysqlDialect {
                 Lock::table(table, "row locks", Blocks::Writes, Rows)
                     .with_note("one batch at a time, each committed on its own"),
             ],
+            LogicalOp::CopyAcross { link, .. } => vec![
+                Lock::table(&link.to, "row locks", Blocks::Writes, Rows)
+                    .with_note("one batch at a time, each committed on its own"),
+                Lock::table(&link.from, "shared row locks", Blocks::Writes, Rows)
+                    .during(&link.to)
+                    .with_note("the rows it copies are read with shared locks under REPEATABLE READ"),
+            ],
             LogicalOp::VerifyFilled { table, .. } | LogicalOp::VerifyEvaluates { table, .. } => {
                 vec![Lock::table(table, "consistent read", Blocks::Nothing, Scan)]
             }
@@ -748,8 +781,11 @@ impl Dialect for MysqlDialect {
                 .into_iter()
                 .map(|sql| Statement::from(sql).locks(self.locks(op)))
                 .collect()),
-            LogicalOp::DropSync { sync } => Ok(["_ins", "_upd"]
+            LogicalOp::DropSync { sync } => Ok(["_ins", "_upd", "_del"]
                 .iter()
+                .filter(|suffix| {
+                    **suffix != "_del" || sync.on_delete || sync.link.as_ref().is_some_and(|l| !l.to_child)
+                })
                 .map(|suffix| {
                     Statement::from(format!(
                         "DROP TRIGGER IF EXISTS {}",
@@ -862,6 +898,9 @@ impl MysqlDialect {
                 })
                 .collect());
         }
+        if let Some(link) = &sync.link {
+            return Ok(self.create_link_sync(sync, link));
+        }
         let on_new = |source: &BackfillSource| -> Result<String> {
             match source {
                 BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
@@ -916,6 +955,88 @@ impl MysqlDialect {
             ));
         }
         Ok(sql)
+    }
+}
+
+impl MysqlDialect {
+    /// A table move whose triggers write both ways: MySQL refuses a trigger writing a table
+    /// the statement that fired it uses (error 1442), which the trigger writing back is.
+    fn validate_moves(&self, schema: &Schema) -> Result<()> {
+        if let Some(link) = schema.syncs.values().find_map(|s| s.link.as_ref().filter(|l| l.both_ways)) {
+            let (a, b) = if link.to_child { (&link.from, &link.to) } else { (&link.to, &link.from) };
+            return Err(Error::Schema(format!(
+                "{}: MySQL cannot keep {a} and {b} in step both ways: a trigger cannot write the table whose \
+                 statement fired it, which the trigger writing back would. Set sync = \"forward\" on the moved \
+                 columns' replaces blocks (writes to the old columns are copied to the new ones; the new app version \
+                 must then write both) or sync = \"none\"",
+                link.feature
+            )));
+        }
+        Ok(())
+    }
+
+    /// A table move's triggers (see `ruin_core::table_moves`), one way only (see
+    /// `validate_moves`): `AFTER` triggers writing the moved columns to the same row of the other
+    /// table where they differ; into a child table a missing row is inserted when there is a
+    /// value; deleting a child row clears the parent's copies (`_del`).
+    fn create_link_sync(&self, sync: &SyncTrigger, link: &ruin_core::TableLink) -> Vec<String> {
+        let q = |c: &str| self.quote_ident(c);
+        let (t, to) = (q(&sync.table), q(&link.to));
+        let row = |rec: &str| {
+            link.key
+                .iter()
+                .map(|(f, k)| format!("{to}.{} = {rec}.{}", q(k), q(f)))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
+        let sets: Vec<String> =
+            link.columns.iter().map(|(f, c)| format!("{to}.{} = NEW.{}", q(c), q(f))).collect();
+        let same: Vec<String> =
+            link.columns.iter().map(|(f, c)| format!("{to}.{} <=> NEW.{}", q(c), q(f))).collect();
+        let mut write = format!(
+            "UPDATE {to} SET {} WHERE {} AND NOT ({});",
+            sets.join(", "),
+            row("NEW"),
+            same.join(" AND ")
+        );
+        if link.to_child {
+            let cols: Vec<&(String, String)> = link.key.iter().chain(&link.columns).collect();
+            let any: Vec<String> =
+                link.columns.iter().map(|(f, _)| format!("NEW.{} IS NOT NULL", q(f))).collect();
+            let first_key = q(&link.key[0].1);
+            write.push_str(&format!(
+                " IF ROW_COUNT() = 0 AND ({}) THEN INSERT INTO {to} ({}) VALUES ({}) ON DUPLICATE KEY UPDATE \
+                 {first_key} = {first_key}; END IF;",
+                any.join(" OR "),
+                cols.iter().map(|(_, c)| q(c)).collect::<Vec<_>>().join(", "),
+                cols.iter().map(|(f, _)| format!("NEW.{}", q(f))).collect::<Vec<_>>().join(", "),
+            ));
+        }
+        let unchanged: Vec<String> =
+            link.columns.iter().map(|(f, _)| format!("NEW.{0} <=> OLD.{0}", q(f))).collect();
+        let mut sql = vec![
+            format!("CREATE TRIGGER {} AFTER INSERT ON {t} FOR EACH ROW BEGIN {write} END", name("_ins")),
+            format!(
+                "CREATE TRIGGER {} AFTER UPDATE ON {t} FOR EACH ROW BEGIN IF NOT ({}) THEN {write} END IF; END",
+                name("_upd"),
+                unchanged.join(" AND ")
+            ),
+        ];
+        if !link.to_child {
+            let clear: Vec<String> =
+                link.columns.iter().map(|(_, c)| format!("{to}.{} = NULL", q(c))).collect();
+            let set: Vec<String> =
+                link.columns.iter().map(|(_, c)| format!("{to}.{} IS NOT NULL", q(c))).collect();
+            sql.push(format!(
+                "CREATE TRIGGER {} AFTER DELETE ON {t} FOR EACH ROW BEGIN UPDATE {to} SET {} WHERE {} AND ({}); END",
+                name("_del"),
+                clear.join(", "),
+                row("OLD"),
+                set.join(" OR ")
+            ));
+        }
+        sql
     }
 }
 

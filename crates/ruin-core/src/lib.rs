@@ -38,6 +38,7 @@ pub mod schema;
 pub mod sql;
 pub mod state;
 pub mod steps;
+pub mod table_moves;
 pub mod types;
 pub mod validate;
 pub mod version;
@@ -52,7 +53,7 @@ pub use physical::{ExecReport, PhysicalPlan, Statement, Step, StepKind};
 pub use planner::{Deferred, DestructiveChange, Plan, PlanOptions, plan};
 pub use schema::{
     Check, Column, Enum, ForeignKey, Grant, Index, PrimaryKey, ReferentialAction, Role, Schema, SyncReverse,
-    SyncTrigger, Table, Unique, ValueRename, ValueRewrite, View,
+    SyncTrigger, Table, TableLink, Unique, ValueRename, ValueRewrite, View,
 };
 pub use sql::SqlWriter;
 pub use types::LogicalType;
