@@ -202,36 +202,46 @@ Deferred:
 
 ## Next (backlog, in order)
 
-Raised by a multi-engineer team using ruin on a live system (the api-market simulation).
+From a multi-engineer team using ruin on a live system (the api-market simulation, two iterations
+plus a written retrospective from all four engineers; all four said keep ruin, three with
+conditions). Where ruin clearly won: zero-downtime structural changes with old and new binaries
+side by side, several people changing one schema without migration-number contention, and
+"No changes" as the drift and convergence proof. Where hand-written migrations were simpler:
+one-off data steps, and (before fbe0438) CHECK changes on large tables.
 
 1. **`ruin init --from-db <url>`.** One reviewed adoption step: write `ruin.toml` from the URL,
    split the schema into one file per table or area, add the `ignore` block with reasons,
-   `--table`/`--exclude` patterns for adopting piece by piece, auto-ignore other migration tools'
-   tables (`alembic_version`, `flyway_schema_history`, `schema_migrations`, `_sqlx_migrations`),
-   and finish with `dump --check`.
-2. **Lifecycle stages per database.** Stages are keyed by environment *name* in `ruin.toml`, so
-   every engineer's personal `dev` database shares one stage and goes stale when someone advances
-   a feature. Record the stage per database (ruin already does) and treat `ruin.toml` as the
-   target, or allow per-checkout overrides.
-3. **Constraint pre-checks with a violation report.** Before adding a unique, foreign key or
-   check (or tightening), count and sample the rows that would violate it at plan time
-   ("37 duplicate emails, e.g. ...") and refuse with that report instead of failing at apply.
-4. **User-defined contract preconditions.** `verify = sql("...")` on a lifecycle feature: the app
-   performs its own data transform (with side effects, audit events, business rules), and ruin
-   refuses to advance to contract until the invariant holds. Keeps business transforms in the app
-   and ordering/verification in ruin.
-5. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change: add the
-   new value at expand, batched remap of existing rows, sync for old writers, drop the old value at
-   contract.
-6. **Transform blocks.** Declared in-place normalisation (`transform { feature = x, set =
-   sql(lower(email)), verify = ... }`): batched, resumable `UPDATE` tied to a stage, with a
-   verification query.
-7. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync for old
-   writers (the E4 deferral).
+   `--table`/`--exclude` patterns, auto-ignore other migration tools' tables (`alembic_version`,
+   `flyway_schema_history`, `schema_migrations`, `_sqlx_migrations`), finish with `dump --check`.
+2. **Data steps attached to lifecycle stages** (asked for independently by three engineers).
+   A home for one-off data changes that today live in an app `seed` command:
+   - run-once, recorded steps (`step "backfill_owners" { feature = x, stage = migrate,
+     sql = ..., batch_by = ... }`), resumable and shown in `ruin features`;
+   - user-defined preconditions/completion checks (`verify = sql("...")`): the app may do the
+     transform itself (side effects, audit events), and ruin refuses to advance until it holds;
+   - declared in-place transforms (`set = sql(lower(email))`) batched with a verification query.
+3. **Lifecycle stages per database.** Stages are keyed by environment *name*, so every engineer's
+   personal `dev` database shares one stage and goes stale. Record per database (ruin already
+   does) with `ruin.toml` as the target, or allow per-checkout overrides.
+4. **Developer ergonomics for personal databases.**
+   - A clear "your database is behind the schema files" summary with the one-line fix.
+   - An opt-in env setting (e.g. `disposable = true`) that implies `--allow-destructive` for
+     throwaway databases.
+5. **Constraint pre-checks with a violation report.** Count and sample rows that would violate a
+   new unique / FK / check (or a tighten) at plan time and refuse with that report.
+6. **Plans that explain linked steps and locks.** Group related steps (a replace, a rebuild, a
+   lifecycle move) and state the lock each takes and whether it blocks writes.
+7. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand
+   today.
+8. **One flag story.** Let applications read lifecycle stages and on/off features (a documented
+   `_ruin_meta` view or `ruin features --json`) so app config flags and ruin features stop being
+   two mechanisms.
+9. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change.
+10. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync.
 
 Out of scope by design: data changes with side effects (events, emails, external calls),
 cryptographic re-keying, business-rule migrations and archival jobs belong in the application;
-ruin's part is ordering and verification (item 4).
+ruin's part is ordering and verification (item 2).
 
 ## Known limitations
 
