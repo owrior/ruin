@@ -72,12 +72,18 @@ fn with_database(url: &str, name: &str) -> String {
 }
 
 fn fresh_db() -> Box<dyn Database> {
+    fresh_db_and_url().0
+}
+
+/// A fresh database and its URL (with the server's password in it).
+fn fresh_db_and_url() -> (Box<dyn Database>, String) {
     let admin_url = std::env::var("RUIN_MYSQL_URL").expect(NEEDS_SERVER);
     let name = format!("ruin_test_{}_{}", std::process::id(), NEXT_DB.fetch_add(1, Ordering::SeqCst));
     let mut admin = MysqlDatabase::connect(&admin_url).unwrap_or_else(|e| panic!("{e}"));
     admin.execute_script(&format!("CREATE DATABASE `{name}`")).unwrap();
-    let db = MysqlDatabase::connect(&with_database(&admin_url, &name)).unwrap();
-    Box::new(TempDb { db, admin_url, name })
+    let url = with_database(&admin_url, &name);
+    let db = MysqlDatabase::connect(&url).unwrap();
+    (Box::new(TempDb { db, admin_url, name }), url)
 }
 
 ruin_testkit::fixture_tests!(fresh_db(), #[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]);
@@ -331,4 +337,98 @@ fn foreign_key_renames_apply() {
         )
         .unwrap();
     assert_eq!(names.as_deref(), Some("orders_customer_fk"));
+}
+
+/// The password in a `scheme://user:password@host/...` URL.
+fn url_password(url: &str) -> String {
+    let userinfo = url.split_once("://").unwrap().1.split_once('@').unwrap().0;
+    userinfo.split_once(':').unwrap().1.to_string()
+}
+
+/// `ruin init --from-db` end to end, through the binary: a legacy database with a view, a
+/// fulltext index ruin can't model, Alembic's table and a table left for later is adopted; the
+/// password stays out of ruin.toml (query parameters kept); the files plan clean.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn init_adopts_a_legacy_database() {
+    use ruin_testkit::run_ruin;
+    let (mut db, url) = fresh_db_and_url();
+    db.execute_script(
+        "CREATE TABLE users (
+           id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+           email VARCHAR(191) NOT NULL UNIQUE,
+           bio TEXT,
+           status VARCHAR(16) NOT NULL DEFAULT 'active',
+           CONSTRAINT users_status_ck CHECK (status IN ('active', 'gone')),
+           FULLTEXT INDEX users_bio_ft (bio)
+         );
+         CREATE TABLE orders (
+           id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+           user_id INT NOT NULL,
+           total DECIMAL(10, 2) NOT NULL DEFAULT 0,
+           CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+         );
+         CREATE TABLE legacy_events (
+           id INT PRIMARY KEY,
+           user_id INT,
+           CONSTRAINT legacy_events_user_fk FOREIGN KEY (user_id) REFERENCES users (id)
+         );
+         CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY);
+         INSERT INTO alembic_version VALUES ('ae1027a6acf');
+         CREATE VIEW user_orders AS SELECT u.email, o.total FROM users u JOIN orders o ON o.user_id = u.id;
+         CREATE VIEW event_users AS
+           SELECT e.id, u.email FROM legacy_events e JOIN users u ON u.id = e.user_id;",
+    )
+    .unwrap();
+    let password = url_password(&url);
+    let secret = format!(":{password}@");
+
+    let dir = ruin_testkit::scratch_dir("mysql-init");
+    let args = ["init", "--from-db", &url, "--exclude", "legacy_*", "-e", "staging"];
+    let (code, stdout, stderr) = run_ruin(&dir, &args, &[]);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+
+    let toml = read("ruin.toml");
+    assert!(toml.contains("[env.staging]") && toml.contains(":${RUIN_STAGING_DB_PASSWORD}@"), "{toml}");
+    assert!(toml.contains("?danger_accept_invalid_certs=true"), "{toml}");
+    assert!(!toml.contains(&secret), "{toml}");
+    assert!(!stdout.contains(&secret) && !stderr.contains(&secret));
+    assert!(stdout.contains("export RUIN_STAGING_DB_PASSWORD="), "{stdout}");
+    // No project given: one is suggested from the database name, not set.
+    assert!(toml.contains("# project = \"ruin_test_"), "{toml}");
+
+    let mut files: Vec<String> = std::fs::read_dir(dir.join("schema"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["ignore.hcl", "orders.hcl", "users.hcl", "views.hcl"]);
+    assert!(read("schema/orders.hcl").contains("references = [table.users.column.id]"));
+    let views = read("schema/views.hcl");
+    assert!(views.contains("user_orders") && !views.contains("event_users"), "{views}");
+    let ignore = read("schema/ignore.hcl");
+    for expected in [
+        "# is the migration bookkeeping of Alembic (left to that tool)",
+        "\"alembic_version\",",
+        "\"legacy_events\",",
+        "# reads legacy_events, which is not adopted",
+        "\"event_users\",",
+        "\"users.users_bio_ft\",",
+    ] {
+        assert!(ignore.contains(expected), "missing {expected:?}:\n{ignore}");
+    }
+    assert!(stdout.contains("(\"No changes\")"), "{stdout}");
+    let meta = db
+        .query_scalar(
+            "SELECT count(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '_ruin_meta'",
+        )
+        .unwrap();
+    assert_eq!(meta.as_deref(), Some("0"), "read-only");
+
+    let env = [("RUIN_STAGING_DB_PASSWORD", password.as_str())];
+    let (code, stdout, stderr) = run_ruin(&dir, &["plan", "-e", "staging", "--detailed-exitcode"], &env);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("No changes"), "{stdout}");
 }

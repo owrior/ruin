@@ -1205,3 +1205,45 @@ macro_rules! fixture_tests {
         }
     };
 }
+
+/// The `ruin` binary, for end-to-end tests of the live suites: `$RUIN_BIN`, else the workspace's
+/// `target/debug/ruin`. The scripts in `scripts/` build it before running the suites.
+pub fn ruin_bin() -> PathBuf {
+    if let Ok(bin) = std::env::var("RUIN_BIN") {
+        return PathBuf::from(bin);
+    }
+    let target = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    let bin = target.join("debug/ruin");
+    assert!(
+        bin.exists(),
+        "{} not found: run `cargo build -p ruin-cli` first, or set RUIN_BIN",
+        bin.display()
+    );
+    bin
+}
+
+/// Runs the `ruin` binary in `dir` with extra environment variables; returns (exit code,
+/// stdout, stderr).
+pub fn run_ruin(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let out = std::process::Command::new(ruin_bin())
+        .args(args)
+        .envs(env.iter().copied())
+        .current_dir(dir)
+        .output()
+        .unwrap_or_else(|e| panic!("running ruin: {e}"));
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// An empty scratch directory for one test.
+pub fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ruin-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}

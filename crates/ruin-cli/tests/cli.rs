@@ -831,3 +831,284 @@ fn reference_data_is_planned_applied_and_guarded() {
     assert!(dumped.contains("data \"plans\" {") && dumped.contains("code = \"pro\""), "{dumped}");
     assert!(dumped.contains("credits = 40000"), "{dumped}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// ruin init --from-db
+// ---------------------------------------------------------------------------------------------
+
+/// An existing (pre-ruin) SQLite database in an empty directory, built from `sql`.
+fn legacy(name: &str, sql: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ruin-cli-init-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    rusqlite::Connection::open(dir.join("legacy.db")).unwrap().execute_batch(sql).unwrap();
+    dir
+}
+
+const LEGACY: &str = r#"
+CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, status TEXT CHECK (status IN ('a', 'b')));
+CREATE TABLE "Order Items" (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE);
+CREATE TABLE kv (k TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE INDEX users_live ON users (email) WHERE email IS NOT NULL;
+CREATE VIEW user_emails AS SELECT email FROM users;
+INSERT INTO users VALUES (1, 'a@x', 'a');
+"#;
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn init_adopts_a_database_one_file_per_table() {
+    let dir = legacy("split", LEGACY);
+    let out = ruin(&dir, &["init", "--from-db", "sqlite://legacy.db"]);
+    let (stdout, err) = (String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(out.status.success(), "{stdout}\n{err}");
+
+    assert_eq!(files_in(&dir.join("schema")), ["Order_Items.hcl", "ignore.hcl", "users.hcl", "views.hcl"]);
+    let toml = read(dir.join("ruin.toml"));
+    assert!(toml.contains("[env.dev]\nurl    = \"sqlite://legacy.db\"\nschema = \"schema\"\n"), "{toml}");
+    // A project is suggested, not invented.
+    assert!(toml.contains("# project = \"legacy\"") && !toml.contains("\nproject"), "{toml}");
+    assert!(stdout.contains("set `project = \"legacy\"`"), "{stdout}");
+
+    // Foreign keys stay with their table; the sanitised file still declares the real name.
+    let items = read(dir.join("schema/Order_Items.hcl"));
+    assert!(items.starts_with("table \"Order Items\" {"), "{items}");
+    assert!(items.contains("references = [table.users.column.id]\n    on_delete  = cascade"), "{items}");
+    assert!(!read(dir.join("schema/users.hcl")).contains("Order Items"));
+    assert!(read(dir.join("schema/views.hcl")).contains("view \"user_emails\""));
+    let ignore = read(dir.join("schema/ignore.hcl"));
+    assert!(ignore.contains("# is a WITHOUT ROWID table") && ignore.contains("\"kv\","), "{ignore}");
+    assert!(ignore.contains("# has a WHERE clause") && ignore.contains("\"users.users_live\","), "{ignore}");
+
+    // What ruin can't model is listed on stderr; the summary and the check on stdout.
+    assert!(
+        err.contains("2 object(s) ruin can't represent") && err.contains("table kv is a WITHOUT ROWID"),
+        "{err}"
+    );
+    for expected in [
+        "Read sqlite://legacy.db (read-only",
+        "schema/Order_Items.hcl  table Order Items",
+        "Adopted: 2 tables, 1 view, 0 enums.",
+        "Check: the schema files plan clean against the database (\"No changes\").",
+        "ruin plan",
+        "git add ruin.toml schema",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected:?}:\n{stdout}");
+    }
+
+    // The database was only read: not claimed, no ruin table.
+    let db = rusqlite::Connection::open(dir.join("legacy.db")).unwrap();
+    let meta: i64 = db
+        .query_row("SELECT count(*) FROM sqlite_master WHERE name = '_ruin_meta'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(meta, 0);
+
+    let plan = ruin(&dir, &["plan", "--detailed-exitcode"]);
+    assert_eq!(plan.status.code(), Some(0), "{}", String::from_utf8_lossy(&plan.stdout));
+}
+
+#[test]
+fn init_split_none_writes_one_file() {
+    let dir = legacy("split-none", LEGACY);
+    let stdout =
+        ok(&dir, &["init", "--from-db", "sqlite://legacy.db", "--split", "none", "--project", "shop"]);
+    assert_eq!(files_in(&dir.join("schema")), ["schema.hcl"]);
+    let schema = read(dir.join("schema/schema.hcl"));
+    assert!(schema.contains("table \"users\"") && schema.contains("view \"user_emails\""), "{schema}");
+    assert!(schema.contains("ignore {"), "{schema}");
+    let toml = read(dir.join("ruin.toml"));
+    assert!(toml.contains("\nproject = \"shop\"\n"), "{toml}");
+    assert!(stdout.contains("ruin apply") && stdout.contains("claim the database for shop"), "{stdout}");
+    // Unclaimed until the first apply.
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(2));
+
+    let bad = ruin(&dir, &["init", "--from-db", "sqlite://legacy.db", "--split", "area", "--force"]);
+    assert!(!bad.status.success() && stderr(&bad).contains("unknown split `area`"), "{}", stderr(&bad));
+}
+
+#[test]
+fn init_prefix_split_groups_tables() {
+    let dir = legacy(
+        "split-prefix",
+        "CREATE TABLE billing_invoices (id INTEGER PRIMARY KEY);
+         CREATE TABLE billing_payments (id INTEGER PRIMARY KEY, invoice_id INT REFERENCES billing_invoices(id));
+         CREATE TABLE user_profiles (id INTEGER PRIMARY KEY);
+         CREATE TABLE enums (id INTEGER PRIMARY KEY);",
+    );
+    ok(&dir, &["init", "--from-db", "sqlite://legacy.db", "--split", "prefix"]);
+    // `user_profiles` shares its prefix with no other table; `enums` can't take the enums file's
+    // name.
+    assert_eq!(files_in(&dir.join("schema")), ["billing.hcl", "enums_2.hcl", "user_profiles.hcl"]);
+    let billing = read(dir.join("schema/billing.hcl"));
+    assert!(billing.contains("table \"billing_invoices\"") && billing.contains("table \"billing_payments\""));
+}
+
+#[test]
+fn init_adopts_piece_by_piece() {
+    let dir = legacy(
+        "filters",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT);
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INT REFERENCES users(id));
+         CREATE TABLE audit_log (id INTEGER PRIMARY KEY, order_id INT REFERENCES orders(id));
+         CREATE TABLE audit_tmp (id INTEGER PRIMARY KEY);
+         CREATE TABLE sessions (id INTEGER PRIMARY KEY, user_id INT REFERENCES users(id));
+         CREATE VIEW order_users AS SELECT o.id, u.email FROM orders o JOIN users u ON u.id = o.user_id;
+         CREATE VIEW user_sessions AS SELECT u.email, s.id FROM users u JOIN sessions s ON s.user_id = u.id;
+         CREATE VIEW recent_sessions AS SELECT * FROM user_sessions;",
+    );
+    let args = [
+        "init",
+        "--from-db",
+        "sqlite://legacy.db",
+        "--table",
+        "users",
+        "--table",
+        "orders",
+        "--table",
+        "audit_*",
+        "--table",
+        "custmers",
+        "--exclude",
+        "audit_tmp",
+    ];
+    let out = ruin(&dir, &args);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", stderr(&out));
+    assert_eq!(
+        files_in(&dir.join("schema")),
+        ["audit_log.hcl", "ignore.hcl", "orders.hcl", "users.hcl", "views.hcl"]
+    );
+    let ignore = read(dir.join("schema/ignore.hcl"));
+    for expected in [
+        "    # is not adopted yet (left out by --table/--exclude)\n    \"audit_tmp\",",
+        "    # is not adopted yet (left out by --table/--exclude)\n    \"sessions\",",
+        "    # reads sessions, which is not adopted\n    \"user_sessions\",",
+        // Through another view.
+        "    # reads user_sessions, which is not adopted\n    \"recent_sessions\",",
+    ] {
+        assert!(ignore.contains(expected), "missing {expected:?}:\n{ignore}");
+    }
+    let views = read(dir.join("schema/views.hcl"));
+    assert!(views.contains("order_users") && !views.contains("user_sessions"), "{views}");
+    assert!(stdout.contains("Not adopted yet: 2 tables."), "{stdout}");
+    assert!(stdout.contains("Warning: --table \"custmers\" matches no table."), "{stdout}");
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
+
+    // An adopted table referencing one not adopted yet: allowed, since the target is ignored.
+    let dir = legacy(
+        "filters-fk",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY);
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INT REFERENCES users(id));",
+    );
+    ok(&dir, &["init", "--from-db", "sqlite://legacy.db", "--table", "orders"]);
+    assert!(read(dir.join("schema/orders.hcl")).contains("references = [table.users.column.id]"));
+    assert!(read(dir.join("schema/ignore.hcl")).contains("\"users\","));
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
+}
+
+#[test]
+fn init_ignores_other_migration_tools_tables() {
+    let dir = legacy(
+        "tools",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY);
+         CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY);
+         CREATE TABLE schema_migrations (version TEXT PRIMARY KEY);
+         CREATE TABLE flyway_schema_history (installed_rank INT PRIMARY KEY, script TEXT);
+         CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY);
+         CREATE TABLE DATABASECHANGELOG (id TEXT);",
+    );
+    let stdout = ok(&dir, &["init", "--from-db", "sqlite://legacy.db"]);
+    assert_eq!(files_in(&dir.join("schema")), ["ignore.hcl", "users.hcl"]);
+    let ignore = read(dir.join("schema/ignore.hcl"));
+    for (table, tool) in [
+        ("alembic_version", "Alembic"),
+        ("schema_migrations", "Rails, golang-migrate or dbmate"),
+        ("flyway_schema_history", "Flyway"),
+        ("_sqlx_migrations", "SQLx"),
+        ("DATABASECHANGELOG", "Liquibase"),
+    ] {
+        let entry =
+            format!("    # is the migration bookkeeping of {tool} (left to that tool)\n    \"{table}\",");
+        assert!(ignore.contains(&entry), "missing {entry:?}:\n{ignore}");
+    }
+    assert!(stdout.contains("Other migration tools: Alembic (alembic_version); "), "{stdout}");
+    assert!(stdout.contains("ruin can coexist with them"), "{stdout}");
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
+
+    // Named exactly, a tool's table is adopted after all.
+    let dir = legacy("tools-named", "CREATE TABLE schema_migrations (version TEXT PRIMARY KEY);");
+    ok(&dir, &["init", "--from-db", "sqlite://legacy.db", "--table", "schema_migrations"]);
+    assert_eq!(files_in(&dir.join("schema")), ["schema_migrations.hcl"]);
+}
+
+#[test]
+fn init_refuses_to_overwrite_without_force() {
+    let dir = legacy("overwrite", LEGACY);
+    let existing = "project = \"shop\"\n\n[env.prod]\nurl = \"sqlite://prod.db\" # keep\n";
+    std::fs::write(dir.join("ruin.toml"), existing).unwrap();
+    let out = ruin(&dir, &["init", "--from-db", "sqlite://legacy.db"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("ruin.toml already exists: refusing to overwrite. Pass --force"), "{err}");
+    assert!(!dir.join("schema").exists(), "nothing written");
+
+    std::fs::create_dir_all(dir.join("schema")).unwrap();
+    std::fs::write(dir.join("schema/users.hcl"), "# old\n").unwrap();
+    std::fs::write(dir.join("schema/notes.txt"), "keep me").unwrap();
+    let out = ruin(&dir, &["init", "--from-db", "sqlite://legacy.db"]);
+    assert!(stderr(&out).contains("ruin.toml and schema already exist"), "{}", stderr(&out));
+    assert_eq!(read(dir.join("schema/users.hcl")), "# old\n");
+
+    let stdout = ok(&dir, &["init", "--from-db", "sqlite://legacy.db", "--force"]);
+    assert!(read(dir.join("schema/users.hcl")).contains("table \"users\""), "its own files are rewritten");
+    assert_eq!(read(dir.join("schema/notes.txt")), "keep me", "others are kept");
+    // The existing ruin.toml keeps its project and other environments, and gains [env.dev].
+    let toml = read(dir.join("ruin.toml"));
+    assert!(toml.starts_with(existing), "{toml}");
+    assert!(toml.contains("[env.dev]\nurl = \"sqlite://legacy.db\"\nschema = \"schema\"\n"), "{toml}");
+    assert!(stdout.contains("No changes"), "{stdout}");
+
+    // A stray .hcl file is loaded with the rest, and named when it breaks the check.
+    std::fs::write(dir.join("schema/extra.hcl"), "table \"users\" {\n  column \"id\" { type = int }\n}\n")
+        .unwrap();
+    let out = ruin(&dir, &["init", "--from-db", "sqlite://legacy.db", "--force"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("with files init did not write: extra.hcl"), "{err}");
+}
+
+#[test]
+fn init_writes_into_another_directory_and_keeps_secrets_out() {
+    let root = legacy("dir", LEGACY);
+    let stdout = ok(&root, &["init", "--from-db", "sqlite://legacy.db", "--dir", "app", "-e", "local"]);
+    assert!(stdout.contains("cd app && ruin plan -e local"), "{stdout}");
+    let app = root.join("app");
+    // ruin runs from app/, so the path is relative to it.
+    let toml = read(app.join("ruin.toml"));
+    assert!(toml.contains("[env.local]\nurl    = \"sqlite://../legacy.db\""), "{toml}");
+    assert_eq!(ruin(&app, &["plan", "-e", "local", "--detailed-exitcode"]).status.code(), Some(0));
+
+    // A password is never echoed, even when the connection fails, and nothing is written.
+    let out = ruin(&root, &["init", "--from-db", "postgres://app:hunter2@127.0.0.1:1/shop", "--dir", "pg"]);
+    assert!(!out.status.success());
+    let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(!all.contains("hunter2"), "{all}");
+    assert!(!root.join("pg/ruin.toml").exists());
+
+    // `${VAR}` in --from-db is read from the environment and written as it is.
+    let out = Command::new(env!("CARGO_BIN_EXE_ruin"))
+        .args(["init", "--from-db", "sqlite://${LEGACY_DB}", "--dir", "vars"])
+        .env("LEGACY_DB", "legacy.db")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(read(root.join("vars/ruin.toml")).contains("url    = \"sqlite://${LEGACY_DB}\""));
+}

@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune.
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune.
 ---
 
 # ruin
@@ -71,6 +71,7 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 |---|---|
 | `ruin plan [-o plan.json] [--non-destructive] [--allow-skip] [--detailed-exitcode] [--reclaim]` | Show changes (and SQL); optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks). |
 | `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--allow-skip]` | Apply. Refuses data loss unless told how to handle it. A saved plan refuses to run if the database changed since. |
+| `ruin init --from-db URL [--project P] [--dir D] [--table GLOB]... [--exclude GLOB]... [--split table\|prefix\|none] [--force]` | Adopt an existing database: write `ruin.toml` (password as `${VAR}`) and split schema files with an `ignore` block, then check they plan clean (exit 0, else 2). Read-only. See "Adopting an existing database". |
 | `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
 | `ruin dump --data TABLE` | Print a `data` block holding TABLE's current rows (keyed by its primary key, else first unique key), to adopt reference data. Repeatable. |
 | `ruin validate` | Check the schema files, including that every lifecycle feature can reach contract. |
@@ -238,8 +239,45 @@ table rewrite, may fail).
 
 ## Adopting an existing database
 
-`ruin dump > schema/schema.hcl` writes the live schema as HCL; `ruin plan` should then say "No
-changes". `ruin dump --check` is that acceptance test in one go (exit 0 clean, 2 with the residual
+Use `ruin init --from-db`. It reads the database (never writes to it or claims it), writes
+`ruin.toml` and the schema files, and checks that they plan clean against it:
+
+```bash
+ruin init --from-db "postgres://app:secret@db/shop" --project shop     # -e prod, --dir app
+ruin init --from-db sqlite://legacy.db --table 'billing_*' --exclude billing_tmp
+```
+
+- `ruin.toml` gets `[env.dev]` (or `-e <name>`) with the URL's password replaced by
+  `${RUIN_DEV_DB_PASSWORD}`: nothing secret is written; export the variable to run ruin.
+  `project` is set only with `--project` (or from the database's existing claim); otherwise a
+  name is suggested in a comment. The first `ruin apply` claims the database, as usual.
+- Files: `--split table` (default) is one `schema/<table>.hcl` per table (foreign keys stay
+  with their table; unsafe names are sanitised, `Order Items` -> `Order_Items.hcl`), plus
+  `enums.hcl`, `views.hcl` and `ignore.hcl`. `--split prefix` groups tables sharing a prefix
+  before `_` (`billing_*` -> `billing.hcl`); `--split none` writes one `schema/schema.hcl`.
+- `schema/ignore.hcl` holds everything left unmanaged, each with a `# reason`: objects ruin
+  can't model (also listed on stderr), tables left out by `--table`/`--exclude` globs ("not
+  adopted yet", so ruin never drops them; adopt them later with another run, or by moving them
+  from the ignore block into the files), views reading anything not adopted, and other migration
+  tools' tables (`alembic_version`, `flyway_schema_history`, `schema_migrations`,
+  `_sqlx_migrations`, `__diesel_schema_migrations`, `seaql_migrations`, `knex_migrations`,
+  `django_migrations`, `refinery_schema_history`, `goose_db_version`, Liquibase's
+  `databasechangelog`, ...). `--table <exact name>` adopts a tool's table after all. Foreign keys
+  from adopted tables to unadopted ones are fine (the target is ignored).
+- The last step plans the written files against the database: exit 0 with "No changes", else
+  exit 2 and the residual plan (the files stay written, to fix by hand).
+- It refuses to write over an existing `ruin.toml` or non-empty `schema/` unless `--force`,
+  which rewrites only the files init writes (others are kept and loaded with the rest; an
+  existing `ruin.toml` only gets its `[env.<name>]` url/schema, and `project` if given).
+- Then: export the variable, `ruin plan` ("No changes"), commit `ruin.toml` and `schema/`.
+
+**Coexisting with another migration tool** while moving over: its bookkeeping table is ignored,
+so both can run. Keep applying the tool's pending migrations; after each, `ruin plan` shows what
+changed, which you copy into the schema files until "No changes". Once the schema files are the
+source of truth, stop writing migrations in the old tool (leave its table, or drop it by hand).
+
+The lower-level pieces: `ruin dump > schema/schema.hcl` writes the live schema as HCL;
+`ruin dump --check` plans that dump against the database (exit 0 clean, 2 with the residual
 plan). Both list on stderr what the dump left unmanaged.
 
 Objects ruin does not model yet (partial, expression or non-btree indexes, partitioned tables,

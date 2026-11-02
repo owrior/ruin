@@ -15,6 +15,9 @@ done
 [[ "${1:-}" == "--" ]] && shift
 [[ ${#versions[@]} -eq 0 ]] && versions=(8.0 8.4)
 
+# The suites run `ruin` end to end too (e.g. `ruin init --from-db`).
+cargo build -q -p ruin-cli
+
 cid=""
 cleanup() { [[ -n "$cid" ]] && docker stop "$cid" >/dev/null 2>&1 || true; }
 trap cleanup EXIT

@@ -1,3 +1,4 @@
+mod init;
 mod registry;
 
 use std::collections::BTreeMap;
@@ -88,6 +89,41 @@ enum Command {
         /// Repeatable.
         #[arg(long, value_name = "TABLE", conflicts_with = "check")]
         data: Vec<String>,
+    },
+    /// Adopt an existing database: write ruin.toml and the schema files from it, then check that
+    /// they plan clean against it.
+    ///
+    /// Read-only: nothing is written to the database, and it is not claimed (the first `ruin
+    /// apply` does that). A password in the URL is written to ruin.toml as `${VAR}`. Objects
+    /// ruin can't model, tables left out by --table/--exclude, other migration tools' tables and
+    /// views reading any of them go into schema/ignore.hcl, each with the reason. The
+    /// environment is `-e` (default dev).
+    Init {
+        /// The database to adopt, e.g. postgres://app:secret@db/shop. `${VAR}` references are
+        /// read from the environment.
+        #[arg(long, value_name = "URL")]
+        from_db: String,
+        /// Directory to write ruin.toml and schema/ into.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Project name for ruin.toml (see `project`); suggested from the database name if left out.
+        #[arg(long)]
+        project: Option<String>,
+        /// Adopt only tables matching this glob (`*`, `?`); the rest are ignored as "not adopted
+        /// yet". Repeatable.
+        #[arg(long = "table", value_name = "GLOB")]
+        tables: Vec<String>,
+        /// Leave tables matching this glob out (ignored as "not adopted yet"). Repeatable.
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
+        /// How to split the schema into files: `table` (one per table), `prefix` (tables sharing a
+        /// name prefix before `_` together) or `none` (one schema.hcl).
+        #[arg(long, default_value = "table")]
+        split: init::Split,
+        /// Write over an existing ruin.toml and schema files (only the files init writes; others
+        /// are kept, and an existing ruin.toml keeps its other settings).
+        #[arg(long)]
+        force: bool,
     },
     /// Check schema files for errors without touching a database.
     Validate,
@@ -910,6 +946,21 @@ fn main() -> Result<()> {
             println!("The dump does not plan clean against the database it came from:\n");
             print_plan(&plan);
             std::process::exit(2);
+        }
+
+        Command::Init { from_db, dir, project, tables, exclude, split, force } => {
+            init::run(
+                &cli,
+                &init::InitArgs {
+                    from_db,
+                    dir,
+                    project: project.as_deref(),
+                    tables,
+                    exclude,
+                    split: *split,
+                    force: *force,
+                },
+            )?;
         }
 
         Command::Validate => {

@@ -97,6 +97,32 @@ Design: [`design/reference-data.md`](design/reference-data.md).
 - *Deferred:* `bytes` columns; `ref()` to tables without a data block, or to the same table;
   `from`/`until` on data blocks (rows that appear at a stage).
 
+## Done: `ruin init --from-db`
+
+The first item of the api-market backlog: one reviewed step to bring an existing database under
+ruin, instead of `dump`, hand-splitting and `dump --check`.
+
+- Reads the database only: nothing written, not claimed (the first apply claims it, as before).
+  A database ruin already claimed supplies the project and environment.
+- Writes `ruin.toml` (`[env.<name>]`, `-e`, default `dev`) with the URL's password (user info or
+  a `password=` parameter) replaced by `${RUIN_<ENV>_DB_PASSWORD}`, and says what to export;
+  `project` only from `--project` or an existing claim, otherwise suggested in a comment. SQLite
+  paths are rewritten relative to `--dir`.
+- Splits the schema: one file per table (foreign keys with their table), `--split prefix`
+  (tables sharing a `prefix_`), or `--split none`; enums and views in `enums.hcl`/`views.hcl`.
+  File names are sanitised and kept distinct ignoring case.
+- `schema/ignore.hcl` with a reason per entry: what ruin can't model, tables left out by
+  `--table`/`--exclude` globs ("not adopted yet"), views reading anything not adopted (to a fixed
+  point), and other migration tools' bookkeeping tables (Alembic, Flyway, Rails/golang-migrate/
+  dbmate, SQLx, Diesel, SeaORM, Knex, Django, Refinery, goose, Liquibase, Prisma, EF), named in
+  the output with how to coexist while moving over.
+- Finishes by planning the written files against the database: exit 0 on "No changes", 2 with
+  the residual plan. Refuses to overwrite `ruin.toml`/`schema/` without `--force`, which writes
+  only init's own files (an existing ruin.toml keeps its other settings).
+- Tested on SQLite (CLI) and end to end through the binary against live Postgres and MySQL servers (the live suites now build `ruin` first).
+- *Possible refinements:* `--split` rules from a file (globs to file names); adopting more tables
+  later by moving them out of the ignore block automatically (`ruin init --add 'billing_*'`).
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -209,39 +235,35 @@ side by side, several people changing one schema without migration-number conten
 "No changes" as the drift and convergence proof. Where hand-written migrations were simpler:
 one-off data steps, and (before fbe0438) CHECK changes on large tables.
 
-1. **`ruin init --from-db <url>`.** One reviewed adoption step: write `ruin.toml` from the URL,
-   split the schema into one file per table or area, add the `ignore` block with reasons,
-   `--table`/`--exclude` patterns, auto-ignore other migration tools' tables (`alembic_version`,
-   `flyway_schema_history`, `schema_migrations`, `_sqlx_migrations`), finish with `dump --check`.
-2. **Data steps attached to lifecycle stages** (asked for independently by three engineers).
+1. **Data steps attached to lifecycle stages** (asked for independently by three engineers).
    A home for one-off data changes that today live in an app `seed` command:
    - run-once, recorded steps (`step "backfill_owners" { feature = x, stage = migrate,
      sql = ..., batch_by = ... }`), resumable and shown in `ruin features`;
    - user-defined preconditions/completion checks (`verify = sql("...")`): the app may do the
      transform itself (side effects, audit events), and ruin refuses to advance until it holds;
    - declared in-place transforms (`set = sql(lower(email))`) batched with a verification query.
-3. **Lifecycle stages per database.** Stages are keyed by environment *name*, so every engineer's
+2. **Lifecycle stages per database.** Stages are keyed by environment *name*, so every engineer's
    personal `dev` database shares one stage and goes stale. Record per database (ruin already
    does) with `ruin.toml` as the target, or allow per-checkout overrides.
-4. **Developer ergonomics for personal databases.**
+3. **Developer ergonomics for personal databases.**
    - A clear "your database is behind the schema files" summary with the one-line fix.
    - An opt-in env setting (e.g. `disposable = true`) that implies `--allow-destructive` for
      throwaway databases.
-5. **Constraint pre-checks with a violation report.** Count and sample rows that would violate a
+4. **Constraint pre-checks with a violation report.** Count and sample rows that would violate a
    new unique / FK / check (or a tighten) at plan time and refuse with that report.
-6. **Plans that explain linked steps and locks.** Group related steps (a replace, a rebuild, a
+5. **Plans that explain linked steps and locks.** Group related steps (a replace, a rebuild, a
    lifecycle move) and state the lock each takes and whether it blocks writes.
-7. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand
+6. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand
    today.
-8. **One flag story.** Let applications read lifecycle stages and on/off features (a documented
+7. **One flag story.** Let applications read lifecycle stages and on/off features (a documented
    `_ruin_meta` view or `ruin features --json`) so app config flags and ruin features stop being
    two mechanisms.
-9. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change.
-10. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync.
+8. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change.
+9. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync.
 
 Out of scope by design: data changes with side effects (events, emails, external calls),
 cryptographic re-keying, business-rule migrations and archival jobs belong in the application;
-ruin's part is ordering and verification (item 2).
+ruin's part is ordering and verification (item 1).
 
 ## Known limitations
 
