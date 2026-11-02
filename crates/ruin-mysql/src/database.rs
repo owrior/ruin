@@ -136,6 +136,17 @@ impl Database for MysqlDatabase {
         Ok(row.and_then(|r| r.as_ref(0).and_then(value_text)))
     }
 
+    fn has_table(&mut self, name: &str) -> Result<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .exec_first(
+                "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+                (name,),
+            )
+            .map_err(my_err)?;
+        Ok(exists.unwrap_or(0) > 0)
+    }
+
     fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
         if !self.meta_exists()? {
             return Ok(None);

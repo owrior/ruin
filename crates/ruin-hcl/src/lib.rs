@@ -97,6 +97,20 @@ pub struct CarriedConstraint {
     pub hcl: String,
 }
 
+impl Loaded {
+    /// Effective value of every on/off feature (those gating schema elements and those only
+    /// applications read alike), as published to `_ruin_features`.
+    pub fn flags(&self) -> BTreeMap<String, bool> {
+        self.features
+            .iter()
+            .filter_map(|(name, value)| match value {
+                FeatureValue::Flag(on) => Some((name.clone(), *on)),
+                FeatureValue::Stage(_) => None,
+            })
+            .collect()
+    }
+}
+
 /// Loads a schema path (a directory of `.hcl` files, or one file) with feature overrides.
 pub fn load(path: &Path, overrides: &FeatureOverrides) -> Result<Loaded> {
     let files = if path.is_dir() {

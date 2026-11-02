@@ -45,6 +45,10 @@ pub struct Schema {
     /// a saved plan goes stale when a step runs in between.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub step_records: BTreeMap<String, crate::steps::StepRecord>,
+    /// Current state: the rows of `_ruin_features` (see [`crate::features`]), by name. Part of
+    /// the fingerprint, so a saved plan goes stale when a flag is flipped in between.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub feature_records: BTreeMap<String, crate::features::Record>,
 }
 
 /// Keeps a column added by a lifecycle feature in step with the column it replaces while old and

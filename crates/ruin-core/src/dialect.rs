@@ -167,6 +167,10 @@ pub trait Database {
     /// Every row of a query, each value as text (`None` for NULL). Used to read reference data.
     fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>>;
 
+    /// Whether a table of this name exists (in the current schema or database). Used for ruin's
+    /// own tables, which introspection leaves out.
+    fn has_table(&mut self, name: &str) -> Result<bool>;
+
     /// Reads a value from ruin's `_ruin_meta` table; `None` if the key or table is absent.
     fn read_meta(&mut self, key: &str) -> Result<Option<String>>;
 

@@ -44,6 +44,9 @@ impl Database for TempDb {
     fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         self.db.query_rows(sql)
     }
+    fn has_table(&mut self, name: &str) -> Result<bool> {
+        self.db.has_table(name)
+    }
     fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
         self.db.read_meta(key)
     }

@@ -174,6 +174,16 @@ impl Database for SqliteDatabase {
         self.conn.execute_batch(sql).map_err(db_err)
     }
 
+    fn has_table(&mut self, name: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
+
     fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
         let exists: bool = self
             .conn

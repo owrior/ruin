@@ -219,6 +219,32 @@ them all, a database two moves behind was refused, and "behind main" cost the mo
 - *Possible refinements:* `ruin init` writing `ruin.local.toml` into `.gitignore`; the summary
   under `apply` too; saving a walk as a series of plan files.
 
+## Done: one flag story
+
+Design: [`design/feature-flags.md`](design/feature-flags.md). Item 6 of the api-market backlog:
+app behaviour flags (`TESSERA_CONTINUITY`, ...) were env vars set per service next to ruin's
+features, so a flag and its schema drifted (one was missed on the web service).
+
+- **`_ruin_features(name, kind, value, updated_at)`**, a documented table every apply writes: one
+  row per declared feature (flags `on`/`off`, lifecycle features their stage), in one
+  transaction with ruin's stage record, after the schema changes and data steps; flags turning
+  off and lifecycle features moving back are written first, before the DDL. Text columns on every engine; columns only ever added.
+  Rows changed by hand show in the next plan and are put back (saved plans go stale); rows of
+  features no longer declared stay, so running apps don't flip.
+- **App-only flags**: a `feature` nothing references is a flag only applications read. Flipping
+  it is a ruin.toml change and an apply (or `ruin feature set`): no DDL, shown in the plan
+  ("Feature values for applications"), exit 2 under `--detailed-exitcode`, confirmed. No
+  targeting or percentages. `ruin.local.toml` and `-F` change that database's rows only.
+- **`ruin features --json`** (format 1, `-e` for one environment, `--live` adds each database's
+  rows) and **`--env-exports [--prefix P]`** (`export P_NAME=true|false|<stage>`, `-e` required)
+  for deploy scripts and services without a connection; `ruin features --live` compares flags
+  with the rows too, and `ruin features -e ENV` shows one environment.
+- Tested on SQLite, Postgres 14–18 and MySQL 8.0/8.4 (the documented query, app-only flips with
+  no DDL, hand edits, stage rows, the early write of a flag turning off and of a rollback, undeclared rows) and
+  through the CLI.
+- *Possible refinements:* `LISTEN/NOTIFY` on Postgres; listing and cleaning rows of removed
+  features.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -335,9 +361,6 @@ one-off data steps, and (before fbe0438) CHECK changes on large tables.
    lifecycle move) and state the lock each takes and whether it blocks writes.
 5. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand
    today.
-6. **One flag story.** Let applications read lifecycle stages and on/off features (a documented
-   `_ruin_meta` view or `ruin features --json`) so app config flags and ruin features stop being
-   two mechanisms.
 7. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change.
 8. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync.
 

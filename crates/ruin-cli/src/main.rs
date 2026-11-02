@@ -138,10 +138,26 @@ enum Command {
     /// Check schema files for errors without touching a database.
     Validate,
     /// Show every feature's value in every environment, and migrations in progress.
+    ///
+    /// Applications read the values applied to their database from its `_ruin_features` table;
+    /// `--json` and `--env-exports` are for deploy scripts and services that can't.
     Features {
-        /// Also read the stage each environment's database has recorded.
+        /// Also read each environment's database: the stage it recorded and the feature values
+        /// its `_ruin_features` table holds.
         #[arg(long)]
         live: bool,
+        /// Print the values as JSON (a stable, documented format; `-e` limits it to one
+        /// environment).
+        #[arg(long, conflicts_with = "env_exports")]
+        json: bool,
+        /// Print `export NAME=value` lines for one environment (`-e` is required): flags as
+        /// true/false, lifecycle features as their stage. With --live, the values the database
+        /// holds. For `eval "$(ruin features -e prod --env-exports --prefix APP_)"`.
+        #[arg(long)]
+        env_exports: bool,
+        /// Prefix for the variable names of --env-exports (`APP_` makes `APP_CONTINUITY`).
+        #[arg(long, requires = "env_exports", default_value = "")]
+        prefix: String,
     },
     /// Manage a feature.
     Feature {
@@ -902,7 +918,18 @@ fn print_divergence(plan: &Plan, steps: &[lifecycle::Stages], recorded: &lifecyc
         .filter(|(f, s)| at(recorded, f) != **s)
         .map(|(f, s)| format!("{f} {} -> {s}", at(recorded, f)))
         .collect();
-    if d.is_empty() && moves.is_empty() {
+    // Flags apps read whose value changes (rows written for the first time are not "behind").
+    let flags: Vec<String> = plan
+        .feature_changes
+        .iter()
+        .filter_map(|c| match &c.from {
+            Some(from) if c.to.kind == ruin_core::features::Kind::Flag => {
+                Some(format!("{} {from} -> {}", c.name, c.to))
+            }
+            _ => None,
+        })
+        .collect();
+    if d.is_empty() && moves.is_empty() && flags.is_empty() {
         return;
     }
     let mut behind = Vec::new();
@@ -912,6 +939,9 @@ fn print_divergence(plan: &Plan, steps: &[lifecycle::Stages], recorded: &lifecyc
     }
     if !moves.is_empty() {
         behind.push(format!("lifecycle {}", moves.join(", ")));
+    }
+    if !flags.is_empty() {
+        behind.push(format!("flag {}", flags.join(", ")));
     }
     if d.extra.is_empty() {
         println!("\nYour database is behind the schema files: {}. Run: {fix}", behind.join("; "));
@@ -962,21 +992,40 @@ fn plan_options(
         feature_stages: desired.stages.clone(),
         recorded_stages: recorded,
         existing_columns: desired.existing_columns.clone(),
+        flags: desired.flags(),
     })
 }
 
-/// Whether applying `plan` changes the stages recorded in the database, even with no DDL to run
-/// (e.g. a `tighten` whose column is already relaxed).
-fn moves_stages(plan: &Plan) -> bool {
-    plan.feature_stages
-        .iter()
-        .any(|(feature, stage)| plan.recorded_stages.get(feature).copied().unwrap_or(Stage::Off) != *stage)
+/// Whether applying `plan` changes the stages recorded in the database or the feature values
+/// apps read (`_ruin_features`), even with no DDL to run (e.g. a `tighten` whose column is
+/// already relaxed, or a flag only the app reads).
+fn moves_features(plan: &Plan) -> bool {
+    !plan.feature_changes.is_empty()
+        || plan.feature_stages.iter().any(|(feature, stage)| {
+            plan.recorded_stages.get(feature).copied().unwrap_or(Stage::Off) != *stage
+        })
 }
 
-/// Whether `ruin apply` would do anything: run DDL, record a stage, or (with deferral) leave
-/// changes behind. Exit status 2 under `plan --detailed-exitcode`.
+/// Whether `ruin apply` would do anything: run DDL, record a stage or feature value, or (with
+/// deferral) leave changes behind. Exit status 2 under `plan --detailed-exitcode`.
 fn has_changes(plan: &Plan) -> bool {
-    !plan.is_empty() || moves_stages(plan) || !plan.deferred.is_empty() || claim_pending(plan)
+    !plan.is_empty() || moves_features(plan) || !plan.deferred.is_empty() || claim_pending(plan)
+}
+
+/// The rows of `_ruin_features` the plan writes (feature values apps read), if any.
+fn print_feature_changes(plan: &Plan) {
+    if plan.feature_changes.is_empty() {
+        return;
+    }
+    println!("\nFeature values for applications (_ruin_features):");
+    for change in &plan.feature_changes {
+        let note = if change.before_ddl() && !plan.is_empty() {
+            "  (written before the schema changes)"
+        } else {
+            ""
+        };
+        println!("  {change}{note}");
+    }
 }
 
 /// Whether applying would write the database's identity record: it is unclaimed, or a
@@ -1254,7 +1303,9 @@ fn print_atomicity(dialect: &dyn Dialect, plan: &Plan) {
 
 fn print_plan(plan: &Plan) {
     if plan.is_empty() {
-        if plan.deferred.is_empty() && claim_pending(plan) {
+        if !plan.feature_changes.is_empty() {
+            println!("No schema changes.");
+        } else if plan.deferred.is_empty() && claim_pending(plan) {
             println!("No schema changes. Applying records this database's claim (see above).");
         } else if plan.deferred.is_empty() {
             println!("No changes. The database matches the schema.");
@@ -1402,6 +1453,7 @@ fn main() -> Result<()> {
             );
             print_steps(&plan);
             print_plan(&plan);
+            print_feature_changes(&plan);
             print_atomicity(db.dialect(), &plan);
             if let Some(w) = &walking {
                 w.print_rest();
@@ -1556,7 +1608,7 @@ fn main() -> Result<()> {
             }
             let config = cli.config()?;
             if !config.env.is_empty() {
-                for feature in FeatureTable::load(&config, false)?.ready_to_finish() {
+                for feature in FeatureTable::load(&config, false, None)?.ready_to_finish() {
                     println!(
                         "\n{feature} is at contract in every environment. \
                          Run `ruin feature finish {feature}` to clean up."
@@ -1565,12 +1617,27 @@ fn main() -> Result<()> {
             }
         }
 
-        Command::Features { live } => {
+        Command::Features { live, json, env_exports, prefix } => {
             let config = cli.config()?;
             if config.env.is_empty() {
                 bail!("no environments defined in {}", cli.config.display());
             }
-            let table = FeatureTable::load(&config, *live)?;
+            if *env_exports && cli.env.is_none() {
+                bail!(
+                    "--env-exports needs the environment named with -e (there is no default, so a deploy script \
+                     can't export one environment's values into another's)"
+                );
+            }
+            if *json || *env_exports {
+                let report = FeatureReport::load(&cli, &config, *live)?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", report.env_exports(prefix)?);
+                }
+                return Ok(());
+            }
+            let table = FeatureTable::load(&config, *live, cli.env.as_deref())?;
             table.print();
         }
 
@@ -1596,17 +1663,28 @@ fn main() -> Result<()> {
             let from = cli.load(from)?;
             let to = cli.load(to)?;
             let dialect = registry::dialect(dialect)?;
-            let options = PlanOptions { bindings: to.bindings.clone(), ..PlanOptions::default() };
-            // Offline, `from`'s data blocks stand for the rows already there, and its steps for steps
-            // that ran.
+            let options =
+                PlanOptions { bindings: to.bindings.clone(), flags: to.flags(), ..PlanOptions::default() };
+            // Offline, `from`'s data blocks stand for the rows already there, its steps for steps
+            // that ran, and its flags for the values apps read.
             let mut current = from.schema.clone();
             ruin_core::data::assume_applied(&mut current, &to.schema)?;
             for step in from.schema.steps.values() {
                 current.step_records.insert(step.name.clone(), ruin_core::steps::assume_ran(step));
             }
+            for (name, on) in from.flags() {
+                let value = ruin_core::features::Value::flag(on);
+                let record = ruin_core::features::Record {
+                    kind: value.kind,
+                    value: value.value,
+                    updated_at: String::new(),
+                };
+                current.feature_records.insert(name, record);
+            }
             let plan = ruin_core::plan(&current, &to.schema, dialect.as_ref(), &options)?;
             print_features(&to.features);
             print_plan(&plan);
+            print_feature_changes(&plan);
         }
     }
     Ok(())
@@ -1764,6 +1842,7 @@ impl Run<'_> {
         print_migrations(plan, &self.env_flag, source, last);
         print_steps(plan);
         print_plan(plan);
+        print_feature_changes(plan);
         print_atomicity(db.dialect(), plan);
         let hazard = identity.other_checkout_hazard(plan);
         if let Some(hazard) = &hazard {
@@ -1821,30 +1900,41 @@ impl Run<'_> {
             }
             if let Err(e) = check_destructive(plan, approved.as_deref(), self.rerun) {
                 println!("\nTo apply: {e}");
-            } else if plan.is_empty() && !moves_stages(plan) {
+            } else if plan.is_empty() && !moves_features(plan) {
                 println!("\nNothing to apply.");
             }
             return Ok(Applied::Planned);
         }
         check_destructive(plan, approved.as_deref(), self.rerun)?;
 
-        if plan.is_empty() && !moves_stages(plan) {
+        if plan.is_empty() && !moves_features(plan) {
             // Nothing to apply, but an unclaimed database is still claimed.
             identity.record(db, false)?;
             return Ok(Applied::NoChanges);
         }
         if plan.is_empty() {
-            // Nothing to run, but the stage still moves: record it, or the next move would be
-            // checked against the old stage.
+            // Nothing to run, but the stage still moves or a feature value changes: record it, or
+            // the next move would be checked against the old stage. A value apps read changes
+            // what they do, so that is confirmed like a schema change.
+            if !plan.feature_changes.is_empty() && !self.saved && !flags.auto_approve && !confirm()? {
+                println!("Apply cancelled.");
+                return Ok(Applied::Cancelled);
+            }
             state::apply(db, plan)?;
             identity.record(db, true)?;
-            let stages: Vec<String> = plan
+            let mut recorded: Vec<String> = plan
                 .feature_stages
                 .iter()
                 .filter(|(f, s)| plan.recorded_stages.get(*f).copied().unwrap_or(Stage::Off) != **s)
                 .map(|(f, s)| format!("{f} = {s}"))
                 .collect();
-            println!("\nRecorded {} (no schema changes needed).", stages.join(", "));
+            for change in &plan.feature_changes {
+                let line = format!("{} = {}", change.name, change.to);
+                if !recorded.contains(&line) {
+                    recorded.push(line);
+                }
+            }
+            println!("\nRecorded {} (no schema changes needed).", recorded.join(", "));
             return Ok(Applied::Done);
         }
         // A saved plan was already reviewed when it was written.
@@ -2046,6 +2136,8 @@ struct FeatureTable {
     rows: BTreeMap<String, (bool, Vec<FeatureValue>)>,
     /// Recorded stage per env, with --live (None when the env could not be reached).
     recorded: Option<Vec<Option<lifecycle::Stages>>>,
+    /// With --live, each env's `_ruin_features` rows (empty when it could not be reached).
+    published: Vec<BTreeMap<String, ruin_core::features::Record>>,
     /// With --live, each env's database record of whom it belongs to (or why it couldn't be read).
     claims: Vec<std::result::Result<Option<Identity>, String>>,
     /// ruin.toml's `project`.
@@ -2056,6 +2148,8 @@ struct FeatureTable {
     local: std::collections::BTreeSet<(String, usize)>,
     /// Disposable environments, with the file that says so.
     disposable: Vec<(String, Source)>,
+    /// Only some environments are shown (`-e`): no "ready to finish" verdicts.
+    partial: bool,
 }
 
 /// Rows of cells, left-aligned in columns.
@@ -2071,15 +2165,23 @@ fn print_grid(grid: Vec<Vec<String>>) {
 }
 
 impl FeatureTable {
-    fn load(config: &Config, live: bool) -> Result<Self> {
-        let envs: Vec<String> = config.env.keys().cloned().collect();
+    /// Every environment, or only `only` (`ruin features -e`).
+    fn load(config: &Config, live: bool, only: Option<&str>) -> Result<Self> {
+        if let Some(env) = only
+            && !config.env.contains_key(env)
+        {
+            bail!("environment `{env}` is not defined in ruin.toml");
+        }
+        let selected = || config.env.iter().filter(|(name, _)| only.is_none_or(|o| o == name.as_str()));
+        let envs: Vec<String> = selected().map(|(name, _)| name.clone()).collect();
         let mut rows: BTreeMap<String, (bool, Vec<FeatureValue>)> = BTreeMap::new();
         let mut recorded = live.then(Vec::new);
         let mut claims = Vec::new();
+        let mut published = Vec::new();
         let mut steps: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
         let mut local = std::collections::BTreeSet::new();
         let mut disposable = Vec::new();
-        for (i, (env_name, env)) in config.env.iter().enumerate() {
+        for (i, (env_name, env)) in selected().enumerate() {
             let overrides = config_feature_values(&env.effective_features(), env_name)?;
             for feature in overrides.keys() {
                 if env.feature_source(feature) == Some(Source::Local) {
@@ -2101,17 +2203,20 @@ impl FeatureTable {
                 let read = env.resolved_url(env_name).and_then(|url| connect(&url)).and_then(|mut db| {
                     let stages = state::read_feature_stages(db.as_mut())?;
                     let claim = identity::read(db.as_mut())?;
+                    let rows = ruin_core::features::read(db.as_mut())?;
                     let cells = Self::step_cells(Some(db.as_mut()), &loaded, &stages)?;
-                    Ok((stages, claim, cells))
+                    Ok((stages, claim, rows, cells))
                 });
                 match read {
-                    Ok((stages, claim, cells)) => {
+                    Ok((stages, claim, rows, cells)) => {
                         recorded.push(Some(stages));
                         claims.push(Ok(claim));
+                        published.push(rows);
                         cells
                     }
                     Err(e) => {
                         recorded.push(None);
+                        published.push(BTreeMap::new());
                         claims.push(Err(format!("{e:#}").lines().next().unwrap_or_default().to_string()));
                         let names = loaded.schema.steps.values();
                         names
@@ -2132,11 +2237,13 @@ impl FeatureTable {
             envs,
             rows,
             recorded,
+            published,
             claims,
             project: config.project.clone(),
             steps,
             local,
             disposable,
+            partial: only.is_some(),
         })
     }
 
@@ -2181,7 +2288,7 @@ impl FeatureTable {
 
     fn status(&self, feature: &str, values: &[FeatureValue]) -> &'static str {
         let stages: Vec<Stage> = self.stages(values).collect();
-        if stages.is_empty() {
+        if stages.is_empty() || self.partial {
             ""
         } else if stages.iter().all(|s| *s == Stage::Contract) {
             if self.recorded_contract(feature) { "ready to finish" } else { "in progress (databases behind)" }
@@ -2208,14 +2315,21 @@ impl FeatureTable {
                 if self.local.contains(&(feature.clone(), i)) {
                     cell.push_str(" (local)");
                 }
-                if let (Some(recorded), FeatureValue::Stage(want)) = (&self.recorded, value) {
-                    match &recorded[i] {
-                        None => cell.push_str(" (db unreachable)"),
-                        Some(stages) => {
-                            let have = stages.get(feature).copied().unwrap_or(Stage::Off);
-                            cell.push_str(&stage_gap(*want, have));
-                        }
+                match (&self.recorded, value) {
+                    (Some(recorded), _) if recorded[i].is_none() => cell.push_str(" (db unreachable)"),
+                    (Some(recorded), FeatureValue::Stage(want)) => {
+                        let stages = recorded[i].as_ref().expect("reachable");
+                        let have = stages.get(feature).copied().unwrap_or(Stage::Off);
+                        cell.push_str(&stage_gap(*want, have));
                     }
+                    (Some(_), FeatureValue::Flag(_)) => match self.published[i].get(feature) {
+                        None => cell.push_str(" (db: no row yet: apply pending)"),
+                        Some(row) if row.value != value.to_string() => {
+                            cell.push_str(&format!(" (db says {}: apply pending)", row.value))
+                        }
+                        Some(_) => {}
+                    },
+                    (None, _) => {}
                 }
                 row.push(cell);
             }
@@ -2349,6 +2463,145 @@ impl FeatureTable {
             println!("  {env:<width$}  {line}");
         }
     }
+}
+
+/// `ruin features --json`, format 1 (documented in docs/design/feature-flags.md). Fields are
+/// only ever added; a breaking change gets a new `format`.
+#[derive(Debug, serde::Serialize)]
+struct FeatureReport {
+    format: u32,
+    project: Option<String>,
+    /// In ruin.toml's order; only `-e`'s when given.
+    environments: indexmap::IndexMap<String, EnvFeatures>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct EnvFeatures {
+    features: BTreeMap<String, FeatureEntry>,
+    /// With --live, why the database could not be read (its entries then have no `database`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database_error: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct FeatureEntry {
+    /// `flag` or `lifecycle`.
+    kind: ruin_core::features::Kind,
+    /// What this environment is set to: `on`/`off`, or a stage. Applying writes it to the
+    /// database.
+    value: String,
+    /// Where the value comes from: `schema` (the declared default), `ruin.toml` or
+    /// `ruin.local.toml` (the actual file names).
+    source: String,
+    description: Option<String>,
+    /// With --live: the database's `_ruin_features` row (`null` when it has none yet); absent
+    /// without --live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database: Option<Option<ruin_core::features::Record>>,
+}
+
+impl FeatureReport {
+    fn load(cli: &Cli, config: &Config, live: bool) -> Result<Self> {
+        let mut environments = indexmap::IndexMap::new();
+        if let Some(env) = &cli.env
+            && !config.env.contains_key(env)
+        {
+            bail!("environment `{env}` is not defined in {}", cli.config.display());
+        }
+        for (env_name, env) in &config.env {
+            if cli.env.as_ref().is_some_and(|e| e != env_name) {
+                continue;
+            }
+            let overrides = config_feature_values(&env.effective_features(), env_name)?;
+            let loaded =
+                ruin_hcl::load(&env.schema, &overrides).with_context(|| format!("environment {env_name}"))?;
+            let (rows, database_error) = if live {
+                let read = env
+                    .resolved_url(env_name)
+                    .and_then(|url| connect(&url))
+                    .and_then(|mut db| Ok(ruin_core::features::read(db.as_mut())?));
+                match read {
+                    Ok(rows) => (Some(rows), None),
+                    Err(e) => (None, Some(format!("{e:#}").lines().next().unwrap_or_default().to_string())),
+                }
+            } else {
+                (None, None)
+            };
+            let features = loaded
+                .features
+                .iter()
+                .map(|(name, value)| {
+                    let kind = match value {
+                        FeatureValue::Flag(_) => ruin_core::features::Kind::Flag,
+                        FeatureValue::Stage(_) => ruin_core::features::Kind::Lifecycle,
+                    };
+                    let source = match env.feature_source(name) {
+                        Some(Source::Local) => file_name(&cli.local_config_path()),
+                        Some(Source::Committed) => file_name(&cli.config),
+                        None => "schema".to_string(),
+                    };
+                    let entry = FeatureEntry {
+                        kind,
+                        value: value.to_string(),
+                        source,
+                        description: loaded.feature_decls.get(name).and_then(|d| d.description.clone()),
+                        database: rows.as_ref().map(|rows| rows.get(name).cloned()),
+                    };
+                    (name.clone(), entry)
+                })
+                .collect();
+            environments.insert(env_name.clone(), EnvFeatures { features, database_error });
+        }
+        Ok(FeatureReport { format: 1, project: config.project.clone(), environments })
+    }
+
+    /// `export PREFIX_NAME=value` per feature of the one environment `-e` named: flags as
+    /// `true`/`false`, stages by name. Read with --live, the database's values (every feature
+    /// must have a row: apply first).
+    fn env_exports(&self, prefix: &str) -> Result<String> {
+        let mut envs = self.environments.iter();
+        let (Some((env, features)), None) = (envs.next(), envs.next()) else {
+            bail!("--env-exports needs one environment, named with -e");
+        };
+        if let Some(e) = &features.database_error {
+            bail!("environment {env}: cannot read the database: {e}");
+        }
+        let mut out = String::new();
+        let mut names: BTreeMap<String, &str> = BTreeMap::new();
+        for (name, entry) in &features.features {
+            let value = match &entry.database {
+                Some(Some(row)) => row.value.clone(),
+                Some(None) => bail!(
+                    "environment {env}: the database has no value for feature {name} yet; run `ruin apply -e {env}` \
+                     first (or leave out --live for the configured values)"
+                ),
+                None => entry.value.clone(),
+            };
+            let value = match (entry.kind, value.as_str()) {
+                (ruin_core::features::Kind::Flag, "on") => "true".to_string(),
+                (ruin_core::features::Kind::Flag, "off") => "false".to_string(),
+                (_, v) if v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => v.to_string(),
+                (_, v) => format!("'{}'", v.replace('\'', r"'\''")),
+            };
+            let var: String = format!("{prefix}{name}")
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+                .collect();
+            if var.is_empty() || var.starts_with(|c: char| c.is_ascii_digit()) {
+                bail!("feature {name}: `{var}` is not a valid variable name; pass --prefix");
+            }
+            if let Some(other) = names.insert(var.clone(), name) {
+                bail!("features {other} and {name} both export as {var}");
+            }
+            out.push_str(&format!("export {var}={value}\n"));
+        }
+        Ok(out)
+    }
+}
+
+/// A path's file name, for messages (`ruin.toml`).
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// How a database's recorded stage differs from the configured one, for `ruin features --live`
@@ -2548,7 +2801,7 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, local: bool, flags: &
 
 fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool) -> Result<()> {
     let config = cli.config()?;
-    let table = FeatureTable::load(&config, check_db)?;
+    let table = FeatureTable::load(&config, check_db, None)?;
     let Some((lifecycle, values)) = table.rows.get(name) else {
         bail!("unknown feature `{name}`");
     };

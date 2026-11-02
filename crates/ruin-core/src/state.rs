@@ -30,7 +30,7 @@ pub const META_DDL: &str =
     "CREATE TABLE IF NOT EXISTS _ruin_meta (key VARCHAR(255) PRIMARY KEY, value TEXT NOT NULL)";
 
 const EXPRESSIONS_KEY: &str = "expressions";
-const FEATURES_KEY: &str = "features";
+pub(crate) const FEATURES_KEY: &str = "features";
 
 /// Expressions as written in HCL: column defaults keyed by `table.column`, checks keyed by
 /// `table.check_name`, view queries keyed by view name.
@@ -192,6 +192,7 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     }
     reconcile(&mut schema, &meta);
     schema.step_records = crate::steps::read_records(db)?;
+    schema.feature_records = crate::features::read(db)?;
     Ok(schema)
 }
 
@@ -315,7 +316,9 @@ fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<String>> {
 }
 
 /// Executes a plan, then records how the engine rendered the plan's expressions, runs its data
-/// steps (each recorded as it completes), and records the lifecycle stages it moved to.
+/// steps (each recorded as it completes), and records the lifecycle stages it moved to, together
+/// with the feature values apps read (`_ruin_features`, see [`crate::features`]; flags turning
+/// off and lifecycle features moving back are written first, before the DDL).
 ///
 /// The record is written after the DDL commits. If writing it fails, the schema change has still
 /// happened; the next plan may show cosmetic default changes, and applying them re-records. A
@@ -333,6 +336,14 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
             .cloned()
             .collect(),
     };
+    // Flags turning off and lifecycle features moving back are published first: apps stop using
+    // what the DDL removes before it goes.
+    let (early, late): (Vec<_>, Vec<_>) = plan.feature_changes.iter().partition(|c| c.before_ddl());
+    if !early.is_empty() {
+        // The stage record is rewritten as it is: the stages move only at the end.
+        let stages = serde_json::to_string(&read_feature_stages(db)?).expect("stages serialize");
+        crate::features::write(db, &early, &stages)?;
+    }
     let mut report = db.execute(&schema_steps)?;
     let introspected = db.introspect()?;
     let meta = record(&plan.expression_sources, &introspected);
@@ -350,8 +361,9 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
             _ => {}
         }
     }
+    // The stages and the rows apps read, in one transaction.
     let stages = serde_json::to_string(&plan.feature_stages).expect("stages serialize");
-    db.write_meta(FEATURES_KEY, &stages)?;
+    crate::features::write(db, &late, &stages)?;
     Ok(report)
 }
 

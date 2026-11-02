@@ -136,6 +136,14 @@ impl Database for PostgresDatabase {
         self.client.batch_execute(sql).map_err(pg_err)
     }
 
+    fn has_table(&mut self, name: &str) -> Result<bool> {
+        // A literal, not a parameter: to_regclass takes `cstring` on older servers. Quoted as an
+        // identifier inside, so the name is taken as written.
+        let ident = format!("\"{}\"", name.replace('"', "\"\""));
+        let sql = format!("SELECT to_regclass('{}') IS NOT NULL", ident.replace('\'', "''"));
+        Ok(self.client.query_one(sql.as_str(), &[]).map_err(pg_err)?.get(0))
+    }
+
     fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
         let exists: bool = self
             .client

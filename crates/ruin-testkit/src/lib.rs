@@ -97,7 +97,7 @@ pub fn apply_converged(db: &mut dyn Database, desired: &Schema, options: &PlanOp
     // A deferred-destructive plan legitimately leaves the deferred work behind.
     replan.deferred.clear();
     assert!(
-        replan.is_empty(),
+        replan.is_empty() && replan.feature_changes.is_empty(),
         "database did not converge; second plan:\n{}\n\nintrospected:\n{}",
         replan.logical.explain(),
         ruin_hcl::to_hcl(&after)
@@ -322,6 +322,7 @@ pub fn plan_stage_with(
         recorded_stages: recorded,
         existing_columns: loaded.existing_columns.clone(),
         defer_destructive: defer,
+        flags: loaded.flags(),
     };
     let plan = plan(&current, &loaded.schema, db.dialect(), &options)?;
     Ok((plan, loaded.schema))
@@ -1266,6 +1267,140 @@ table "t" {
 }
 "#;
 
+const FLAGS: &str = r#"
+feature "continuity" { default = false }
+feature "billing" { default = true }
+feature "email_rename" { lifecycle = true }
+
+table "t" {
+  column "id" {
+    type = int
+  }
+  primary_key { columns = [column.id] }
+}
+
+table "invoices" {
+  enabled = feature.billing
+  column "id" {
+    type = int
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+/// Plans `schema` with feature `overrides` the way `ruin plan` does (flags and stages published).
+fn plan_features(db: &mut dyn Database, schema: &str, overrides: &[(&str, &str)]) -> Plan {
+    let overrides = overrides.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
+    let current = current_state_for(db, &loaded.schema).unwrap();
+    let options = PlanOptions {
+        flags: loaded.flags(),
+        feature_stages: loaded.stages.clone(),
+        recorded_stages: read_feature_stages(db).unwrap(),
+        bindings: loaded.bindings.clone(),
+        ..PlanOptions::default()
+    };
+    plan(&current, &loaded.schema, db.dialect(), &options).unwrap()
+}
+
+/// The value an application reads, with the documented query.
+fn app_reads(db: &mut dyn Database, feature: &str) -> Option<String> {
+    db.query_scalar(&format!("SELECT value FROM _ruin_features WHERE name = '{feature}'")).unwrap()
+}
+
+/// Every declared feature's value is published to `_ruin_features` on apply, readable with plain
+/// SQL on every engine: flags only applications read flip with no DDL, rows changed by hand are
+/// put back (and make saved plans stale), lifecycle rows follow the recorded stage, a flag
+/// turning off is published before the schema changes, and rows of features no longer declared
+/// stay.
+pub fn feature_values_are_published(db: &mut dyn Database) {
+    use ruin_core::features;
+    assert!(features::read(db).unwrap().is_empty(), "no table yet: no rows");
+
+    let p = plan_features(db, FLAGS, &[]);
+    let shown: Vec<String> = p.feature_changes.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        shown,
+        ["+ billing (flag) = on", "+ continuity (flag) = off", "+ email_rename (lifecycle) = off"]
+    );
+    apply(db, &p).unwrap();
+    let rows =
+        db.query_rows("SELECT name, kind, value, updated_at FROM _ruin_features ORDER BY name").unwrap();
+    let cells: Vec<Vec<String>> =
+        rows.iter().map(|r| r.iter().take(3).map(|c| c.clone().unwrap_or_default()).collect()).collect();
+    assert_eq!(
+        cells,
+        [["billing", "flag", "on"], ["continuity", "flag", "off"], ["email_rename", "lifecycle", "off"]]
+    );
+    let at = rows[0][3].clone().unwrap();
+    assert!(at.len() == 20 && at.ends_with('Z') && at.as_bytes()[10] == b'T', "{at}");
+    let p = plan_features(db, FLAGS, &[]);
+    assert!(p.is_empty() && p.feature_changes.is_empty(), "{:?}", p.feature_changes);
+
+    // A flag only the app reads: no DDL, one row; the others keep their updated_at.
+    db.execute_script("UPDATE _ruin_features SET updated_at = '2000-01-01T00:00:00Z'").unwrap();
+    let p = plan_features(db, FLAGS, &[("continuity", "on")]);
+    assert!(p.is_empty(), "{}", p.logical.explain());
+    assert_eq!(
+        p.feature_changes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["~ continuity (flag): off -> on"]
+    );
+    apply(db, &p).unwrap();
+    assert_eq!(app_reads(db, "continuity").as_deref(), Some("on"));
+    let untouched = db.query_scalar("SELECT updated_at FROM _ruin_features WHERE name = 'billing'").unwrap();
+    assert_eq!(untouched.as_deref(), Some("2000-01-01T00:00:00Z"));
+    let touched = db.query_scalar("SELECT updated_at FROM _ruin_features WHERE name = 'continuity'").unwrap();
+    assert_ne!(touched.as_deref(), Some("2000-01-01T00:00:00Z"));
+
+    // Flipped by hand: a saved plan goes stale, and the next plan puts it back.
+    let saved = plan_features(db, FLAGS, &[("continuity", "on")]);
+    db.execute_script("UPDATE _ruin_features SET value = 'off' WHERE name = 'continuity'").unwrap();
+    assert!(
+        saved.verify_against(&current_state(db).unwrap()).is_err(),
+        "a flipped flag makes a saved plan stale"
+    );
+    let p = plan_features(db, FLAGS, &[("continuity", "on")]);
+    assert_eq!(p.feature_changes.len(), 1);
+    apply(db, &p).unwrap();
+    assert_eq!(app_reads(db, "continuity").as_deref(), Some("on"));
+
+    // A lifecycle row follows the stage, recorded in the same transaction.
+    let expand = [("continuity", "on"), ("email_rename", "expand")];
+    let p = plan_features(db, FLAGS, &expand);
+    apply(db, &p).unwrap();
+    assert_eq!(app_reads(db, "email_rename").as_deref(), Some("expand"));
+    assert_eq!(read_feature_stages(db).unwrap().get("email_rename"), Some(&Stage::Expand));
+
+    // A flag turning off is published before the schema changes run: a step failing after them
+    // leaves it off (the table it gated is gone), while what is written after them is not.
+    let failing = format!(
+        "{FLAGS}\nstep \"fails\" {{\n  sql    = \"UPDATE t SET id = id\"\n  verify = sql(\"SELECT 1 = 0\")\n}}\n"
+    );
+    let p =
+        plan_features(db, &failing, &[("continuity", "on"), ("email_rename", "migrate"), ("billing", "off")]);
+    assert!(p.feature_changes.iter().any(|c| c.before_ddl()));
+    assert!(apply(db, &p).is_err(), "the step's verify fails");
+    assert_eq!(app_reads(db, "billing").as_deref(), Some("off"));
+    assert_eq!(app_reads(db, "email_rename").as_deref(), Some("expand"));
+
+    // No longer declared: the row stays as it was.
+    let without = FLAGS.replace("feature \"continuity\" { default = false }\n", "");
+    let p = plan_features(db, &without, &[("email_rename", "expand"), ("billing", "off")]);
+    assert!(p.feature_changes.is_empty(), "{:?}", p.feature_changes);
+    apply(db, &p).unwrap();
+    assert_eq!(app_reads(db, "continuity").as_deref(), Some("on"));
+
+    // So is a lifecycle feature moving back (its DDL removes what the newer stage's code uses);
+    // the stage record itself moves only once the apply completes.
+    let p = plan_features(db, &failing, &[("continuity", "on"), ("email_rename", "off"), ("billing", "off")]);
+    let back: Vec<String> =
+        p.feature_changes.iter().filter(|c| c.before_ddl()).map(ToString::to_string).collect();
+    assert_eq!(back, ["~ email_rename (lifecycle): expand -> off"]);
+    assert!(apply(db, &p).is_err(), "the step's verify fails");
+    assert_eq!(app_reads(db, "email_rename").as_deref(), Some("off"));
+    assert_eq!(read_feature_stages(db).unwrap().get("email_rename"), Some(&Stage::Expand));
+}
+
 fn step_record(db: &mut dyn Database, name: &str) -> Option<ruin_core::steps::StepRecord> {
     ruin_core::steps::read_records(db).unwrap().remove(name)
 }
@@ -1804,6 +1939,13 @@ macro_rules! fixture_tests {
         fn steps_run_once() {
             let mut db = $db;
             $crate::steps_run_once(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn feature_values_are_published() {
+            let mut db = $db;
+            $crate::feature_values_are_published(&mut *db);
         }
 
         #[test]

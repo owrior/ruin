@@ -64,6 +64,10 @@ pub struct Plan {
     /// output; those that run are `RunStep` operations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<crate::steps::StepState>,
+    /// Rows of `_ruin_features` (the feature values apps read) this plan writes: flags whose
+    /// value changes, lifecycle features whose stage moves, and features without a row yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feature_changes: Vec<crate::features::Change>,
 }
 
 /// A change that deletes data, with the lifecycle features it belongs to (none for a change no
@@ -105,6 +109,9 @@ pub struct PlanOptions {
     /// `replaces` derives without declaring them, as `(feature, table, column)`. A missing one is
     /// almost certainly a typo, and planning on would add an empty column and drop the real one.
     pub existing_columns: Vec<(String, String, String)>,
+    /// Value of each on/off feature, published to `_ruin_features` on apply with the lifecycle
+    /// stages (see [`crate::features`]).
+    pub flags: std::collections::BTreeMap<String, bool>,
 }
 
 impl PlanOptions {
@@ -316,6 +323,21 @@ pub fn plan(
     }
     let physical = dialect.lower(&logical)?;
 
+    let feature_stages: crate::lifecycle::Stages = options
+        .feature_stages
+        .iter()
+        .map(|(f, s)| match held_back.contains(f) {
+            true => {
+                (f.clone(), options.recorded_stages.get(f).copied().unwrap_or(crate::lifecycle::Stage::Off))
+            }
+            false => (f.clone(), *s),
+        })
+        .collect();
+    let feature_changes = crate::features::changes(
+        &crate::features::desired(&options.flags, &feature_stages),
+        &current.feature_records,
+    );
+
     Ok(Plan {
         version: PLAN_FORMAT_VERSION,
         dialect: dialect.name().to_string(),
@@ -325,17 +347,8 @@ pub fn plan(
         physical,
         deferred,
         expression_sources: expression_sources(&desired_n),
-        feature_stages: options
-            .feature_stages
-            .iter()
-            .map(|(f, s)| match held_back.contains(f) {
-                true => (
-                    f.clone(),
-                    options.recorded_stages.get(f).copied().unwrap_or(crate::lifecycle::Stage::Off),
-                ),
-                false => (f.clone(), *s),
-            })
-            .collect(),
+        feature_stages,
+        feature_changes,
         recorded_stages: options.recorded_stages.clone(),
         held_back,
         bindings: options.bindings.clone(),

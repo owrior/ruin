@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind.
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports.
 ---
 
 # ruin
@@ -114,7 +114,9 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 | `ruin dump --data TABLE` | Print a `data` block holding TABLE's current rows (keyed by its primary key, else first unique key), to adopt reference data. Repeatable. |
 | `ruin validate` | Check the schema files, including that every lifecycle feature can reach contract. |
 | `ruin diff FROM TO --dialect postgres@14` | Plan between two schema files offline (`sqlite`, `postgres`, `mysql`, optional `@version`). |
-| `ruin features [--live]` | Every feature in every environment; `--live` adds each database's recorded stage where it differs (`expand (db at off: apply pending)`) and each database's claim. Also lists data steps per environment (with `--live`, from each database's records). |
+| `ruin features [-e ENV] [--live]` | Every feature in every environment (or `-e`'s); `--live` adds each database's recorded stage where it differs (`expand (db at off: apply pending)`), flags whose `_ruin_features` row differs (`on (db says off: apply pending)`) and each database's claim. Also lists data steps per environment (with `--live`, from each database's records). |
+| `ruin features --json [-e ENV] [--live]` | The same values as JSON (format 1, stable; see "Feature values for applications"). |
+| `ruin features -e ENV --env-exports [--prefix APP_] [--live]` | `export APP_NAME=true\|false\|<stage>` lines for a deploy script; `-e` required. |
 | `ruin feature advance NAME [-e ENV] [apply flags]` | Move a lifecycle feature one stage past what the env's database recorded: writes it into ruin.toml, then applies. |
 | `ruin feature set NAME VALUE [-e ENV] [apply flags]` | Set a stage (or on/off) in ruin.toml, then apply. ruin.toml is restored if the apply fails or is declined. |
 | `ruin feature advance/set ... --plan-only` | Preview the move: plan, checks and the approval it needs (`--allow-destructive=NAME`); nothing applied, ruin.toml unchanged. For pipelines' review step. |
@@ -322,6 +324,42 @@ step "receipts_reissued" {                # verify only: the app does the work
 - Filling a new column from an old one during expand/migrate/contract: `from { backfill = ... }`
   or `replaces`, not a step.
 
+## Feature values for applications (`_ruin_features`)
+
+Design: `docs/design/feature-flags.md`. Apps read their flags and lifecycle stages from the
+database ruin applied, instead of env vars set per service:
+
+```sql
+SELECT value FROM _ruin_features WHERE name = 'continuity';   -- 'on' / 'off'
+SELECT name, kind, value, updated_at FROM _ruin_features;      -- kind: 'flag' | 'lifecycle'
+```
+
+- One row per declared feature: flags `on`/`off`, lifecycle features their stage
+  (`off`/`expand`/`migrate`/`contract`); `updated_at` is ISO 8601 UTC text, changed only with the
+  value. Written by every `ruin apply`, in one transaction with ruin's stage record, after the
+  schema changes and data steps; **a flag turning off or a lifecycle feature moving back is written first**, before the DDL. Stable
+  contract: columns only added, spellings kept; select columns by name.
+- **App-only flags:** declare `feature "continuity" { default = false }` (a `description` helps
+  `ruin features --json`) and reference it nowhere (or also gate schema with `enabled = feature.continuity`: one switch
+  for both). Flip it per environment in `[env.X.features]` (`continuity = true`) and apply, or
+  `ruin feature set continuity on -e staging`. No DDL; the plan says `No schema changes.` and
+  lists `~ continuity (flag): off -> on` under "Feature values for applications"; it counts as a
+  change for `--detailed-exitcode` and the apply asks for confirmation. No targeting or
+  percentages: per environment only.
+- `ruin.local.toml`/`--local` and `-F` change the row of that database only (a personal
+  database's app sees the local value). A row changed by hand shows in the next plan and is put
+  back; saved plans go stale.
+- In app code, test lifecycle features with "reached" (`stage >= migrate` in the order off <
+  expand < migrate < contract), not equality. Decide that a missing row (or table) means off.
+- Removing a declaration leaves its row (a finished lifecycle feature stays at `contract`), so
+  running apps don't flip: **remove the check from the app first**, then the declaration.
+- Deploy scripts / services without a DB connection:
+  `eval "$(ruin features -e prod --env-exports --live --prefix TESSERA_)"` (flags `true`/`false`,
+  stages by name; `-e` required; frozen until the next deploy). `ruin features --json [--live]`:
+  `{"format":1,"project":..,"environments":{"prod":{"features":{"continuity":{"kind":"flag",
+  "value":"on","source":"ruin.toml","description":..,"database":{"value":"on","updated_at":..}}}}}}`
+  (`database` only with `--live`, `null` without a row; `database_error` when unreachable).
+
 ## Everyday changes
 
 Edit the HCL, then `ruin plan`, read it, then `ruin apply`. Plan markers: `+` add, `-` drop,
@@ -335,7 +373,8 @@ table rewrite, may fail).
 - **Instant rename:** `renamed_from = "old"` on a table or column, for when no running app
   depends on the old name.
 - **On/off features:** `feature "x" { default = false }` plus `enabled = feature.x` on an
-  element, for work in progress kept out of some environments.
+  element, for work in progress kept out of some environments. A feature nothing references is
+  a flag only the app reads (see "Feature values for applications").
 - **Changing a check** (same name, new `expr`) is one step. Widening a list of values
   (`kind IN ('a', 'b')` to `kind IN ('a', 'b', 'c')`, also `OR` chains of `=`) is
   `~ widen check` with no hazard; any other change is `± replace check` with "may fail".

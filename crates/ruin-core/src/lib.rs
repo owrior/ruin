@@ -20,6 +20,7 @@ pub mod diff;
 pub mod divergence;
 pub mod driver;
 pub mod error;
+pub mod features;
 pub mod identity;
 pub mod ignore;
 pub mod lifecycle;

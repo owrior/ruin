@@ -1600,3 +1600,86 @@ table "t" {
     assert!(stderr(&out).contains("existing rows violate 1 constraint(s)"), "{}", stderr(&out));
     assert!(ok(&dir, &["features", "--live"]).contains("contract (db at migrate: apply pending)"));
 }
+
+const APP_FLAGS: &str = r#"feature "continuity" {
+  default     = false
+  description = "Continuity page"
+}
+feature "er" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+fn app_reads(dir: &Path, feature: &str) -> String {
+    let conn = rusqlite::Connection::open(dir.join("dev.db")).unwrap();
+    conn.query_row("SELECT value FROM _ruin_features WHERE name = ?1", [feature], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn feature_values_are_published_for_applications() {
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n\
+                [env.prod]\nurl = \"sqlite://prod.db\"\nschema = \"schema\"\n";
+    let dir = project("app-flags", toml, APP_FLAGS);
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("Feature values for applications (_ruin_features):"), "{out}");
+    assert!(out.contains("+ continuity (flag) = off") && out.contains("+ er (lifecycle) = off"), "{out}");
+    assert_eq!(app_reads(&dir, "continuity"), "off");
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
+
+    // A flag only the app reads: `feature set` writes ruin.toml and applies the row, no DDL.
+    let out = ruin(&dir, &["plan", "-F", "continuity=on", "--detailed-exitcode"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    assert!(
+        stdout.contains("No schema changes.") && stdout.contains("~ continuity (flag): off -> on"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("behind the schema files: flag continuity off -> on"), "{stdout}");
+    // Apps see it change, so it is confirmed like a schema change.
+    let out = ruin(&dir, &["apply", "-F", "continuity=on"]);
+    assert!(stderr(&out).contains("apply needs confirmation"), "{}", stderr(&out));
+    let out = ok(&dir, &["feature", "set", "continuity", "on", "--auto-approve"]);
+    assert!(out.contains("Recorded continuity = on (no schema changes needed)."), "{out}");
+    assert_eq!(app_reads(&dir, "continuity"), "on");
+    assert!(read(dir.join("ruin.toml")).contains("continuity = true"));
+
+    // Lifecycle rows follow the recorded stage; a personal override lands in this database only.
+    ok(&dir, &["feature", "advance", "er", "--local", "--auto-approve"]);
+    assert_eq!(app_reads(&dir, "er"), "expand");
+
+    // Deploy scripts: JSON and env exports.
+    let json: serde_json::Value = serde_json::from_str(&ok(&dir, &["features", "--json", "--live"])).unwrap();
+    assert_eq!(json["format"], 1);
+    let dev = &json["environments"]["dev"]["features"];
+    assert_eq!(dev["continuity"]["value"], "on");
+    assert_eq!(dev["continuity"]["source"], "ruin.toml");
+    assert_eq!(dev["continuity"]["description"], "Continuity page");
+    assert_eq!(dev["continuity"]["database"]["value"], "on");
+    assert_eq!(dev["er"]["kind"], "lifecycle");
+    assert_eq!(dev["er"]["source"], "ruin.local.toml");
+    assert_eq!(dev["er"]["database"]["value"], "expand");
+    assert!(json["environments"]["prod"]["database_error"].is_string(), "{json}");
+    let prod: serde_json::Value =
+        serde_json::from_str(&ok(&dir, &["features", "--json", "-e", "prod"])).unwrap();
+    assert_eq!(prod["environments"].as_object().unwrap().len(), 1);
+    assert!(prod["environments"]["prod"]["features"]["continuity"].get("database").is_none());
+
+    let out = ok(&dir, &["features", "-e", "dev", "--env-exports", "--prefix", "APP_", "--live"]);
+    assert_eq!(out, "export APP_CONTINUITY=true\nexport APP_ER=expand\n");
+    let out = ruin(&dir, &["features", "--env-exports"]);
+    assert!(stderr(&out).contains("--env-exports needs the environment named with -e"), "{}", stderr(&out));
+    let out = ruin(&dir, &["features", "-e", "prod", "--env-exports", "--live"]);
+    assert!(stderr(&out).contains("environment prod: cannot read the database"), "{}", stderr(&out));
+
+    // `features --live` compares flags with what the database holds.
+    let edited = read(dir.join("ruin.toml")).replace("continuity = true", "continuity = false");
+    std::fs::write(dir.join("ruin.toml"), edited).unwrap();
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("off (db says on: apply pending)"), "{out}");
+    // `-e` limits the table to one environment.
+    let out = ok(&dir, &["features", "-e", "prod"]);
+    assert!(out.lines().next().unwrap().ends_with("prod") && !out.contains("dev"), "{out}");
+    assert!(stderr(&ruin(&dir, &["features", "-e", "qa"])).contains("environment `qa` is not defined"));
+}
