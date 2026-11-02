@@ -3,7 +3,15 @@ source: crates/ruin-mysql/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (rename_foreign_key))"
 ---
 #0 - drop foreign key orders_customer_fk on orders(customer_id) -> customers
+      lock: ALGORITHM=INPLACE on orders: reads and writes wait, briefly
 #1 + add foreign key orders_customer_ref on orders(customer_id) -> customers(id)
+      lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
+
+Linked steps:
+  rename foreign key orders_customer_fk -> orders_customer_ref on orders (#0, #1)
+      MySQL can't rename a foreign key: it is dropped and added again under the new name
+  drop foreign key orders_customer_fk on orders(customer_id) -> customers (#0)
+      the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as an index the schema doesn't declare)
 
 Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.
 

@@ -5,6 +5,11 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_removed))"
 #0 ± replace check posts_status_enum_9963cdfb on posts
       `status` IN ('draft', 'published', 'archived') -> `status` IN ('draft', 'published')
       ! may fail: posts: fails if existing rows violate the new check posts_status_enum_9963cdfb
+      lock: ALGORITHM=COPY, LOCK=SHARED on posts: writes wait while it rewrites posts (time grows with the table)
+
+Linked steps:
+  replace check posts_status_enum_9963cdfb on posts (#0)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
 
 Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.
 

@@ -1,11 +1,13 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add column bruins.name
       name text
+      lock: ALGORITHM=INSTANT on bruins: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 
 Plan: 1 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INSTANT on bruins: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 ALTER TABLE `bruins` ADD COLUMN `name` TEXT;

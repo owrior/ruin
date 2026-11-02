@@ -9,6 +9,11 @@ expression: "$crate :: steps_run_at_their_stage(& mut * db)"
       where owner_id IS NULL
       1000 rows at a time, by id
       ! writes data: updates accounts once on this database; each batch commits on its own, so an interrupted apply resumes
+      lock: write lock on the database: writes wait while it changes rows of accounts
+
+Linked steps:
+  lifecycle owners: off -> expand (#0, #1)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
 
 Plan: 1 to add, 0 to change, 0 to destroy, 1 data step(s) to run.
 

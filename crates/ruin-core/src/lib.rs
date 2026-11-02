@@ -24,6 +24,8 @@ pub mod features;
 pub mod identity;
 pub mod ignore;
 pub mod lifecycle;
+pub mod linked;
+pub mod locks;
 pub mod logical;
 pub mod optimizer;
 pub mod physical;

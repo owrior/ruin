@@ -1,12 +1,14 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add check t_v_enum_8a3ce405 on t
       `v` IN ('a', 'b')
       ! may fail: t: fails if existing rows violate check t_v_enum_8a3ce405
+      lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 
 Plan: 1 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 ALTER TABLE `t` ADD CONSTRAINT `t_v_enum_8a3ce405` CHECK (`v` IN ('a', 'b'));

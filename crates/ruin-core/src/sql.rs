@@ -142,6 +142,7 @@ pub trait SqlWriter {
             ),
             transactional: false,
             kind: StepKind::Batched,
+            locks: Vec::new(),
         }
     }
 
@@ -161,6 +162,7 @@ pub trait SqlWriter {
                      fix rows whose source is NULL) and retry"
                 ),
             },
+            locks: Vec::new(),
         }
     }
 
@@ -177,6 +179,7 @@ pub trait SqlWriter {
                      make the old app's writes fail. Fix the data or the expression and retry"
                 ),
             },
+            locks: Vec::new(),
         }
     }
 
@@ -369,13 +372,14 @@ pub trait SqlWriter {
 /// alterations have no standard form; dialects that need them handle them before delegating
 /// here.
 pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<Statement>> {
+    let locked = |stmt: Statement| stmt.locks(d.locks(op));
     match op {
         LogicalOp::Backfill { table, column, source, key, batch_size } => {
-            return Ok(vec![d.backfill(table, column, source, key, *batch_size)]);
+            return Ok(vec![locked(d.backfill(table, column, source, key, *batch_size))]);
         }
-        LogicalOp::VerifyFilled { table, column } => return Ok(vec![d.verify_filled(table, column)]),
+        LogicalOp::VerifyFilled { table, column } => return Ok(vec![locked(d.verify_filled(table, column))]),
         LogicalOp::VerifyEvaluates { table, column, expr } => {
-            return Ok(vec![d.verify_evaluates(table, column, expr)]);
+            return Ok(vec![locked(d.verify_evaluates(table, column, expr))]);
         }
         LogicalOp::VerifyStep { name, verify, gate, description, .. } => {
             return Ok(vec![Statement {
@@ -385,69 +389,100 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
                     expect: "1".into(),
                     message: crate::steps::verify_message(name, gate.as_ref(), description.as_deref()),
                 },
+                locks: Vec::new(),
             }]);
         }
-        LogicalOp::RunStep { step, key, batch_size, .. } => return Ok(lower_step(d, step, key, *batch_size)),
+        LogicalOp::RunStep { step, key, batch_size, .. } => {
+            return Ok(lower_step(d, step, key, *batch_size, d.locks(op)));
+        }
         _ => {}
     }
-    let sql = match op {
-        LogicalOp::CreateTable { table } => vec![d.create_table(table, &table.name)?],
-        LogicalOp::DropTable { table } => vec![d.drop_table(&table.name)],
-        LogicalOp::RenameTable { from, to } => vec![d.rename_table(from, to)],
-        LogicalOp::RenameColumn { table, from, to } => vec![d.rename_column(table, from, to)],
-        LogicalOp::AddColumn { table, column } => vec![d.add_column(table, column)],
-        LogicalOp::DropColumn { table, column } => vec![d.drop_column(table, &column.name)],
+    // Each statement with the operation whose locks it takes: the whole operation (`None`), or
+    // for operations lowered to several statements, the one change the statement makes.
+    let sql: Vec<(String, Option<LogicalOp>)> = match op {
+        LogicalOp::CreateTable { table } => vec![(d.create_table(table, &table.name)?, None)],
+        LogicalOp::DropTable { table } => vec![(d.drop_table(&table.name), None)],
+        LogicalOp::RenameTable { from, to } => vec![(d.rename_table(from, to), None)],
+        LogicalOp::RenameColumn { table, from, to } => vec![(d.rename_column(table, from, to), None)],
+        LogicalOp::AddColumn { table, column } => vec![(d.add_column(table, column), None)],
+        LogicalOp::DropColumn { table, column } => vec![(d.drop_column(table, &column.name), None)],
         LogicalOp::AlterColumn { table, from, to } => {
             let mut out = Vec::new();
+            let mut now = from.clone();
+            let mut part = |sql: String, next: Column| {
+                let change =
+                    LogicalOp::AlterColumn { table: table.clone(), from: now.clone(), to: next.clone() };
+                now = next;
+                (sql, Some(change))
+            };
             if !d.types_equivalent(&from.ty, &to.ty) {
-                out.push(d.alter_column_type(table, to));
+                let next = Column { ty: to.ty.clone(), ..from.clone() };
+                out.push(part(d.alter_column_type(table, to), next));
             }
             if from.default != to.default {
-                out.push(d.set_column_default(table, &to.name, to.default.as_deref()));
+                let next = Column { ty: to.ty.clone(), default: to.default.clone(), ..from.clone() };
+                out.push(part(d.set_column_default(table, &to.name, to.default.as_deref()), next));
             }
             if from.nullable != to.nullable {
-                out.push(d.set_column_nullable(table, &to.name, to.nullable));
+                let next = Column { nullable: to.nullable, identity: from.identity, ..to.clone() };
+                out.push(part(d.set_column_nullable(table, &to.name, to.nullable), next));
             }
             if from.identity != to.identity {
-                out.push(d.set_column_identity(table, &to.name, to.identity));
+                out.push(part(d.set_column_identity(table, &to.name, to.identity), to.clone()));
             }
             out
         }
         LogicalOp::SetPrimaryKey { table, from, to } => {
             let mut out = Vec::new();
             if from.is_some() {
-                out.push(d.drop_primary_key(table));
+                let change = LogicalOp::SetPrimaryKey { table: table.clone(), from: from.clone(), to: None };
+                out.push((d.drop_primary_key(table), Some(change)));
             }
             if let Some(pk) = to {
-                out.push(d.add_primary_key(table, &pk.columns));
+                let change = LogicalOp::SetPrimaryKey { table: table.clone(), from: None, to: to.clone() };
+                out.push((d.add_primary_key(table, &pk.columns), Some(change)));
             }
             out
         }
-        LogicalOp::CreateIndex { table, index, .. } => vec![d.create_index(table, index)],
-        LogicalOp::DropIndex { table, index, .. } => vec![d.drop_index(table, index)],
-        LogicalOp::AddForeignKey { table, fk, .. } => vec![d.add_foreign_key(table, fk)],
-        LogicalOp::DropForeignKey { table, fk } => vec![d.drop_foreign_key(table, fk)],
-        LogicalOp::RenameForeignKey { table, from, fk } => vec![format!(
-            "ALTER TABLE {} RENAME CONSTRAINT {} TO {}",
-            d.quote_ident(table),
-            d.quote_ident(from),
-            d.quote_ident(&fk.display_name(table))
+        LogicalOp::CreateIndex { table, index, .. } => vec![(d.create_index(table, index), None)],
+        LogicalOp::DropIndex { table, index, .. } => vec![(d.drop_index(table, index), None)],
+        LogicalOp::AddForeignKey { table, fk, .. } => vec![(d.add_foreign_key(table, fk), None)],
+        LogicalOp::DropForeignKey { table, fk } => vec![(d.drop_foreign_key(table, fk), None)],
+        LogicalOp::RenameForeignKey { table, from, fk } => vec![(
+            format!(
+                "ALTER TABLE {} RENAME CONSTRAINT {} TO {}",
+                d.quote_ident(table),
+                d.quote_ident(from),
+                d.quote_ident(&fk.display_name(table))
+            ),
+            None,
         )],
-        LogicalOp::AddUnique { table, unique } => vec![d.add_unique(table, unique)],
-        LogicalOp::DropUnique { table, unique } => vec![d.drop_unique(table, unique)],
-        LogicalOp::AddCheck { table, check, .. } => vec![d.add_check(table, check)],
+        LogicalOp::AddUnique { table, unique } => vec![(d.add_unique(table, unique), None)],
+        LogicalOp::DropUnique { table, unique } => vec![(d.drop_unique(table, unique), None)],
+        LogicalOp::AddCheck { table, check, .. } => vec![(d.add_check(table, check), None)],
         // Engines that can do better (one statement, or the new check in place first) override it.
-        LogicalOp::ReplaceCheck { table, from, to, .. } => {
-            vec![d.drop_check(table, from), d.add_check(table, to)]
-        }
-        LogicalOp::CreateView { view } => vec![d.create_view(view)],
-        LogicalOp::CreateEnum { r#enum } => vec![d.create_enum(r#enum)],
-        LogicalOp::DropEnum { r#enum } => vec![d.drop_enum(r#enum)],
-        LogicalOp::DropView { view } => vec![d.drop_view(view)],
-        LogicalOp::DropCheck { table, check } => vec![d.drop_check(table, check)],
-        LogicalOp::InsertRow { table, key, values } => vec![d.insert_row(table, key, values)],
-        LogicalOp::UpdateRow { table, key, set, .. } => vec![d.update_row(table, key, set)],
-        LogicalOp::DeleteRow { table, key } => vec![d.delete_row(table, key)],
+        LogicalOp::ReplaceCheck { table, from, to, .. } => vec![
+            (
+                d.drop_check(table, from),
+                Some(LogicalOp::DropCheck { table: table.clone(), check: from.clone() }),
+            ),
+            (
+                d.add_check(table, to),
+                Some(LogicalOp::AddCheck {
+                    table: table.clone(),
+                    check: to.clone(),
+                    validate_separately: false,
+                }),
+            ),
+        ],
+        LogicalOp::CreateView { view } => vec![(d.create_view(view), None)],
+        LogicalOp::CreateEnum { r#enum } => vec![(d.create_enum(r#enum), None)],
+        LogicalOp::DropEnum { r#enum } => vec![(d.drop_enum(r#enum), None)],
+        LogicalOp::DropView { view } => vec![(d.drop_view(view), None)],
+        LogicalOp::DropCheck { table, check } => vec![(d.drop_check(table, check), None)],
+        LogicalOp::InsertRow { table, key, values } => vec![(d.insert_row(table, key, values), None)],
+        LogicalOp::UpdateRow { table, key, set, .. } => vec![(d.update_row(table, key, set), None)],
+        LogicalOp::DeleteRow { table, key } => vec![(d.delete_row(table, key), None)],
         LogicalOp::RebuildTable { .. } | LogicalOp::AddEnumValue { .. } | LogicalOp::RecreateEnum { .. } => {
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
@@ -463,21 +498,30 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
         }
     };
-    Ok(sql.into_iter().map(Statement::from).collect())
+    Ok(sql
+        .into_iter()
+        .map(|(sql, change)| Statement::from(sql).locks(d.locks(change.as_ref().unwrap_or(op))))
+        .collect())
 }
 
 /// A data step's statements, for the plan (`steps::run` builds the ones it runs the same way). A
 /// batched step's keys are placeholders: `:after` (the last key of the previous batch, absent
-/// for the first) and `:last` (the last key of this batch).
+/// for the first) and `:last` (the last key of this batch). `locks` are those of the statements
+/// that change rows.
 fn lower_step<D: Dialect + ?Sized>(
     d: &D,
     step: &crate::steps::DataStep,
     key: &[crate::steps::KeyColumn],
     batch_size: Option<u32>,
+    locks: Vec<crate::locks::Lock>,
 ) -> Vec<Statement> {
     use crate::steps::{Action, batch_select, batch_update, update_all, verify_query};
-    let data =
-        |sql: String, note: String| Statement { sql, transactional: false, kind: StepKind::Data { note } };
+    let data = |sql: String, note: String| Statement {
+        sql,
+        transactional: false,
+        kind: StepKind::Data { note },
+        locks: Vec::new(),
+    };
     let name = &step.name;
     let mut out = match &step.action {
         Action::Sql { sql } => vec![data(
@@ -494,13 +538,17 @@ fn lower_step<D: Dialect + ?Sized>(
                     data(
                         batch_update(d, table, set, key, filter.as_deref(), Some(":after"), ":last"),
                         format!("step {name}: each batch in its own transaction, with its progress"),
-                    ),
+                    )
+                    .locks(locks),
                 ]
             }
-            None => vec![data(
-                update_all(d, table, set, filter.as_deref()),
-                format!("step {name}: one statement, in one transaction with its record"),
-            )],
+            None => vec![
+                data(
+                    update_all(d, table, set, filter.as_deref()),
+                    format!("step {name}: one statement, in one transaction with its record"),
+                )
+                .locks(locks),
+            ],
         },
         Action::Verify => Vec::new(),
     };

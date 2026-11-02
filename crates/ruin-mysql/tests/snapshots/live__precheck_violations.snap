@@ -5,15 +5,20 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (precheck_violations))
 #0 ~ alter column users.email
       set not null
       ! may fail: users.email: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 #1 + add unique users_email_key on users (email)  (after #0)
       ! may fail: users: fails if existing rows have duplicate (email)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 #2 + add foreign key orders_user_fk on orders(user_id) -> users(id)  (after #0, #1)
+      lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
 #3 + add check users_age_non_negative on users  (after #0)
       age >= 0
       ! may fail: users: fails if existing rows violate check users_age_non_negative
+      lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 #4 + add check users_id_positive on users  (after #0)
       id > 0
       ! may fail: users: fails if existing rows violate check users_id_positive
+      lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 
 Plan: 4 to add, 1 to change, 0 to destroy.
 

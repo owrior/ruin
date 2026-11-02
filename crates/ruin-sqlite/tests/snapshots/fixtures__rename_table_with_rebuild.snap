@@ -10,8 +10,13 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (rename_table_with_reb
       ~ name: set not null
       ! table rewrite: organizations is recreated and its rows copied
       ! may fail: organizations.name: fails if any row is NULL
+      lock: write lock on the database: writes wait while it rewrites organizations (time grows with the table)
 #5 + create view org_names  (after #2, #3, #4, #1)
       SELECT org_key, name FROM organizations
+
+Linked steps:
+  rebuild table organizations (#1, #4, #5)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again, and the views reading it are dropped before and created again after
 
 Plan: 0 to add, 4 to change, 1 to replace, 0 to destroy.
 

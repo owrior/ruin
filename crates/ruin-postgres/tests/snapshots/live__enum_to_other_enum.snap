@@ -8,7 +8,12 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enum_to_other_enum))"
       type enum.role -> enum.member_role
       ! may fail: m.role: changing enum.role to enum.member_role: fails if an existing value does not convert
       ! table rewrite: m.role: changing enum.role to enum.member_role rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on m: reads and writes wait while it rewrites m (time grows with the table)
 #2 - drop enum role  (after #1)
+
+Linked steps:
+  alter column m.role (#1)
+      a default typed for the old type blocks the type change: it is dropped first and set again after
 
 Plan: 1 to add, 1 to change, 1 to destroy.
 

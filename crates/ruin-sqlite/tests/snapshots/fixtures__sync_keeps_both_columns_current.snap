@@ -10,6 +10,7 @@ expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
       + unique users_email_address_key (email_address)
       ! table rewrite: users is recreated and its rows copied
       ! may fail: users: fails if existing rows have duplicate (email_address)
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
 #2 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1, #0)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
@@ -17,6 +18,13 @@ expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
       SELECT id, email FROM users
 #4 ~ backfill users.email_address  (after #1, #2, #0)  [email_rename]
       from email, where email_address is null, 1000 rows at a time
+      lock: write lock on the database: writes wait while it changes rows of users
+
+Linked steps:
+  rebuild table users (#0, #1, #3)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again, and the views reading it are dropped before and created again after
+  lifecycle email_rename: off -> expand (#1, #2, #4)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
 
 Plan: 1 to add, 2 to change, 1 to replace, 0 to destroy.
 
@@ -52,6 +60,7 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
 #0 - drop view user_emails  [email_rename]
 #1 ? verify users.email_address has no NULL rows  (after #0)  [email_rename]
       required before it is tightened
+      lock: write lock on the database: writes wait while it scans users (time grows with the table)
 #2 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0, #1)  [email_rename]
 #3 ± rebuild table users  (after #2, #0, #1)  [email_rename]
       ~ email_address: set not null
@@ -60,8 +69,15 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
       ! table rewrite: users is recreated and its rows copied
       ! DATA LOSS: drops column users.email
       ! may fail: users.email_address: fails if any row is NULL
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
 #4 + create view user_emails  (after #3, #2, #0, #1)  [email_rename]
       SELECT id, email_address AS email FROM users
+
+Linked steps:
+  rebuild table users (#0, #3, #4)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again, and the views reading it are dropped before and created again after
+  lifecycle email_rename: migrate -> contract (#0, #1, #2, #3, #4)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
 
 Plan: 0 to add, 1 to change, 1 to replace, 1 to destroy.
 

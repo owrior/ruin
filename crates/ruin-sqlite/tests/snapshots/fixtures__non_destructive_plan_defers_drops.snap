@@ -11,6 +11,11 @@ expression: "$crate :: non_destructive_defers_drops(& mut * db)"
       ! may fail: posts.user_id: fails if any row is NULL
       ! may fail: posts.title: fails if any row is NULL
       ! may fail: posts: fails if existing rows violate foreign key (user_id) -> users
+      lock: write lock on the database: writes wait while it rewrites posts (time grows with the table)
+
+Linked steps:
+  rebuild table posts (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

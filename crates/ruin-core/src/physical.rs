@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::locks::Lock;
 use crate::logical::NodeId;
 
 /// Concrete, dialect-specific statements, in execution order.
@@ -21,6 +22,10 @@ pub struct Step {
     pub transactional: bool,
     #[serde(default)]
     pub kind: StepKind,
+    /// What the statement locks on objects that exist before the plan, filled in by the dialect
+    /// (see `locks`). Derived data: saved plans have them worked out again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<Lock>,
 }
 
 /// How a driver runs a step.
@@ -47,24 +52,37 @@ pub struct Statement {
     pub sql: String,
     pub transactional: bool,
     pub kind: StepKind,
+    pub locks: Vec<Lock>,
 }
 
 impl Statement {
     /// A statement that must run outside a transaction (e.g. `CREATE INDEX CONCURRENTLY`).
     pub fn non_transactional(sql: impl Into<String>) -> Self {
-        Statement { sql: sql.into(), transactional: false, kind: StepKind::Exec }
+        Statement { sql: sql.into(), transactional: false, kind: StepKind::Exec, locks: Vec::new() }
+    }
+
+    /// The statement, taking `lock` too.
+    pub fn lock(mut self, lock: Lock) -> Self {
+        self.locks.push(lock);
+        self
+    }
+
+    /// The statement, taking `locks` too.
+    pub fn locks(mut self, locks: impl IntoIterator<Item = Lock>) -> Self {
+        self.locks.extend(locks);
+        self
     }
 }
 
 impl From<String> for Statement {
     fn from(sql: String) -> Self {
-        Statement { sql, transactional: true, kind: StepKind::Exec }
+        Statement { sql, transactional: true, kind: StepKind::Exec, locks: Vec::new() }
     }
 }
 
 impl Step {
     pub fn new(node: NodeId, sql: impl Into<String>) -> Self {
-        Step { node, sql: sql.into(), transactional: true, kind: StepKind::Exec }
+        Step { node, sql: sql.into(), transactional: true, kind: StepKind::Exec, locks: Vec::new() }
     }
 }
 
@@ -80,7 +98,26 @@ pub struct ExecReport {
 }
 
 impl PhysicalPlan {
+    /// Whether both run the same statements the same way, whatever locks they record (saved
+    /// plans from before locks were recorded, or recorded differently, still match).
+    pub fn same_statements(&self, other: &PhysicalPlan) -> bool {
+        self.dialect == other.dialect
+            && self.steps.len() == other.steps.len()
+            && self.steps.iter().zip(&other.steps).all(|(a, b)| {
+                a.node == b.node && a.sql == b.sql && a.transactional == b.transactional && a.kind == b.kind
+            })
+    }
+
     pub fn to_sql(&self) -> String {
+        self.render(false)
+    }
+
+    /// The SQL, with a `-- lock:` comment before each statement for each lock it takes.
+    pub fn to_sql_with_locks(&self) -> String {
+        self.render(true)
+    }
+
+    fn render(&self, locks: bool) -> String {
         let mut out = String::new();
         let mut last = None;
         for step in &self.steps {
@@ -99,6 +136,11 @@ impl PhysicalPlan {
             }
             if !step.transactional && !matches!(step.kind, StepKind::Data { .. }) {
                 out.push_str("-- (runs outside transaction)\n");
+            }
+            if locks {
+                for lock in &step.locks {
+                    writeln!(out, "-- lock: {lock}").unwrap();
+                }
             }
             writeln!(out, "{};", step.sql).unwrap();
         }

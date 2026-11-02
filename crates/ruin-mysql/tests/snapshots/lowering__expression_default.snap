@@ -1,16 +1,22 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add column labels.code
       code text default 'a' || 'b'
+      ! table rewrite: labels.code: adding a column with an expression default copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on labels: writes wait while it rewrites labels (time grows with the table)
 #1 + add column labels.slug
       slug text default lower('ABC')
+      ! table rewrite: labels.slug: adding a column with an expression default copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on labels: writes wait while it rewrites labels (time grows with the table)
 
 Plan: 2 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=COPY, LOCK=SHARED on labels: writes wait while it rewrites labels (time grows with the table)
 ALTER TABLE `labels` ADD COLUMN `code` TEXT DEFAULT ('a' || 'b');
 
 -- #1
+-- lock: ALGORITHM=COPY, LOCK=SHARED on labels: writes wait while it rewrites labels (time grows with the table)
 ALTER TABLE `labels` ADD COLUMN `slug` TEXT DEFAULT (lower('ABC'));

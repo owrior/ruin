@@ -4,12 +4,16 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (data_upsert))"
 ---
 #0 + add column plans.tier
       tier varchar(20)
+      lock: ALGORITHM=INSTANT on plans: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #1 + add column plans.ratio
       ratio real
+      lock: ALGORITHM=INSTANT on plans: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #2 + add column plans.launch_day
       launch_day date
+      lock: ALGORITHM=INSTANT on plans: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #3 + add column plans.settings
       settings json
+      lock: ALGORITHM=INSTANT on plans: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #4 ~ row plans[pro]
       monthly_credits: 30000 -> 40000
       tier: (new column) -> "paid"

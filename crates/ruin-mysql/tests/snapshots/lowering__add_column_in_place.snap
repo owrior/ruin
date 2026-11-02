@@ -1,20 +1,26 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add column users.nickname
       nickname varchar(255)
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #1 + add column users.karma
       karma int not null default 0
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #2 + create index users_nickname_idx on users (nickname)  (after #0, #1)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 
 Plan: 3 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 ALTER TABLE `users` ADD COLUMN `nickname` VARCHAR(255);
 
 -- #1
+-- lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 ALTER TABLE `users` ADD COLUMN `karma` INT NOT NULL DEFAULT 0;
 
 -- #2
+-- lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 CREATE INDEX `users_nickname_idx` ON `users` (`nickname`);

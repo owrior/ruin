@@ -4,10 +4,21 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enum_check_names))"
 ---
 #0 ~ widen check a_b_c_enum_662f0bbb on a
       `b_c` IN ('a', 'b') -> `b_c` IN ('a', 'b', 'c')
+      lock: ALGORITHM=COPY, LOCK=SHARED on a: writes wait while it rewrites a (time grows with the table)
 #1 ~ widen check a_b_c_enum_0c1d18f5 on a_b
       `c` IN ('a', 'b') -> `c` IN ('a', 'b', 'c')
+      lock: ALGORITHM=COPY, LOCK=SHARED on a_b: writes wait while it rewrites a_b (time grows with the table)
 #2 ~ widen check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20 on tttttttttttttttttttttttttttttttttttttttt
       `ccccccccccccccccccccccccc` IN ('a', 'b') -> `ccccccccccccccccccccccccc` IN ('a', 'b', 'c')
+      lock: ALGORITHM=COPY, LOCK=SHARED on tttttttttttttttttttttttttttttttttttttttt: writes wait while it rewrites tttttttttttttttttttttttttttttttttttttttt (time grows with the table)
+
+Linked steps:
+  widen check a_b_c_enum_662f0bbb on a (#0)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
+  widen check a_b_c_enum_0c1d18f5 on a_b (#1)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
+  widen check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20 on tttttttttttttttttttttttttttttttttttttttt (#2)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
 
 Plan: 0 to add, 3 to change, 0 to destroy.
 

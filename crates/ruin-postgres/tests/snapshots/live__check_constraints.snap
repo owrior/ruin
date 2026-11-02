@@ -4,18 +4,33 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (check_constraints))"
 ---
 #0 + add column accounts.credit
       credit int not null default 0
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 #1 + add check balance_non_negative on accounts  (after #0)
       balance >= 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check balance_non_negative
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
 #2 + add check credit_non_negative on accounts  (after #0)
       credit >= 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check credit_non_negative
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
 #3 + add check kind_known on accounts  (after #0)
       kind IN ('a', 'b')
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check kind_known
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+
+Linked steps:
+  add check balance_non_negative on accounts (#1)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
+  add check credit_non_negative on accounts (#2)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
+  add check kind_known on accounts (#3)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 4 to add, 0 to change, 0 to destroy.
 

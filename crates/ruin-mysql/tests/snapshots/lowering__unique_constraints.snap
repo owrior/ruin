@@ -1,9 +1,10 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add unique users_email_key on users (email)
       ! may fail: users: fails if existing rows have duplicate (email)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 #1 + create table invites  (after #0)
       id int not null
       inviter_email varchar(255)
@@ -11,6 +12,7 @@ expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sq
 Plan: 2 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 ALTER TABLE `users` ADD CONSTRAINT `users_email_key` UNIQUE (`email`);
 
 -- #1

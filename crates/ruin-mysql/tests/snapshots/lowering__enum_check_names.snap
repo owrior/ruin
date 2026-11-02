@@ -1,24 +1,30 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add check a_b_c_enum_662f0bbb on a
       `b_c` IN ('a', 'b', 'c')
       ! may fail: a: fails if existing rows violate check a_b_c_enum_662f0bbb
+      lock: ALGORITHM=COPY, LOCK=SHARED on a: writes wait while it rewrites a (time grows with the table)
 #1 + add check a_b_c_enum_0c1d18f5 on a_b
       `c` IN ('a', 'b', 'c')
       ! may fail: a_b: fails if existing rows violate check a_b_c_enum_0c1d18f5
+      lock: ALGORITHM=COPY, LOCK=SHARED on a_b: writes wait while it rewrites a_b (time grows with the table)
 #2 + add check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20 on tttttttttttttttttttttttttttttttttttttttt
       `ccccccccccccccccccccccccc` IN ('a', 'b', 'c')
       ! may fail: tttttttttttttttttttttttttttttttttttttttt: fails if existing rows violate check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20
+      lock: ALGORITHM=COPY, LOCK=SHARED on tttttttttttttttttttttttttttttttttttttttt: writes wait while it rewrites tttttttttttttttttttttttttttttttttttttttt (time grows with the table)
 
 Plan: 3 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=COPY, LOCK=SHARED on a: writes wait while it rewrites a (time grows with the table)
 ALTER TABLE `a` ADD CONSTRAINT `a_b_c_enum_662f0bbb` CHECK (`b_c` IN ('a', 'b', 'c'));
 
 -- #1
+-- lock: ALGORITHM=COPY, LOCK=SHARED on a_b: writes wait while it rewrites a_b (time grows with the table)
 ALTER TABLE `a_b` ADD CONSTRAINT `a_b_c_enum_0c1d18f5` CHECK (`c` IN ('a', 'b', 'c'));
 
 -- #2
+-- lock: ALGORITHM=COPY, LOCK=SHARED on tttttttttttttttttttttttttttttttttttttttt: writes wait while it rewrites tttttttttttttttttttttttttttttttttttttttt (time grows with the table)
 ALTER TABLE `tttttttttttttttttttttttttttttttttttttttt` ADD CONSTRAINT `tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20` CHECK (`ccccccccccccccccccccccccc` IN ('a', 'b', 'c'));

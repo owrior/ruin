@@ -1,16 +1,22 @@
 ---
 source: crates/ruin-postgres/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 - drop table posts
       ! DATA LOSS: drops table posts and all its rows
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly; its foreign keys' triggers there go too
 #1 - drop table users  (after #0)
       ! DATA LOSS: drops table users and all its rows
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 
 Plan: 0 to add, 0 to change, 2 to destroy.
 
 -- #0
+-- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
+-- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly; its foreign keys' triggers there go too
 DROP TABLE "posts";
 
 -- #1
+-- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 DROP TABLE "users";

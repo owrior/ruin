@@ -3,16 +3,28 @@ source: crates/ruin-postgres/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (rename_table_with_rebuild))"
 ---
 #0 ~ rename column members.org_id -> organization_id
+      lock: ACCESS EXCLUSIVE on members: reads and writes wait, briefly
 #1 - drop view org_names
+      lock: ACCESS EXCLUSIVE on org_names: reads and writes wait, briefly
 #2 ~ rename table orgs -> organizations  (after #1)
+      lock: ACCESS EXCLUSIVE on orgs: reads and writes wait, briefly
 #3 ~ rename column organizations.id -> org_key  (after #2, #1)
+      lock: ACCESS EXCLUSIVE on organizations: reads and writes wait, briefly
 #4 ~ alter column organizations.name  (after #2, #3, #1)
       set not null
       ! may fail: organizations.name: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on organizations: reads and writes wait while it scans organizations (time grows with the table)
 #5 + create view org_names  (after #2, #3, #4, #1)
       SELECT org_key, name FROM organizations
 
+Linked steps:
+  replace view org_names (#1, #5)
+      its query changed: dropped and created again
+
 Plan: 0 to add, 4 to change, 1 to replace, 0 to destroy.
+
+Locks held until their transaction commits:
+  #0-#5 share a transaction: ACCESS EXCLUSIVE on members (from #0; reads and writes wait), ACCESS EXCLUSIVE on org_names (from #1; reads and writes wait) and ACCESS EXCLUSIVE on orgs (from #2; reads and writes wait) are held while #4 scans organizations
 
 -- #0
 ALTER TABLE "members" RENAME COLUMN "org_id" TO "organization_id";

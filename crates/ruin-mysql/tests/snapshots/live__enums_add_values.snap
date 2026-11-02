@@ -4,11 +4,18 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enums_add_values))"
 ---
 #0 + add column posts.visibility
       visibility enum.visibility not null default 'public'
+      lock: ALGORITHM=INSTANT on posts: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #1 ~ widen check posts_status_enum_9963cdfb on posts  (after #0)
       `status` IN ('draft', 'published') -> `status` IN ('idea', 'draft', 'review', 'published')
+      lock: ALGORITHM=COPY, LOCK=SHARED on posts: writes wait while it rewrites posts (time grows with the table)
 #2 + add check posts_visibility_enum_c0f9befc on posts  (after #0)
       `visibility` IN ('public', 'private')
       ! may fail: posts: fails if existing rows violate check posts_visibility_enum_c0f9befc
+      lock: ALGORITHM=COPY, LOCK=SHARED on posts: writes wait while it rewrites posts (time grows with the table)
+
+Linked steps:
+  widen check posts_status_enum_9963cdfb on posts (#1)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
 
 Plan: 2 to add, 1 to change, 0 to destroy.
 

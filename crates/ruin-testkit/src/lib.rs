@@ -105,8 +105,15 @@ pub fn apply_converged(db: &mut dyn Database, desired: &Schema, options: &PlanOp
     plan
 }
 
-fn snapshot(plan: &Plan) -> String {
-    format!("{}\n\n{}", plan.logical.explain(), plan.physical.to_sql())
+/// A plan as `ruin plan` shows it (operations with their locks, linked steps, locks a
+/// transaction holds longer), then its SQL.
+fn snapshot(plan: &Plan, db: &dyn Database) -> String {
+    format!("{}\n\n{}", explain(plan, db), plan.physical.to_sql())
+}
+
+/// The operations of a plan as `ruin plan` shows them.
+fn explain(plan: &Plan, db: &dyn Database) -> String {
+    plan.explain(db.dialect().capabilities().transactional_ddl)
 }
 
 /// Runs one fixture and returns its plan as snapshot text.
@@ -133,7 +140,7 @@ pub fn run_fixture(db: &mut dyn Database, name: &str) -> String {
         let got = db.query_scalar(&check).unwrap().unwrap_or_default();
         assert_eq!(got.trim(), expected.trim(), "check query for {name}");
     }
-    snapshot(&plan)
+    snapshot(&plan, db)
 }
 
 /// `<stem>.<dialect>.<ext>` if the fixture has one, else `<stem>.<ext>`, read.
@@ -186,7 +193,7 @@ pub fn non_destructive_defers_drops(db: &mut dyn Database) -> String {
     let rest = ruin_core::plan(&after, &desired, db.dialect(), &PlanOptions::default()).unwrap();
     assert_eq!(rest.logical.nodes.len(), 2, "{}", rest.logical.explain());
     assert!(rest.is_destructive());
-    snapshot(&plan)
+    snapshot(&plan, db)
 }
 
 /// A saved plan is refused once the database changes underneath it.
@@ -351,7 +358,7 @@ pub fn lifecycle_rename(db: &mut dyn Database) -> String {
     let mut out = String::new();
     let mut step = |db: &mut dyn Database, stage: Stage| {
         let (plan, _) = apply_stage(db, LIFECYCLE_RENAME, "email_rename", stage).unwrap();
-        out.push_str(&format!("=== {stage}\n{}\n\n{}\n", plan.logical.explain(), plan.physical.to_sql()));
+        out.push_str(&format!("=== {stage}\n{}\n\n{}\n", explain(&plan, db), plan.physical.to_sql()));
     };
 
     step(db, Stage::Off);
@@ -486,9 +493,9 @@ pub fn sync_keeps_both_columns_current(db: &mut dyn Database) -> String {
     assert_eq!(value(db, "SELECT email FROM user_emails WHERE id = 1").as_deref(), Some("a3@example.com"));
     format!(
         "=== expand\n{}\n\n{}\n=== contract\n{}\n\n{}",
-        expand.logical.explain(),
+        explain(&expand, db),
         expand.physical.to_sql(),
-        contract.logical.explain(),
+        explain(&contract, db),
         contract.physical.to_sql()
     )
 }
@@ -548,7 +555,7 @@ pub fn recipe_rename(db: &mut dyn Database) -> String {
     stage(db, Stage::Migrate);
     let contract = stage(db, Stage::Contract);
     assert_eq!(value(db, "SELECT email FROM user_emails WHERE id = 2").as_deref(), Some("b@example.com"));
-    format!("=== expand\n{}\n=== contract\n{}", expand.logical.explain(), contract.logical.explain())
+    format!("=== expand\n{}\n=== contract\n{}", explain(&expand, db), explain(&contract, db))
 }
 
 /// The `tighten` shorthand: fill NULLs, then add NOT NULL at contract.
@@ -588,7 +595,7 @@ pub fn recipe_tighten(db: &mut dyn Database) -> String {
         "NOT NULL enforced"
     );
     assert_eq!(value(db, "SELECT status FROM posts WHERE id = 2").as_deref(), Some("live"));
-    format!("=== expand\n{}\n=== contract\n{}", expand.logical.explain(), contract.logical.explain())
+    format!("=== expand\n{}\n=== contract\n{}", explain(&expand, db), explain(&contract, db))
 }
 
 /// Position of the first node matching `pred` in a plan.
@@ -930,7 +937,7 @@ pub fn replaces_carries_constraints(db: &mut dyn Database) -> String {
     fails(db, "INSERT INTO invites (id, user_email) VALUES (2, 'nobody@x')"); // moved foreign key
     db.execute_script("INSERT INTO users (id, team, email_address) VALUES (3, 't', 'c@x')").unwrap();
     db.execute_script("INSERT INTO invites (id, user_email) VALUES (2, 'c@x')").unwrap();
-    format!("=== expand\n{}\n=== contract\n{}", expand.logical.explain(), contract.logical.explain())
+    format!("=== expand\n{}\n=== contract\n{}", explain(&expand, db), explain(&contract, db))
 }
 
 fn load_str(src: &str) -> Schema {
@@ -1492,7 +1499,7 @@ pub fn steps_run_at_their_stage(db: &mut dyn Database) -> String {
         "{}",
         plan.logical.explain()
     );
-    format!("{}\n\n{}", expand.logical.explain(), expand.physical.to_sql())
+    format!("{}\n\n{}", explain(&expand, db), expand.physical.to_sql())
 }
 
 const STEP_GATE: &str = r#"
@@ -1528,7 +1535,7 @@ pub fn step_verify_gates_leaving_its_stage(db: &mut dyn Database) -> String {
     assert_eq!(step_status(&plan, "receipts_reissued"), ruin_core::steps::Status::AwaitingGate);
 
     let (plan, _) = plan_stage(db, STEP_GATE, "receipts_v2", Stage::Contract).unwrap();
-    let snapshot = format!("{}\n\n{}", plan.logical.explain(), plan.physical.to_sql());
+    let snapshot = format!("{}\n\n{}", explain(&plan, db), plan.physical.to_sql());
     let err = gate(db, Stage::Contract).unwrap_err().to_string();
     assert!(
         err.contains("step receipts_reissued: verify does not hold, so receipts_v2 cannot leave migrate"),

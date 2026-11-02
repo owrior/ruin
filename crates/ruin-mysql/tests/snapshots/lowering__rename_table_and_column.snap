@@ -1,24 +1,36 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 ~ rename table users -> people
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly
 #1 - drop check users_email_has_at on people  (after #0)
+      lock: ALGORITHM=INSTANT on people: reads and writes wait, briefly
 #2 ~ rename column people.email -> email_address  (after #0, #1)
+      lock: ALGORITHM=INPLACE on people: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
 #3 + add check users_email_has_at on people  (after #0, #2, #1)
       email_address LIKE '%@%'
       ! may fail: people: fails if existing rows violate check users_email_has_at
+      lock: ALGORITHM=COPY, LOCK=SHARED on people: writes wait while it rewrites people (time grows with the table)
+
+Linked steps:
+  recreate check users_email_has_at on people (#1, #2, #3)
+      MySQL refuses to rename a column a check uses: the check is dropped before the rename and added again after
 
 Plan: 0 to add, 2 to change, 1 to replace, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly
 ALTER TABLE `users` RENAME TO `people`;
 
 -- #1
+-- lock: ALGORITHM=INSTANT on people: reads and writes wait, briefly
 ALTER TABLE `people` DROP CHECK `users_email_has_at`;
 
 -- #2
+-- lock: ALGORITHM=INPLACE on people: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
 ALTER TABLE `people` RENAME COLUMN `email` TO `email_address`;
 
 -- #3
+-- lock: ALGORITHM=COPY, LOCK=SHARED on people: writes wait while it rewrites people (time grows with the table)
 ALTER TABLE `people` ADD CONSTRAINT `users_email_has_at` CHECK (email_address LIKE '%@%');

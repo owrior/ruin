@@ -8,11 +8,13 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (data_steps))"
       1000 rows at a time, by id
       verify: SELECT count(*) = 0 FROM accounts WHERE email <> lower(email)
       ! writes data: updates accounts once on this database; each batch commits on its own, so an interrupted apply resumes
+      lock: write lock on the database: writes wait while it changes rows of accounts
 #1 > run step backfill_owners  (after #0)
       set accounts.owner_id = (SELECT min(users.id) FROM users WHERE users.account_id = accounts.id)
       where owner_id IS NULL
       2 rows at a time, by id
       ! writes data: updates accounts once on this database; each batch commits on its own, so an interrupted apply resumes
+      lock: write lock on the database: writes wait while it changes rows of accounts
 #2 > run step retire_payments_request
       # Retire payments.request (D-021)
       UPDATE capabilities SET status = 'retired' WHERE slug = 'payments.request'

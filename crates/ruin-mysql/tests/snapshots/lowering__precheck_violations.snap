@@ -1,33 +1,43 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 ~ alter column users.email
       set not null
       ! may fail: users.email: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 #1 + add unique users_email_key on users (email)  (after #0)
       ! may fail: users: fails if existing rows have duplicate (email)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 #2 + add foreign key orders_user_fk on orders(user_id) -> users(id)  (after #0, #1)
+      lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
 #3 + add check users_age_non_negative on users  (after #0)
       age >= 0
       ! may fail: users: fails if existing rows violate check users_age_non_negative
+      lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 #4 + add check users_id_positive on users  (after #0)
       id > 0
       ! may fail: users: fails if existing rows violate check users_id_positive
+      lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 
 Plan: 4 to add, 1 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 ALTER TABLE `users` MODIFY COLUMN `email` VARCHAR(255) NOT NULL;
 
 -- #1
+-- lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 ALTER TABLE `users` ADD CONSTRAINT `users_email_key` UNIQUE (`email`);
 
 -- #2
+-- lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
 ALTER TABLE `orders` ADD CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`);
 
 -- #3
+-- lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 ALTER TABLE `users` ADD CONSTRAINT `users_age_non_negative` CHECK (age >= 0);
 
 -- #4
+-- lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 ALTER TABLE `users` ADD CONSTRAINT `users_id_positive` CHECK (id > 0);

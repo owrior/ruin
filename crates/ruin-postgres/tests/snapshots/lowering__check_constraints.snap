@@ -1,49 +1,74 @@
 ---
 source: crates/ruin-postgres/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add column accounts.credit
       credit int not null default 0
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 #1 + add check balance_non_negative on accounts  (after #0)
       balance >= 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check balance_non_negative
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
 #2 + add check credit_non_negative on accounts  (after #0)
       credit >= 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check credit_non_negative
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
 #3 + add check kind_known on accounts  (after #0)
       kind IN ('a', 'b')
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check kind_known
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+
+Linked steps:
+  add check balance_non_negative on accounts (#1)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
+  add check credit_non_negative on accounts (#2)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
+  add check kind_known on accounts (#3)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 4 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" ADD COLUMN "credit" integer NOT NULL DEFAULT 0;
 
 -- #1
+-- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" DROP CONSTRAINT IF EXISTS "balance_non_negative";
+-- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" ADD CONSTRAINT "balance_non_negative" CHECK (balance >= 0) NOT VALID;
 -- (runs outside transaction)
+-- lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
 DO $ruin$ BEGIN ALTER TABLE "accounts" VALIDATE CONSTRAINT "balance_non_negative"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "accounts" DROP CONSTRAINT "balance_non_negative"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
 SELECT count(*) FROM pg_constraint WHERE conrelid = '"accounts"'::regclass AND conname = 'balance_non_negative';
 
 -- #2
+-- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" DROP CONSTRAINT IF EXISTS "credit_non_negative";
+-- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" ADD CONSTRAINT "credit_non_negative" CHECK (credit >= 0) NOT VALID;
 -- (runs outside transaction)
+-- lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
 DO $ruin$ BEGIN ALTER TABLE "accounts" VALIDATE CONSTRAINT "credit_non_negative"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "accounts" DROP CONSTRAINT "credit_non_negative"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
 SELECT count(*) FROM pg_constraint WHERE conrelid = '"accounts"'::regclass AND conname = 'credit_non_negative';
 
 -- #3
+-- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" DROP CONSTRAINT IF EXISTS "kind_known";
+-- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" ADD CONSTRAINT "kind_known" CHECK (kind IN ('a', 'b')) NOT VALID;
 -- (runs outside transaction)
+-- lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
 DO $ruin$ BEGIN ALTER TABLE "accounts" VALIDATE CONSTRAINT "kind_known"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "accounts" DROP CONSTRAINT "kind_known"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)

@@ -1683,3 +1683,51 @@ fn feature_values_are_published_for_applications() {
     assert!(out.lines().next().unwrap().ends_with("prod") && !out.contains("dev"), "{out}");
     assert!(stderr(&ruin(&dir, &["features", "-e", "qa"])).contains("environment `qa` is not defined"));
 }
+
+/// Plans name the operations that belong together and what each locks; `-v` adds every
+/// statement's locks to the SQL, and saved plans work their locks out again (a file from before
+/// locks were recorded still applies).
+#[test]
+fn plans_explain_linked_steps_and_locks() {
+    let table = |check: &str| {
+        format!(
+            r#"table "orders" {{
+  column "id" {{ type = int }}
+  column "status" {{ type = varchar(20) }}
+  primary_key {{ columns = [column.id] }}
+  check "status_known" {{ expr = sql("{check}") }}
+}}
+view "open_orders" {{ sql = "SELECT id FROM orders WHERE status = 'open'" }}
+"#
+        )
+    };
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n";
+    let dir = project("explain-locks", toml, &table("status IN ('open', 'paid')"));
+    ok(&dir, &["apply", "--auto-approve"]);
+    std::fs::write(dir.join("schema/s.hcl"), table("status IN ('open', 'paid', 'void')")).unwrap();
+
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("lock: write lock on the database: writes wait while it rewrites orders"), "{out}");
+    assert!(out.contains("Linked steps:\n  rebuild table orders (#0, #1, #2)"), "{out}");
+    assert!(out.contains("Note: SQLite applies the plan in one transaction"), "{out}");
+    assert!(!out.contains("-- lock:"), "{out}");
+
+    let verbose = ok(&dir, &["plan", "-v"]);
+    assert!(
+        verbose.contains("-- lock: write lock on the database: writes wait while it rewrites orders"),
+        "{verbose}"
+    );
+
+    ok(&dir, &["plan", "--out", "plan.json"]);
+    let saved = std::fs::read_to_string(dir.join("plan.json")).unwrap();
+    assert!(saved.contains("\"locks\"") && saved.contains("\"groups\""), "{saved}");
+    // As a file written before plans recorded locks and linked steps.
+    let mut json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    json["logical"].as_object_mut().unwrap().remove("groups");
+    for step in json["physical"]["steps"].as_array_mut().unwrap() {
+        step.as_object_mut().unwrap().remove("locks");
+    }
+    std::fs::write(dir.join("plan.json"), json.to_string()).unwrap();
+    let applied = ok(&dir, &["apply", "plan.json"]);
+    assert!(applied.contains("lock: write lock on the database"), "{applied}");
+}

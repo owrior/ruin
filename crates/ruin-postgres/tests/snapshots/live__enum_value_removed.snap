@@ -7,6 +7,11 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_removed))"
       converts posts.status
       ! may fail: enum post_status: rows still using "archived" fail to convert
       ! table rewrite: posts.status is converted to the new enum
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it rewrites posts (time grows with the table)
+
+Linked steps:
+  recreate enum post_status (#0)
+      Postgres can't remove or reorder enum values: the type is renamed, the new one created, each column converted through text (defaults dropped and restored around it), then the old type dropped
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::locks::Lock;
 use crate::logical::{Hazard, LogicalOp, LogicalPlan};
 use crate::physical::{ExecReport, PhysicalPlan, Statement, Step};
 use crate::schema::Schema;
@@ -117,22 +118,59 @@ pub trait Dialect: SqlWriter {
         None
     }
 
+    /// What the one statement [`lower_standard`] lowers `op` to locks on this engine and version
+    /// (see [`crate::locks`]). Operations it lowers to several statements are asked about one
+    /// change at a time (an `AlterColumn` changing only the type, say); a dialect's own lowerings
+    /// attach their statements' locks themselves.
+    fn locks(&self, _op: &LogicalOp) -> Vec<Lock> {
+        Vec::new()
+    }
+
+    /// Locks `op` takes beyond [`Dialect::locks`] that depend on the schema it runs against
+    /// (`current`, with the plan's renames applied): say, another table whose foreign key uses a
+    /// column whose type changes. Added to the operation's longest statement by
+    /// [`crate::locks::add_schema_locks`].
+    fn schema_locks(&self, _op: &LogicalOp, _current: &Schema) -> Vec<Lock> {
+        Vec::new()
+    }
+
+    /// What applies to every lock a plan on this engine takes (lock queues, metadata locks), shown
+    /// once under a plan that takes any.
+    fn lock_note(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Why this engine runs `op` as the statements it does, when they need explaining (a check
+    /// added under a temporary name and swapped in, say). Shown with the plan's linked steps.
+    fn explain_lowering(&self, _op: &LogicalOp) -> Option<String> {
+        None
+    }
+
     /// Statements for one operation. Override to handle dialect-only operations (e.g. table
     /// rebuilds) and delegate the rest to [`lower_standard`].
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
         lower_standard(self, op)
     }
 
-    /// Lowers an optimized, ordered logical plan to concrete statements.
+    /// Lowers an optimized, ordered logical plan to concrete statements. Locks on tables and
+    /// views from the point the plan creates them are dropped: nothing else uses them yet.
     fn lower(&self, plan: &LogicalPlan) -> Result<PhysicalPlan> {
+        let mut created: Vec<&str> = Vec::new();
         let mut steps = Vec::new();
         for (id, node) in plan.nodes.iter().enumerate() {
-            for stmt in self.lower_op(&node.op)? {
+            match &node.op {
+                LogicalOp::CreateTable { table } => created.push(&table.name),
+                LogicalOp::CreateView { view } => created.push(&view.name),
+                _ => {}
+            }
+            for mut stmt in self.lower_op(&node.op)? {
+                stmt.locks.retain(|l| !created.contains(&l.table.as_str()));
                 steps.push(Step {
                     node: id,
                     sql: stmt.sql,
                     transactional: stmt.transactional,
                     kind: stmt.kind,
+                    locks: stmt.locks,
                 });
             }
         }

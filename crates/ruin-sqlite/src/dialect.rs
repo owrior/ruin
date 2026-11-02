@@ -1,4 +1,5 @@
 use ruin_core::lifecycle::BackfillSource;
+use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::LogicalOp;
 use ruin_core::physical::Statement;
 use ruin_core::schema::{Column, Schema, SyncTrigger, Table};
@@ -314,9 +315,53 @@ impl Dialect for SqliteDialect {
         }
     }
 
+    /// Every write takes the database's write lock, held until the plan's single transaction
+    /// commits (<https://www.sqlite.org/lockingv3.html>, <https://www.sqlite.org/wal.html>); what
+    /// differs is how long each statement takes. `DROP COLUMN` rewrites every row
+    /// (<https://www.sqlite.org/lang_altertable.html#altertabdropcol>). Tables the plan creates
+    /// need no mention (see `Dialect::lower`), and neither do reference rows (a row each).
+    fn locks(&self, op: &LogicalOp) -> Vec<Lock> {
+        use Duration::{Brief, Build, Rewrite, Rows, Scan};
+        let duration = match op {
+            LogicalOp::DropColumn { .. } | LogicalOp::RebuildTable { .. } => Rewrite,
+            LogicalOp::CreateIndex { .. } => Build,
+            LogicalOp::Backfill { .. } => Rows,
+            LogicalOp::RunStep { step, .. }
+                if matches!(step.action, ruin_core::steps::Action::Set { .. }) =>
+            {
+                Rows
+            }
+            LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } => Scan,
+            LogicalOp::DropTable { .. }
+            | LogicalOp::RenameTable { .. }
+            | LogicalOp::RenameColumn { .. }
+            | LogicalOp::AddColumn { .. }
+            | LogicalOp::DropIndex { .. }
+            | LogicalOp::DropView { .. }
+            | LogicalOp::CreateSync { .. }
+            | LogicalOp::DropSync { .. } => Brief,
+            _ => return Vec::new(),
+        };
+        let table = match op {
+            LogicalOp::RenameTable { from, .. } => from.as_str(),
+            other => other.table_name(),
+        };
+        vec![write_lock(table, duration)]
+    }
+
+    fn lock_note(&self) -> Option<&'static str> {
+        Some(
+            "SQLite applies the plan in one transaction holding the database's write lock: other connections'              writes wait (up to their busy timeout) until it commits. In WAL mode reads continue throughout; in              rollback-journal mode they wait while SQLite writes to the database file (at commit, or earlier when              the changes outgrow its page cache, as a large copy does).",
+        )
+    }
+
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
         if let LogicalOp::CreateSync { sync } = op {
-            return Ok(self.create_sync(sync)?.into_iter().map(Statement::from).collect());
+            return Ok(self
+                .create_sync(sync)?
+                .into_iter()
+                .map(|sql| Statement::from(sql).locks(self.locks(op)))
+                .collect());
         }
         if let LogicalOp::DropSync { sync } = op {
             return Ok(SYNC_SUFFIXES
@@ -326,6 +371,7 @@ impl Dialect for SqliteDialect {
                         "DROP TRIGGER IF EXISTS {}",
                         self.quote_ident(&format!("{}{suffix}", sync.name))
                     ))
+                    .locks(self.locks(op))
                 })
                 .collect());
         }
@@ -340,27 +386,43 @@ impl Dialect for SqliteDialect {
         };
         // https://www.sqlite.org/lang_altertable.html#otheralter
         let tmp = format!("{REBUILD_PREFIX}{}", to.name);
-        let mut sql = vec![self.create_table(to, &tmp)?];
+        let brief = |sql: String| Statement::from(sql).lock(write_lock(&to.name, Duration::Brief));
+        let mut sql = vec![brief(self.create_table(to, &tmp)?)];
         let shared: Vec<String> =
             to.columns.keys().filter(|c| from.columns.contains_key(*c)).cloned().collect();
         if !shared.is_empty() {
             let cols = self.quote_list(&shared);
-            sql.push(format!(
-                "INSERT INTO {} ({cols}) SELECT {cols} FROM {}",
-                self.quote_ident(&tmp),
-                self.quote_ident(&from.name)
-            ));
+            sql.push(
+                Statement::from(format!(
+                    "INSERT INTO {} ({cols}) SELECT {cols} FROM {}",
+                    self.quote_ident(&tmp),
+                    self.quote_ident(&from.name)
+                ))
+                .lock(write_lock(&to.name, Duration::Rewrite)),
+            );
         }
-        sql.push(self.drop_table(&from.name));
-        sql.push(format!("ALTER TABLE {} RENAME TO {}", self.quote_ident(&tmp), self.quote_ident(&to.name)));
+        sql.push(brief(self.drop_table(&from.name)));
+        sql.push(brief(format!(
+            "ALTER TABLE {} RENAME TO {}",
+            self.quote_ident(&tmp),
+            self.quote_ident(&to.name)
+        )));
         for index in to.indexes.values() {
-            sql.push(self.create_index(&to.name, index));
+            sql.push(
+                Statement::from(self.create_index(&to.name, index))
+                    .lock(write_lock(&to.name, Duration::Build)),
+            );
         }
         // Dropping the old table dropped the user's triggers on it; re-create them as stored
         // (the optimizer refuses rebuilds where that SQL may no longer fit).
-        sql.extend(from.triggers.values().cloned());
-        Ok(sql.into_iter().map(Statement::from).collect())
+        sql.extend(from.triggers.values().cloned().map(brief));
+        Ok(sql)
     }
+}
+
+/// SQLite's database-wide write lock, taken by a statement working on `table`.
+fn write_lock(table: &str, duration: Duration) -> Lock {
+    Lock::database(table, "write lock", Blocks::Writes, duration)
 }
 
 /// SQLite needs one trigger per event; each sync trigger is up to three, named with these.

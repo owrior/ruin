@@ -4,12 +4,16 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (data_upsert))"
 ---
 #0 + add column plans.tier
       tier varchar(20)
+      lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 #1 + add column plans.ratio
       ratio real
+      lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 #2 + add column plans.launch_day
       launch_day date
+      lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 #3 + add column plans.settings
       settings json
+      lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 #4 ~ row plans[pro]
       monthly_credits: 30000 -> 40000
       tier: (new column) -> "paid"

@@ -5,26 +5,48 @@ expression: "$crate :: recipe_rename(& mut * db)"
 === expand
 #0 ~ alter column users.email  [email_rename]
       drop not null
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #1 + add column users.email_address  [email_rename]
       email_address text
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #2 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
+      lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
 #3 ~ backfill users.email_address  (after #1, #2)  [email_rename]
       from email, where email_address is null, 1000 rows at a time
+      lock: ROW EXCLUSIVE on users: writes to those rows wait while it changes rows of users; one batch at a time, each committed on its own
+
+Linked steps:
+  lifecycle email_rename: off -> expand (#0, #1, #2, #3)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
 
 Plan: 2 to add, 2 to change, 0 to destroy.
 === contract
 #0 - drop view user_emails  [email_rename]
+      lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
 #1 ? verify users.email_address has no NULL rows  (after #0)  [email_rename]
       required before it is tightened
+      lock: ACCESS SHARE on users: reads and writes continue while it scans users (time grows with the table)
 #2 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0, #1)  [email_rename]
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #3 ~ alter column users.email_address  (after #2, #0, #1)  [email_rename]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
 #4 - drop column users.email  (after #2, #0, #1)  [email_rename]
       ! DATA LOSS: drops column users.email
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #5 + create view user_emails  (after #3, #4, #2, #0, #1)  [email_rename]
       SELECT id, email_address AS email FROM users
 
+Linked steps:
+  replace view user_emails (#0, #5)
+      its query changed: dropped and created again
+  lifecycle email_rename: migrate -> contract (#0, #1, #2, #3, #4, #5)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
 Plan: 0 to add, 1 to change, 1 to replace, 2 to destroy.
+
+Locks held until their transaction commits:
+  #0-#5 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) is held while #1 scans users and #3 scans users

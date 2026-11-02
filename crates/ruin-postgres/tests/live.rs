@@ -676,3 +676,123 @@ fn type_changes_are_prechecked_from_16() {
         assert!(text.contains("Not pre-checked:\n  -      t: n from text to int: postgres"), "{text}");
     }
 }
+
+/// Postgres' table lock modes, weakest first, as `pg_locks` names them.
+const PG_MODES: [&str; 8] = [
+    "AccessShareLock",
+    "RowShareLock",
+    "RowExclusiveLock",
+    "ShareUpdateExclusiveLock",
+    "ShareLock",
+    "ShareRowExclusiveLock",
+    "ExclusiveLock",
+    "AccessExclusiveLock",
+];
+
+/// `pg_locks`' name for a mode as plans write it (`ACCESS EXCLUSIVE` -> `AccessExclusiveLock`),
+/// and its place in [`PG_MODES`].
+fn pg_lock_mode(mode: &str) -> (String, usize) {
+    let words: String = mode.split(' ').map(|w| w[..1].to_string() + &w[1..].to_lowercase()).collect();
+    let name = format!("{words}Lock");
+    let strength = PG_MODES.iter().position(|m| *m == name).unwrap_or_else(|| panic!("unknown mode {mode}"));
+    (name, strength)
+}
+
+/// Every fixture's plan, run one statement at a time, each in its own transaction: Postgres holds
+/// the locks each statement declares, and on the tables and views that existed before the plan
+/// none stronger than the strongest it declares there (row reads and writes aside).
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn declared_locks_match_pg_locks() {
+    use ruin_core::physical::StepKind;
+    use ruin_core::{PlanOptions, plan};
+    let mut checked = 0;
+    for name in ruin_testkit::fixture_names() {
+        let dir = ruin_testkit::fixtures_dir().join(&name);
+        // Plans meant to be refused.
+        if dir.join("prechecks.expected").exists() {
+            continue;
+        }
+        let mut db = fresh_db();
+        ruin_testkit::apply_converged(
+            &mut *db,
+            &ruin_testkit::load(&dir.join("from.hcl")),
+            &PlanOptions::default(),
+        );
+        if let Ok(seed) = std::fs::read_to_string(dir.join("seed.sql")) {
+            db.execute_script(&seed).unwrap();
+        }
+        let desired = ruin_testkit::load(&dir.join("to.hcl"));
+        let current = ruin_core::state::current_state_for(&mut *db, &desired).unwrap();
+        let existing: Vec<String> = current.tables.keys().chain(current.views.keys()).cloned().collect();
+        let plan = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+        for step in &plan.physical.steps {
+            let alone = PhysicalPlan { dialect: plan.physical.dialect.clone(), steps: vec![step.clone()] };
+            match step.kind {
+                StepKind::Data { .. } => continue,
+                // Batches, and what can't run in a transaction block: run as the plan would.
+                StepKind::Batched => {
+                    db.execute(&alone).unwrap();
+                    continue;
+                }
+                _ if !step.transactional && step.sql.contains("CONCURRENTLY") => {
+                    db.execute(&alone).unwrap();
+                    continue;
+                }
+                _ => {}
+            }
+            // Names as they were before the statement (it may drop or rename the relation).
+            let names = db
+                .query_rows(
+                    "SELECT oid::text, relname FROM pg_class WHERE relkind IN ('r', 'v') \
+                     AND relnamespace = current_schema()::regnamespace",
+                )
+                .unwrap();
+            db.execute_script("BEGIN").unwrap();
+            match step.kind {
+                StepKind::Check { .. } => {
+                    db.query_scalar(&step.sql).unwrap_or_else(|e| panic!("{name}: {}: {e}", step.sql));
+                }
+                _ => db.execute_script(&step.sql).unwrap_or_else(|e| panic!("{name}: {}: {e}", step.sql)),
+            }
+            let held = db
+                .query_rows(
+                    "SELECT relation::oid::text, mode FROM pg_locks \
+                     WHERE pid = pg_backend_pid() AND granted AND relation IS NOT NULL",
+                )
+                .unwrap();
+            db.execute_script("COMMIT").unwrap();
+            let held: Vec<(String, String)> = held
+                .into_iter()
+                .filter_map(|r| {
+                    let name = names.iter().find(|n| n[0] == r[0])?[1].clone()?;
+                    Some((name, r[1].clone()?))
+                })
+                .collect();
+            for lock in &step.locks {
+                let (mode, _) = pg_lock_mode(&lock.mode);
+                assert!(
+                    held.contains(&(lock.table.clone(), mode.clone())),
+                    "{name}: `{}` declares {mode} on {} but holds {held:?}",
+                    step.sql,
+                    lock.table
+                );
+            }
+            for (table, mode) in held.iter().filter(|(t, _)| existing.contains(t)) {
+                let strength = PG_MODES.iter().position(|m| m == mode).unwrap();
+                let declared =
+                    step.locks.iter().filter(|l| &l.table == table).map(|l| pg_lock_mode(&l.mode).1).max();
+                // Reading and writing rows (up to ROW EXCLUSIVE) waits for no one at the table
+                // level; reference rows don't declare it.
+                assert!(
+                    strength <= 2 || declared.is_some_and(|d| d >= strength),
+                    "{name}: `{}` holds {mode} on {table} but declares {:?}",
+                    step.sql,
+                    step.locks
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 50, "only {checked} statements checked");
+}

@@ -5,9 +5,19 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (check_widen_in_list))
 #0 ~ widen check orders_priority_known on orders
       priority = 1 OR priority = 2 -> priority IN (1, 2, 3)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
 #1 ~ widen check orders_status_known on orders
       status IN ('new', 'paid') -> status IN ('new', 'paid', 'shipped')
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+
+Linked steps:
+  widen check orders_priority_known on orders (#0)
+      the new expression is added NOT VALID under a temporary name (new writes are checked at once), validated without blocking writes, then the old check is dropped and the new one renamed in one transaction: the table is always covered by a validated check
+  widen check orders_status_known on orders (#1)
+      the new expression is added NOT VALID under a temporary name (new writes are checked at once), validated without blocking writes, then the old check is dropped and the new one renamed in one transaction: the table is always covered by a validated check
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 

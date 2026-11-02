@@ -1,34 +1,50 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 - drop view user_emails
+      lock: metadata lock on user_emails: reads and writes wait, briefly
 #1 - drop check users_email_has_at on users  (after #0)
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly
 #2 ~ rename column users.email -> email_address  (after #0, #1)
+      lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
 #3 ~ alter column users.email_address  (after #2, #0, #1)
       set not null
       ! may fail: users.email_address: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 #4 + add check users_email_has_at on users  (after #2, #3, #0, #1)
       email_address LIKE '%@%'
       ! may fail: users: fails if existing rows violate check users_email_has_at
+      lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 #5 + create view user_emails  (after #2, #3, #0, #1, #4)
       SELECT id, email_address FROM users
+
+Linked steps:
+  replace view user_emails (#0, #5)
+      its query changed: dropped and created again
+  recreate check users_email_has_at on users (#1, #2, #4)
+      MySQL refuses to rename a column a check uses: the check is dropped before the rename and added again after
 
 Plan: 0 to add, 2 to change, 2 to replace, 0 to destroy.
 
 -- #0
+-- lock: metadata lock on user_emails: reads and writes wait, briefly
 DROP VIEW `user_emails`;
 
 -- #1
+-- lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly
 ALTER TABLE `users` DROP CHECK `users_email_has_at`;
 
 -- #2
+-- lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
 ALTER TABLE `users` RENAME COLUMN `email` TO `email_address`;
 
 -- #3
+-- lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 ALTER TABLE `users` MODIFY COLUMN `email_address` VARCHAR(255) NOT NULL;
 
 -- #4
+-- lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 ALTER TABLE `users` ADD CONSTRAINT `users_email_has_at` CHECK (email_address LIKE '%@%');
 
 -- #5

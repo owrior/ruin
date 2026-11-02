@@ -11,6 +11,11 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (check_constraints))"
       ! may fail: accounts: fails if existing rows violate check balance_non_negative
       ! may fail: accounts: fails if existing rows violate check credit_non_negative
       ! may fail: accounts: fails if existing rows violate check kind_known
+      lock: write lock on the database: writes wait while it rewrites accounts (time grows with the table)
+
+Linked steps:
+  rebuild table accounts (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

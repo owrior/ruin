@@ -1,29 +1,37 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add column accounts.credit
       credit int not null default 0
+      lock: ALGORITHM=INSTANT on accounts: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #1 + add check balance_non_negative on accounts  (after #0)
       balance >= 0
       ! may fail: accounts: fails if existing rows violate check balance_non_negative
+      lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
 #2 + add check credit_non_negative on accounts  (after #0)
       credit >= 0
       ! may fail: accounts: fails if existing rows violate check credit_non_negative
+      lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
 #3 + add check kind_known on accounts  (after #0)
       kind IN ('a', 'b')
       ! may fail: accounts: fails if existing rows violate check kind_known
+      lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
 
 Plan: 4 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INSTANT on accounts: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 ALTER TABLE `accounts` ADD COLUMN `credit` INT NOT NULL DEFAULT 0;
 
 -- #1
+-- lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
 ALTER TABLE `accounts` ADD CONSTRAINT `balance_non_negative` CHECK (balance >= 0);
 
 -- #2
+-- lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
 ALTER TABLE `accounts` ADD CONSTRAINT `credit_non_negative` CHECK (credit >= 0);
 
 -- #3
+-- lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table)
 ALTER TABLE `accounts` ADD CONSTRAINT `kind_known` CHECK (kind IN ('a', 'b'));

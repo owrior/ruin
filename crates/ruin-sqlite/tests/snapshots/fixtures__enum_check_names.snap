@@ -5,12 +5,23 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enum_check_names))"
 #0 ± rebuild table a
       + check a_b_c_enum_662f0bbb: "b_c" IN ('a', 'b', 'c')
       ! table rewrite: a is recreated and its rows copied
+      lock: write lock on the database: writes wait while it rewrites a (time grows with the table)
 #1 ± rebuild table a_b
       + check a_b_c_enum_0c1d18f5: "c" IN ('a', 'b', 'c')
       ! table rewrite: a_b is recreated and its rows copied
+      lock: write lock on the database: writes wait while it rewrites a_b (time grows with the table)
 #2 ± rebuild table tttttttttttttttttttttttttttttttttttttttt
       + check tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20: "ccccccccccccccccccccccccc" IN ('a', 'b', 'c')
       ! table rewrite: tttttttttttttttttttttttttttttttttttttttt is recreated and its rows copied
+      lock: write lock on the database: writes wait while it rewrites tttttttttttttttttttttttttttttttttttttttt (time grows with the table)
+
+Linked steps:
+  rebuild table a (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+  rebuild table a_b (#1)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+  rebuild table tttttttttttttttttttttttttttttttttttttttt (#2)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 0 to add, 3 to change, 0 to destroy.
 

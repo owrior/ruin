@@ -12,8 +12,11 @@ fn run(name: &str) {
     let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
     // `from`'s data blocks stand for the rows already there, as in `ruin diff`.
     ruin_core::data::assume_applied(&mut from, &to).unwrap();
-    let plan = plan(&from, &to, &PostgresDialect::default(), &PlanOptions::default()).unwrap();
-    insta::assert_snapshot!(name, format!("{}\n\n{}", plan.logical.explain(), plan.physical.to_sql()));
+    let dialect = PostgresDialect::default();
+    let plan = plan(&from, &to, &dialect, &PlanOptions::default()).unwrap();
+    // In full, as `ruin plan -v` shows it: each statement with the locks it takes.
+    let explained = plan.explain(ruin_core::Dialect::capabilities(&dialect).transactional_ddl);
+    insta::assert_snapshot!(name, format!("{explained}\n\n{}", plan.physical.to_sql_with_locks()));
 }
 
 #[test]

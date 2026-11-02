@@ -6,20 +6,25 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (narrow_types))"
       type varchar(20) -> varchar(5)
       ! DATA LOSS: t.name: changing varchar(20) to varchar(5): longer values are truncated
       ! table rewrite: t.name: changing varchar(20) to varchar(5) rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 #1 ~ alter column t.price
       type decimal(10, 4) -> decimal(10, 2)
       ! DATA LOSS: t.price: changing decimal(10, 4) to decimal(10, 2): values are rounded to the new scale
       ! table rewrite: t.price: changing decimal(10, 4) to decimal(10, 2) rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 #2 ~ alter column t.n
       type bigint -> int
       ! may fail: t.n: changing bigint to int: fails if a value is out of range
       ! table rewrite: t.n: changing bigint to int rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 #3 ~ alter column t.code
       type text -> int
       ! may fail: t.code: changing text to int: fails if an existing value does not convert
       ! table rewrite: t.code: changing text to int rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 #4 ~ alter column t.wide
       type varchar(5) -> varchar(20)
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 
 Plan: 0 to add, 5 to change, 0 to destroy.
 

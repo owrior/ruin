@@ -5,14 +5,23 @@ expression: "$crate :: recipe_tighten(& mut * db)"
 === expand
 #0 ~ backfill posts.status  [status_required]
       = 'draft', where status is null, 1000 rows at a time
+      lock: write lock on the database: writes wait while it changes rows of posts
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 === contract
 #0 ? verify posts.status has no NULL rows  [status_required]
       required before it is tightened
+      lock: write lock on the database: writes wait while it scans posts (time grows with the table)
 #1 ± rebuild table posts  (after #0)  [status_required]
       ~ status: set not null
       ! table rewrite: posts is recreated and its rows copied
       ! may fail: posts.status: fails if any row is NULL
+      lock: write lock on the database: writes wait while it rewrites posts (time grows with the table)
+
+Linked steps:
+  lifecycle status_required: migrate -> contract (#0, #1)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+  rebuild table posts (#1)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 0 to add, 1 to change, 0 to destroy.

@@ -1,21 +1,27 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add column t.path
       path varchar(50) default 'O''Brien \ C:\temp\new'
+      lock: ALGORITHM=INSTANT on t: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #1 + add column t.amount
       amount decimal(10, 2) not null default 0
+      lock: ALGORITHM=INSTANT on t: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #2 + add column t.delta
       delta decimal(8, 3) default -12.5
+      lock: ALGORITHM=INSTANT on t: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 
 Plan: 3 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INSTANT on t: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 ALTER TABLE `t` ADD COLUMN `path` VARCHAR(50) DEFAULT 'O''Brien \\ C:\\temp\\new';
 
 -- #1
+-- lock: ALGORITHM=INSTANT on t: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 ALTER TABLE `t` ADD COLUMN `amount` DECIMAL(10, 2) NOT NULL DEFAULT 0;
 
 -- #2
+-- lock: ALGORITHM=INSTANT on t: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 ALTER TABLE `t` ADD COLUMN `delta` DECIMAL(8, 3) DEFAULT -12.5;

@@ -12,10 +12,18 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (precheck_violations))
       ! may fail: users: fails if existing rows violate check users_age_non_negative
       ! may fail: users: fails if existing rows violate check users_id_positive
       ! may fail: users: fails if existing rows have duplicate (email)
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
 #1 ± rebuild table orders  (after #0)
       + foreign key (user_id) -> users(id)
       ! table rewrite: orders is recreated and its rows copied
       ! may fail: orders: fails if existing rows violate foreign key (user_id) -> users
+      lock: write lock on the database: writes wait while it rewrites orders (time grows with the table)
+
+Linked steps:
+  rebuild table users (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+  rebuild table orders (#1)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 

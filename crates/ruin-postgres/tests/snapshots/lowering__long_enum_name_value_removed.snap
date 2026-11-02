@@ -1,18 +1,25 @@
 ---
 source: crates/ruin-postgres/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 ± recreate enum eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
       (a, b, c) -> (a, b)
       converts t.v
       ! may fail: enum eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee: rows still using "c" fail to convert
       ! table rewrite: t.v is converted to the new enum
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
+
+Linked steps:
+  recreate enum eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee (#0)
+      Postgres can't remove or reorder enum values: the type is renamed, the new one created, each column converted through text (defaults dropped and restored around it), then the old type dropped
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 
 -- #0
 ALTER TYPE "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" RENAME TO "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee_3f2ca862__ruin_old";
 CREATE TYPE "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" AS ENUM ('a', 'b');
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 ALTER TABLE "t" ALTER COLUMN "v" DROP DEFAULT;
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 ALTER TABLE "t" ALTER COLUMN "v" TYPE "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" USING "v"::text::"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 DROP TYPE "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee_3f2ca862__ruin_old";

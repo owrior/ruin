@@ -7,11 +7,13 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (type_and_default_chan
       default TRUE -> 1
       ! may fail: t.flag: changing bool to int: fails if an existing value does not convert
       ! table rewrite: t.flag: changing bool to int copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 #1 ~ alter column t.n
       type int -> varchar(10)
       default 7 -> '7'
       ! DATA LOSS: t.n: changing int to varchar(10): longer values are truncated
       ! table rewrite: t.n: changing int to varchar(10) copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 

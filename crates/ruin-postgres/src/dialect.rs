@@ -1,4 +1,5 @@
 use ruin_core::lifecycle::BackfillSource;
+use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::{Hazard, LogicalOp};
 use ruin_core::physical::{Statement, StepKind};
 use ruin_core::schema::SyncTrigger;
@@ -163,11 +164,15 @@ impl PostgresDialect {
     /// the step after it fail the apply with `failure`. A validation that stops otherwise
     /// (cancelled, timed out) can leave the constraint `NOT VALID`; introspection treats that as
     /// absent, so the next plan drops it before adding it again.
+    ///
+    /// `references` is a foreign key's referenced table (`None` for a check), which the `ADD` and
+    /// the validation lock too.
     fn add_validated_separately(
         &self,
         table: &str,
         name: &str,
         clause: &str,
+        references: Option<&str>,
         failure: String,
     ) -> Vec<Statement> {
         let t = self.quote_ident(table);
@@ -177,10 +182,22 @@ impl PostgresDialect {
              foreign_key_violation THEN ALTER TABLE {t} DROP CONSTRAINT {n}; END"
         );
         let tag = dollar_tag(&body);
+        let add = match references {
+            Some(parent) => vec![
+                Lock::table(table, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Duration::Brief),
+                Lock::table(parent, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Duration::Brief),
+            ],
+            None => vec![exclusive(table, Duration::Brief)],
+        };
+        let mut validate = vec![Lock::table(table, SHARE_UPDATE_EXCLUSIVE, Blocks::Nothing, Duration::Scan)];
+        if let Some(parent) = references {
+            validate.push(Lock::table(parent, "ROW SHARE", Blocks::Nothing, Duration::Scan).during(table));
+        }
         vec![
-            Statement::from(format!("ALTER TABLE {t} DROP CONSTRAINT IF EXISTS {n}")),
-            Statement::from(format!("ALTER TABLE {t} ADD {clause} NOT VALID")),
-            Statement::non_transactional(format!("DO {tag} {body} {tag}")),
+            Statement::from(format!("ALTER TABLE {t} DROP CONSTRAINT IF EXISTS {n}"))
+                .lock(exclusive(table, Duration::Brief)),
+            Statement::from(format!("ALTER TABLE {t} ADD {clause} NOT VALID")).locks(add),
+            Statement::non_transactional(format!("DO {tag} {body} {tag}")).locks(validate),
             Statement {
                 sql: format!(
                     "SELECT count(*) FROM pg_constraint WHERE conrelid = {}::regclass AND conname = {}",
@@ -189,6 +206,7 @@ impl PostgresDialect {
                 ),
                 transactional: false,
                 kind: StepKind::Check { expect: "1".into(), message: failure },
+                locks: Vec::new(),
             },
         ]
     }
@@ -201,43 +219,58 @@ impl PostgresDialect {
     ///   automatically`), so it is dropped first and the new one set afterwards.
     /// - Enums convert through text: there is no cast between two enum types.
     /// - A new identity starts after the largest existing value, not at 1.
-    fn alter_column_all(&self, table: &str, from: &Column, to: &Column) -> Vec<String> {
+    fn alter_column_all(&self, table: &str, from: &Column, to: &Column) -> Vec<Statement> {
         let col = &to.name;
         let q = self.quote_ident(col);
         let mut out = Vec::new();
+        let brief = |sql: String| Statement::from(sql).lock(exclusive(table, Duration::Brief));
         let retype = !self.types_equivalent(&from.ty, &to.ty);
         let mut default_cleared = false;
         if from.identity && !to.identity {
-            out.push(format!("{} DROP IDENTITY IF EXISTS", self.alter_column(table, col)));
-            out.push(self.set_column_default(table, col, None));
+            out.push(brief(format!("{} DROP IDENTITY IF EXISTS", self.alter_column(table, col))));
+            out.push(brief(self.set_column_default(table, col, None)));
             default_cleared = true;
         }
         if retype {
             if from.default.is_some() && !default_cleared {
-                out.push(self.set_column_default(table, col, None));
+                out.push(brief(self.set_column_default(table, col, None)));
                 default_cleared = true;
             }
             let ty = self.render_type(&to.ty);
             let via_text = matches!(from.ty, LogicalType::Enum { .. }) && !matches!(to.ty, LogicalType::Text);
             let value = if via_text { format!("{q}::text") } else { q.clone() };
-            out.push(format!("{} TYPE {ty} USING {value}::{ty}", self.alter_column(table, col)));
+            let duration =
+                if binary_coercible(&from.ty, &to.ty) { Duration::Brief } else { Duration::Rewrite };
+            out.push(
+                Statement::from(format!("{} TYPE {ty} USING {value}::{ty}", self.alter_column(table, col)))
+                    .lock(exclusive(table, duration)),
+            );
         }
         let set_default = if default_cleared { to.default.is_some() } else { from.default != to.default };
         if set_default {
-            out.push(self.set_column_default(table, col, to.default.as_deref()));
+            out.push(brief(self.set_column_default(table, col, to.default.as_deref())));
         }
         if from.nullable != to.nullable {
-            out.push(self.set_column_nullable(table, col, to.nullable));
+            // Setting NOT NULL scans the table for NULLs (Postgres 12+ skips the scan when a
+            // validated check proves it; ruin doesn't add one).
+            let duration = if to.nullable { Duration::Brief } else { Duration::Scan };
+            out.push(
+                Statement::from(self.set_column_nullable(table, col, to.nullable))
+                    .lock(exclusive(table, duration)),
+            );
         }
         if !from.identity && to.identity {
-            out.push(format!("{} ADD {}", self.alter_column(table, col), self.identity_clause()));
+            out.push(brief(format!("{} ADD {}", self.alter_column(table, col), self.identity_clause())));
             // `setval(seq, max + 1, false)`: the next value handed out is one past the largest.
-            out.push(format!(
-                "SELECT setval(pg_get_serial_sequence({}, {}), coalesce(max({q}), 0) + 1, false) FROM {}",
-                self.quote_literal(&self.quote_ident(table)),
-                self.quote_literal(col),
-                self.quote_ident(table)
-            ));
+            out.push(
+                Statement::from(format!(
+                    "SELECT setval(pg_get_serial_sequence({}, {}), coalesce(max({q}), 0) + 1, false) FROM {}",
+                    self.quote_literal(&self.quote_ident(table)),
+                    self.quote_literal(col),
+                    self.quote_ident(table)
+                ))
+                .lock(Lock::table(table, "ACCESS SHARE", Blocks::Nothing, Duration::Scan)),
+            );
         }
         out
     }
@@ -401,9 +434,7 @@ impl Dialect for PostgresDialect {
 
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
         match op {
-            LogicalOp::AlterColumn { table, from, to } => {
-                Ok(self.alter_column_all(table, from, to).into_iter().map(Statement::from).collect())
-            }
+            LogicalOp::AlterColumn { table, from, to } => Ok(self.alter_column_all(table, from, to)),
             // The primary key keeps the name it was created with (renamed tables, adopted
             // databases, names Postgres truncated), so look it up rather than assume
             // `<table>_pkey`.
@@ -417,12 +448,19 @@ impl Dialect for PostgresDialect {
                         self.quote_literal(&self.quote_ident(table))
                     );
                     let tag = dollar_tag(&body);
-                    out.push(format!("DO {tag} {body} {tag}"));
+                    out.push(
+                        Statement::from(format!("DO {tag} {body} {tag}"))
+                            .lock(exclusive(table, Duration::Brief)),
+                    );
                 }
                 if let Some(pk) = to {
-                    out.push(self.add_primary_key(table, &pk.columns));
+                    let add =
+                        LogicalOp::SetPrimaryKey { table: table.clone(), from: None, to: Some(pk.clone()) };
+                    out.push(
+                        Statement::from(self.add_primary_key(table, &pk.columns)).locks(self.locks(&add)),
+                    );
                 }
-                Ok(out.into_iter().map(Statement::from).collect())
+                Ok(out)
             }
             // ADD VALUE cannot be used by later statements in the same transaction (and before 12
             // could not run in one at all), so it runs on its own.
@@ -442,49 +480,66 @@ impl Dialect for PostgresDialect {
             LogicalOp::RecreateEnum { from, to, columns } => {
                 let old = fit_identifier(&to.name, "__ruin_old");
                 let mut sql = vec![
-                    format!(
+                    Statement::from(format!(
                         "ALTER TYPE {} RENAME TO {}",
                         self.quote_ident(&from.name),
                         self.quote_ident(&old)
-                    ),
-                    self.create_enum(to),
+                    )),
+                    Statement::from(self.create_enum(to)),
                 ];
                 let ty = self.quote_ident(&to.name);
                 for c in columns {
+                    let brief = |sql: String| Statement::from(sql).lock(exclusive(&c.table, Duration::Brief));
                     // Typed defaults block the conversion; drop and restore them around it.
-                    sql.push(self.set_column_default(&c.table, &c.column, None));
-                    sql.push(format!(
-                        "{} TYPE {ty} USING {}::text::{ty}",
-                        self.alter_column(&c.table, &c.column),
-                        self.quote_ident(&c.column)
-                    ));
+                    sql.push(brief(self.set_column_default(&c.table, &c.column, None)));
+                    sql.push(
+                        Statement::from(format!(
+                            "{} TYPE {ty} USING {}::text::{ty}",
+                            self.alter_column(&c.table, &c.column),
+                            self.quote_ident(&c.column)
+                        ))
+                        .lock(exclusive(&c.table, Duration::Rewrite)),
+                    );
                     if let Some(d) = &c.default {
-                        sql.push(self.set_column_default(&c.table, &c.column, Some(d)));
+                        sql.push(brief(self.set_column_default(&c.table, &c.column, Some(d))));
                     }
                 }
-                sql.push(format!("DROP TYPE {}", self.quote_ident(&old)));
-                Ok(sql.into_iter().map(Statement::from).collect())
+                sql.push(Statement::from(format!("DROP TYPE {}", self.quote_ident(&old))));
+                Ok(sql)
             }
             // Concurrent builds can't run in a transaction. A failed one leaves an INVALID index of
             // the same name behind (introspection ignores those), so clear any leftover first.
             LogicalOp::CreateIndex { table, index, concurrently: true } => {
                 let name = self.quote_ident(&index.name);
                 let create = self.create_index(table, index).replacen("INDEX", "INDEX CONCURRENTLY", 1);
+                let drop =
+                    LogicalOp::DropIndex { table: table.clone(), index: index.clone(), concurrently: true };
                 Ok(vec![
-                    Statement::non_transactional(format!("DROP INDEX CONCURRENTLY IF EXISTS {name}")),
-                    Statement::non_transactional(create),
+                    Statement::non_transactional(format!("DROP INDEX CONCURRENTLY IF EXISTS {name}"))
+                        .locks(self.locks(&drop)),
+                    Statement::non_transactional(create).locks(self.locks(op)),
                 ])
             }
-            LogicalOp::DropIndex { index, concurrently: true, .. } => Ok(vec![Statement::non_transactional(
-                format!("DROP INDEX CONCURRENTLY {}", self.quote_ident(&index.name)),
-            )]),
+            LogicalOp::DropIndex { index, concurrently: true, .. } => Ok(vec![
+                Statement::non_transactional(format!(
+                    "DROP INDEX CONCURRENTLY {}",
+                    self.quote_ident(&index.name)
+                ))
+                .locks(self.locks(op)),
+            ]),
             LogicalOp::AddCheck { table, check, validate_separately: true } => {
                 let failure = format!(
                     "{table}: existing rows violate check {}, so it was not added. Fix those rows (or the check) \
                      and apply again",
                     check.name
                 );
-                Ok(self.add_validated_separately(table, &check.name, &self.check_clause(check), failure))
+                Ok(self.add_validated_separately(
+                    table,
+                    &check.name,
+                    &self.check_clause(check),
+                    None,
+                    failure,
+                ))
             }
             LogicalOp::AddForeignKey { table, fk, validate_separately: true } => {
                 let name = fk.display_name(table);
@@ -494,7 +549,8 @@ impl Dialect for PostgresDialect {
                     fk.columns.join(", "),
                     fk.ref_table
                 );
-                Ok(self.add_validated_separately(table, &name, &self.foreign_key_clause(table, fk), failure))
+                let clause = self.foreign_key_clause(table, fk);
+                Ok(self.add_validated_separately(table, &name, &clause, Some(&fk.ref_table), failure))
             }
             // The new expression goes in under a temporary name and is validated before the old
             // check is dropped and the new one renamed (one transaction), so the table is always
@@ -507,18 +563,26 @@ impl Dialect for PostgresDialect {
                      place. Fix those rows (or the check) and apply again",
                     to.name
                 );
-                let mut out = self.add_validated_separately(table, &temp, &clause, failure);
-                out.push(Statement::from(self.drop_check(table, from)));
-                out.push(Statement::from(format!(
-                    "ALTER TABLE {} RENAME CONSTRAINT {} TO {}",
-                    self.quote_ident(table),
-                    self.quote_ident(&temp),
-                    self.quote_ident(&to.name)
-                )));
+                let mut out = self.add_validated_separately(table, &temp, &clause, None, failure);
+                out.push(
+                    Statement::from(self.drop_check(table, from)).lock(exclusive(table, Duration::Brief)),
+                );
+                out.push(
+                    Statement::from(format!(
+                        "ALTER TABLE {} RENAME CONSTRAINT {} TO {}",
+                        self.quote_ident(table),
+                        self.quote_ident(&temp),
+                        self.quote_ident(&to.name)
+                    ))
+                    .lock(exclusive(table, Duration::Brief)),
+                );
                 Ok(out)
             }
+            // The function locks no table; the trigger does.
             LogicalOp::CreateSync { sync } => {
-                Ok(self.create_sync(sync)?.into_iter().map(Statement::from).collect())
+                let [function, trigger] =
+                    <[String; 2]>::try_from(self.create_sync(sync)?).expect("two statements");
+                Ok(vec![Statement::from(function), Statement::from(trigger).locks(self.locks(op))])
             }
             LogicalOp::DropSync { sync } => {
                 let f = self.quote_ident(&sync.name);
@@ -526,7 +590,8 @@ impl Dialect for PostgresDialect {
                     Statement::from(format!(
                         "DROP TRIGGER IF EXISTS {f} ON {}",
                         self.quote_ident(&sync.table)
-                    )),
+                    ))
+                    .locks(self.locks(op)),
                     Statement::from(format!("DROP FUNCTION IF EXISTS {f}()")),
                 ])
             }
@@ -571,6 +636,178 @@ impl Dialect for PostgresDialect {
         ))
     }
 
+    /// Table lock levels from <https://www.postgresql.org/docs/current/sql-altertable.html> and
+    /// <https://www.postgresql.org/docs/current/explicit-locking.html>: `ALTER TABLE` takes
+    /// `ACCESS EXCLUSIVE` unless noted; adding a foreign key `SHARE ROW EXCLUSIVE` on both tables;
+    /// `VALIDATE CONSTRAINT` `SHARE UPDATE EXCLUSIVE` (and `ROW SHARE` on a key's referenced
+    /// table); `CREATE INDEX` `SHARE`, `CONCURRENTLY` `SHARE UPDATE EXCLUSIVE`; `CREATE TRIGGER`
+    /// `SHARE ROW EXCLUSIVE`. Dropping a foreign key, or a table that has one, drops its triggers
+    /// on the referenced table under `ACCESS EXCLUSIVE` there too (observed in `pg_locks`).
+    fn locks(&self, op: &LogicalOp) -> Vec<Lock> {
+        use Duration::{Brief, Build, Rows, Scan};
+        let brief = |t: &str| vec![exclusive(t, Brief)];
+        match op {
+            LogicalOp::CreateTable { table } => {
+                referenced(table.foreign_keys.iter().map(|fk| &fk.ref_table), &table.name)
+                    .map(|parent| Lock::table(parent, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Brief))
+                    .collect()
+            }
+            LogicalOp::DropTable { table } => {
+                let mut locks = brief(&table.name);
+                locks.extend(referenced(table.foreign_keys.iter().map(|fk| &fk.ref_table), &table.name).map(
+                    |parent| exclusive(parent, Brief).with_note("its foreign keys' triggers there go too"),
+                ));
+                locks
+            }
+            LogicalOp::RenameTable { from, .. } => brief(from),
+            LogicalOp::AddColumn { table, column } => vec![self.add_column_lock(table, column)],
+            LogicalOp::AlterColumn { table, from, to } => {
+                // Asked about one change at a time; `alter_column_all` lowers the real thing.
+                let duration =
+                    if !self.types_equivalent(&from.ty, &to.ty) && !binary_coercible(&from.ty, &to.ty) {
+                        Duration::Rewrite
+                    } else if from.nullable && !to.nullable {
+                        Scan
+                    } else {
+                        Brief
+                    };
+                vec![exclusive(table, duration)]
+            }
+            LogicalOp::SetPrimaryKey { table, to: Some(_), .. } => vec![exclusive(table, Build)],
+            LogicalOp::CreateIndex { table, concurrently: false, .. } => {
+                vec![Lock::table(table, "SHARE", Blocks::Writes, Build)]
+            }
+            LogicalOp::CreateIndex { table, concurrently: true, .. } => {
+                vec![
+                    Lock::table(table, SHARE_UPDATE_EXCLUSIVE, Blocks::Nothing, Build).with_note(
+                        "first waits for transactions already using the table, then reads it twice",
+                    ),
+                ]
+            }
+            LogicalOp::DropIndex { table, concurrently: true, .. } => {
+                vec![
+                    Lock::table(table, SHARE_UPDATE_EXCLUSIVE, Blocks::Nothing, Brief)
+                        .with_note("waits for transactions already using the table"),
+                ]
+            }
+            LogicalOp::AddForeignKey { table, fk, .. } => vec![
+                Lock::table(table, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Scan),
+                Lock::table(&fk.ref_table, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Scan).during(table),
+            ],
+            LogicalOp::DropForeignKey { table, fk } => {
+                let mut locks = brief(table);
+                if fk.ref_table != *table {
+                    locks.push(exclusive(&fk.ref_table, Brief).with_note("the key's triggers there go too"));
+                }
+                locks
+            }
+            LogicalOp::AddUnique { table, .. } => vec![exclusive(table, Build)],
+            LogicalOp::AddCheck { table, .. } => vec![exclusive(table, Scan)],
+            LogicalOp::SetPrimaryKey { table, .. }
+            | LogicalOp::RenameColumn { table, .. }
+            | LogicalOp::DropColumn { table, .. }
+            | LogicalOp::DropIndex { table, .. }
+            | LogicalOp::RenameForeignKey { table, .. }
+            | LogicalOp::DropUnique { table, .. }
+            | LogicalOp::DropCheck { table, .. }
+            | LogicalOp::ReplaceCheck { table, .. }
+            | LogicalOp::DropSync { sync: ruin_core::SyncTrigger { table, .. } } => brief(table),
+            LogicalOp::DropView { view } => brief(&view.name),
+            LogicalOp::CreateSync { sync } => {
+                vec![Lock::table(&sync.table, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Brief)]
+            }
+            LogicalOp::Backfill { table, .. } => vec![
+                Lock::table(table, "ROW EXCLUSIVE", Blocks::Writes, Rows)
+                    .with_note("one batch at a time, each committed on its own"),
+            ],
+            LogicalOp::VerifyFilled { table, .. } | LogicalOp::VerifyEvaluates { table, .. } => {
+                vec![Lock::table(table, "ACCESS SHARE", Blocks::Nothing, Scan)]
+            }
+            LogicalOp::RunStep { step, .. } => match &step.action {
+                ruin_core::steps::Action::Set { table, .. } => {
+                    vec![Lock::table(table, "ROW EXCLUSIVE", Blocks::Writes, Rows)]
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// Changing the type of a column a foreign key uses (on either side) drops and adds the key
+    /// again, re-checking it: `ACCESS EXCLUSIVE` on the other table too (its triggers are
+    /// replaced) while the referencing rows are read (observed in `pg_locks`; Postgres skips this
+    /// when the old values need no conversion).
+    fn schema_locks(&self, op: &LogicalOp, current: &Schema) -> Vec<Lock> {
+        let LogicalOp::AlterColumn { table, from, to } = op else { return Vec::new() };
+        if self.types_equivalent(&from.ty, &to.ty) || binary_coercible(&from.ty, &to.ty) {
+            return Vec::new();
+        }
+        let mut locks = Vec::new();
+        for t in current.tables.values() {
+            for fk in &t.foreign_keys {
+                let lock = if t.name == *table && fk.columns.contains(&to.name) && fk.ref_table != *table {
+                    exclusive(&fk.ref_table, Duration::Scan).during(table)
+                } else if fk.ref_table == *table && fk.ref_columns.contains(&to.name) && t.name != *table {
+                    exclusive(&t.name, Duration::Scan)
+                } else {
+                    continue;
+                };
+                let lock = lock.with_note("the foreign key is checked again");
+                if !locks.contains(&lock) {
+                    locks.push(lock);
+                }
+            }
+        }
+        locks
+    }
+
+    fn lock_note(&self) -> Option<&'static str> {
+        Some(
+            "A lock that makes reads or writes wait first waits for the transactions already using the table, and \
+             the table's other queries queue behind it meanwhile: a long transaction can stall a table even for a \
+             brief change (Postgres' lock_timeout bounds the wait).",
+        )
+    }
+
+    fn explain_lowering(&self, op: &LogicalOp) -> Option<String> {
+        match op {
+            LogicalOp::ReplaceCheck { validate_separately: true, .. } => Some(
+                "the new expression is added NOT VALID under a temporary name (new writes are checked at once), \
+                 validated without blocking writes, then the old check is dropped and the new one renamed in one \
+                 transaction: the table is always covered by a validated check"
+                    .into(),
+            ),
+            LogicalOp::ReplaceCheck { .. } => {
+                Some("the old check is dropped and the new one added in the same transaction".into())
+            }
+            LogicalOp::AddCheck { validate_separately: true, .. }
+            | LogicalOp::AddForeignKey { validate_separately: true, .. } => Some(
+                "added NOT VALID (new writes are checked at once), then the existing rows validated outside the \
+                 plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails"
+                    .into(),
+            ),
+            LogicalOp::CreateIndex { concurrently: true, .. } => Some(
+                "built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build \
+                 is dropped first"
+                    .into(),
+            ),
+            LogicalOp::RecreateEnum { .. } => Some(
+                "Postgres can't remove or reorder enum values: the type is renamed, the new one created, each column \
+                 converted through text (defaults dropped and restored around it), then the old type dropped"
+                    .into(),
+            ),
+            LogicalOp::AlterColumn { from, to, .. }
+                if from.default.is_some() && !self.types_equivalent(&from.ty, &to.ty) =>
+            {
+                Some(
+                    "a default typed for the old type blocks the type change: it is dropped first and set again after"
+                        .into(),
+                )
+            }
+            _ => None,
+        }
+    }
+
     fn hazards(&self, op: &LogicalOp) -> Vec<Hazard> {
         let mut hazards = op.hazards();
         match op {
@@ -590,6 +827,107 @@ impl Dialect for PostgresDialect {
             _ => {}
         }
         hazards
+    }
+}
+
+const SHARE_ROW_EXCLUSIVE: &str = "SHARE ROW EXCLUSIVE";
+const SHARE_UPDATE_EXCLUSIVE: &str = "SHARE UPDATE EXCLUSIVE";
+
+/// `ACCESS EXCLUSIVE` on `table`: reads and writes wait.
+fn exclusive(table: &str, duration: Duration) -> Lock {
+    Lock::table(table, "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, duration)
+}
+
+/// The tables `parents` names other than `table` itself, each once.
+fn referenced<'a>(
+    parents: impl Iterator<Item = &'a String>,
+    table: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let mut seen: Vec<&str> = Vec::new();
+    parents.map(String::as_str).filter(move |p| {
+        let new = *p != table && !seen.contains(p);
+        if new {
+            seen.push(p);
+        }
+        new
+    })
+}
+
+/// Functions a column default may call that Postgres marks volatile: adding a column with such a
+/// default rewrites the table to evaluate it for every row.
+const VOLATILE_FUNCTIONS: &[&str] = &[
+    "random",
+    "gen_random_uuid",
+    "uuid_generate_v1",
+    "uuid_generate_v1mc",
+    "uuid_generate_v4",
+    "nextval",
+    "clock_timestamp",
+    "timeofday",
+    "txid_current",
+    "setseed",
+];
+
+/// Functions that are not volatile (`now()` is stable: one value per transaction), so a
+/// default calling only these is stored once (Postgres 11+).
+const NONVOLATILE_FUNCTIONS: &[&str] = &[
+    "now",
+    "current_timestamp",
+    "current_date",
+    "localtimestamp",
+    "statement_timestamp",
+    "transaction_timestamp",
+    "lower",
+    "upper",
+    "coalesce",
+    "concat",
+    "make_date",
+    "jsonb_build_object",
+    "json_build_object",
+    "array",
+];
+
+/// Whether a default expression is volatile: `Some(true)` calls a volatile function,
+/// `Some(false)` calls none or only known non-volatile ones, `None` can't tell.
+fn default_is_volatile(expr: &str) -> Option<bool> {
+    let lower = expr.to_ascii_lowercase();
+    let calls: Vec<&str> = lower
+        .match_indices('(')
+        .map(|(i, _)| {
+            let before = lower[..i].trim_end();
+            let start = before
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .map_or(0, |p| p + 1);
+            before[start..].rsplit('.').next().unwrap_or("")
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    if calls.iter().any(|c| VOLATILE_FUNCTIONS.contains(c)) {
+        Some(true)
+    } else if calls.iter().all(|c| NONVOLATILE_FUNCTIONS.contains(c)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+impl PostgresDialect {
+    /// `ADD COLUMN` is a catalog change unless every row needs a value computed for it: an
+    /// identity, a volatile default, or (before 11) any default.
+    fn add_column_lock(&self, table: &str, column: &Column) -> Lock {
+        if column.identity {
+            return exclusive(table, Duration::Rewrite);
+        }
+        let Some(default) = &column.default else { return exclusive(table, Duration::Brief) };
+        if !self.supports(Feature::FastColumnDefault) {
+            return exclusive(table, Duration::Rewrite);
+        }
+        match default_is_volatile(default) {
+            Some(true) => exclusive(table, Duration::Rewrite),
+            Some(false) => exclusive(table, Duration::Brief),
+            None => exclusive(table, Duration::Brief)
+                .with_note("rewrites the table instead if the default is volatile"),
+        }
     }
 }
 
@@ -699,6 +1037,56 @@ fn binary_coercible(from: &LogicalType, to: &LogicalType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn column(ty: LogicalType, default: Option<&str>) -> Column {
+        Column {
+            name: "c".into(),
+            ty,
+            nullable: true,
+            default: default.map(Into::into),
+            identity: false,
+            renamed_from: Vec::new(),
+        }
+    }
+
+    fn durations(d: &PostgresDialect, op: &LogicalOp) -> Vec<(String, Duration)> {
+        d.lower_op(op).unwrap().iter().flat_map(|s| &s.locks).map(|l| (l.mode.clone(), l.duration)).collect()
+    }
+
+    /// Adding a column rewrites the table only when each row needs its own value.
+    #[test]
+    fn add_column_rewrites_only_for_volatile_defaults() {
+        let add = |default: Option<&str>, version| {
+            let op = LogicalOp::AddColumn { table: "t".into(), column: column(LogicalType::Text, default) };
+            let d = PostgresDialect::new(Version::new(version, 0, 0)).unwrap();
+            let lock = d.locks(&op).remove(0);
+            (lock.duration, lock.note.is_some())
+        };
+        assert_eq!(add(None, 18), (Duration::Brief, false));
+        assert_eq!(add(Some("'x'"), 18), (Duration::Brief, false));
+        assert_eq!(add(Some("now()"), 18), (Duration::Brief, false));
+        assert_eq!(add(Some("gen_random_uuid()::text"), 18), (Duration::Rewrite, false));
+        assert_eq!(add(Some("my_func()"), 18), (Duration::Brief, true));
+        assert_eq!(add(Some("'x'"), 10), (Duration::Rewrite, false));
+    }
+
+    #[test]
+    fn column_changes_lock_for_what_they_do() {
+        let d = PostgresDialect::default();
+        let alter = |from: Column, to: Column| LogicalOp::AlterColumn { table: "t".into(), from, to };
+        let varchar = |n| LogicalType::Varchar { len: Some(n) };
+        // Longer varchar: catalog only. Shorter: rewrite.
+        let longer = alter(column(varchar(5), None), column(varchar(20), None));
+        assert_eq!(durations(&d, &longer), [("ACCESS EXCLUSIVE".to_string(), Duration::Brief)]);
+        let shorter = alter(column(varchar(20), None), column(varchar(5), None));
+        assert_eq!(durations(&d, &shorter), [("ACCESS EXCLUSIVE".to_string(), Duration::Rewrite)]);
+        // SET NOT NULL scans.
+        let tighten = alter(
+            column(LogicalType::Text, None),
+            Column { nullable: false, ..column(LogicalType::Text, None) },
+        );
+        assert_eq!(durations(&d, &tighten), [("ACCESS EXCLUSIVE".to_string(), Duration::Scan)]);
+    }
 
     #[test]
     fn alias_table_maps_catalog_spellings() {

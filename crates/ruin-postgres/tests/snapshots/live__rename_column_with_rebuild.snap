@@ -3,14 +3,24 @@ source: crates/ruin-postgres/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (rename_column_with_rebuild))"
 ---
 #0 - drop view user_emails
+      lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
 #1 ~ rename column users.email -> email_address  (after #0)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #2 ~ alter column users.email_address  (after #1, #0)
       set not null
       ! may fail: users.email_address: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
 #3 + create view user_emails  (after #1, #2, #0)
       SELECT id, email_address FROM users
 
+Linked steps:
+  replace view user_emails (#0, #3)
+      its query changed: dropped and created again
+
 Plan: 0 to add, 2 to change, 1 to replace, 0 to destroy.
+
+Locks held until their transaction commits:
+  #0-#3 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) is held while #2 scans users
 
 -- #0
 DROP VIEW "user_emails";

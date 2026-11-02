@@ -7,6 +7,11 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (long_enum_name_value_
       converts t.v
       ! may fail: enum eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee: rows still using "c" fail to convert
       ! table rewrite: t.v is converted to the new enum
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
+
+Linked steps:
+  recreate enum eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee (#0)
+      Postgres can't remove or reorder enum values: the type is renamed, the new one created, each column converted through text (defaults dropped and restored around it), then the old type dropped
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

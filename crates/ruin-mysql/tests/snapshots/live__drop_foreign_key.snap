@@ -3,6 +3,11 @@ source: crates/ruin-mysql/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (drop_foreign_key))"
 ---
 #0 - drop foreign key child_parent_fk on child(parent_id) -> parent
+      lock: ALGORITHM=INPLACE on child: reads and writes wait, briefly
+
+Linked steps:
+  drop foreign key child_parent_fk on child(parent_id) -> parent (#0)
+      the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as an index the schema doesn't declare)
 
 Plan: 0 to add, 0 to change, 1 to destroy.
 

@@ -5,11 +5,14 @@ expression: "$crate :: non_destructive_defers_drops(& mut * db)"
 #0 ~ alter column posts.user_id
       set not null
       ! may fail: posts.user_id: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on posts: reads and writes continue while it rewrites posts (time grows with the table)
 #1 ~ alter column posts.title
       set not null
       default none -> 'untitled'
       ! may fail: posts.title: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on posts: reads and writes continue while it rewrites posts (time grows with the table)
 #2 + add foreign key posts_user_fk on posts(user_id) -> users(id)  (after #0, #1)
+      lock: ALGORITHM=COPY, LOCK=SHARED on posts: writes wait while it rewrites posts (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
 
 Plan: 1 to add, 2 to change, 0 to destroy.
 

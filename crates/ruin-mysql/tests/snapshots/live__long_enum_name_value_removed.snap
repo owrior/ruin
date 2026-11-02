@@ -1,11 +1,15 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
-assertion_line: 83
 expression: "$crate :: run_fixture(& mut * db, stringify! (long_enum_name_value_removed))"
 ---
 #0 ± replace check t_v_enum_8a3ce405 on t
       `v` IN ('a', 'b', 'c') -> `v` IN ('a', 'b')
       ! may fail: t: fails if existing rows violate the new check t_v_enum_8a3ce405
+      lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
+
+Linked steps:
+  replace check t_v_enum_8a3ce405 on t (#0)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
 
 Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.
 

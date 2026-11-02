@@ -5,13 +5,17 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (rebuild_preserves_row
 #0 ~ alter column posts.user_id
       set not null
       ! may fail: posts.user_id: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on posts: reads and writes continue while it rewrites posts (time grows with the table)
 #1 ~ alter column posts.title
       set not null
       default none -> 'untitled'
       ! may fail: posts.title: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on posts: reads and writes continue while it rewrites posts (time grows with the table)
 #2 - drop column posts.legacy
       ! DATA LOSS: drops column posts.legacy
+      lock: ALGORITHM=INSTANT on posts: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #3 + add foreign key posts_user_fk on posts(user_id) -> users(id)  (after #0, #1)
+      lock: ALGORITHM=COPY, LOCK=SHARED on posts: writes wait while it rewrites posts (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
 
 Plan: 1 to add, 2 to change, 1 to destroy.
 

@@ -4,8 +4,10 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (expression_default))"
 ---
 #0 + add column labels.code
       code text default 'a' || 'b'
+      lock: ACCESS EXCLUSIVE on labels: reads and writes wait, briefly
 #1 + add column labels.slug
       slug text default lower('ABC')
+      lock: ACCESS EXCLUSIVE on labels: reads and writes wait, briefly
 
 Plan: 2 to add, 0 to change, 0 to destroy.
 

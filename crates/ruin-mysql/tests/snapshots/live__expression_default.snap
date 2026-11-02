@@ -4,8 +4,12 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (expression_default))"
 ---
 #0 + add column labels.code
       code text default 'a' || 'b'
+      ! table rewrite: labels.code: adding a column with an expression default copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on labels: writes wait while it rewrites labels (time grows with the table)
 #1 + add column labels.slug
       slug text default lower('ABC')
+      ! table rewrite: labels.slug: adding a column with an expression default copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on labels: writes wait while it rewrites labels (time grows with the table)
 
 Plan: 2 to add, 0 to change, 0 to destroy.
 

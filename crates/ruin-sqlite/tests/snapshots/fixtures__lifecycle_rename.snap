@@ -24,8 +24,16 @@ CREATE TABLE "users" (
       + unique users_email_address_key (email_address)
       ! table rewrite: users is recreated and its rows copied
       ! may fail: users: fails if existing rows have duplicate (email_address)
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
 #1 ~ backfill users.email_address  (after #0)  [email_rename]
       from email, where email_address is null, 1000 rows at a time
+      lock: write lock on the database: writes wait while it changes rows of users
+
+Linked steps:
+  rebuild table users (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+  lifecycle email_rename: off -> expand (#0, #1)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 
@@ -49,6 +57,7 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
 === migrate
 #0 ~ backfill users.email_address  [email_rename]
       from email, where email_address is null, 1000 rows at a time
+      lock: write lock on the database: writes wait while it changes rows of users
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 
@@ -59,6 +68,7 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
 === contract
 #0 ? verify users.email_address has no NULL rows  [email_rename]
       required before it is tightened
+      lock: write lock on the database: writes wait while it scans users (time grows with the table)
 #1 ± rebuild table users  (after #0)  [email_rename]
       ~ email_address: set not null
       - email
@@ -66,6 +76,13 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
       ! table rewrite: users is recreated and its rows copied
       ! DATA LOSS: drops column users.email
       ! may fail: users.email_address: fails if any row is NULL
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
+
+Linked steps:
+  lifecycle email_rename: migrate -> contract (#0, #1)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+  rebuild table users (#1)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

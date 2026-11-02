@@ -1,17 +1,21 @@
 ---
 source: crates/ruin-postgres/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 ~ alter column t.n
       type int -> bigint
       ! table rewrite: t.n: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 #1 ~ alter column t.s
       type varchar(10) -> text
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 
 -- #0
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 ALTER TABLE "t" ALTER COLUMN "n" TYPE bigint USING "n"::bigint;
 
 -- #1
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 ALTER TABLE "t" ALTER COLUMN "s" TYPE text USING "s"::text;

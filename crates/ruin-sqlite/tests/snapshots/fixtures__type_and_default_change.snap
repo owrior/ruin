@@ -8,6 +8,11 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (type_and_default_chan
       ~ n: type int -> varchar(10)
       ~ n: default 7 -> '7'
       ! table rewrite: t is recreated and its rows copied
+      lock: write lock on the database: writes wait while it rewrites t (time grows with the table)
+
+Linked steps:
+  rebuild table t (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

@@ -8,6 +8,11 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (check_replace_express
       ! table rewrite: items is recreated and its rows copied
       ! may fail: items: fails if existing rows violate check items_price_sane
       ! may fail: items: fails if existing rows violate check items_qty_positive
+      lock: write lock on the database: writes wait while it rewrites items (time grows with the table)
+
+Linked steps:
+  rebuild table items (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

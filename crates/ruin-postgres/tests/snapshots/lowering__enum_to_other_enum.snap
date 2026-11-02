@@ -1,6 +1,6 @@
 ---
 source: crates/ruin-postgres/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + create enum member_role
       (member, admin)
@@ -8,7 +8,12 @@ expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sq
       type enum.role -> enum.member_role
       ! may fail: m.role: changing enum.role to enum.member_role: fails if an existing value does not convert
       ! table rewrite: m.role: changing enum.role to enum.member_role rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on m: reads and writes wait while it rewrites m (time grows with the table)
 #2 - drop enum role  (after #1)
+
+Linked steps:
+  alter column m.role (#1)
+      a default typed for the old type blocks the type change: it is dropped first and set again after
 
 Plan: 1 to add, 1 to change, 1 to destroy.
 
@@ -16,8 +21,11 @@ Plan: 1 to add, 1 to change, 1 to destroy.
 CREATE TYPE "member_role" AS ENUM ('member', 'admin');
 
 -- #1
+-- lock: ACCESS EXCLUSIVE on m: reads and writes wait, briefly
 ALTER TABLE "m" ALTER COLUMN "role" DROP DEFAULT;
+-- lock: ACCESS EXCLUSIVE on m: reads and writes wait while it rewrites m (time grows with the table)
 ALTER TABLE "m" ALTER COLUMN "role" TYPE "member_role" USING "role"::text::"member_role";
+-- lock: ACCESS EXCLUSIVE on m: reads and writes wait, briefly
 ALTER TABLE "m" ALTER COLUMN "role" SET DEFAULT 'member';
 
 -- #2

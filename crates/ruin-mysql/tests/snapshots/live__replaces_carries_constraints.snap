@@ -5,36 +5,68 @@ expression: "$crate :: replaces_carries_constraints(& mut * db)"
 === expand
 #0 ~ alter column users.email  [er]
       drop not null
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 #1 + add column users.email_address  [er]
       email_address varchar(255)
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #2 + create index users_team_email_address_idx on users (team, email_address)  (after #0, #1)  [er]
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 #3 + add unique users_email_address_key on users (email_address)  (after #0, #1)  [er]
       ! may fail: users: fails if existing rows have duplicate (email_address)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 #4 + add check email_address_has_at on users  (after #0, #1)  [er]
       email_address LIKE '%@%'
       ! may fail: users: fails if existing rows violate check email_address_has_at
+      lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 #5 + add foreign key users_email_address_fk on users(email_address) -> allowed(addr)  (after #0, #1)  [er]
+      lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
 #6 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1)  [er]
       writes to email fill email_address
       writes to email_address fill email
+      lock: metadata lock on users: reads and writes wait, briefly
 #7 ~ backfill users.email_address  (after #1, #6)  [er]
       from email, where email_address is null, 1000 rows at a time
+      lock: row locks on users: writes to those rows wait while it changes rows of users; one batch at a time, each committed on its own
+
+Linked steps:
+  lifecycle er: off -> expand (#0, #1, #2, #3, #4, #5, #6, #7)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
 
 Plan: 6 to add, 2 to change, 0 to destroy.
 === contract
 #0 ? verify users.email_address has no NULL rows  [er]
       required before it is tightened
+      lock: consistent read on users: reads and writes continue while it scans users (time grows with the table)
 #1 - drop foreign key invites_user_fk on invites(user_email) -> users  [er]
+      lock: ALGORITHM=INPLACE on invites: reads and writes wait, briefly
 #2 - drop check email_has_at on users  (after #0)  [er]
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly
 #3 - drop foreign key users_email_fk on users(email) -> allowed  (after #0)  [er]
+      lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
 #4 - drop index users_team_email_idx on users  (after #1, #3, #0)  [er]
+      lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
 #5 - drop unique users_email_key on users  (after #1, #3, #0)  [er]
+      lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
 #6 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [er]
+      lock: metadata lock on users: reads and writes wait, briefly
 #7 ~ alter column users.email_address  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 #8 - drop column users.email  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       ! DATA LOSS: drops column users.email
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #9 + add foreign key invites_user_fk on invites(user_email) -> users(email_address)  (after #7)  [er]
+      lock: ALGORITHM=COPY, LOCK=SHARED on invites: writes wait while it rewrites invites (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
+
+Linked steps:
+  lifecycle er: migrate -> contract (#0, #1, #2, #3, #4, #5, #6, #7, #8, #9)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+  replace foreign key invites_user_fk on invites (#1, #9)
+      its definition changed: a foreign key can't be altered, so it is dropped and added again
+  drop foreign key invites_user_fk on invites(user_email) -> users (#1)
+      the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as an index the schema doesn't declare)
+  drop foreign key users_email_fk on users(email) -> allowed (#3)
+      the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as an index the schema doesn't declare)
 
 Plan: 0 to add, 1 to change, 1 to replace, 6 to destroy.

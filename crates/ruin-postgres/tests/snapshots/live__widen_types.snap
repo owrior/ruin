@@ -5,8 +5,10 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (widen_types))"
 #0 ~ alter column t.n
       type int -> bigint
       ! table rewrite: t.n: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 #1 ~ alter column t.s
       type varchar(10) -> text
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 

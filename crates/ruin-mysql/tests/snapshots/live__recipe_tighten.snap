@@ -5,13 +5,20 @@ expression: "$crate :: recipe_tighten(& mut * db)"
 === expand
 #0 ~ backfill posts.status  [status_required]
       = 'draft', where status is null, 1000 rows at a time
+      lock: row locks on posts: writes to those rows wait while it changes rows of posts; one batch at a time, each committed on its own
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 === contract
 #0 ? verify posts.status has no NULL rows  [status_required]
       required before it is tightened
+      lock: consistent read on posts: reads and writes continue while it scans posts (time grows with the table)
 #1 ~ alter column posts.status  (after #0)  [status_required]
       set not null
       ! may fail: posts.status: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on posts: reads and writes continue while it rewrites posts (time grows with the table)
+
+Linked steps:
+  lifecycle status_required: migrate -> contract (#0, #1)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
 
 Plan: 0 to add, 1 to change, 0 to destroy.

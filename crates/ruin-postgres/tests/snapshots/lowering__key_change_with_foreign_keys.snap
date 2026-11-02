@@ -1,43 +1,77 @@
 ---
 source: crates/ruin-postgres/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 - drop foreign key r_t_fk on r(a) -> t
+      lock: ACCESS EXCLUSIVE on r: reads and writes wait, briefly
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly; the key's triggers there go too
 #1 ~ set primary key on t  (after #0)
       (a) -> (a, b)
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it builds an index on t (time grows with the table)
 #2 ~ alter column tags.id
       type int -> bigint
       ! table rewrite: tags.id: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on tags: reads and writes wait while it rewrites tags (time grows with the table)
+      lock: ACCESS EXCLUSIVE on user_tags: reads and writes wait while it scans user_tags (time grows with the table); the foreign key is checked again
 #3 ~ alter column user_tags.tag_id
       type int -> bigint
       ! table rewrite: user_tags.tag_id: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on user_tags: reads and writes wait while it rewrites user_tags (time grows with the table)
+      lock: ACCESS EXCLUSIVE on tags: reads and writes wait while it scans user_tags (time grows with the table); the foreign key is checked again
 #4 + add unique t_a_key on t (a)
       ! may fail: t: fails if existing rows have duplicate (a)
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it builds an index on t (time grows with the table)
 #5 + add foreign key r_t_fk on r(a) -> t(a)  (after #1, #4)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      lock: ACCESS EXCLUSIVE on r: reads and writes wait, briefly
+      lock: SHARE ROW EXCLUSIVE on t: writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on r: reads and writes continue while it scans r (time grows with the table)
+
+Linked steps:
+  recreate foreign key r_t_fk on r (#0, #1, #4, #5)
+      a key a foreign key relies on can't change while the foreign key exists: it is dropped first and added again after
+  add foreign key r_t_fk on r(a) -> t(a) (#5)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 1 to add, 3 to change, 1 to replace, 0 to destroy.
 
+Locks held until their transaction commits:
+  #0-#5 share a transaction: ACCESS EXCLUSIVE on r (from #0; reads and writes wait), ACCESS EXCLUSIVE on t (from #0; reads and writes wait), ACCESS EXCLUSIVE on tags (from #2; reads and writes wait) and ACCESS EXCLUSIVE on user_tags (from #2; reads and writes wait) are held while #1 builds an index on t, #2 rewrites tags, #3 rewrites user_tags and #4 builds an index on t
+
 -- #0
+-- lock: ACCESS EXCLUSIVE on r: reads and writes wait, briefly
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly; the key's triggers there go too
 ALTER TABLE "r" DROP CONSTRAINT "r_t_fk";
 
 -- #1
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 DO $ruin$ BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', 't', conname) FROM pg_constraint WHERE conrelid = '"t"'::regclass AND contype = 'p'); END $ruin$;
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait while it builds an index on t (time grows with the table)
 ALTER TABLE "t" ADD PRIMARY KEY ("a", "b");
 
 -- #2
+-- lock: ACCESS EXCLUSIVE on tags: reads and writes wait while it rewrites tags (time grows with the table)
+-- lock: ACCESS EXCLUSIVE on user_tags: reads and writes wait while it scans user_tags (time grows with the table); the foreign key is checked again
 ALTER TABLE "tags" ALTER COLUMN "id" TYPE bigint USING "id"::bigint;
 
 -- #3
+-- lock: ACCESS EXCLUSIVE on user_tags: reads and writes wait while it rewrites user_tags (time grows with the table)
+-- lock: ACCESS EXCLUSIVE on tags: reads and writes wait while it scans user_tags (time grows with the table); the foreign key is checked again
 ALTER TABLE "user_tags" ALTER COLUMN "tag_id" TYPE bigint USING "tag_id"::bigint;
 
 -- #4
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait while it builds an index on t (time grows with the table)
 ALTER TABLE "t" ADD CONSTRAINT "t_a_key" UNIQUE ("a");
 
 -- #5
+-- lock: ACCESS EXCLUSIVE on r: reads and writes wait, briefly
 ALTER TABLE "r" DROP CONSTRAINT IF EXISTS "r_t_fk";
+-- lock: SHARE ROW EXCLUSIVE on r: writes wait, briefly
+-- lock: SHARE ROW EXCLUSIVE on t: writes wait, briefly
 ALTER TABLE "r" ADD CONSTRAINT "r_t_fk" FOREIGN KEY ("a") REFERENCES "t" ("a") NOT VALID;
 -- (runs outside transaction)
+-- lock: SHARE UPDATE EXCLUSIVE on r: reads and writes continue while it scans r (time grows with the table)
+-- lock: ROW SHARE on t: reads and writes continue while it scans r (time grows with the table)
 DO $ruin$ BEGIN ALTER TABLE "r" VALIDATE CONSTRAINT "r_t_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "r" DROP CONSTRAINT "r_t_fk"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)

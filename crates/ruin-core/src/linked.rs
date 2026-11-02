@@ -1,0 +1,334 @@
+//! Operations of a plan that belong together: a table rebuild and the views recreated around it,
+//! an object dropped and created again, a lifecycle feature's stage move, or one operation run as
+//! several statements that need explaining. Each group has a name and a one-line reason, shown
+//! with the plan (see `docs/design/plan-explanations.md`).
+//!
+//! Worked out from the finished logical plan (and recomputed for saved plans), so the optimizer
+//! rules that produce these shapes stay as they are.
+
+use serde::{Deserialize, Serialize};
+
+use crate::dialect::Dialect;
+use crate::lifecycle::{Stage, Stages};
+use crate::logical::{LogicalOp, LogicalPlan, NodeId};
+
+/// Operations that belong together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    /// `rebuild table posts`, `lifecycle email_rename: off -> expand`.
+    pub title: String,
+    /// Why they belong together, in one sentence.
+    pub why: String,
+    /// In plan order.
+    pub nodes: Vec<NodeId>,
+}
+
+/// How plans name an engine.
+pub fn engine_name(dialect: &str) -> &str {
+    match dialect {
+        "sqlite" => "SQLite",
+        "postgres" => "Postgres",
+        "mysql" => "MySQL",
+        other => other,
+    }
+}
+
+/// The plan's groups, ordered by their first operation. `recorded` and `target` are the lifecycle
+/// stages before and after the plan, to name stage moves.
+pub fn find(plan: &LogicalPlan, dialect: &dyn Dialect, recorded: &Stages, target: &Stages) -> Vec<Group> {
+    let engine = engine_name(dialect.name());
+    let ops: Vec<&LogicalOp> = plan.ops().collect();
+    let mut groups = Vec::new();
+    // Nodes a rebuild group took, so the pairs around it are not listed again.
+    let mut taken: Vec<NodeId> = Vec::new();
+
+    for (i, op) in ops.iter().enumerate() {
+        let LogicalOp::RebuildTable { from, to } = op else { continue };
+        let mut nodes = vec![i];
+        // Views reading the table (or such a view), dropped before the rebuild and created after.
+        let mut readers: Vec<String> = vec![from.name.clone(), to.name.clone()];
+        let mut views = false;
+        loop {
+            let found = view_pairs(&ops).into_iter().find(|(d, c, name)| {
+                *d < i
+                    && *c > i
+                    && !nodes.contains(d)
+                    && match ops[*c] {
+                        LogicalOp::CreateView { view } => {
+                            !readers.contains(name) && view.depends_on.iter().any(|t| readers.contains(t))
+                        }
+                        _ => false,
+                    }
+            });
+            let Some((d, c, name)) = found else { break };
+            nodes.extend([d, c]);
+            readers.push(name);
+            views = true;
+        }
+        // Sync triggers the rebuild dropped with the old table, created again: on columns the old
+        // table has (a new sync is for a column the plan adds).
+        for (c, op) in ops.iter().enumerate().skip(i + 1) {
+            if let LogicalOp::CreateSync { sync } = op
+                && sync.table == to.name
+                && from.columns.contains_key(&sync.column)
+                && !ops.iter().any(|o| matches!(o, LogicalOp::DropSync { sync: s } if s.name == sync.name))
+            {
+                nodes.push(c);
+            }
+        }
+        nodes.sort_unstable();
+        taken.extend(&nodes);
+        let views =
+            if views { ", and the views reading it are dropped before and created again after" } else { "" };
+        groups.push(Group {
+            title: format!("rebuild table {}", to.name),
+            why: format!(
+                "{engine} can't make these changes in place: a new table is created, the rows copied into it, the \
+                 old table dropped and the new one renamed, then its indexes and triggers created again{views}"
+            ),
+            nodes,
+        });
+    }
+
+    for (d, c) in replacement_pairs(&ops) {
+        if taken.contains(&d) || taken.contains(&c) {
+            continue;
+        }
+        if let Some(group) = replacement(&ops, d, c, dialect, engine) {
+            groups.push(group);
+        }
+    }
+
+    // A lifecycle feature's stage move: everything labelled with it.
+    let mut labels: Vec<&str> = Vec::new();
+    for node in &plan.nodes {
+        if let Some(l) = node.feature.as_deref()
+            && !labels.contains(&l)
+        {
+            labels.push(l);
+        }
+    }
+    for label in labels {
+        let nodes: Vec<NodeId> = plan
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.feature.as_deref() == Some(label))
+            .map(|(i, _)| i)
+            .collect();
+        if nodes.len() < 2 {
+            continue;
+        }
+        let from = recorded.get(label).copied().unwrap_or(Stage::Off);
+        let (title, why) = match target.get(label).copied() {
+            Some(to) if to != from => (format!("lifecycle {label}: {from} -> {to}"), stage_move(from, to)),
+            _ => (
+                format!("lifecycle {label}"),
+                "the structures lifecycle features control, as their stages have them".to_string(),
+            ),
+        };
+        groups.push(Group { title, why, nodes });
+    }
+
+    // One operation, several statements: the dialect says why.
+    for (i, op) in ops.iter().enumerate() {
+        if taken.contains(&i) {
+            continue;
+        }
+        if let Some(why) = dialect.explain_lowering(op) {
+            groups.push(Group { title: op.headline(), why, nodes: vec![i] });
+        }
+    }
+
+    groups.sort_by_key(|g| g.nodes.first().copied());
+    groups
+}
+
+fn stage_move(from: Stage, to: Stage) -> String {
+    if to < from {
+        return format!(
+            "rolls back to {to}: what {from} added is undone, and what it relaxed or retired is restored"
+        );
+    }
+    match to {
+        Stage::Expand => {
+            "the new structures are added beside the old ones and kept in step with them, so old and \
+                          new app versions can run side by side"
+                .into()
+        }
+        Stage::Migrate => {
+            "existing rows are copied into the new structures, in batches; old and new stay in step".into()
+        }
+        Stage::Contract => {
+            "the old structures go and the new ones are tightened, now that no app version uses the old ones"
+                .into()
+        }
+        Stage::Off => String::new(),
+    }
+}
+
+/// `(drop, create, view name)` for every view the plan drops and creates again.
+fn view_pairs(ops: &[&LogicalOp]) -> Vec<(NodeId, NodeId, String)> {
+    let mut out = Vec::new();
+    for (d, op) in ops.iter().enumerate() {
+        let LogicalOp::DropView { view } = op else { continue };
+        if let Some(c) =
+            ops.iter().position(|o| matches!(o, LogicalOp::CreateView { view: v } if v.name == view.name))
+        {
+            out.push((d, c, view.name.clone()));
+        }
+    }
+    out
+}
+
+/// `(drop, create)` for every object the plan drops and creates again (the pairs plan summaries
+/// count as replacements).
+fn replacement_pairs(ops: &[&LogicalOp]) -> Vec<(NodeId, NodeId)> {
+    let mut out = Vec::new();
+    for (d, drop) in ops.iter().enumerate() {
+        for (created, key) in drop.replacement_keys() {
+            if created {
+                continue;
+            }
+            let pair =
+                ops.iter().enumerate().find(|(_, o)| o.replacement_keys().contains(&(true, key.clone())));
+            if let Some((c, _)) = pair
+                && !out.contains(&(d, c))
+            {
+                out.push((d, c));
+            }
+        }
+    }
+    out
+}
+
+/// The group for an object dropped at `d` and created again at `c`: recreated unchanged around
+/// the operations that needed it gone (included), or replaced by a new definition.
+fn replacement(
+    ops: &[&LogicalOp],
+    d: NodeId,
+    c: NodeId,
+    dialect: &dyn Dialect,
+    engine: &str,
+) -> Option<Group> {
+    let between =
+        |pred: &dyn Fn(&LogicalOp) -> bool| -> Vec<NodeId> { (d + 1..c).filter(|&i| pred(ops[i])).collect() };
+    let (title, why, cause) = match (ops[d], ops[c]) {
+        (LogicalOp::DropView { view: old }, LogicalOp::CreateView { view: new }) => {
+            if dialect.normalize_view(&old.sql) != dialect.normalize_view(&new.sql) {
+                (
+                    format!("replace view {}", new.name),
+                    "its query changed: dropped and created again".into(),
+                    Vec::new(),
+                )
+            } else {
+                let reads = |t: &str| new.depends_on.iter().any(|dep| dep == t);
+                let cause = between(&|op| match op {
+                    LogicalOp::AlterColumn { table, .. }
+                    | LogicalOp::DropColumn { table, .. }
+                    | LogicalOp::RenameColumn { table, .. } => reads(table),
+                    LogicalOp::RenameTable { from, to } => reads(from) || reads(to),
+                    _ => false,
+                });
+                (
+                    format!("recreate view {}", new.name),
+                    "a view is dropped before the columns or tables it reads change, and created again after"
+                        .into(),
+                    cause,
+                )
+            }
+        }
+        (LogicalOp::DropCheck { table, check: old }, LogicalOp::AddCheck { check: new, .. }) => {
+            if dialect.normalize_check(&old.expr) == dialect.normalize_check(&new.expr) {
+                let cause =
+                    between(&|op| matches!(op, LogicalOp::RenameColumn { table: t, .. } if t == table));
+                let why = if cause.is_empty() {
+                    "dropped and added again unchanged, around other changes to its table".to_string()
+                } else {
+                    format!(
+                        "{engine} refuses to rename a column a check uses: the check is dropped before the rename and \
+                         added again after"
+                    )
+                };
+                (format!("recreate check {} on {table}", new.name), why, cause)
+            } else {
+                (
+                    format!("replace check {} on {table}", new.name),
+                    "the old expression reads a column this plan drops or changes the type of, so the check is \
+                     dropped first and the new one added after"
+                        .into(),
+                    Vec::new(),
+                )
+            }
+        }
+        (LogicalOp::DropForeignKey { table, fk: old }, LogicalOp::AddForeignKey { fk: new, .. }) => {
+            let name = new.display_name(table);
+            if old.same(new) {
+                let touches = |t: &str| t == table || t == new.ref_table;
+                let cause = between(&|op| match op {
+                    LogicalOp::AlterColumn { table: t, .. }
+                    | LogicalOp::SetPrimaryKey { table: t, .. }
+                    | LogicalOp::DropUnique { table: t, .. }
+                    | LogicalOp::AddUnique { table: t, .. }
+                    | LogicalOp::DropIndex { table: t, .. }
+                    | LogicalOp::CreateIndex { table: t, .. } => touches(t),
+                    _ => false,
+                });
+                let retypes = cause
+                    .iter()
+                    .any(|&i| matches!(ops[i], LogicalOp::AlterColumn { from, to, .. } if from.ty != to.ty));
+                let why = if retypes && !dialect.alter_type_keeps_foreign_keys() {
+                    format!(
+                        "{engine} refuses to change the type of a column a foreign key uses: the key is dropped first \
+                         and added again after"
+                    )
+                } else if cause.is_empty() {
+                    "dropped and added again unchanged, around other changes to the tables it joins"
+                        .to_string()
+                } else {
+                    "a key a foreign key relies on can't change while the foreign key exists: it is dropped first \
+                     and added again after"
+                        .to_string()
+                };
+                (format!("recreate foreign key {name} on {table}"), why, cause)
+            } else if old.same_shape(new) && !dialect.capabilities().rename_constraint {
+                (
+                    format!("rename foreign key {} -> {name} on {table}", old.display_name(table)),
+                    format!(
+                        "{engine} can't rename a foreign key: it is dropped and added again under the new name"
+                    ),
+                    Vec::new(),
+                )
+            } else {
+                (
+                    format!("replace foreign key {name} on {table}"),
+                    "its definition changed: a foreign key can't be altered, so it is dropped and added again".into(),
+                    Vec::new(),
+                )
+            }
+        }
+        (LogicalOp::DropIndex { table, index: old, .. }, LogicalOp::CreateIndex { index: new, .. }) => {
+            let why = if old == new {
+                "dropped and created again unchanged, around other changes to its table"
+            } else {
+                "its definition changed: an index can't be altered, so it is dropped and created again"
+            };
+            let verb = if old == new { "recreate" } else { "replace" };
+            (format!("{verb} index {} on {table}", new.name), why.into(), Vec::new())
+        }
+        (LogicalOp::DropUnique { table, unique: old }, LogicalOp::AddUnique { unique: new, .. }) => {
+            let why = if old == new {
+                "dropped and added again unchanged, around other changes to its table"
+            } else {
+                "its columns changed: a unique constraint can't be altered, so it is dropped and added again"
+            };
+            let verb = if old == new { "recreate" } else { "replace" };
+            (format!("{verb} unique {} on {table}", new.name), why.into(), Vec::new())
+        }
+        _ => return None,
+    };
+    let mut nodes = vec![d, c];
+    nodes.extend(cause);
+    nodes.sort_unstable();
+    Some(Group { title, why, nodes })
+}

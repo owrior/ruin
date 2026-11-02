@@ -370,6 +370,7 @@ mod tests {
                 .into_iter()
                 .map(|(op, f)| Node { op, deps: Vec::new(), hazards: Vec::new(), feature: f.map(Into::into) })
                 .collect(),
+            groups: Vec::new(),
         };
         plan
     }

@@ -1,15 +1,19 @@
 ---
 source: crates/ruin-postgres/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add column plans.tier
       tier varchar(20)
+      lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 #1 + add column plans.ratio
       ratio real
+      lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 #2 + add column plans.launch_day
       launch_day date
+      lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 #3 + add column plans.settings
       settings json
+      lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 #4 ~ row plans[pro]
       monthly_credits: 30000 -> 40000
       tier: (new column) -> "paid"
@@ -28,15 +32,19 @@ expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sq
 Plan: 5 to add, 1 to change, 0 to destroy.
 
 -- #0
+-- lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 ALTER TABLE "plans" ADD COLUMN "tier" varchar(20);
 
 -- #1
+-- lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 ALTER TABLE "plans" ADD COLUMN "ratio" real;
 
 -- #2
+-- lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 ALTER TABLE "plans" ADD COLUMN "launch_day" date;
 
 -- #3
+-- lock: ACCESS EXCLUSIVE on plans: reads and writes wait, briefly
 ALTER TABLE "plans" ADD COLUMN "settings" json;
 
 -- #4

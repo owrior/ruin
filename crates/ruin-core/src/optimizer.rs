@@ -610,7 +610,7 @@ impl OptimizerRule for DependencyOrder {
                 feature: None,
             })
             .collect();
-        Ok(LogicalPlan { nodes })
+        Ok(LogicalPlan { nodes, groups: Vec::new() })
     }
 }
 

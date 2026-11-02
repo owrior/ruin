@@ -6,9 +6,14 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (unique_constraints))"
       + unique users_email_key (email)
       ! table rewrite: users is recreated and its rows copied
       ! may fail: users: fails if existing rows have duplicate (email)
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
 #1 + create table invites  (after #0)
       id int not null
       inviter_email varchar(255)
+
+Linked steps:
+  rebuild table users (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 1 to add, 1 to change, 0 to destroy.
 

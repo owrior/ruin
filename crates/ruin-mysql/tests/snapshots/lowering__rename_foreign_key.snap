@@ -1,18 +1,29 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 - drop foreign key orders_customer_fk on orders(customer_id) -> customers
+      lock: ALGORITHM=INPLACE on orders: reads and writes wait, briefly
 #1 + add foreign key orders_customer_ref on orders(customer_id) -> customers(id)
+      lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
+
+Linked steps:
+  rename foreign key orders_customer_fk -> orders_customer_ref on orders (#0, #1)
+      MySQL can't rename a foreign key: it is dropped and added again under the new name
+  drop foreign key orders_customer_fk on orders(customer_id) -> customers (#0)
+      the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as an index the schema doesn't declare)
 
 Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INPLACE on orders: reads and writes wait, briefly
 ALTER TABLE `orders` DROP FOREIGN KEY `orders_customer_fk`;
 SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND INDEX_NAME = 'orders_customer_fk') > 0, 'DROP INDEX `orders_customer_fk` ON `orders`', 'DO 0');
 PREPARE ruin_ddl FROM @ruin_ddl;
+-- lock: ALGORITHM=INPLACE on orders: reads and writes wait, briefly; if the key's index exists
 EXECUTE ruin_ddl;
 DEALLOCATE PREPARE ruin_ddl;
 
 -- #1
+-- lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
 ALTER TABLE `orders` ADD CONSTRAINT `orders_customer_ref` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE CASCADE;

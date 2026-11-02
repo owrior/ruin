@@ -1,14 +1,21 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 - drop foreign key child_parent_fk on child(parent_id) -> parent
+      lock: ALGORITHM=INPLACE on child: reads and writes wait, briefly
+
+Linked steps:
+  drop foreign key child_parent_fk on child(parent_id) -> parent (#0)
+      the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as an index the schema doesn't declare)
 
 Plan: 0 to add, 0 to change, 1 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INPLACE on child: reads and writes wait, briefly
 ALTER TABLE `child` DROP FOREIGN KEY `child_parent_fk`;
 SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'child' AND INDEX_NAME = 'child_parent_fk') > 0, 'DROP INDEX `child_parent_fk` ON `child`', 'DO 0');
 PREPARE ruin_ddl FROM @ruin_ddl;
+-- lock: ALGORITHM=INPLACE on child: reads and writes wait, briefly; if the key's index exists
 EXECUTE ruin_ddl;
 DEALLOCATE PREPARE ruin_ddl;

@@ -1,4 +1,5 @@
 use ruin_core::lifecycle::BackfillSource;
+use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::{Hazard, LogicalOp};
 use ruin_core::physical::{Statement, StepKind};
 use ruin_core::schema::{Column, ForeignKey, Index, ReferentialAction, Schema, SyncTrigger, Unique};
@@ -220,14 +221,12 @@ impl SqlWriter for MysqlDialect {
                 Some((value, on_update)) => (value, Some(on_update)),
                 None => (d.as_str(), None),
             };
-            let upper = value.trim().to_ascii_uppercase();
-            let keyword = upper == "NOW()" || upper.starts_with("CURRENT_TIMESTAMP") || upper == "NULL";
             let value =
                 standard_string_literal(value).map_or_else(|| value.to_string(), |s| self.quote_literal(&s));
-            if keyword || (is_literal(&value) && !unindexable(&col.ty)) {
-                def.push_str(&format!(" DEFAULT {value}"));
-            } else {
+            if default_is_expression(col) {
                 def.push_str(&format!(" DEFAULT ({value})"));
+            } else {
+                def.push_str(&format!(" DEFAULT {value}"));
             }
             if let Some(on_update) = on_update {
                 def.push_str(&format!(" ON UPDATE {on_update}"));
@@ -285,6 +284,7 @@ impl SqlWriter for MysqlDialect {
             ),
             transactional: false,
             kind: StepKind::Batched,
+            locks: Vec::new(),
         }
     }
 }
@@ -506,8 +506,18 @@ impl Dialect for MysqlDialect {
                 )),
             });
         }
+        if let LogicalOp::AddColumn { table, column } = op
+            && default_is_expression(column)
+        {
+            hazards.push(Hazard::TableRewrite(format!(
+                "{table}.{}: adding a column with an expression default copies the table",
+                column.name
+            )));
+        }
+        // A longer VARCHAR is often a metadata change (see `modify_lock`).
         if let LogicalOp::AlterColumn { table, from, to } = op
             && !self.types_equivalent(&from.ty, &to.ty)
+            && self.modify_lock(table, from, to).duration == Duration::Rewrite
         {
             hazards.push(Hazard::TableRewrite(format!(
                 "{table}.{}: changing {} to {} copies the table",
@@ -517,14 +527,121 @@ impl Dialect for MysqlDialect {
         hazards
     }
 
+    /// The algorithm MySQL picks for each `ALTER TABLE` (ruin names none, so it takes the
+    /// cheapest the change allows) and what that lets through, from
+    /// <https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html>, checked on 8.0
+    /// and 8.4 by forcing each statement's algorithm (`ALGORITHM=INSTANT`/`INPLACE`, `LOCK=NONE`):
+    /// adding a foreign key copies the table while `foreign_key_checks` is on, as does adding a
+    /// check (the table does not list checks).
+    fn locks(&self, op: &LogicalOp) -> Vec<Lock> {
+        use Duration::{Build, Rewrite, Rows, Scan};
+        let instant_changes = self.version >= Version::new(8, 0, 29);
+        match op {
+            LogicalOp::DropTable { table } => vec![metadata(&table.name, "metadata lock")],
+            LogicalOp::RenameTable { from, .. } => vec![metadata(from, INSTANT)],
+            // INPLACE is what MySQL accepts whether or not a foreign key uses the column; it is
+            // metadata only either way.
+            LogicalOp::RenameColumn { table, .. } if self.version >= Version::new(8, 0, 28) => {
+                vec![metadata(table, INPLACE).with_note("INSTANT unless a foreign key uses the column")]
+            }
+            LogicalOp::AddColumn { table, column } if column.identity => {
+                vec![Lock::table(table, "ALGORITHM=INPLACE, LOCK=SHARED", Blocks::Writes, Rewrite)]
+            }
+            LogicalOp::AddColumn { table, column } if default_is_expression(column) => vec![copy(table)],
+            LogicalOp::AddColumn { table, .. } => {
+                let lock = metadata(table, INSTANT);
+                vec![if instant_changes { lock.with_note(INSTANT_LIMIT) } else { lock }]
+            }
+            LogicalOp::DropColumn { table, .. } if instant_changes => {
+                vec![metadata(table, INSTANT).with_note(INSTANT_LIMIT)]
+            }
+            LogicalOp::DropColumn { table, .. } => vec![online(table, Rewrite)],
+            LogicalOp::AlterColumn { table, from, to } => vec![self.modify_lock(table, from, to)],
+            // Alone, a primary key can only be dropped by copying the table.
+            LogicalOp::SetPrimaryKey { table, to: None, .. } => vec![copy(table)],
+            LogicalOp::SetPrimaryKey { table, .. } => vec![online(table, Rewrite)],
+            LogicalOp::CreateIndex { table, .. } | LogicalOp::AddUnique { table, .. } => {
+                vec![online(table, Build)]
+            }
+            LogicalOp::RenameColumn { table, .. }
+            | LogicalOp::DropIndex { table, .. }
+            | LogicalOp::DropUnique { table, .. }
+            | LogicalOp::DropForeignKey { table, .. } => vec![metadata(table, INPLACE)],
+            LogicalOp::AddForeignKey { table, .. } => {
+                vec![
+                    copy(table).with_note(
+                        "MySQL copies the table to add a foreign key while foreign_key_checks is on",
+                    ),
+                ]
+            }
+            LogicalOp::AddCheck { table, .. } | LogicalOp::ReplaceCheck { table, .. } => vec![copy(table)],
+            LogicalOp::DropCheck { table, .. } => vec![metadata(table, INSTANT)],
+            LogicalOp::DropView { view } => vec![metadata(&view.name, "metadata lock")],
+            LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => {
+                vec![metadata(&sync.table, "metadata lock")]
+            }
+            LogicalOp::Backfill { table, .. } => vec![
+                Lock::table(table, "row locks", Blocks::Writes, Rows)
+                    .with_note("one batch at a time, each committed on its own"),
+            ],
+            LogicalOp::VerifyFilled { table, .. } | LogicalOp::VerifyEvaluates { table, .. } => {
+                vec![Lock::table(table, "consistent read", Blocks::Nothing, Scan)]
+            }
+            LogicalOp::RunStep { step, .. } => match &step.action {
+                ruin_core::steps::Action::Set { table, .. } => {
+                    vec![Lock::table(table, "row locks", Blocks::Writes, Rows)]
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    fn lock_note(&self) -> Option<&'static str> {
+        Some(
+            "Every ALTER TABLE, even an INSTANT one, takes the table's metadata lock exclusively at its start and \
+             end: it waits for transactions that have used the table to finish (up to lock_wait_timeout), and the \
+             table's other queries queue behind it meanwhile.",
+        )
+    }
+
+    fn explain_lowering(&self, op: &LogicalOp) -> Option<String> {
+        match op {
+            LogicalOp::ReplaceCheck { .. } => Some(
+                "one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two \
+                 the table would run without the check in between"
+                    .into(),
+            ),
+            LogicalOp::DropForeignKey { .. } => Some(
+                "the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as \
+                 an index the schema doesn't declare)"
+                    .into(),
+            ),
+            _ => None,
+        }
+    }
+
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
         match op {
+            // One statement: dropping a primary key alone copies the table, while dropping it and
+            // adding another together rebuilds it in place, letting writes through.
+            LogicalOp::SetPrimaryKey { table, from: Some(_), to: Some(pk) } => Ok(vec![
+                Statement::from(format!(
+                    "ALTER TABLE {} DROP PRIMARY KEY, ADD PRIMARY KEY ({})",
+                    self.quote_ident(table),
+                    self.quote_list(&pk.columns)
+                ))
+                .locks(self.locks(op)),
+            ]),
             // MODIFY restates the whole column, so one statement covers every change.
-            LogicalOp::AlterColumn { table, to, .. } => Ok(vec![Statement::from(format!(
-                "ALTER TABLE {} MODIFY COLUMN {}",
-                self.quote_ident(table),
-                self.column_def(to)
-            ))]),
+            LogicalOp::AlterColumn { table, to, .. } => Ok(vec![
+                Statement::from(format!(
+                    "ALTER TABLE {} MODIFY COLUMN {}",
+                    self.quote_ident(table),
+                    self.column_def(to)
+                ))
+                .locks(self.locks(op)),
+            ]),
             // MySQL creates an index named after a foreign key when no existing index covers its
             // columns, and keeps it when the key is dropped. It is dropped too (if it exists), or
             // the next plan would find an undeclared index. (Introspection hides any index named
@@ -533,8 +650,13 @@ impl Dialect for MysqlDialect {
                 let name = fk.display_name(table);
                 let drop_index =
                     format!("DROP INDEX {} ON {}", self.quote_ident(&name), self.quote_ident(table));
+                let drop_index_op = LogicalOp::DropIndex {
+                    table: table.clone(),
+                    index: Index { name: name.clone(), columns: fk.columns.clone(), unique: false },
+                    concurrently: false,
+                };
                 Ok(vec![
-                    Statement::from(self.drop_foreign_key(table, fk)),
+                    Statement::from(self.drop_foreign_key(table, fk)).locks(self.locks(op)),
                     Statement::from(format!(
                         "SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS \
                          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {} AND INDEX_NAME = {}) > 0, {}, 'DO 0')",
@@ -543,21 +665,30 @@ impl Dialect for MysqlDialect {
                         self.quote_literal(&drop_index)
                     )),
                     Statement::from("PREPARE ruin_ddl FROM @ruin_ddl".to_string()),
-                    Statement::from("EXECUTE ruin_ddl".to_string()),
+                    Statement::from("EXECUTE ruin_ddl".to_string()).locks(
+                        self.locks(&drop_index_op)
+                            .into_iter()
+                            .map(|l| l.with_note("if the key's index exists")),
+                    ),
                     Statement::from("DEALLOCATE PREPARE ruin_ddl".to_string()),
                 ])
             }
             // One statement: MySQL commits each DDL statement, and between two the table would
             // run without the check.
-            LogicalOp::ReplaceCheck { table, from, to, .. } => Ok(vec![Statement::from(format!(
-                "ALTER TABLE {} DROP CHECK {}, ADD {}",
-                self.quote_ident(table),
-                self.quote_ident(&from.name),
-                self.check_clause(to)
-            ))]),
-            LogicalOp::CreateSync { sync } => {
-                Ok(self.create_sync(sync)?.into_iter().map(Statement::from).collect())
-            }
+            LogicalOp::ReplaceCheck { table, from, to, .. } => Ok(vec![
+                Statement::from(format!(
+                    "ALTER TABLE {} DROP CHECK {}, ADD {}",
+                    self.quote_ident(table),
+                    self.quote_ident(&from.name),
+                    self.check_clause(to)
+                ))
+                .locks(self.locks(op)),
+            ]),
+            LogicalOp::CreateSync { sync } => Ok(self
+                .create_sync(sync)?
+                .into_iter()
+                .map(|sql| Statement::from(sql).locks(self.locks(op)))
+                .collect()),
             LogicalOp::DropSync { sync } => Ok(["_ins", "_upd"]
                 .iter()
                 .map(|suffix| {
@@ -565,10 +696,75 @@ impl Dialect for MysqlDialect {
                         "DROP TRIGGER IF EXISTS {}",
                         self.quote_ident(&format!("{}{suffix}", sync.name))
                     ))
+                    .locks(self.locks(op))
                 })
                 .collect()),
             _ => lower_standard(self, op),
         }
+    }
+}
+
+const INSTANT: &str = "ALGORITHM=INSTANT";
+const INPLACE: &str = "ALGORITHM=INPLACE";
+
+/// Since 8.0.29 a table takes at most 64 instant column changes before it must be rebuilt.
+const INSTANT_LIMIT: &str =
+    "may rebuild the table instead (INPLACE, writes continue) after 64 instant changes";
+
+/// A change to the table's definition only: brief, but under an exclusive metadata lock.
+fn metadata(table: &str, mode: &str) -> Lock {
+    Lock::table(table, mode, Blocks::ReadsAndWrites, Duration::Brief)
+}
+
+/// `ALGORITHM=INPLACE, LOCK=NONE`: reads and writes continue while the work is done.
+fn online(table: &str, duration: Duration) -> Lock {
+    Lock::table(table, "ALGORITHM=INPLACE, LOCK=NONE", Blocks::Nothing, duration)
+}
+
+/// Whether `col`'s default is written as an expression, in parentheses: anything but a literal
+/// (which TEXT/BLOB/JSON columns can't take bare), `NOW()`, `CURRENT_TIMESTAMP` or `NULL`.
+/// MySQL adds a column with such a default only by copying the table.
+fn default_is_expression(col: &Column) -> bool {
+    let Some(d) = &col.default else { return false };
+    let value = split_on_update(d).map_or(d.as_str(), |(value, _)| value);
+    let upper = value.trim().to_ascii_uppercase();
+    let keyword = upper == "NOW()" || upper.starts_with("CURRENT_TIMESTAMP") || upper == "NULL";
+    !(keyword || (is_literal(value) && !unindexable(&col.ty)))
+}
+
+/// `ALGORITHM=COPY`: the table is copied while writes wait (`LOCK=SHARED`, its least).
+fn copy(table: &str) -> Lock {
+    Lock::table(table, "ALGORITHM=COPY, LOCK=SHARED", Blocks::Writes, Duration::Rewrite)
+}
+
+impl MysqlDialect {
+    /// `MODIFY COLUMN` restates the column; MySQL works out what changed and does the cheapest
+    /// thing the strongest change allows: a new default is instant, nullability rebuilds the table
+    /// in place, a longer `VARCHAR` with the same length prefix is a metadata change, and any
+    /// other type or `AUTO_INCREMENT` change copies the table.
+    fn modify_lock(&self, table: &str, from: &Column, to: &Column) -> Lock {
+        if from.identity != to.identity {
+            return copy(table);
+        }
+        if !self.types_equivalent(&from.ty, &to.ty) {
+            let len = |ty: &LogicalType| match ty {
+                LogicalType::Varchar { len } => Some(len.unwrap_or(DEFAULT_VARCHAR)),
+                _ => None,
+            };
+            // A VARCHAR's length prefix is one byte up to 255 bytes, two beyond; utf8mb4 (the
+            // default) takes up to 4 bytes a character.
+            return match (len(&from.ty), len(&to.ty)) {
+                (Some(a), Some(b)) if b >= a && (a * 4 <= 255) == (b * 4 <= 255) => metadata(table, INPLACE)
+                    .with_note(
+                        "assuming utf8mb4; copies the table if the length prefix grows in its character set",
+                    ),
+                _ => copy(table),
+            };
+        }
+        if from.nullable != to.nullable {
+            return online(table, Duration::Rewrite);
+        }
+        metadata(table, INSTANT)
     }
 }
 
@@ -637,6 +833,56 @@ impl MysqlDialect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn column(ty: LogicalType, default: Option<&str>) -> Column {
+        Column {
+            name: "c".into(),
+            ty,
+            nullable: true,
+            default: default.map(Into::into),
+            identity: false,
+            renamed_from: Vec::new(),
+        }
+    }
+
+    /// What MySQL 8.0 and 8.4 do when forced (`ALGORITHM=INSTANT`/`INPLACE`, `LOCK=NONE`).
+    #[test]
+    fn locks_follow_the_algorithm_mysql_picks() {
+        let d = MysqlDialect::default();
+        let mode = |op: LogicalOp| d.locks(&op).remove(0).mode;
+        let add = |default: Option<&str>| LogicalOp::AddColumn {
+            table: "t".into(),
+            column: column(LogicalType::Text, default),
+        };
+        assert_eq!(mode(add(None)), "ALGORITHM=INSTANT");
+        // TEXT defaults are expressions, in parentheses: the table is copied.
+        assert_eq!(mode(add(Some("'x'"))), "ALGORITHM=COPY, LOCK=SHARED");
+        assert!(d.hazards(&add(Some("'x'"))).iter().any(|h| matches!(h, Hazard::TableRewrite(_))));
+        let alter = |from: Column, to: Column| LogicalOp::AlterColumn { table: "t".into(), from, to };
+        let varchar = |n| column(LogicalType::Varchar { len: Some(n) }, None);
+        // The length prefix stays one byte (utf8mb4: up to 63 characters): metadata only.
+        assert_eq!(mode(alter(varchar(40), varchar(60))), "ALGORITHM=INPLACE");
+        assert!(d.hazards(&alter(varchar(40), varchar(60))).is_empty());
+        assert_eq!(mode(alter(varchar(60), varchar(120))), "ALGORITHM=COPY, LOCK=SHARED");
+        let not_null = Column { nullable: false, ..varchar(40) };
+        assert_eq!(mode(alter(varchar(40), not_null)), "ALGORITHM=INPLACE, LOCK=NONE");
+        let defaulted = Column { default: Some("'a'".into()), ..varchar(40) };
+        assert_eq!(mode(alter(varchar(40), defaulted)), "ALGORITHM=INSTANT");
+    }
+
+    /// Dropping a primary key alone copies the table; with the new one added in the same
+    /// statement it is rebuilt in place.
+    #[test]
+    fn primary_key_changes_are_one_statement() {
+        let pk = |cols: &[&str]| {
+            Some(ruin_core::PrimaryKey { columns: cols.iter().map(|c| c.to_string()).collect() })
+        };
+        let op = LogicalOp::SetPrimaryKey { table: "t".into(), from: pk(&["a"]), to: pk(&["a", "b"]) };
+        let stmts = MysqlDialect::default().lower_op(&op).unwrap();
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].sql, "ALTER TABLE `t` DROP PRIMARY KEY, ADD PRIMARY KEY (`a`, `b`)");
+        assert_eq!(stmts[0].locks[0].mode, "ALGORITHM=INPLACE, LOCK=NONE");
+    }
 
     #[test]
     fn alias_table_maps_column_types() {

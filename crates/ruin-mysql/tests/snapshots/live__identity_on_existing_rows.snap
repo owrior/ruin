@@ -6,6 +6,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (identity_on_existing_
       type int -> bigint
       identity false -> true
       ! table rewrite: t.id: changing int to bigint copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

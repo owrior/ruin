@@ -17,6 +17,10 @@ pub type NodeId = usize;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LogicalPlan {
     pub nodes: Vec<Node>,
+    /// Operations that belong together, filled in by the planner (see `linked`). Derived data:
+    /// saved plans have them worked out again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::linked::Group>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -321,7 +325,7 @@ impl LogicalOp {
     /// Identities of the object a drop or create acts on, for pairing them into replacements:
     /// `(true, key)` for creates, `(false, key)` for drops. A foreign key has two, its name and
     /// its columns, so a key dropped and added under a new name is a replacement too.
-    fn replacement_keys(&self) -> Vec<(bool, String)> {
+    pub(crate) fn replacement_keys(&self) -> Vec<(bool, String)> {
         let fk_columns = |table: &str, fk: &ForeignKey| {
             format!("foreign key {table}({}) -> {}", fk.columns.join(", "), fk.ref_table)
         };
@@ -674,6 +678,11 @@ impl LogicalOp {
         }
     }
 
+    /// The one-line description plans show: `rebuild table posts`, `add column users.email`.
+    pub fn headline(&self) -> String {
+        self.describe().0
+    }
+
     /// One-line description, plus indented detail lines.
     fn describe(&self) -> (String, Vec<String>) {
         match self {
@@ -996,6 +1005,7 @@ impl LogicalPlan {
                 .into_iter()
                 .map(|op| Node { op, deps: Vec::new(), hazards: Vec::new(), feature: None })
                 .collect(),
+            groups: Vec::new(),
         }
     }
 
@@ -1055,6 +1065,12 @@ impl LogicalPlan {
 
     /// Human-readable plan, in the spirit of `terraform plan` and Polars' `explain()`.
     pub fn explain(&self) -> String {
+        self.explain_with(None)
+    }
+
+    /// As [`LogicalPlan::explain`], with what each operation's statements in `physical` lock
+    /// (one line per lock, see `locks::summarize`).
+    pub fn explain_with(&self, physical: Option<&crate::physical::PhysicalPlan>) -> String {
         let mut out = String::new();
         for (i, node) in self.nodes.iter().enumerate() {
             let (head, details) = node.op.describe();
@@ -1071,6 +1087,22 @@ impl LogicalPlan {
             }
             for hazard in &node.hazards {
                 writeln!(out, "      ! {hazard}").unwrap();
+            }
+            if let Some(physical) = physical {
+                // A database-wide lock is held until the plan's transaction commits whatever the
+                // statement; it is worth a line only where the statement takes long.
+                let locks = crate::locks::summarize(physical.steps.iter().filter(|s| s.node == i));
+                for lock in locks.iter().filter(|l| !l.database || l.duration.is_long()) {
+                    writeln!(out, "      lock: {lock}").unwrap();
+                }
+            }
+        }
+        if !self.groups.is_empty() {
+            writeln!(out, "\nLinked steps:").unwrap();
+            for g in &self.groups {
+                let ids: Vec<String> = g.nodes.iter().map(|n| format!("#{n}")).collect();
+                writeln!(out, "  {} ({})", g.title, ids.join(", ")).unwrap();
+                writeln!(out, "      {}", g.why).unwrap();
             }
         }
         let s = self.summary();

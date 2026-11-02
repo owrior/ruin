@@ -441,3 +441,50 @@ fn init_adopts_a_legacy_database() {
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     assert!(stdout.contains("No changes"), "{stdout}");
 }
+
+/// Every fixture's plan, each statement run with the algorithm and lock level it declares
+/// (`ALGORITHM=INSTANT`, `ALGORITHM=INPLACE, LOCK=NONE`, ...) required: MySQL refuses a
+/// statement that can't be done that way, so the declared one is at least achievable.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn declared_algorithms_are_accepted() {
+    use ruin_core::physical::StepKind;
+    let mut checked = 0;
+    for name in ruin_testkit::fixture_names() {
+        let dir = ruin_testkit::fixtures_dir().join(&name);
+        // Plans meant to be refused.
+        if dir.join("prechecks.expected").exists() {
+            continue;
+        }
+        let mut db = fresh_db();
+        apply_converged(&mut *db, &ruin_testkit::load(&dir.join("from.hcl")), &PlanOptions::default());
+        if let Ok(seed) = std::fs::read_to_string(dir.join("seed.sql")) {
+            db.execute_script(&seed).unwrap();
+        }
+        let desired = ruin_testkit::load(&dir.join("to.hcl"));
+        let current = ruin_core::state::current_state_for(&mut *db, &desired).unwrap();
+        let plan = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+        for step in &plan.physical.steps {
+            if matches!(step.kind, StepKind::Data { .. }) {
+                continue;
+            }
+            let algorithm =
+                step.locks.iter().find(|l| l.mode.starts_with("ALGORITHM=")).map(|l| l.mode.as_str());
+            let sql = match algorithm {
+                Some(mode) if step.sql.starts_with("ALTER TABLE") => format!("{}, {mode}", step.sql),
+                Some(mode) if step.sql.contains("INDEX") && !step.sql.starts_with("ALTER") => {
+                    format!("{} {}", step.sql, mode.replace(',', ""))
+                }
+                _ => {
+                    let alone =
+                        PhysicalPlan { dialect: plan.physical.dialect.clone(), steps: vec![step.clone()] };
+                    db.execute(&alone).unwrap_or_else(|e| panic!("{name}: {}: {e}", step.sql));
+                    continue;
+                }
+            };
+            db.execute_script(&sql).unwrap_or_else(|e| panic!("{name}: {sql}: {e}"));
+            checked += 1;
+        }
+    }
+    assert!(checked > 30, "only {checked} statements checked");
+}

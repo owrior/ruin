@@ -1,18 +1,22 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 ~ alter column t.n
       type int -> bigint
       ! table rewrite: t.n: changing int to bigint copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 #1 ~ alter column t.s
       type varchar(10) -> text
       ! table rewrite: t.s: changing varchar(10) to text copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 ALTER TABLE `t` MODIFY COLUMN `n` BIGINT;
 
 -- #1
+-- lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 ALTER TABLE `t` MODIFY COLUMN `s` TEXT;

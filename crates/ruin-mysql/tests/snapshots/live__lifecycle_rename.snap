@@ -20,12 +20,20 @@ CREATE TABLE `users` (
 === expand
 #0 ~ alter column users.email  [email_rename]
       drop not null
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 #1 + add column users.email_address  [email_rename]
       email_address varchar(255)
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #2 + add unique users_email_address_key on users (email_address)  (after #0, #1)  [email_rename]
       ! may fail: users: fails if existing rows have duplicate (email_address)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
 #3 ~ backfill users.email_address  (after #1)  [email_rename]
       from email, where email_address is null, 1000 rows at a time
+      lock: row locks on users: writes to those rows wait while it changes rows of users; one batch at a time, each committed on its own
+
+Linked steps:
+  lifecycle email_rename: off -> expand (#0, #1, #2, #3)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
 
 Plan: 2 to add, 2 to change, 0 to destroy.
 
@@ -46,6 +54,7 @@ UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `
 === migrate
 #0 ~ backfill users.email_address  [email_rename]
       from email, where email_address is null, 1000 rows at a time
+      lock: row locks on users: writes to those rows wait while it changes rows of users; one batch at a time, each committed on its own
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 
@@ -57,12 +66,20 @@ UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `
 === contract
 #0 ? verify users.email_address has no NULL rows  [email_rename]
       required before it is tightened
+      lock: consistent read on users: reads and writes continue while it scans users (time grows with the table)
 #1 - drop unique users_email_key on users  (after #0)  [email_rename]
+      lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
 #2 ~ alter column users.email_address  (after #1, #0)  [email_rename]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 #3 - drop column users.email  (after #1, #0)  [email_rename]
       ! DATA LOSS: drops column users.email
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+
+Linked steps:
+  lifecycle email_rename: migrate -> contract (#0, #1, #2, #3)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
 
 Plan: 0 to add, 1 to change, 2 to destroy.
 

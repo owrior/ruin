@@ -12,16 +12,25 @@ expression: "$crate :: replaces_carries_constraints(& mut * db)"
       ! table rewrite: users is recreated and its rows copied
       ! may fail: users: fails if existing rows have duplicate (email_address)
       ! may fail: users: fails if existing rows violate foreign key (email_address) -> allowed
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
 #1 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [er]
       writes to email fill email_address
       writes to email_address fill email
 #2 ~ backfill users.email_address  (after #0, #1)  [er]
       from email, where email_address is null, 1000 rows at a time
+      lock: write lock on the database: writes wait while it changes rows of users
+
+Linked steps:
+  rebuild table users (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+  lifecycle er: off -> expand (#0, #1, #2)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
 
 Plan: 1 to add, 2 to change, 0 to destroy.
 === contract
 #0 ? verify users.email_address has no NULL rows  [er]
       required before it is tightened
+      lock: write lock on the database: writes wait while it scans users (time grows with the table)
 #1 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [er]
 #2 ± rebuild table users  (after #1, #0)  [er]
       ~ email_address: set not null
@@ -32,10 +41,20 @@ Plan: 1 to add, 2 to change, 0 to destroy.
       ! table rewrite: users is recreated and its rows copied
       ! DATA LOSS: drops column users.email
       ! may fail: users.email_address: fails if any row is NULL
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
 #3 ± rebuild table invites  (after #2)  [er]
       + foreign key (user_email) -> users(email_address)
       - foreign key (user_email) -> users
       ! table rewrite: invites is recreated and its rows copied
       ! may fail: invites: fails if existing rows violate foreign key (user_email) -> users
+      lock: write lock on the database: writes wait while it rewrites invites (time grows with the table)
+
+Linked steps:
+  lifecycle er: migrate -> contract (#0, #1, #2, #3)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+  rebuild table users (#2)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+  rebuild table invites (#3)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
 
 Plan: 0 to add, 2 to change, 1 to destroy.

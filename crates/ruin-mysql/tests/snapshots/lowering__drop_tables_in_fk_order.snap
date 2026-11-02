@@ -1,16 +1,20 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 - drop table posts
       ! DATA LOSS: drops table posts and all its rows
+      lock: metadata lock on posts: reads and writes wait, briefly
 #1 - drop table users  (after #0)
       ! DATA LOSS: drops table users and all its rows
+      lock: metadata lock on users: reads and writes wait, briefly
 
 Plan: 0 to add, 0 to change, 2 to destroy.
 
 -- #0
+-- lock: metadata lock on posts: reads and writes wait, briefly
 DROP TABLE `posts`;
 
 -- #1
+-- lock: metadata lock on users: reads and writes wait, briefly
 DROP TABLE `users`;

@@ -4,9 +4,11 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (unique_constraints))"
 ---
 #0 + add unique users_email_key on users (email)
       ! may fail: users: fails if existing rows have duplicate (email)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it builds an index on users (time grows with the table)
 #1 + create table invites  (after #0)
       id int not null
       inviter_email varchar(255)
+      lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
 
 Plan: 2 to add, 0 to change, 0 to destroy.
 

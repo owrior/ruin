@@ -107,7 +107,7 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 
 | Command | Does |
 |---|---|
-| `ruin plan [-o plan.json] [--non-destructive] [--walk \| --allow-skip] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL), ending with whether the database is behind the files or has objects they don't; optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
+| `ruin plan [-v] [-o plan.json] [--non-destructive] [--walk \| --allow-skip] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL), ending with whether the database is behind the files or has objects they don't; optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
 | `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--walk \| --allow-skip] [--skip-prechecks]` | Apply. Refuses data loss unless told how to handle it (or the env is `disposable`). A saved plan refuses to run if the database changed since. Re-runs the constraint pre-checks first (each step of a walk). |
 | `ruin init --from-db URL [--project P] [--dir D] [--table GLOB]... [--exclude GLOB]... [--split table\|prefix\|none] [--force]` | Adopt an existing database: write `ruin.toml` (password as `${VAR}`) and split schema files with an `ignore` block, then check they plan clean (exit 0, else 2). Read-only. See "Adopting an existing database". |
 | `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
@@ -365,6 +365,24 @@ SELECT name, kind, value, updated_at FROM _ruin_features;      -- kind: 'flag' |
 Edit the HCL, then `ruin plan`, read it, then `ruin apply`. Plan markers: `+` add, `-` drop,
 `~` change, `±` rebuild or replace, `?` check. Lines starting with `!` are hazards (DATA LOSS,
 table rewrite, may fail).
+
+- **Locks.** Each operation has a `lock:` line per lock it takes on existing tables: the
+  engine's name (`ACCESS EXCLUSIVE`, `ALGORITHM=COPY, LOCK=SHARED`, SQLite's `write lock on the
+  database`), what waits (`reads and writes wait` / `writes wait` / `reads and writes continue`)
+  and for how long (`briefly`, or `while it scans / builds an index on / rewrites <table>`, which
+  grows with the table). A `;` clause says where the engine may do otherwise. Under the summary,
+  "Locks held until their transaction commits" (Postgres, SQLite) names brief locks held through
+  a later long statement of the same transaction, and a note covers lock queues (Postgres),
+  metadata locks (MySQL) or SQLite's single write lock. `ruin plan -v` (global `--verbose`) puts
+  a `-- lock:` comment above each SQL statement. Saved plans carry them; `apply` works them out
+  again. Before applying to a busy table, look for `reads and writes wait while ...` and
+  `writes wait while ...`: on MySQL adding a foreign key or check, or changing a type, copies
+  the table with writes blocked; on Postgres `SET NOT NULL` scans under `ACCESS EXCLUSIVE`.
+- **Linked steps.** Operations that belong together are listed under the plan with their
+  numbers and why: a rebuild with the views recreated around it, a drop and re-add (a check around
+  a MySQL rename, a foreign key around a key or type change, a renamed MySQL foreign key), a
+  lifecycle stage move, or one operation run as several statements (a Postgres check replaced
+  via `NOT VALID` + `VALIDATE`, an enum recreated).
 
 - **Destructive changes.** Plain `apply` refuses them. `--apply-non-destructive` applies
   everything else and lists what it deferred; `--allow-destructive` applies all;

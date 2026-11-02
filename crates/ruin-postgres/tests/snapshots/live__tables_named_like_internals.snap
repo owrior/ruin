@@ -4,6 +4,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (tables_named_like_int
 ---
 #0 + add column bruins.name
       name text
+      lock: ACCESS EXCLUSIVE on bruins: reads and writes wait, briefly
 
 Plan: 1 to add, 0 to change, 0 to destroy.
 

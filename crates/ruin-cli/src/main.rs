@@ -40,6 +40,10 @@ struct Cli {
     #[arg(long, global = true, default_value = "ruin.toml")]
     config: PathBuf,
 
+    /// Show plans in full: each SQL statement with the locks it takes.
+    #[arg(long, short, global = true)]
+    verbose: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -1301,7 +1305,10 @@ fn print_atomicity(dialect: &dyn Dialect, plan: &Plan) {
     }
 }
 
-fn print_plan(plan: &Plan) {
+/// `-v`: plans show each statement's locks (see `print_plan`).
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn print_plan(plan: &Plan, dialect: &dyn Dialect) {
     if plan.is_empty() {
         if !plan.feature_changes.is_empty() {
             println!("No schema changes.");
@@ -1313,10 +1320,24 @@ fn print_plan(plan: &Plan) {
             println!("No non-destructive changes.");
         }
     } else {
+        let verbose = VERBOSE.load(std::sync::atomic::Ordering::Relaxed);
         println!("ruin will perform the following actions:\n");
-        println!("{}\n", plan.logical.explain());
-        println!("SQL ({} {}):\n", plan.dialect, plan.dialect_version);
-        print!("{}", plan.physical.to_sql());
+        println!("{}\n", plan.explain(dialect.capabilities().transactional_ddl));
+        if let Some(note) =
+            dialect.lock_note().filter(|_| plan.physical.steps.iter().any(|s| !s.locks.is_empty()))
+        {
+            println!("Note: {note}\n");
+        }
+        if verbose {
+            println!(
+                "SQL ({} {}), with the locks each statement takes:\n",
+                plan.dialect, plan.dialect_version
+            );
+            print!("{}", plan.physical.to_sql_with_locks());
+        } else {
+            println!("SQL ({} {}; `-v` shows each statement's locks):\n", plan.dialect, plan.dialect_version);
+            print!("{}", plan.physical.to_sql());
+        }
     }
     if !plan.deferred.is_empty() {
         println!("\nDeferred destructive changes (not in this plan):");
@@ -1393,6 +1414,7 @@ fn confirm() -> Result<bool> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    VERBOSE.store(cli.verbose, std::sync::atomic::Ordering::Relaxed);
     match &cli.command {
         Command::Plan {
             out,
@@ -1452,7 +1474,7 @@ fn main() -> Result<()> {
                 walking.is_none(),
             );
             print_steps(&plan);
-            print_plan(&plan);
+            print_plan(&plan, db.dialect());
             print_feature_changes(&plan);
             print_atomicity(db.dialect(), &plan);
             if let Some(w) = &walking {
@@ -1541,7 +1563,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             println!("The dump does not plan clean against the database it came from:\n");
-            print_plan(&plan);
+            print_plan(&plan, db.dialect());
             std::process::exit(2);
         }
 
@@ -1683,7 +1705,7 @@ fn main() -> Result<()> {
             }
             let plan = ruin_core::plan(&current, &to.schema, dialect.as_ref(), &options)?;
             print_features(&to.features);
-            print_plan(&plan);
+            print_plan(&plan, dialect.as_ref());
             print_feature_changes(&plan);
         }
     }
@@ -1726,9 +1748,10 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
                  re-plan with `ruin plan --non-destructive --out <file>`"
             );
         }
-        let plan = load_plan(path, db.dialect())?;
+        let mut plan = load_plan(path, db.dialect())?;
         current.rows = ruin_core::data::read(db.as_mut(), &plan.data_reads)?;
         plan.verify_against(&current)?;
+        plan.add_schema_locks(db.dialect(), &current);
         plan.verify_stages(&state::read_feature_stages(db.as_mut())?)?;
         let identity = match &plan.identity {
             // Checked (or overridden with --reclaim) when the plan was made; it only has to
@@ -1841,7 +1864,7 @@ impl Run<'_> {
         let flags = self.flags;
         print_migrations(plan, &self.env_flag, source, last);
         print_steps(plan);
-        print_plan(plan);
+        print_plan(plan, db.dialect());
         print_feature_changes(plan);
         print_atomicity(db.dialect(), plan);
         let hazard = identity.other_checkout_hazard(plan);
@@ -2121,11 +2144,8 @@ fn rederive(plan: &mut Plan, dialect: &dyn Dialect) -> Result<()> {
         ruin_core::checks::refresh_widening(&mut node.op, dialect);
         node.hazards = dialect.hazards(&node.op);
     }
-    if dialect.lower(&plan.logical)? != plan.physical {
-        bail!(
-            "the plan's SQL does not match its operations (was the file edited?); re-plan with `ruin plan --out`"
-        );
-    }
+    // Statements must match; their locks and the linked steps are worked out again.
+    plan.rederive(dialect)?;
     Ok(())
 }
 

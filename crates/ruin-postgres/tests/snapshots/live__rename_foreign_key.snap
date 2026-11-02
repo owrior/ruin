@@ -3,6 +3,7 @@ source: crates/ruin-postgres/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (rename_foreign_key))"
 ---
 #0 ~ rename foreign key orders_customer_fk -> orders_customer_ref on orders
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
 
 Plan: 0 to add, 1 to change, 0 to destroy.
 

@@ -5,12 +5,21 @@ expression: "$crate :: non_destructive_defers_drops(& mut * db)"
 #0 ~ alter column posts.user_id
       set not null
       ! may fail: posts.user_id: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it scans posts (time grows with the table)
 #1 ~ alter column posts.title
       set not null
       default none -> 'untitled'
       ! may fail: posts.title: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it scans posts (time grows with the table)
 #2 + add foreign key posts_user_fk on posts(user_id) -> users(id)  (after #0, #1)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
+      lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
+
+Linked steps:
+  add foreign key posts_user_fk on posts(user_id) -> users(id) (#2)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 1 to add, 2 to change, 0 to destroy.
 

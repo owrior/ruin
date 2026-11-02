@@ -1,23 +1,29 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add column posts.visibility
       visibility enum.visibility not null default 'public'
+      lock: ALGORITHM=INSTANT on posts: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #1 + add check posts_status_enum_9963cdfb on posts  (after #0)
       `status` IN ('idea', 'draft', 'review', 'published')
       ! may fail: posts: fails if existing rows violate check posts_status_enum_9963cdfb
+      lock: ALGORITHM=COPY, LOCK=SHARED on posts: writes wait while it rewrites posts (time grows with the table)
 #2 + add check posts_visibility_enum_c0f9befc on posts  (after #0)
       `visibility` IN ('public', 'private')
       ! may fail: posts: fails if existing rows violate check posts_visibility_enum_c0f9befc
+      lock: ALGORITHM=COPY, LOCK=SHARED on posts: writes wait while it rewrites posts (time grows with the table)
 
 Plan: 3 to add, 0 to change, 0 to destroy.
 
 -- #0
+-- lock: ALGORITHM=INSTANT on posts: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 ALTER TABLE `posts` ADD COLUMN `visibility` VARCHAR(255) NOT NULL DEFAULT 'public';
 
 -- #1
+-- lock: ALGORITHM=COPY, LOCK=SHARED on posts: writes wait while it rewrites posts (time grows with the table)
 ALTER TABLE `posts` ADD CONSTRAINT `posts_status_enum_9963cdfb` CHECK (`status` IN ('idea', 'draft', 'review', 'published'));
 
 -- #2
+-- lock: ALGORITHM=COPY, LOCK=SHARED on posts: writes wait while it rewrites posts (time grows with the table)
 ALTER TABLE `posts` ADD CONSTRAINT `posts_visibility_enum_c0f9befc` CHECK (`visibility` IN ('public', 'private'));

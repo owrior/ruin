@@ -3,11 +3,14 @@ source: crates/ruin-postgres/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (views))"
 ---
 #0 - drop view user_emails
+      lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
 #1 - drop view active_users  (after #0)
+      lock: ACCESS EXCLUSIVE on active_users: reads and writes wait, briefly
 #2 ~ alter column users.email  (after #1)
       type varchar(100) -> text
       set not null
       ! may fail: users.email: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
 #3 + create view inactive_users  (after #2)
       SELECT id, email
       FROM users
@@ -17,7 +20,16 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (views))"
 #5 + create view user_emails  (after #4, #0)
       SELECT email FROM active_users
 
+Linked steps:
+  recreate view user_emails (#0, #5)
+      a view is dropped before the columns or tables it reads change, and created again after
+  recreate view active_users (#1, #2, #4)
+      a view is dropped before the columns or tables it reads change, and created again after
+
 Plan: 1 to add, 1 to change, 2 to replace, 0 to destroy.
+
+Locks held until their transaction commits:
+  #0-#5 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) and ACCESS EXCLUSIVE on active_users (from #1; reads and writes wait) are held while #2 scans users
 
 -- #0
 DROP VIEW "user_emails";

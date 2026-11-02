@@ -245,6 +245,40 @@ features, so a flag and its schema drifted (one was missed on the web service).
 - *Possible refinements:* `LISTEN/NOTIFY` on Postgres; listing and cleaning rows of removed
   features.
 
+## Done: plans that explain linked steps and locks
+
+Design: [`design/plan-explanations.md`](design/plan-explanations.md). Item 4 of the api-market
+backlog: reviewers had to infer which statements belonged together and what they locked.
+
+- Every operation shows a `lock:` line per lock its statements take on objects that exist
+  before the plan: the engine's mode (`ACCESS EXCLUSIVE`, `ALGORITHM=INPLACE, LOCK=NONE`,
+  SQLite's database write lock), what waits, and whether it is brief or grows with the table
+  (scan, index build, rewrite, rows), with a "may" clause where it depends on version or table
+  history. Modelled as `locks::Lock` on physical steps, filled in by each dialect's lowering
+  (`Dialect::locks`, `Dialect::schema_locks`), not from the SQL text.
+- **Linked steps**: named groups with a one-line reason (`linked::Group` on the logical plan):
+  rebuilds with the views and sync triggers around them, drops and re-adds around renames and
+  key or type changes, replaced indexes/views/checks, lifecycle stage moves, and operations a
+  dialect runs as several statements (`Dialect::explain_lowering`).
+- "Locks held until their transaction commits" names brief locks a transaction holds through a
+  later long statement; one note per engine (Postgres lock queues, MySQL metadata locks, SQLite's
+  single write lock). `-v`/`--verbose` adds every statement's locks to the SQL.
+- Saved plans carry locks and groups as derived data: `apply` works them out again and accepts
+  plan files from before (statements compared without locks).
+- Corrections found on the way: a MySQL primary key change is one `DROP PRIMARY KEY, ADD PRIMARY
+  KEY` statement (rebuilt in place, writes continue; the drop alone copied the table); MySQL
+  `ADD COLUMN` with an expression default is a `table rewrite` hazard (it copies the table), a
+  longer `VARCHAR` within the same length prefix no longer is.
+- Tested on Postgres 14–18 (every fixture statement's declared locks against `pg_locks`, both
+  ways) and MySQL 8.0/8.4 (every fixture statement run with its declared `ALGORITHM`/`LOCK`),
+  plus snapshots of every fixture on every engine and a CLI test.
+- *Possible refinements:* Postgres `SET NOT NULL` via `CHECK (c IS NOT NULL) NOT VALID` +
+  `VALIDATE` (12+ then skips the scan under `ACCESS EXCLUSIVE`; contract stages would gain most);
+  unique constraints and primary keys built `CREATE UNIQUE INDEX CONCURRENTLY` + `ADD CONSTRAINT
+  ... USING INDEX`; a `lock_timeout` / `lock_wait_timeout` setting for apply; an option to
+  require MySQL's online algorithms (`LOCK=NONE`) so a copy fails instead of blocking writes;
+  schema-dependent locks for saved plans that rename and retype the same column.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -357,8 +391,6 @@ side by side, several people changing one schema without migration-number conten
 "No changes" as the drift and convergence proof. Where hand-written migrations were simpler:
 one-off data steps, and (before fbe0438) CHECK changes on large tables.
 
-4. **Plans that explain linked steps and locks.** Group related steps (a replace, a rebuild, a
-   lifecycle move) and state the lock each takes and whether it blocks writes.
 5. **Roles and grants in `schema/`.** Read-only roles (e.g. a status page's) are created by hand
    today.
 7. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change.

@@ -321,7 +321,19 @@ pub fn plan(
     if options.defer_destructive && logical.hazards().iter().any(Hazard::is_destructive) {
         return Err(Error::Schema("internal: destructive operation survived retention".into()));
     }
-    let physical = dialect.lower(&logical)?;
+    let feature_stages: Stages = options
+        .feature_stages
+        .iter()
+        .map(|(f, s)| match held_back.contains(f) {
+            true => {
+                (f.clone(), options.recorded_stages.get(f).copied().unwrap_or(crate::lifecycle::Stage::Off))
+            }
+            false => (f.clone(), *s),
+        })
+        .collect();
+    logical.groups = crate::linked::find(&logical, dialect, &options.recorded_stages, &feature_stages);
+    let mut physical = dialect.lower(&logical)?;
+    crate::locks::add_schema_locks(&mut physical, &logical, dialect, &current_n);
 
     let feature_stages: crate::lifecycle::Stages = options
         .feature_stages
@@ -492,6 +504,45 @@ pub fn fingerprint(schema: &Schema) -> String {
 }
 
 impl Plan {
+    /// The operations as `ruin plan` shows them: each with what its statements lock, then the
+    /// linked steps and the summary, then (`transactional_ddl` engines) where a transaction holds
+    /// locks through a later long statement.
+    pub fn explain(&self, transactional_ddl: bool) -> String {
+        let mut out = self.logical.explain_with(Some(&self.physical));
+        let held = crate::locks::held_through(&self.physical, transactional_ddl);
+        if !held.is_empty() {
+            out.push_str("\n\nLocks held until their transaction commits:");
+            for line in held {
+                out.push_str(&format!("\n  {line}"));
+            }
+        }
+        out
+    }
+
+    /// Works out the plan's derived data again for `dialect` (a saved plan's statements' locks
+    /// and its linked steps), refusing a plan whose statements are not what its operations lower
+    /// to (an edited file).
+    pub fn rederive(&mut self, dialect: &dyn Dialect) -> Result<()> {
+        let lowered = dialect.lower(&self.logical)?;
+        if !lowered.same_statements(&self.physical) {
+            return Err(Error::Schema(
+                "the plan's SQL does not match its operations (was the file edited?); re-plan with `ruin plan --out`"
+                    .into(),
+            ));
+        }
+        self.physical = lowered;
+        self.logical.groups =
+            crate::linked::find(&self.logical, dialect, &self.recorded_stages, &self.feature_stages);
+        Ok(())
+    }
+
+    /// Adds the locks that depend on the schema the plan runs against (see
+    /// `Dialect::schema_locks`), for a saved plan whose derived data [`Plan::rederive`] worked
+    /// out again. `current` is the database the plan was made from.
+    pub fn add_schema_locks(&mut self, dialect: &dyn Dialect, current: &Schema) {
+        crate::locks::add_schema_locks(&mut self.physical, &self.logical, dialect, current);
+    }
+
     /// True when there is nothing to run (there may still be deferred changes).
     pub fn is_empty(&self) -> bool {
         self.logical.is_empty()

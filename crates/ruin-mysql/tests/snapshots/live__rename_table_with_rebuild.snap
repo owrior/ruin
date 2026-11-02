@@ -3,14 +3,23 @@ source: crates/ruin-mysql/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (rename_table_with_rebuild))"
 ---
 #0 ~ rename column members.org_id -> organization_id
+      lock: ALGORITHM=INPLACE on members: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
 #1 - drop view org_names
+      lock: metadata lock on org_names: reads and writes wait, briefly
 #2 ~ rename table orgs -> organizations  (after #1)
+      lock: ALGORITHM=INSTANT on orgs: reads and writes wait, briefly
 #3 ~ rename column organizations.id -> org_key  (after #2, #1)
+      lock: ALGORITHM=INPLACE on organizations: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
 #4 ~ alter column organizations.name  (after #2, #3, #1)
       set not null
       ! may fail: organizations.name: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on organizations: reads and writes continue while it rewrites organizations (time grows with the table)
 #5 + create view org_names  (after #2, #3, #4, #1)
       SELECT org_key, name FROM organizations
+
+Linked steps:
+  replace view org_names (#1, #5)
+      its query changed: dropped and created again
 
 Plan: 0 to add, 4 to change, 1 to replace, 0 to destroy.
 

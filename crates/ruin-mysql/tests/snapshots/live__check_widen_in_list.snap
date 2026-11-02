@@ -4,8 +4,16 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (check_widen_in_list))
 ---
 #0 ~ widen check orders_priority_known on orders
       priority = 1 OR priority = 2 -> priority IN (1, 2, 3)
+      lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table)
 #1 ~ widen check orders_status_known on orders
       status IN ('new', 'paid') -> status IN ('new', 'paid', 'shipped')
+      lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table)
+
+Linked steps:
+  widen check orders_priority_known on orders (#0)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
+  widen check orders_status_known on orders (#1)
+      one ALTER TABLE drops the old check and adds the new one: MySQL commits each statement, so as two the table would run without the check in between
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 

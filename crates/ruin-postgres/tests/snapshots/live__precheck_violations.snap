@@ -5,18 +5,35 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (precheck_violations))
 #0 ~ alter column users.email
       set not null
       ! may fail: users.email: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
 #1 + add unique users_email_key on users (email)  (after #0)
       ! may fail: users: fails if existing rows have duplicate (email)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it builds an index on users (time grows with the table)
 #2 + add foreign key orders_user_fk on orders(user_id) -> users(id)  (after #0, #1)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+      lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
 #3 + add check users_age_non_negative on users  (after #0)
       age >= 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows violate check users_age_non_negative
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
 #4 + add check users_id_positive on users  (after #0)
       id > 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows violate check users_id_positive
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+
+Linked steps:
+  add foreign key orders_user_fk on orders(user_id) -> users(id) (#2)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
+  add check users_age_non_negative on users (#3)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
+  add check users_id_positive on users (#4)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 4 to add, 1 to change, 0 to destroy.
 

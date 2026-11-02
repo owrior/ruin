@@ -10,6 +10,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enums_add_values))"
       (public, private)
 #3 + add column posts.visibility  (after #2)
       visibility enum.visibility not null default 'public'
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
 
 Plan: 4 to add, 0 to change, 0 to destroy.
 

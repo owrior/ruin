@@ -1,26 +1,40 @@
 ---
 source: crates/ruin-postgres/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 ~ alter column t.flag
       type bool -> int
       default TRUE -> 1
       ! may fail: t.flag: changing bool to int: fails if an existing value does not convert
       ! table rewrite: t.flag: changing bool to int rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 #1 ~ alter column t.n
       type int -> varchar(10)
       default 7 -> '7'
       ! DATA LOSS: t.n: changing int to varchar(10): longer values are truncated
       ! table rewrite: t.n: changing int to varchar(10) rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
+
+Linked steps:
+  alter column t.flag (#0)
+      a default typed for the old type blocks the type change: it is dropped first and set again after
+  alter column t.n (#1)
+      a default typed for the old type blocks the type change: it is dropped first and set again after
 
 Plan: 0 to add, 2 to change, 0 to destroy.
 
 -- #0
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 ALTER TABLE "t" ALTER COLUMN "flag" DROP DEFAULT;
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 ALTER TABLE "t" ALTER COLUMN "flag" TYPE integer USING "flag"::integer;
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 ALTER TABLE "t" ALTER COLUMN "flag" SET DEFAULT 1;
 
 -- #1
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 ALTER TABLE "t" ALTER COLUMN "n" DROP DEFAULT;
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait while it rewrites t (time grows with the table)
 ALTER TABLE "t" ALTER COLUMN "n" TYPE varchar(10) USING "n"::varchar(10);
+-- lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 ALTER TABLE "t" ALTER COLUMN "n" SET DEFAULT '7';

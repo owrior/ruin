@@ -674,7 +674,7 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
     print_warnings(&loaded);
     if !plan.is_empty() {
         println!("Check failed: the schema files do not plan clean against the database they came from:\n");
-        print_plan(&plan);
+        print_plan(&plan, db.dialect());
         println!(
             "\nThe files are written; fix them (or add the objects above to schema/ignore.hcl) until \
              `ruin plan` says \"No changes\". Please report what init got wrong."

@@ -3,6 +3,8 @@ source: crates/ruin-postgres/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (drop_foreign_key))"
 ---
 #0 - drop foreign key child_parent_fk on child(parent_id) -> parent
+      lock: ACCESS EXCLUSIVE on child: reads and writes wait, briefly
+      lock: ACCESS EXCLUSIVE on parent: reads and writes wait, briefly; the key's triggers there go too
 
 Plan: 0 to add, 0 to change, 1 to destroy.
 
