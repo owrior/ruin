@@ -172,6 +172,9 @@ one runs (or resumes).
   by tokenizing, so strings and comments don't count; no SQL parsing) is a `DATA LOSS` change:
   plain `apply` refuses it, `--apply-non-destructive` defers it (and steps after it), and
   `--allow-destructive=<feature>` approves it when it is attached to that lifecycle feature.
+- When `--apply-non-destructive` holds a feature back at migrate (its contract drops deferred,
+  so contract is not recorded), the steps attached to its contract stage, and steps `after`
+  them, are deferred too, listed with the reason. The apply that completes the move runs them.
 - Plans list the steps they do not run and why (waiting, skipped, a gate pending).
 
 ## Lifecycle integration

@@ -427,7 +427,9 @@ pub struct Planned {
     pub states: Vec<StepState>,
 }
 
-/// Plans `desired`'s steps against the records read into `current`.
+/// Plans `desired`'s steps against the records read into `current`. Steps attached to a feature
+/// in `held_back` (its move to contract is not recorded because its drops were deferred) are
+/// deferred too, as are steps that delete data when `defer_destructive`, and steps after those.
 pub fn plan(
     current: &Schema,
     desired: &Schema,
@@ -435,6 +437,7 @@ pub fn plan(
     targets: &Stages,
     recorded: &Stages,
     defer_destructive: bool,
+    held_back: &[String],
 ) -> Result<Planned> {
     let states = statuses(&desired.steps, &current.step_records, targets, recorded).map_err(Error::Schema)?;
     let blocked: Vec<String> = states
@@ -475,12 +478,33 @@ pub fn plan(
                 description: step.description.clone(),
             }),
             Status::Pending | Status::Resume { .. } | Status::Restart => {
-                let destructive = matches!(&step.action, Action::Sql { sql } if deletes_data(sql).is_some());
-                if (destructive && defer_destructive)
-                    || step.after.iter().any(|d| deferred_names.contains(d.as_str()))
-                {
+                let deletes = match &step.action {
+                    Action::Sql { sql } => deletes_data(sql),
+                    _ => None,
+                };
+                let held = match &step.when {
+                    Some(Trigger::Stage { feature, stage }) if held_back.contains(feature) => {
+                        let have = recorded.get(feature).copied().unwrap_or(Stage::Off);
+                        Some(format!(
+                            "{feature}'s move to {stage} is held back with its deferred drops; it stays at {have}"
+                        ))
+                    }
+                    _ => None,
+                };
+                let reason = match (deletes, held) {
+                    (Some(word), _) if defer_destructive => {
+                        Some(format!("deletes data: its SQL uses {word}"))
+                    }
+                    (_, Some(why)) => Some(why),
+                    _ => step
+                        .after
+                        .iter()
+                        .find(|d| deferred_names.contains(d.as_str()))
+                        .map(|d| format!("runs after step {d}, which is deferred")),
+                };
+                if let Some(reason) = reason {
                     deferred_names.insert(&step.name);
-                    out.deferred.push(Deferred::Step { name: step.name.clone() });
+                    out.deferred.push(Deferred::Step { name: step.name.clone(), reason });
                     continue;
                 }
                 let (key, batch_size) = batching(step, current, desired, dialect)?;

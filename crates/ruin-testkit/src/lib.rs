@@ -256,6 +256,17 @@ pub fn plan_stage(
     feature: &str,
     stage: Stage,
 ) -> ruin_core::Result<(Plan, Schema)> {
+    plan_stage_with(db, schema, feature, stage, false)
+}
+
+/// [`plan_stage`], deferring destructive changes when `defer` (`--apply-non-destructive`).
+pub fn plan_stage_with(
+    db: &mut dyn Database,
+    schema: &str,
+    feature: &str,
+    stage: Stage,
+    defer: bool,
+) -> ruin_core::Result<(Plan, Schema)> {
     let overrides = [(feature.to_string(), stage.to_string())].into_iter().collect();
     let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stage}: {e}"));
     let current = current_state(db)?;
@@ -268,7 +279,7 @@ pub fn plan_stage(
         feature_stages: loaded.stages.clone(),
         recorded_stages: recorded,
         existing_columns: loaded.existing_columns.clone(),
-        ..PlanOptions::default()
+        defer_destructive: defer,
     };
     let plan = plan(&current, &loaded.schema, db.dialect(), &options)?;
     Ok((plan, loaded.schema))
@@ -1045,7 +1056,7 @@ pub fn steps_run_once(db: &mut dyn Database) {
     assert!(p.is_destructive(), "{}", p.logical.explain());
     let p = ruin_core::plan(&current, &purge, db.dialect(), &PlanOptions::non_destructive()).unwrap();
     assert!(p.is_empty() && p.deferred.len() == 1, "{}", p.logical.explain());
-    assert_eq!(p.deferred[0].to_string(), "run step purge");
+    assert_eq!(p.deferred[0].to_string(), "run step purge (deletes data: its SQL uses DELETE)");
 }
 
 const STEP_LIFECYCLE: &str = r#"
@@ -1161,6 +1172,86 @@ pub fn step_verify_gates_leaving_its_stage(db: &mut dyn Database) -> String {
     assert_eq!(plan.logical.nodes.len(), 1, "{}", plan.logical.explain());
     assert_eq!(db.query_scalar("SELECT min(version) FROM receipts").unwrap().as_deref(), Some("3"));
     snapshot
+}
+
+const STEP_HELD_BACK: &str = r#"
+feature "f" { lifecycle = true }
+
+table "t" {
+  column "id" {
+    type = int
+  }
+  column "old" {
+    type  = text
+    until = f
+  }
+  column "n" {
+    type    = int
+    null    = false
+    default = 0
+  }
+  primary_key { columns = [column.id] }
+}
+
+step "at_contract" {
+  feature = f.contract
+  sql     = "UPDATE t SET n = n + 1"
+}
+
+step "then" {
+  after = [step.at_contract]
+  sql   = "UPDATE t SET n = n + 10"
+}
+
+step "unrelated" {
+  sql = "UPDATE t SET n = n + 100"
+}
+"#;
+
+/// When `--apply-non-destructive` holds a feature back at migrate (its contract drops deferred),
+/// steps attached to contract, and steps after them, are deferred with it; other steps run. The
+/// next apply that completes the move runs them.
+pub fn steps_wait_for_a_held_back_contract(db: &mut dyn Database) {
+    // `unrelated` is declared later, so it runs alongside the held-back move.
+    let base = STEP_HELD_BACK.split("step \"unrelated\"").next().unwrap();
+    apply_stage(db, base, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO t (id) VALUES (1)").unwrap();
+    apply_stage(db, base, "f", Stage::Expand).unwrap();
+    apply_stage(db, base, "f", Stage::Migrate).unwrap();
+    db.execute_script("UPDATE t SET n = 0").unwrap();
+
+    let (plan, _) = plan_stage_with(db, STEP_HELD_BACK, "f", Stage::Contract, true).unwrap();
+    assert_eq!(plan.held_back, ["f"]);
+    let deferred: Vec<String> = plan.deferred.iter().map(ToString::to_string).collect();
+    assert!(
+        deferred.contains(
+            &"run step at_contract (f's move to contract is held back with its deferred drops; it stays at \
+              migrate)"
+                .to_string()
+        ),
+        "{deferred:?}"
+    );
+    assert!(
+        deferred.contains(&"run step then (runs after step at_contract, which is deferred)".to_string()),
+        "{deferred:?}"
+    );
+    let runs: Vec<&str> = plan
+        .logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::RunStep { step, .. } => Some(step.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs, ["unrelated"], "{}", plan.logical.explain());
+    apply(db, &plan).unwrap();
+    assert_eq!(db.query_scalar("SELECT n FROM t").unwrap().as_deref(), Some("100"));
+    assert_eq!(read_feature_stages(db).unwrap().get("f"), Some(&Stage::Migrate));
+    assert!(step_record(db, "at_contract").is_none() && step_record(db, "then").is_none());
+
+    // Approving the drops completes the move, and the held-back steps run with it.
+    apply_stage(db, STEP_HELD_BACK, "f", Stage::Contract).unwrap();
+    assert_eq!(db.query_scalar("SELECT n FROM t").unwrap().as_deref(), Some("111"));
 }
 
 const STEP_RESUME: &str = r#"
@@ -1455,6 +1546,13 @@ macro_rules! fixture_tests {
                 "step_verify_gates_leaving_its_stage",
                 $crate::step_verify_gates_leaving_its_stage(&mut *db)
             );
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn steps_wait_for_a_held_back_contract() {
+            let mut db = $db;
+            $crate::steps_wait_for_a_held_back_contract(&mut *db);
         }
 
         #[test]

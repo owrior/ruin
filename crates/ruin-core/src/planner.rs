@@ -137,9 +137,12 @@ pub enum Deferred {
         table: String,
         row: String,
     },
-    /// A data step whose SQL deletes data (or one that runs after such a step).
+    /// A data step held back: its SQL deletes data, its lifecycle feature's move is held back
+    /// (its drops deferred), or it runs after such a step. `reason` says which.
     Step {
         name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
     },
 }
 
@@ -158,7 +161,8 @@ impl fmt::Display for Deferred {
                 write!(f, "change {table}.{column} from {from} to {to}")
             }
             Deferred::DeleteRow { row, .. } => write!(f, "delete row {row}"),
-            Deferred::Step { name } => write!(f, "run step {name}"),
+            Deferred::Step { name, reason } if reason.is_empty() => write!(f, "run step {name}"),
+            Deferred::Step { name, reason } => write!(f, "run step {name} ({reason})"),
         }
     }
 }
@@ -279,6 +283,7 @@ pub fn plan(
         &options.feature_stages,
         &options.recorded_stages,
         options.defer_destructive,
+        &held_back,
     )?;
     for op in steps.runs {
         // A step runs after the steps its `after` names that run in this plan too.

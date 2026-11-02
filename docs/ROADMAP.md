@@ -146,7 +146,9 @@ data changes that lived in an app `seed` command.
   their record (MySQL: DDL inside commits on its own).
 - Plans: `> run step` with a `writes data` hazard (not destructive), steps not run listed with
   why, pending steps count as changes (`--detailed-exitcode` 2). SQL with `DELETE`/`TRUNCATE`/
-  `DROP` (tokenized, not parsed) is DATA LOSS, gated and deferrable like drops.
+  `DROP` (tokenized, not parsed) is DATA LOSS, gated and deferrable like drops. Steps
+  attached to a contract held back by `--apply-non-destructive` (and steps after them) are
+  deferred with it.
 - `ruin features [--live]` lists steps per environment (pending, interrupted after batch N, done,
   skipped, blocked by verify); `feature set/advance --plan-only` shows them and failing gates;
   `feature finish` deletes the feature's steps; `ruin diff` treats FROM's steps as run; `dump`

@@ -259,6 +259,7 @@ step "receipts_reissued" {                # verify only: the app does the work
 - **Safety:** plans show `> run step x` with `! writes data`; plain `apply` runs steps. SQL using
   `DELETE`/`TRUNCATE`/`DROP` is DATA LOSS: refused by plain apply, deferred by
   `--apply-non-destructive`, approvable with `--allow-destructive=<its lifecycle feature>`.
+  Steps at contract wait (deferred) while `--apply-non-destructive` holds the feature at migrate.
 - `ruin features` lists steps per env (`due`/`waiting`/`gate`); `--live` reads each database:
   `pending`, `interrupted after batch N`, `done <time>`, `skipped`, `verify holds` / `blocked by
   verify`. `feature finish f` deletes f's steps (records stay). `dump`/`init` never write steps.
