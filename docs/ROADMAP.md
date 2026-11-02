@@ -200,6 +200,39 @@ Deferred:
 - MySQL `AUTO_INCREMENT` on a column that only a secondary index keys: `CREATE TABLE` fails,
   because indexes are created after the table.
 
+## Next (backlog, in order)
+
+Raised by a multi-engineer team using ruin on a live system (the api-market simulation).
+
+1. **`ruin init --from-db <url>`.** One reviewed adoption step: write `ruin.toml` from the URL,
+   split the schema into one file per table or area, add the `ignore` block with reasons,
+   `--table`/`--exclude` patterns for adopting piece by piece, auto-ignore other migration tools'
+   tables (`alembic_version`, `flyway_schema_history`, `schema_migrations`, `_sqlx_migrations`),
+   and finish with `dump --check`.
+2. **Lifecycle stages per database.** Stages are keyed by environment *name* in `ruin.toml`, so
+   every engineer's personal `dev` database shares one stage and goes stale when someone advances
+   a feature. Record the stage per database (ruin already does) and treat `ruin.toml` as the
+   target, or allow per-checkout overrides.
+3. **Constraint pre-checks with a violation report.** Before adding a unique, foreign key or
+   check (or tightening), count and sample the rows that would violate it at plan time
+   ("37 duplicate emails, e.g. ...") and refuse with that report instead of failing at apply.
+4. **User-defined contract preconditions.** `verify = sql("...")` on a lifecycle feature: the app
+   performs its own data transform (with side effects, audit events, business rules), and ruin
+   refuses to advance to contract until the invariant holds. Keeps business transforms in the app
+   and ordering/verification in ruin.
+5. **Enum value renames.** `renamed_values = { active = "enabled" }` as a lifecycle change: add the
+   new value at expand, batched remap of existing rows, sync for old writers, drop the old value at
+   contract.
+6. **Transform blocks.** Declared in-place normalisation (`transform { feature = x, set =
+   sql(lower(email)), verify = ... }`): batched, resumable `UPDATE` tied to a stage, with a
+   verification query.
+7. **Table split and merge.** Both shapes coexisting, rows copied by key, cross-table sync for old
+   writers (the E4 deferral).
+
+Out of scope by design: data changes with side effects (events, emails, external calls),
+cryptographic re-keying, business-rule migrations and archival jobs belong in the application;
+ruin's part is ordering and verification (item 4).
+
 ## Known limitations
 
 - Postgres planning refuses what ruin does not model yet, unless an `ignore` rule covers it,
