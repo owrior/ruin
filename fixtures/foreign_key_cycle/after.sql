@@ -1,0 +1,10 @@
+INSERT INTO accounts (id, name) VALUES (1, 'Acme');
+INSERT INTO users (id, account_id, email) VALUES (10, 1, 'a@example.com');
+UPDATE accounts SET owner_user_id = 10 WHERE id = 1;
+INSERT INTO sessions (id, user_id, account_id) VALUES (100, 10, 1);
+INSERT INTO teams (id) VALUES (1);
+INSERT INTO projects (id, team_id) VALUES (1, 1);
+INSERT INTO members (id, project_id) VALUES (1, 1);
+UPDATE teams SET lead_member_id = 1 WHERE id = 1;
+INSERT INTO categories (id) VALUES (1);
+INSERT INTO categories (id, parent_id) VALUES (2, 1);

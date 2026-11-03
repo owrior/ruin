@@ -446,6 +446,32 @@ fn an_empty_schema_does_not_drop_everything() {
     assert!(out.contains("No changes"), "{out}");
 }
 
+/// Tables that reference each other apply to an empty database, read back as what was declared,
+/// and their dump builds the same database again from nothing.
+#[test]
+fn foreign_key_cycles_apply_from_empty_and_dump_back() {
+    let schema = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/foreign_key_cycle/to.hcl"),
+    )
+    .unwrap();
+    let dir = project("fk-cycle", PLAIN_TOML, &schema);
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("create table accounts") && out.contains("create table users"), "{out}");
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}");
+    let out = ok(&dir, &["dump", "--check"]);
+    assert!(out.contains("No changes. The dump plans clean"), "{out}");
+
+    let dumped = ok(&dir, &["dump"]);
+    assert!(dumped.contains("foreign_key \"accounts_owner_fk\""), "{dumped}");
+    let again = project("fk-cycle-again", PLAIN_TOML, &dumped);
+    ok(&again, &["apply", "--auto-approve"]);
+    let out = ok(&again, &["plan", "-e", "dev"]);
+    assert!(out.contains("No changes"), "{out}");
+    std::fs::write(dir.join("schema/s.hcl"), &dumped).unwrap();
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
+}
+
 #[test]
 fn dump_check_plans_the_dump_against_its_database() {
     let dir = project("dump-check", PLAIN_TOML, ONE_TABLE);

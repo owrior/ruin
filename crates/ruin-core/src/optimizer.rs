@@ -27,6 +27,7 @@ pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
         Box::new(RecreateChecksAroundRenames),
         Box::new(RecreateForeignKeysAroundKeyChanges),
         Box::new(ValidateConstraintsSeparately),
+        Box::new(BreakForeignKeyCycles),
         Box::new(DependencyOrder),
     ]
 }
@@ -564,6 +565,174 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
     )
 }
 
+/// Tables the plan creates (or drops) whose foreign keys form a cycle can't each be created after
+/// the tables they reference (or dropped after the tables referencing them). Where the engine
+/// adds and drops foreign keys in place, the fewest keys needed to break each cycle come out of
+/// `CREATE TABLE` and are added once all the tables exist (or are dropped before the tables
+/// are); every other key stays inline. Where it doesn't (SQLite, which checks foreign keys as
+/// rows change, and not at all while a plan applies), the keys stay inline and
+/// [`DependencyOrder`] leaves them out of the ordering instead. See
+/// `docs/design/foreign-key-cycles.md`.
+pub struct BreakForeignKeyCycles;
+
+impl OptimizerRule for BreakForeignKeyCycles {
+    fn name(&self) -> &'static str {
+        "break_foreign_key_cycles"
+    }
+
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        let (created, dropped) = cycle_keys(&ops);
+        if (created.is_empty() && dropped.is_empty()) || !ctx.dialect.supports_in_place(&probe(), ctx.current)
+        {
+            return Ok(LogicalPlan::from_ops(ops));
+        }
+        let mut split = Vec::new();
+        for op in &mut ops {
+            let (table, keys, add) = match op {
+                LogicalOp::CreateTable { table } => (table, &created, true),
+                LogicalOp::DropTable { table } => (table, &dropped, false),
+                _ => continue,
+            };
+            let name = table.name.clone();
+            let mut i = 0;
+            table.foreign_keys.retain(|fk| {
+                let cut = keys.contains(&(name.clone(), i));
+                i += 1;
+                if cut {
+                    split.push(match add {
+                        true => LogicalOp::AddForeignKey {
+                            table: name.clone(),
+                            fk: fk.clone(),
+                            validate_separately: false,
+                        },
+                        false => LogicalOp::DropForeignKey { table: name.clone(), fk: fk.clone() },
+                    });
+                }
+                !cut
+            });
+        }
+        ops.extend(split);
+        Ok(LogicalPlan::from_ops(ops))
+    }
+}
+
+/// A foreign key added to a table the plan creates: whether the dialect runs that in place says
+/// whether it adds (and drops) foreign keys with `ALTER TABLE` at all.
+fn probe() -> LogicalOp {
+    let fk = crate::schema::ForeignKey {
+        name: None,
+        columns: Vec::new(),
+        ref_table: String::new(),
+        ref_columns: Vec::new(),
+        on_delete: Default::default(),
+        on_update: Default::default(),
+    };
+    LogicalOp::AddForeignKey { table: String::new(), fk, validate_separately: false }
+}
+
+/// The foreign keys, as (table, index among its keys), that break the cycles among the tables the
+/// plan creates (or rebuilds), and among those it drops.
+type CycleKeys = BTreeSet<(String, usize)>;
+
+fn cycle_keys(ops: &[LogicalOp]) -> (CycleKeys, CycleKeys) {
+    let created: Vec<&Table> = ops
+        .iter()
+        .filter_map(|op| match op {
+            LogicalOp::CreateTable { table } | LogicalOp::RebuildTable { to: table, .. } => Some(table),
+            _ => None,
+        })
+        .collect();
+    let dropped: Vec<&Table> = ops
+        .iter()
+        .filter_map(|op| match op {
+            LogicalOp::DropTable { table } => Some(table),
+            _ => None,
+        })
+        .collect();
+    (break_cycles(&created), break_cycles(&dropped))
+}
+
+/// Orders `tables` so each comes after the tables it references, and returns the keys that order
+/// has to leave out. Whenever no table is ready, one goes next from a cycle that references
+/// nothing outside itself (so no key leaving the cycle is cut): the one with the fewest
+/// references to tables not yet placed, then by name. Its keys to those tables are cut.
+fn break_cycles(tables: &[&Table]) -> CycleKeys {
+    let by_name: BTreeMap<&str, &Table> = tables.iter().map(|t| (t.name.as_str(), *t)).collect();
+    let refs = |t: &str, placed: &BTreeSet<&str>| -> BTreeSet<&str> {
+        by_name[t]
+            .foreign_keys
+            .iter()
+            .map(|fk| fk.ref_table.as_str())
+            .filter(|r| *r != t && by_name.contains_key(r) && !placed.contains(r))
+            .collect()
+    };
+    let mut placed: BTreeSet<&str> = BTreeSet::new();
+    let mut cut = BTreeSet::new();
+    while placed.len() < by_name.len() {
+        let unplaced: Vec<&str> = by_name.keys().copied().filter(|t| !placed.contains(t)).collect();
+        let ready: Vec<&str> = unplaced.iter().copied().filter(|t| refs(t, &placed).is_empty()).collect();
+        if !ready.is_empty() {
+            placed.extend(ready);
+            continue;
+        }
+        let reach = |from: &str| {
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            let mut todo = vec![from];
+            while let Some(t) = todo.pop() {
+                for r in refs(t, &placed) {
+                    if seen.insert(r) {
+                        todo.push(r);
+                    }
+                }
+            }
+            seen
+        };
+        // Every table left references another one left, so some cycle references nothing
+        // outside itself: a table in it reaches only tables that reach it back.
+        let pick = unplaced
+            .iter()
+            .copied()
+            .filter(|t| reach(t).iter().all(|u| reach(u).contains(t)))
+            .min_by_key(|t| (refs(t, &placed).len(), *t))
+            .expect("a cycle referencing nothing outside itself");
+        for (i, fk) in by_name[pick].foreign_keys.iter().enumerate() {
+            let r = fk.ref_table.as_str();
+            if r != pick && by_name.contains_key(r) && !placed.contains(r) {
+                cut.insert((pick.to_string(), i));
+            }
+        }
+        placed.insert(pick);
+    }
+    cut
+}
+
+/// `op` without the foreign keys in `created` (a table it creates or rebuilds) or `dropped` (a
+/// table it drops), for ordering only.
+fn without_cycle_keys(op: &LogicalOp, created: &CycleKeys, dropped: &CycleKeys) -> Option<LogicalOp> {
+    let (table, keys) = match op {
+        LogicalOp::CreateTable { table } | LogicalOp::RebuildTable { to: table, .. } => (table, created),
+        LogicalOp::DropTable { table } => (table, dropped),
+        _ => return None,
+    };
+    if !keys.iter().any(|(t, _)| *t == table.name) {
+        return None;
+    }
+    let mut kept = table.clone();
+    kept.foreign_keys = table
+        .foreign_keys
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !keys.contains(&(table.name.clone(), *i)))
+        .map(|(_, fk)| fk.clone())
+        .collect();
+    Some(match op {
+        LogicalOp::CreateTable { .. } => LogicalOp::CreateTable { table: kept },
+        LogicalOp::RebuildTable { from, .. } => LogicalOp::RebuildTable { from: from.clone(), to: kept },
+        _ => LogicalOp::DropTable { table: kept },
+    })
+}
+
 /// Orders the plan so every operation runs after the ones it depends on.
 ///
 /// Ties are broken by phase (drops of constraints first, table drops last), then by the order the
@@ -575,16 +744,26 @@ impl OptimizerRule for DependencyOrder {
         "dependency_order"
     }
 
-    fn apply(&self, plan: LogicalPlan, _ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+    fn apply(&self, plan: LogicalPlan, ctx: &OptContext<'_>) -> Result<LogicalPlan> {
         let ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
         let n = ops.len();
 
+        // Where foreign keys are not added in place, those closing a cycle stay inline and are
+        // left out of the ordering (see `BreakForeignKeyCycles`).
+        let views: Vec<Option<LogicalOp>> = if ctx.dialect.supports_in_place(&probe(), ctx.current) {
+            vec![None; n]
+        } else {
+            let (created, dropped) = cycle_keys(&ops);
+            ops.iter().map(|op| without_cycle_keys(op, &created, &dropped)).collect()
+        };
+        let view = |i: usize| views[i].as_ref().unwrap_or(&ops[i]);
+
         // edges[b] = set of a such that a must run before b.
         let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-        for (b, op_b) in ops.iter().enumerate() {
-            for (a, op_a) in ops.iter().enumerate() {
-                if a != b && must_precede(op_a, op_b) {
-                    before[b].insert(a);
+        for (b, edges) in before.iter_mut().enumerate() {
+            for a in 0..n {
+                if a != b && must_precede(view(a), view(b)) {
+                    edges.insert(a);
                 }
             }
         }

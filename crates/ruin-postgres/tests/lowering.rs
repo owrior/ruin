@@ -39,6 +39,19 @@ fn drop_tables_in_fk_order() {
     run("drop_tables_in_fk_order");
 }
 
+/// Tables referencing each other: created without the keys closing each cycle, which are added
+/// once the tables exist (plainly: the tables are new, so nothing needs `NOT VALID`).
+#[test]
+fn foreign_key_cycle() {
+    run("foreign_key_cycle");
+}
+
+/// And dropped: the keys closing each cycle go first.
+#[test]
+fn drop_foreign_key_cycle() {
+    run("drop_foreign_key_cycle");
+}
+
 #[test]
 fn widen_types() {
     run("widen_types");

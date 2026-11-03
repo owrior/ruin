@@ -1,0 +1,106 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (foreign_key_cycle))"
+---
+#0 + create table accounts
+      id bigint not null
+      name text not null
+      owner_user_id bigint
+#1 + create table categories
+      id int not null
+      parent_id int
+#2 + create table members
+      id int not null
+      project_id int
+#3 + create table teams  (after #2)
+      id int not null
+      lead_member_id int
+#4 + create table projects  (after #3)
+      id int not null
+      team_id int
+#5 + create table users  (after #0)
+      id bigint not null
+      account_id bigint not null
+      email varchar(255) not null
+#6 + create index users_account_idx on users (account_id)  (after #5)
+#7 + create table sessions  (after #0, #5, #6)
+      id bigint not null
+      user_id bigint not null
+      account_id bigint
+#8 + add foreign key accounts_owner_fk on accounts(owner_user_id) -> users(id)  (after #0, #5, #6)
+#9 + add foreign key members_project_fk on members(project_id) -> projects(id)  (after #2, #4)
+
+Linked steps:
+  foreign key cycle accounts, users (#0, #5, #8)
+      these tables reference each other, so none can be created after every table it references: they are created without accounts_owner_fk, which is added once they all exist
+  foreign key cycle members, teams, projects (#2, #3, #4, #9)
+      these tables reference each other, so none can be created after every table it references: they are created without members_project_fk, which is added once they all exist
+
+Plan: 10 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE `accounts` (
+  `id` BIGINT NOT NULL,
+  `name` TEXT NOT NULL,
+  `owner_user_id` BIGINT,
+  PRIMARY KEY (`id`)
+);
+
+-- #1
+CREATE TABLE `categories` (
+  `id` INT NOT NULL,
+  `parent_id` INT,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `categories_parent_fk` FOREIGN KEY (`parent_id`) REFERENCES `categories` (`id`)
+);
+
+-- #2
+CREATE TABLE `members` (
+  `id` INT NOT NULL,
+  `project_id` INT,
+  PRIMARY KEY (`id`)
+);
+
+-- #3
+CREATE TABLE `teams` (
+  `id` INT NOT NULL,
+  `lead_member_id` INT,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `teams_lead_fk` FOREIGN KEY (`lead_member_id`) REFERENCES `members` (`id`)
+);
+
+-- #4
+CREATE TABLE `projects` (
+  `id` INT NOT NULL,
+  `team_id` INT,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `projects_team_fk` FOREIGN KEY (`team_id`) REFERENCES `teams` (`id`)
+);
+
+-- #5
+CREATE TABLE `users` (
+  `id` BIGINT NOT NULL,
+  `account_id` BIGINT NOT NULL,
+  `email` VARCHAR(255) NOT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `users_account_fk` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE
+);
+
+-- #6
+CREATE INDEX `users_account_idx` ON `users` (`account_id`);
+
+-- #7
+CREATE TABLE `sessions` (
+  `id` BIGINT NOT NULL,
+  `user_id` BIGINT NOT NULL,
+  `account_id` BIGINT,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `sessions_user_fk` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `sessions_account_fk` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE SET NULL
+);
+
+-- #8
+ALTER TABLE `accounts` ADD CONSTRAINT `accounts_owner_fk` FOREIGN KEY (`owner_user_id`) REFERENCES `users` (`id`);
+
+-- #9
+ALTER TABLE `members` ADD CONSTRAINT `members_project_fk` FOREIGN KEY (`project_id`) REFERENCES `projects` (`id`);

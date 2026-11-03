@@ -1,0 +1,87 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
+---
+#0 - drop foreign key accounts_owner_fk on accounts(owner_user_id) -> users
+      lock: ALGORITHM=INPLACE on accounts: reads and writes wait, briefly
+#1 - drop foreign key members_project_fk on members(project_id) -> projects
+      lock: ALGORITHM=INPLACE on members: reads and writes wait, briefly
+#2 - drop table categories
+      ! DATA LOSS: drops table categories and all its rows
+      lock: metadata lock on categories: reads and writes wait, briefly
+#3 - drop table projects  (after #1)
+      ! DATA LOSS: drops table projects and all its rows
+      lock: metadata lock on projects: reads and writes wait, briefly
+#4 - drop table sessions
+      ! DATA LOSS: drops table sessions and all its rows
+      lock: metadata lock on sessions: reads and writes wait, briefly
+#5 - drop table teams  (after #3)
+      ! DATA LOSS: drops table teams and all its rows
+      lock: metadata lock on teams: reads and writes wait, briefly
+#6 - drop table members  (after #5, #1)
+      ! DATA LOSS: drops table members and all its rows
+      lock: metadata lock on members: reads and writes wait, briefly
+#7 - drop table users  (after #4, #0)
+      ! DATA LOSS: drops table users and all its rows
+      lock: metadata lock on users: reads and writes wait, briefly
+#8 - drop table accounts  (after #4, #7, #0)
+      ! DATA LOSS: drops table accounts and all its rows
+      lock: metadata lock on accounts: reads and writes wait, briefly
+
+Linked steps:
+  foreign key cycle users, accounts (#0, #7, #8)
+      these tables reference each other, so none can be dropped after every table referencing it: accounts_owner_fk is dropped first, then the tables
+  drop foreign key accounts_owner_fk on accounts(owner_user_id) -> users (#0)
+      the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as an index the schema doesn't declare)
+  foreign key cycle projects, teams, members (#1, #3, #5, #6)
+      these tables reference each other, so none can be dropped after every table referencing it: members_project_fk is dropped first, then the tables
+  drop foreign key members_project_fk on members(project_id) -> projects (#1)
+      the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as an index the schema doesn't declare)
+
+Plan: 0 to add, 0 to change, 9 to destroy.
+
+-- #0
+-- lock: ALGORITHM=INPLACE on accounts: reads and writes wait, briefly
+ALTER TABLE `accounts` DROP FOREIGN KEY `accounts_owner_fk`;
+SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'accounts' AND INDEX_NAME = 'accounts_owner_fk') > 0, 'DROP INDEX `accounts_owner_fk` ON `accounts`', 'DO 0');
+PREPARE ruin_ddl FROM @ruin_ddl;
+-- lock: ALGORITHM=INPLACE on accounts: reads and writes wait, briefly; if the key's index exists
+EXECUTE ruin_ddl;
+DEALLOCATE PREPARE ruin_ddl;
+
+-- #1
+-- lock: ALGORITHM=INPLACE on members: reads and writes wait, briefly
+ALTER TABLE `members` DROP FOREIGN KEY `members_project_fk`;
+SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'members' AND INDEX_NAME = 'members_project_fk') > 0, 'DROP INDEX `members_project_fk` ON `members`', 'DO 0');
+PREPARE ruin_ddl FROM @ruin_ddl;
+-- lock: ALGORITHM=INPLACE on members: reads and writes wait, briefly; if the key's index exists
+EXECUTE ruin_ddl;
+DEALLOCATE PREPARE ruin_ddl;
+
+-- #2
+-- lock: metadata lock on categories: reads and writes wait, briefly
+DROP TABLE `categories`;
+
+-- #3
+-- lock: metadata lock on projects: reads and writes wait, briefly
+DROP TABLE `projects`;
+
+-- #4
+-- lock: metadata lock on sessions: reads and writes wait, briefly
+DROP TABLE `sessions`;
+
+-- #5
+-- lock: metadata lock on teams: reads and writes wait, briefly
+DROP TABLE `teams`;
+
+-- #6
+-- lock: metadata lock on members: reads and writes wait, briefly
+DROP TABLE `members`;
+
+-- #7
+-- lock: metadata lock on users: reads and writes wait, briefly
+DROP TABLE `users`;
+
+-- #8
+-- lock: metadata lock on accounts: reads and writes wait, briefly
+DROP TABLE `accounts`;

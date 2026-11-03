@@ -35,6 +35,7 @@ pub const FIXTURES: &[&str] = &[
     "data_steps",
     "data_upsert",
     "drop_foreign_key",
+    "drop_foreign_key_cycle",
     "drop_tables_in_fk_order",
     "enum_check_names",
     "enum_to_other_enum",
@@ -42,6 +43,7 @@ pub const FIXTURES: &[&str] = &[
     "enum_value_renamed",
     "enums_add_values",
     "expression_default",
+    "foreign_key_cycle",
     "identity_on_existing_rows",
     "index_on_dependent_table",
     "key_change_with_foreign_keys",
@@ -784,6 +786,89 @@ fn enforce_foreign_keys(db: &mut dyn Database) {
     if db.dialect().name() == "sqlite" {
         db.execute_script("PRAGMA foreign_keys = ON").unwrap();
     }
+}
+
+/// accounts and users reference each other; the key closing the cycle is on a column a lifecycle
+/// feature retires.
+pub const FOREIGN_KEY_CYCLE_LIFECYCLE: &str = r#"
+feature "owner_split" { lifecycle = true }
+
+table "accounts" {
+  column "id" { type = int }
+  column "owner_user_id" {
+    type  = int
+    until = owner_split
+  }
+
+  primary_key { columns = [column.id] }
+
+  foreign_key "accounts_owner_fk" {
+    columns    = [column.owner_user_id]
+    references = [table.users.column.id]
+  }
+}
+
+table "users" {
+  column "id" { type = int }
+  column "account_id" {
+    type = int
+    null = false
+  }
+
+  primary_key { columns = [column.id] }
+
+  foreign_key "users_account_fk" {
+    columns    = [column.account_id]
+    references = [table.accounts.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+
+/// Tables in a foreign-key cycle, created from nothing where the key closing the cycle belongs to
+/// a lifecycle feature, then walked to contract (which retires that key with its column). Both
+/// keys are enforced from the first apply.
+pub fn foreign_key_cycle_lifecycle(db: &mut dyn Database) {
+    enforce_foreign_keys(db);
+    let stage =
+        |db: &mut dyn Database, s| apply_stage(db, FOREIGN_KEY_CYCLE_LIFECYCLE, "owner_split", s).unwrap().0;
+    let created = stage(db, Stage::Off);
+    let headlines: Vec<String> = created.logical.ops().map(LogicalOp::headline).collect();
+    if db.dialect().name() == "sqlite" {
+        // Inline: SQLite checks foreign keys as rows change, not when the table is created.
+        assert_eq!(headlines, ["create table accounts", "create table users"]);
+    } else {
+        assert_eq!(
+            headlines,
+            [
+                "create table accounts",
+                "create table users",
+                "add foreign key accounts_owner_fk on accounts(owner_user_id) -> users(id)"
+            ]
+        );
+        // The key split out is labelled with its feature, like the column it is on.
+        assert_eq!(created.logical.nodes[2].feature.as_deref(), Some("owner_split"));
+    }
+    assert!(db.execute_script("INSERT INTO users (id, account_id) VALUES (1, 99)").is_err());
+    db.execute_script("INSERT INTO accounts (id) VALUES (1)").unwrap();
+    db.execute_script("INSERT INTO users (id, account_id) VALUES (1, 1)").unwrap();
+    assert!(db.execute_script("UPDATE accounts SET owner_user_id = 99 WHERE id = 1").is_err());
+    db.execute_script("UPDATE accounts SET owner_user_id = 1 WHERE id = 1").unwrap();
+
+    stage(db, Stage::Expand);
+    stage(db, Stage::Migrate);
+    let contract = stage(db, Stage::Contract);
+    let explained = contract.logical.explain();
+    assert!(
+        explained.contains("- owner_user_id") || explained.contains("drop column accounts.owner_user_id"),
+        "{explained}"
+    );
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM users WHERE account_id = 1").unwrap().as_deref(),
+        Some("1")
+    );
+    // Dropping both tables at once: the cycle is gone with the retired key, and users goes first.
+    apply_converged(db, &Schema::default(), &PlanOptions::default());
 }
 
 /// Walks a table split through every stage while old and new app versions write, and returns the
@@ -2420,6 +2505,7 @@ macro_rules! fixture_tests {
             data_steps,
             data_upsert,
             drop_foreign_key,
+            drop_foreign_key_cycle,
             drop_tables_in_fk_order,
             enum_check_names,
             enum_to_other_enum,
@@ -2427,6 +2513,7 @@ macro_rules! fixture_tests {
             enum_value_renamed,
             enums_add_values,
             expression_default,
+            foreign_key_cycle,
             identity_on_existing_rows,
             index_on_dependent_table,
             key_change_with_foreign_keys,
@@ -2589,6 +2676,13 @@ macro_rules! fixture_tests {
         fn table_merge_lifecycle() {
             let mut db = $db;
             ::insta::assert_snapshot!("table_merge_lifecycle", $crate::table_merge_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn foreign_key_cycle_lifecycle() {
+            let mut db = $db;
+            $crate::foreign_key_cycle_lifecycle(&mut *db);
         }
 
         #[test]

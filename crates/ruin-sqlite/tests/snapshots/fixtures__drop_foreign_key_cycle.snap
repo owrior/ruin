@@ -1,0 +1,41 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (drop_foreign_key_cycle))"
+---
+#0 - drop table categories
+      ! DATA LOSS: drops table categories and all its rows
+#1 - drop table projects
+      ! DATA LOSS: drops table projects and all its rows
+#2 - drop table sessions
+      ! DATA LOSS: drops table sessions and all its rows
+#3 - drop table teams  (after #1)
+      ! DATA LOSS: drops table teams and all its rows
+#4 - drop table members  (after #3)
+      ! DATA LOSS: drops table members and all its rows
+#5 - drop table users  (after #2)
+      ! DATA LOSS: drops table users and all its rows
+#6 - drop table accounts  (after #2, #5)
+      ! DATA LOSS: drops table accounts and all its rows
+
+Plan: 0 to add, 0 to change, 7 to destroy.
+
+-- #0
+DROP TABLE "categories";
+
+-- #1
+DROP TABLE "projects";
+
+-- #2
+DROP TABLE "sessions";
+
+-- #3
+DROP TABLE "teams";
+
+-- #4
+DROP TABLE "members";
+
+-- #5
+DROP TABLE "users";
+
+-- #6
+DROP TABLE "accounts";

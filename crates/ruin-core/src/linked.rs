@@ -235,6 +235,9 @@ pub fn find(plan: &LogicalPlan, dialect: &dyn Dialect, recorded: &Stages, target
         }
     }
 
+    groups.extend(foreign_key_cycles(&ops, true));
+    groups.extend(foreign_key_cycles(&ops, false));
+
     // One operation, several statements: the dialect says why.
     for (i, op) in ops.iter().enumerate() {
         if taken.contains(&i) {
@@ -302,6 +305,89 @@ fn view_pairs(ops: &[&LogicalOp]) -> Vec<(NodeId, NodeId, String)> {
         }
     }
     out
+}
+
+/// Tables the plan creates (`create`) or drops that reference each other in a cycle, with the
+/// keys that close it added once they all exist, or dropped before them (see
+/// `optimizer::BreakForeignKeyCycles`): one group per cycle. Such a key is the only one the plan
+/// adds to a table it creates, or drops from a table it drops.
+fn foreign_key_cycles(ops: &[&LogicalOp], create: bool) -> Vec<Group> {
+    use std::collections::BTreeSet;
+    // Each table's position and the tables its keys reference, inline or split out.
+    let mut tables: Vec<(&str, NodeId, BTreeSet<&str>)> = Vec::new();
+    let mut split: Vec<(NodeId, &str, &crate::schema::ForeignKey)> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        match (op, create) {
+            (LogicalOp::CreateTable { table }, true) | (LogicalOp::DropTable { table }, false) => tables
+                .push((&table.name, i, table.foreign_keys.iter().map(|fk| fk.ref_table.as_str()).collect())),
+            (LogicalOp::AddForeignKey { table, fk, .. }, true)
+            | (LogicalOp::DropForeignKey { table, fk }, false) => split.push((i, table, fk)),
+            _ => {}
+        }
+    }
+    split.retain(|(_, t, _)| tables.iter().any(|(name, ..)| name == t));
+    for (_, t, fk) in &split {
+        if let Some(entry) = tables.iter_mut().find(|(name, ..)| name == t) {
+            entry.2.insert(&fk.ref_table);
+        }
+    }
+    let reach = |from: &str| {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut todo = vec![from];
+        while let Some(t) = todo.pop() {
+            for (_, _, refs) in tables.iter().filter(|(name, ..)| *name == t) {
+                for r in refs {
+                    if seen.insert(r) {
+                        todo.push(r);
+                    }
+                }
+            }
+        }
+        seen
+    };
+    let mut groups = Vec::new();
+    let mut done: BTreeSet<&str> = BTreeSet::new();
+    for (_, t, _) in &split {
+        if done.contains(t) {
+            continue;
+        }
+        let from_t = reach(t);
+        // The cycle: the tables `t` reaches that reach it back, in plan order.
+        let cycle: Vec<(&str, NodeId)> = tables
+            .iter()
+            .filter(|(name, ..)| name == t || (from_t.contains(name) && reach(name).contains(t)))
+            .map(|(name, i, _)| (*name, *i))
+            .collect();
+        if cycle.len() < 2 {
+            continue;
+        }
+        done.extend(cycle.iter().map(|(name, _)| *name));
+        let keys: Vec<(NodeId, String)> = split
+            .iter()
+            .filter(|(_, table, _)| cycle.iter().any(|(name, _)| name == table))
+            .map(|(i, table, fk)| (*i, fk.display_name(table)))
+            .collect();
+        let names: Vec<&str> = cycle.iter().map(|(name, _)| *name).collect();
+        let key_names = keys.iter().map(|(_, k)| k.as_str()).collect::<Vec<_>>().join(", ");
+        let why = if create {
+            format!(
+                "these tables reference each other, so none can be created after every table it references: they \
+                 are created without {key_names}, which {} added once they all exist",
+                if keys.len() == 1 { "is" } else { "are" }
+            )
+        } else {
+            format!(
+                "these tables reference each other, so none can be dropped after every table referencing it: \
+                 {key_names} {} dropped first, then the tables",
+                if keys.len() == 1 { "is" } else { "are" }
+            )
+        };
+        let mut nodes: Vec<NodeId> =
+            cycle.iter().map(|(_, i)| *i).chain(keys.iter().map(|(i, _)| *i)).collect();
+        nodes.sort_unstable();
+        groups.push(Group { title: format!("foreign key cycle {}", names.join(", ")), why, nodes });
+    }
+    groups
 }
 
 /// `(drop, create)` for every object the plan drops and creates again (the pairs plan summaries

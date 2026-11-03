@@ -468,6 +468,10 @@ table rewrite, may fail).
   enforces the constraints. NULLs pass (unique: distinct; FK: no reference; check: unknown).
 - **Foreign key names count:** renaming a `foreign_key` block renames the key (Postgres) or
   drops and re-adds it (MySQL, SQLite rebuild). A SQLite key declared without a name matches any.
+- **Tables may reference each other** (`accounts.owner_user_id -> users`, `users.account_id ->
+  accounts`): built from nothing, Postgres/MySQL create the tables without the key(s) closing
+  the cycle and add them after (a `foreign key cycle` linked step); dropped together, those keys
+  go first. SQLite keeps them inline. No workaround (schema without keys first) is needed.
 - **Adopting an existing database:** see below.
 
 ## Adopting an existing database

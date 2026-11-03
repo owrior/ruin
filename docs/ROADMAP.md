@@ -365,6 +365,23 @@ triggers and a careful drop.
 - *Possible refinements:* syncing child key changes; a declared "every parent has a child row"
   mode; rewriting simple views into joins.
 
+## Done: foreign-key cycles between new tables
+
+Design: [`design/foreign-key-cycles.md`](design/foreign-key-cycles.md). Reported by api-market
+platform (platform-001): `accounts.owner_user_id -> users` and `users.account_id -> accounts`
+applied to existing databases but not from nothing (`dependency cycle in plan`), which blocked
+test templates, dev resets and restore tests.
+
+- Tables created in one plan whose keys form a cycle (two tables, three, any ring): Postgres and
+  MySQL create them without the fewest keys that close each cycle and add those keys after all
+  the tables exist (plain `ADD CONSTRAINT`: new tables need no `NOT VALID`). Other keys stay
+  inline. Dropping such tables drops the closing keys first. SQLite keeps the keys inline (it
+  checks them as rows change) and orders the tables ignoring them.
+- Plans list a `foreign key cycle` linked step per cycle. Existing databases plan as before.
+- Tested on SQLite, Postgres 14–18 and MySQL 8.0/8.4 (create and drop fixtures with a pair, a
+  ring of three and a self-reference; a lifecycle walk where the closing key is retired), lowering
+  snapshots for both engines, and through the CLI (apply from empty, dump round trip).
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -494,7 +511,6 @@ ruin's part is ordering and verification (data steps, above).
   (arrays, `timestamp(3)`, `time with time zone`) are kept as `native(...)`.
 - Postgres `serial` columns are read as `identity = true`; `GENERATED ALWAYS AS IDENTITY` is
   read as `identity = true` too, and ruin creates identity columns `BY DEFAULT`.
-- Foreign-key cycles between two tables created in the same plan are rejected.
 - The cast classification is dialect-neutral and cautious: MySQL in strict mode refuses some
   conversions it lists as lossy (string truncation), and `bool -> int` is "may fail" although
   it never fails. A per-dialect refinement can go behind a `Dialect` hook.
