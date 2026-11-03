@@ -1358,7 +1358,7 @@ fn failed_checks(db: &mut dyn Database, plan: &Plan, prechecked: bool) -> Result
     let mut failures = Vec::new();
     for step in &plan.physical.steps {
         let op = plan.logical.nodes.get(step.node).map(|n| &n.op);
-        if prechecked && matches!(op, Some(ruin_core::LogicalOp::VerifyFilled { .. })) {
+        if !checks_start_state(op, prechecked) {
             continue;
         }
         if let StepKind::Check { expect, message } = &step.kind {
@@ -1370,6 +1370,20 @@ fn failed_checks(db: &mut dyn Database, plan: &Plan, prechecked: bool) -> Result
         }
     }
     Ok(failures)
+}
+
+/// Whether a plan's check step guards the database as it is now, and so can run before anything
+/// is applied. Only the verify operations do: a check inside another operation (Postgres confirms
+/// a `NOT VALID` constraint was validated) describes the state after that operation's own
+/// statements and would always fail beforehand. With the pre-checks run, `VerifyFilled` is
+/// already reported by them.
+fn checks_start_state(op: Option<&ruin_core::LogicalOp>, prechecked: bool) -> bool {
+    use ruin_core::LogicalOp;
+    match op {
+        Some(LogicalOp::VerifyFilled { .. }) => !prechecked,
+        Some(LogicalOp::VerifyEvaluates { .. } | LogicalOp::VerifyStep { .. }) => true,
+        _ => false,
+    }
 }
 
 /// Counts the existing rows that would violate the constraints the plan adds or tightens (see
@@ -2969,6 +2983,30 @@ mod tests {
         assert!(err.contains("MISSING is not set"), "{err}");
         assert!(expand_env_vars("${PW", &vars).is_err());
         assert!(expand_env_vars("${not-a-name}", &vars).is_err());
+    }
+
+    /// Postgres adds a foreign key or check on an existing table `NOT VALID`, validates it, then
+    /// confirms it with a check step. That confirmation only holds after the plan ran, so it must
+    /// not be run before applying (it used to refuse every such plan with "found 0").
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn post_validation_checks_are_not_run_before_applying() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/precheck_violations");
+        let from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
+        let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
+        let dialect = ruin_postgres::PostgresDialect::default();
+        let plan = ruin_core::plan(&from, &to, &dialect, &ruin_core::PlanOptions::default()).unwrap();
+        let mut confirmations = 0;
+        for step in &plan.physical.steps {
+            let op = plan.logical.nodes.get(step.node).map(|n| &n.op);
+            if matches!(step.kind, StepKind::Check { .. })
+                && matches!(op, Some(LogicalOp::AddForeignKey { .. } | LogicalOp::AddCheck { .. }))
+            {
+                confirmations += 1;
+                assert!(!checks_start_state(op, false) && !checks_start_state(op, true));
+            }
+        }
+        assert!(confirmations > 0, "the fixture should add a NOT VALID foreign key or check");
     }
 
     fn cli(args: &[&str]) -> Cli {
