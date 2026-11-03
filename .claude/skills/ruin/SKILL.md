@@ -567,7 +567,28 @@ column "status" {
     fill    = "draft"
   }
 }
+
+# fill can be SQL over the row, including a correlated subquery naming the table
+column "owner_id" {
+  type = bigint
+  tighten {
+    feature = owner_required
+    fill    = sql("(SELECT min(u.id) FROM users u WHERE u.account_id = accounts.id)")
+  }
+}
+
+# Retiring a column with no replacement: until alone
+column "account_id" {
+  type  = bigint                       # NOT NULL today
+  until = account_members              # nullable at expand, dropped at contract
+}
 ```
+
+`tighten { fill }` runs as a batched backfill at expand and again as the catch-up at migrate;
+rows it leaves NULL (the subquery found nothing) stay NULL, and contract refuses until they're
+fixed. No separate data step is needed for the fill. A standalone `until` column (no
+`replaces`/`from` partner) is relaxed to nullable at expand, so the new app version can stop
+writing it, and dropped at contract with `--allow-destructive=<feature>`.
 
 The long form, for full control:
 
