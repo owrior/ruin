@@ -330,6 +330,11 @@ step "receipts_reissued" {                # verify only: the app does the work
   it is also a **gate**: the feature can't leave that stage until it holds (`? verify step ...`
   first in the plan; `feature advance --plan-only` shows it failing, with the description).
   A verify-only step is done the first time its gate passes.
+  **Trap:** at expand the old app version is still writing, so a verify on an expand step that
+  says "every row is done" can go false again before the move to migrate (new rows arrive after
+  the step ran) and block it. Put the copy at expand without a verify, repeat it as a catch-up
+  step at migrate, and put the verify there (on the migrate step it gates leaving migrate, when
+  only the new app writes).
 - **Leaving a stage** with a `sql`/`set` step attached to it that hasn't run is refused: apply at
   that stage first. Skipping a stage (`--allow-skip`, empty database) skips its steps.
 - **set** batches by primary key (SQLite: rowid if none), each batch committed with its progress:
