@@ -1,0 +1,39 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (rich_indexes))"
+---
+#0 - drop index users_name_idx on users
+#1 + create unique index users_email_lower_uq on users ((lower(email)))
+      lock: write lock on the database: writes wait while it builds an index on users (time grows with the table)
+#2 + create index users_live_email_idx on users (email) where deleted_at IS NULL
+      lock: write lock on the database: writes wait while it builds an index on users (time grows with the table)
+#3 + create index users_name_idx on users (name desc)  (after #0)
+      lock: write lock on the database: writes wait while it builds an index on users (time grows with the table)
+#4 + create index users_name_nocase on users (name collate NOCASE)
+      lock: write lock on the database: writes wait while it builds an index on users (time grows with the table)
+#5 + create index users_recent_idx on users (created_at desc, id)
+      lock: write lock on the database: writes wait while it builds an index on users (time grows with the table)
+
+Linked steps:
+  replace index users_name_idx on users (#0, #3)
+      its definition changed: an index can't be altered, so it is dropped and created again
+
+Plan: 4 to add, 0 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP INDEX "users_name_idx";
+
+-- #1
+CREATE UNIQUE INDEX "users_email_lower_uq" ON "users" ((lower(email)));
+
+-- #2
+CREATE INDEX "users_live_email_idx" ON "users" ("email") WHERE deleted_at IS NULL;
+
+-- #3
+CREATE INDEX "users_name_idx" ON "users" ("name" DESC);
+
+-- #4
+CREATE INDEX "users_name_nocase" ON "users" ("name" COLLATE "NOCASE");
+
+-- #5
+CREATE INDEX "users_recent_idx" ON "users" ("created_at" DESC, "id");

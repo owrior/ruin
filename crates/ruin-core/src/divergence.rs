@@ -429,7 +429,7 @@ mod tests {
             (
                 LogicalOp::CreateIndex {
                     table: "calls".into(),
-                    index: Index { name: "calls_at".into(), columns: vec!["at".into()], unique: false },
+                    index: Index::on_columns("calls_at", vec!["at".into()], false),
                     concurrently: false,
                 },
                 None,

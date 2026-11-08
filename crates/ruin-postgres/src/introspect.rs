@@ -2,10 +2,10 @@
 //!
 //! What ruin does not model is recorded in [`Schema::unmanaged`], naming the object and the
 //! property, rather than silently dropped or misread: generated columns, domain-typed columns,
-//! partitioned, inherited and unlogged tables, indexes other than plain ascending b-trees on
-//! columns (expressions, `WHERE`, `INCLUDE`, `DESC`/`NULLS`, operator classes, collations, other
-//! access methods), `NULLS NOT DISTINCT`, deferrable constraints, `MATCH FULL` foreign keys,
-//! foreign keys to other schemas, and exclusion constraints. Planning refuses them unless an
+//! partitioned, inherited and unlogged tables, indexes using an access method from an extension
+//! (`bloom`, `rum`, ...), unique constraints with `INCLUDE` or `NULLS NOT DISTINCT` (unique
+//! indexes can have both), deferrable constraints, `MATCH FULL` foreign keys, foreign keys to
+//! other schemas, and exclusion constraints. Planning refuses them unless an
 //! `ignore` rule covers them.
 //!
 //! Column types that the neutral types can't hold exactly (arrays, `timestamp(3)`, `time with
@@ -21,8 +21,10 @@ use std::collections::BTreeMap;
 use indexmap::IndexMap;
 use postgres::Client;
 use ruin_core::schema::{
-    Check, Column, Enum, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
+    Check, Column, Enum, ForeignKey, Index, IndexKey, IndexMethod, NullsOrder, PrimaryKey, ReferentialAction,
+    Schema, Table, Unique, View,
 };
+use ruin_core::sql::strip_wrapping_parens;
 use ruin_core::{Dialect, Error, LogicalType, ObjectKind, Result, Unmanaged, Version};
 
 use crate::database::pg_err;
@@ -74,24 +76,63 @@ JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
 WHERE c.conrelid = $1 AND c.contype = 'p'
 ORDER BY k.ord";
 
-/// Plain, valid indexes only: those backing constraints are reported through the constraint,
-/// and an INVALID index (left by a failed concurrent build) is treated as absent. Only key
-/// columns are listed; `{key_atts}` is `ix.indnkeyatts` on 11+ (where `INCLUDE` exists).
+/// Valid indexes not backing a constraint (those are reported through the constraint; an
+/// INVALID index, left by a failed concurrent build, is treated as absent). Per key, in order:
+/// the column (NULL for an expression), its definition text, `indoption` (1 = DESC,
+/// 2 = NULLS FIRST), the operator class when not the type's default, and the collation when not
+/// the column's (for an expression, not the database default). `{key_atts}` is
+/// `ix.indnkeyatts` on 11+ (where `INCLUDE` exists).
 const INDEXES: &str = r"
 SELECT i.relname::text,
        ix.indisunique,
+       am.amname::text,
+       pg_get_expr(ix.indpred, ix.indrelid, true),
+       {nulls_not_distinct},
+       array(
+         SELECT a.attname::text
+         FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+         LEFT JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum AND k.attnum <> 0
+         WHERE k.ord <= {key_atts}
+         ORDER BY k.ord
+       ),
+       array(
+         SELECT pg_get_indexdef(ix.indexrelid, g::int, true)
+         FROM generate_series(1, {key_atts}) AS g
+         ORDER BY g
+       ),
+       array(
+         SELECT coalesce(k.opt, 0)::int2
+         FROM unnest(ix.indkey::int2[], ix.indoption::int2[]) WITH ORDINALITY AS k(attnum, opt, ord)
+         WHERE k.ord <= {key_atts}
+         ORDER BY k.ord
+       ),
+       array(
+         SELECT CASE WHEN o.opcdefault THEN NULL ELSE o.opcname::text END
+         FROM unnest(ix.indkey::int2[], ix.indclass::oid[]) WITH ORDINALITY AS k(attnum, opc, ord)
+         LEFT JOIN pg_opclass o ON o.oid = k.opc
+         WHERE k.ord <= {key_atts}
+         ORDER BY k.ord
+       ),
+       array(
+         SELECT CASE
+                  WHEN coalesce(k.coll, 0) = 0 THEN NULL
+                  WHEN k.attnum <> 0 AND k.coll = a.attcollation THEN NULL
+                  WHEN k.attnum = 0 AND c.collname = 'default' THEN NULL
+                  ELSE c.collname::text
+                END
+         FROM unnest(ix.indkey::int2[], ix.indcollation::oid[]) WITH ORDINALITY AS k(attnum, coll, ord)
+         LEFT JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+         LEFT JOIN pg_collation c ON c.oid = k.coll
+         WHERE k.ord <= {key_atts}
+         ORDER BY k.ord
+       ),
        array(
          SELECT a.attname::text
          FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
          JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
-         WHERE k.ord <= {key_atts}
+         WHERE k.ord > {key_atts}
          ORDER BY k.ord
-       ),
-       ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL,
-       am.amname::text,
-       {key_atts} < ix.indnatts,
-       EXISTS (SELECT 1 FROM unnest(ix.indoption::int2[]) o WHERE o <> 0),
-       {index_quirks}
+       )
 FROM pg_index ix
 JOIN pg_class i ON i.oid = ix.indexrelid
 JOIN pg_am am ON am.oid = i.relam
@@ -100,23 +141,6 @@ WHERE ix.indrelid = $1
   AND NOT ix.indisprimary
   AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = ix.indexrelid)
 ORDER BY 1";
-
-/// Index properties ruin can't represent beyond those `INDEXES` reports by name: a non-default
-/// operator class or collation, or (15+) `NULLS NOT DISTINCT`. Text describing the first found.
-const INDEX_QUIRKS: &str = r"
-CASE
-  WHEN EXISTS (
-    SELECT 1 FROM unnest(ix.indclass::oid[]) WITH ORDINALITY AS k(opc, ord)
-    JOIN pg_opclass o ON o.oid = k.opc
-    WHERE k.ord <= {key_atts} AND NOT o.opcdefault
-  ) THEN 'a non-default operator class'
-  WHEN EXISTS (
-    SELECT 1 FROM unnest(ix.indcollation::oid[], ix.indkey::int2[]) AS k(coll, attnum)
-    JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
-    WHERE k.coll <> 0 AND k.coll <> a.attcollation
-  ) THEN 'a non-default collation'
-  WHEN {nulls_not_distinct} THEN 'NULLS NOT DISTINCT'
-END";
 
 /// `rt_other_schema` names the referenced table's schema when it isn't the referencing one's.
 /// `{set_cols}` is whether `ON DELETE SET NULL (cols)` lists columns (15+), else `false`.
@@ -232,8 +256,7 @@ fn catalog_sql(sql: &str, version: Version) -> String {
     let since = |major, new: &'static str, old: &'static str| {
         if version >= Version::new(major, 0, 0) { new } else { old }
     };
-    sql.replace("{index_quirks}", INDEX_QUIRKS)
-        .replace("{generated}", since(12, "a.attgenerated <> ''", "false"))
+    sql.replace("{generated}", since(12, "a.attgenerated <> ''", "false"))
         .replace("{key_atts}", since(11, "ix.indnkeyatts", "ix.indnatts"))
         .replace("{nulls_not_distinct}", since(15, "coalesce(ix.indnullsnotdistinct, false)", "false"))
         .replace("{set_cols}", since(15, "c.confdelsetcols IS NOT NULL", "false"))
@@ -342,27 +365,55 @@ fn introspect_table(
     let mut indexes = BTreeMap::new();
     for row in client.query(&sql(INDEXES), &[&oid]).map_err(pg_err)? {
         let index_name: String = row.get(0);
-        let method: String = row.get(4);
-        let expressions = row.get::<_, bool>(3);
-        let quirk = if expressions {
-            Some("uses expressions or a WHERE clause".to_string())
-        } else if method != "btree" {
-            Some(format!("uses the {method} access method"))
-        } else if row.get::<_, bool>(5) {
-            Some("has INCLUDE columns".to_string())
-        } else if row.get::<_, bool>(6) {
-            Some("orders a column DESC or NULLS FIRST".to_string())
-        } else {
-            row.get::<_, Option<String>>(7).map(|q| format!("uses {q}"))
-        };
-        if let Some(what) = quirk {
-            let refusal = unmodelled(ObjectKind::Index, Some(name), &index_name, what);
-            // With expressions (or a WHERE clause) the columns it reads aren't all listed.
-            refused.push(if expressions { refusal } else { refusal.with_columns(row.get(2)) });
+        let method: String = row.get(2);
+        let Some(using) =
+            IndexMethod::from_keyword(&method).filter(|m| dialect.index_support().methods.contains(m))
+        else {
+            let cols: Vec<Option<String>> = row.get(5);
+            refused.push(
+                unmodelled(
+                    ObjectKind::Index,
+                    Some(name),
+                    &index_name,
+                    format!("uses the {method} access method"),
+                )
+                .with_columns(cols.into_iter().flatten().collect()),
+            );
             continue;
-        }
-        indexes
-            .insert(index_name.clone(), Index { name: index_name, unique: row.get(1), columns: row.get(2) });
+        };
+        let columns: Vec<Option<String>> = row.get(5);
+        let defs: Vec<String> = row.get(6);
+        let options: Vec<i16> = row.get(7);
+        let opclasses: Vec<Option<String>> = row.get(8);
+        let collations: Vec<Option<String>> = row.get(9);
+        let keys = columns
+            .into_iter()
+            .enumerate()
+            .map(|(n, column)| {
+                let mut key = match column {
+                    Some(c) => IndexKey::on_column(c),
+                    None => IndexKey::on_expr(
+                        strip_wrapping_parens(defs.get(n).map(String::as_str).unwrap_or_default())
+                            .to_string(),
+                    ),
+                };
+                let opt = options.get(n).copied().unwrap_or(0);
+                key.desc = opt & 1 != 0;
+                let nulls_first = opt & 2 != 0;
+                key.nulls = Some(if nulls_first { NullsOrder::First } else { NullsOrder::Last });
+                key.normalize_nulls();
+                key.opclass = opclasses.get(n).cloned().flatten();
+                key.collation = collations.get(n).cloned().flatten();
+                key
+            })
+            .collect();
+        let mut index = Index::on_columns(index_name.clone(), Vec::new(), row.get(1));
+        index.keys = keys;
+        index.using = using;
+        index.predicate = row.get(3);
+        index.nulls_distinct = !row.get::<_, bool>(4);
+        index.include = row.get(10);
+        indexes.insert(index_name, index);
     }
 
     let mut foreign_keys = Vec::new();

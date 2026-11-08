@@ -1,0 +1,34 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
+---
+#0 - drop index users_name_idx on users
+      lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
+#1 + create unique index users_email_lower_uq on users ((lower(email)))
+      lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table); a unique index with expression keys: MySQL copies the table
+#2 + create index users_name_idx on users (name desc)  (after #0)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
+#3 + create index users_recent_idx on users (created_at desc, id)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
+
+Linked steps:
+  replace index users_name_idx on users (#0, #2)
+      its definition changed: an index can't be altered, so it is dropped and created again
+
+Plan: 2 to add, 0 to change, 1 to replace, 0 to destroy.
+
+-- #0
+-- lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
+DROP INDEX `users_name_idx` ON `users`;
+
+-- #1
+-- lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table); a unique index with expression keys: MySQL copies the table
+CREATE UNIQUE INDEX `users_email_lower_uq` ON `users` ((lower(email)));
+
+-- #2
+-- lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
+CREATE INDEX `users_name_idx` ON `users` (`name` DESC);
+
+-- #3
+-- lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
+CREATE INDEX `users_recent_idx` ON `users` (`created_at` DESC, `id`);

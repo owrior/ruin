@@ -347,11 +347,356 @@ pub struct PrimaryKey {
     pub columns: Vec<String>,
 }
 
+/// An index. The plain form (ascending b-tree keys on columns) is what every engine builds; the
+/// other properties are validated per dialect (`Dialect::validate_schema`). See
+/// `docs/design/rich-indexes.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
     pub name: String,
-    pub columns: Vec<String>,
     pub unique: bool,
+    pub keys: Vec<IndexKey>,
+    #[serde(default, skip_serializing_if = "IndexMethod::is_btree")]
+    pub using: IndexMethod,
+    /// Non-key columns stored in the index (`INCLUDE`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Partial index condition (`WHERE ...`), as SQL text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<String>,
+    /// `false` for `NULLS NOT DISTINCT` (Postgres 15+): NULLs count as equal in a unique index.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub nulls_distinct: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+impl Index {
+    /// A plain index: ascending b-tree keys on `columns`.
+    pub fn on_columns(name: impl Into<String>, columns: Vec<String>, unique: bool) -> Self {
+        Index {
+            name: name.into(),
+            unique,
+            keys: columns.into_iter().map(IndexKey::on_column).collect(),
+            using: IndexMethod::BTree,
+            include: Vec::new(),
+            predicate: None,
+            nulls_distinct: true,
+        }
+    }
+
+    /// The columns named directly as keys, in order (expression keys are skipped).
+    pub fn columns(&self) -> Vec<String> {
+        self.keys.iter().filter_map(|k| k.column().map(str::to_string)).collect()
+    }
+
+    /// Whether every key is a plain ascending column with no other property, and the index has
+    /// no method, `INCLUDE`, predicate or nulls option: what every engine builds and what
+    /// `columns = [...]` writes.
+    pub fn is_plain(&self) -> bool {
+        self.keys.iter().all(IndexKey::is_plain_column)
+            && self.using.is_btree()
+            && self.include.is_empty()
+            && self.predicate.is_none()
+            && self.nulls_distinct
+    }
+
+    /// Whether the index enforces uniqueness over plain columns for every row, so a foreign key
+    /// can reference those columns (no expression keys, no predicate).
+    pub fn is_unique_key(&self) -> bool {
+        self.unique && self.predicate.is_none() && self.keys.iter().all(|k| k.column().is_some())
+    }
+
+    /// Whether any key is an expression, or the index has a predicate.
+    pub fn has_expressions(&self) -> bool {
+        self.predicate.is_some() || self.keys.iter().any(|k| k.expr().is_some())
+    }
+
+    /// Every column the index reads: key columns, `INCLUDE` columns, and those named in
+    /// expression keys and the predicate (as far as they parse).
+    pub fn referenced_columns(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |c: String| {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        };
+        for key in &self.keys {
+            match &key.part {
+                KeyPart::Column(c) => push(c.clone()),
+                KeyPart::Expr(e) => crate::views::referenced_columns(e).into_iter().for_each(&mut push),
+            }
+        }
+        self.include.iter().cloned().for_each(&mut push);
+        if let Some(p) = &self.predicate {
+            crate::views::referenced_columns(p).into_iter().for_each(&mut push);
+        }
+        out
+    }
+
+    /// Renames column `old` to `new` everywhere the index uses it. `None` when an expression
+    /// that may read `old` can't be rewritten.
+    pub fn rename_column(&self, old: &str, new: &str) -> Option<Index> {
+        let mut out = self.clone();
+        for key in &mut out.keys {
+            match &mut key.part {
+                KeyPart::Column(c) if c == old => *c = new.to_string(),
+                KeyPart::Column(_) => {}
+                KeyPart::Expr(e) => *e = rename_in(e, old, new)?,
+            }
+        }
+        for c in &mut out.include {
+            if c == old {
+                *c = new.to_string();
+            }
+        }
+        if let Some(p) = &mut out.predicate {
+            *p = rename_in(p, old, new)?;
+        }
+        Some(out)
+    }
+
+    /// Applies `f` to each column name used directly (keys and `INCLUDE`). Expression keys and
+    /// the predicate are left alone.
+    pub fn map_columns(&self, f: impl Fn(&str) -> String) -> Index {
+        let mut out = self.clone();
+        for key in &mut out.keys {
+            if let KeyPart::Column(c) = &mut key.part {
+                *c = f(c);
+            }
+        }
+        for c in &mut out.include {
+            *c = f(c);
+        }
+        out
+    }
+
+    /// The expressions the engine may rewrite when storing the index, in a fixed order (each
+    /// expression key, then the predicate): what `_ruin_meta` records.
+    pub fn expressions(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.keys.iter().filter_map(|k| k.expr().map(str::to_string)).collect();
+        out.extend(self.predicate.clone());
+        out
+    }
+
+    /// The keys for plan output: `email, (lower(name)), created_at desc`.
+    pub fn key_text(&self) -> String {
+        let keys: Vec<String> = self
+            .keys
+            .iter()
+            .map(|k| {
+                let mut s = match &k.part {
+                    KeyPart::Column(c) => c.clone(),
+                    KeyPart::Expr(e) => format!("({e})"),
+                };
+                if let Some(n) = k.prefix {
+                    s.push_str(&format!("({n})"));
+                }
+                if let Some(c) = &k.collation {
+                    s.push_str(&format!(" collate {c}"));
+                }
+                if let Some(o) = &k.opclass {
+                    s.push_str(&format!(" {o}"));
+                }
+                if k.desc {
+                    s.push_str(" desc");
+                }
+                if let Some(n) = k.nulls {
+                    s.push_str(&format!(" nulls {}", n.keyword()));
+                }
+                s
+            })
+            .collect();
+        keys.join(", ")
+    }
+
+    /// What follows the keys in plan output: ` using gin`, ` include (title)`,
+    /// ` nulls not distinct`, ` where deleted_at IS NULL`, as they apply.
+    pub fn options_text(&self) -> String {
+        let mut out = String::new();
+        if !self.using.is_btree() {
+            out.push_str(&format!(" using {}", self.using.keyword()));
+        }
+        if !self.include.is_empty() {
+            out.push_str(&format!(" include ({})", self.include.join(", ")));
+        }
+        if !self.nulls_distinct {
+            out.push_str(" nulls not distinct");
+        }
+        if let Some(p) = &self.predicate {
+            out.push_str(&format!(" where {p}"));
+        }
+        out
+    }
+
+    /// Replaces [`Index::expressions`] with `exprs` (same length and order).
+    pub fn set_expressions(&mut self, exprs: &[String]) {
+        let mut it = exprs.iter();
+        for key in &mut self.keys {
+            if let KeyPart::Expr(e) = &mut key.part
+                && let Some(new) = it.next()
+            {
+                *e = new.clone();
+            }
+        }
+        if let Some(p) = &mut self.predicate
+            && let Some(new) = it.next()
+        {
+            *p = new.clone();
+        }
+    }
+}
+
+fn rename_in(expr: &str, old: &str, new: &str) -> Option<String> {
+    if !crate::views::may_read_column(expr, old) {
+        return Some(expr.to_string());
+    }
+    crate::views::rename_column_in_expr(expr, old, new)
+}
+
+/// One key of an index: a column or an expression, with its ordering and options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexKey {
+    pub part: KeyPart,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desc: bool,
+    /// Only when it isn't the default for the direction (`ASC NULLS LAST`, `DESC NULLS FIRST`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nulls: Option<NullsOrder>,
+    /// Postgres operator class, when not the type's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opclass: Option<String>,
+    /// When not the column's own collation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collation: Option<String>,
+    /// MySQL prefix length (characters or bytes, as the engine counts them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<u32>,
+}
+
+impl IndexKey {
+    pub fn on_column(name: impl Into<String>) -> Self {
+        IndexKey::new(KeyPart::Column(name.into()))
+    }
+
+    pub fn on_expr(sql: impl Into<String>) -> Self {
+        IndexKey::new(KeyPart::Expr(sql.into()))
+    }
+
+    fn new(part: KeyPart) -> Self {
+        IndexKey { part, desc: false, nulls: None, opclass: None, collation: None, prefix: None }
+    }
+
+    /// The column, for a column key.
+    pub fn column(&self) -> Option<&str> {
+        match &self.part {
+            KeyPart::Column(c) => Some(c),
+            KeyPart::Expr(_) => None,
+        }
+    }
+
+    /// The SQL, for an expression key.
+    pub fn expr(&self) -> Option<&str> {
+        match &self.part {
+            KeyPart::Expr(e) => Some(e),
+            KeyPart::Column(_) => None,
+        }
+    }
+
+    pub fn is_plain_column(&self) -> bool {
+        self.column().is_some()
+            && !self.desc
+            && self.nulls.is_none()
+            && self.opclass.is_none()
+            && self.collation.is_none()
+            && self.prefix.is_none()
+    }
+
+    /// Drops a `nulls` that only restates the default for the key's direction.
+    pub fn normalize_nulls(&mut self) {
+        let default = if self.desc { NullsOrder::First } else { NullsOrder::Last };
+        if self.nulls == Some(default) {
+            self.nulls = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyPart {
+    Column(String),
+    Expr(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NullsOrder {
+    First,
+    Last,
+}
+
+impl NullsOrder {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            NullsOrder::First => "first",
+            NullsOrder::Last => "last",
+        }
+    }
+}
+
+/// An index's access method (`USING ...`). Which ones an engine accepts is up to its dialect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexMethod {
+    #[default]
+    BTree,
+    Hash,
+    Gin,
+    Gist,
+    Brin,
+    SpGist,
+    Fulltext,
+    Spatial,
+}
+
+impl IndexMethod {
+    pub const ALL: [IndexMethod; 8] = [
+        IndexMethod::BTree,
+        IndexMethod::Hash,
+        IndexMethod::Gin,
+        IndexMethod::Gist,
+        IndexMethod::Brin,
+        IndexMethod::SpGist,
+        IndexMethod::Fulltext,
+        IndexMethod::Spatial,
+    ];
+
+    pub fn is_btree(&self) -> bool {
+        *self == IndexMethod::BTree
+    }
+
+    /// The HCL keyword and the Postgres `USING` name.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            IndexMethod::BTree => "btree",
+            IndexMethod::Hash => "hash",
+            IndexMethod::Gin => "gin",
+            IndexMethod::Gist => "gist",
+            IndexMethod::Brin => "brin",
+            IndexMethod::SpGist => "spgist",
+            IndexMethod::Fulltext => "fulltext",
+            IndexMethod::Spatial => "spatial",
+        }
+    }
+
+    pub fn from_keyword(s: &str) -> Option<Self> {
+        IndexMethod::ALL.into_iter().find(|m| m.keyword().eq_ignore_ascii_case(s))
+    }
 }
 
 /// A named `UNIQUE` constraint. Distinct from a unique index: it is a constraint (and can back
@@ -500,7 +845,7 @@ impl Schema {
                 }
             }
             for index in table.indexes.values() {
-                for c in index.columns.iter().filter(|c| !has(c)) {
+                for c in index.referenced_columns().iter().filter(|c| !has(c)) {
                     problems.push(format!("{}.{}: unknown column {c}", table.name, index.name));
                 }
             }

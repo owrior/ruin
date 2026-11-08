@@ -208,6 +208,7 @@ pub fn plan(
     desired_n.normalize();
     dialect.normalize_schema(&mut current_n);
     dialect.normalize_schema(&mut desired_n);
+    crate::indexes::validate(&desired_n, dialect.name(), &dialect.index_support())?;
     dialect.validate_schema(&desired_n)?;
     if !dialect.capabilities().native_enums {
         add_enum_checks(&mut desired_n, &current_n, dialect);

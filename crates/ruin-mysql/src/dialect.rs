@@ -258,6 +258,24 @@ impl SqlWriter for MysqlDialect {
         def
     }
 
+    /// `CREATE [UNIQUE | FULLTEXT | SPATIAL] INDEX name ON t (keys)`: MySQL names the kind
+    /// before `INDEX` rather than in `USING`. Expression keys are already parenthesised, as
+    /// functional key parts must be.
+    fn create_index(&self, table: &str, index: &Index) -> String {
+        let kind = match index.using {
+            ruin_core::IndexMethod::Fulltext => "FULLTEXT ",
+            ruin_core::IndexMethod::Spatial => "SPATIAL ",
+            _ if index.unique => "UNIQUE ",
+            _ => "",
+        };
+        format!(
+            "CREATE {kind}INDEX {} ON {} ({})",
+            self.quote_ident(&index.name),
+            self.quote_ident(table),
+            self.index_keys(index)
+        )
+    }
+
     fn drop_index(&self, table: &str, index: &Index) -> String {
         format!("DROP INDEX {} ON {}", self.quote_ident(&index.name), self.quote_ident(table))
     }
@@ -384,6 +402,21 @@ impl Dialect for MysqlDialect {
         }
     }
 
+    /// Functional key parts (8.0.13+, below the minimum version), descending keys, prefix
+    /// lengths, and fulltext and spatial indexes. `USING HASH` is refused: InnoDB accepts it and
+    /// builds a b-tree, so the plan would never converge.
+    fn index_support(&self) -> ruin_core::indexes::IndexSupport {
+        use ruin_core::IndexMethod::*;
+        ruin_core::indexes::IndexSupport {
+            expressions: true,
+            desc: true,
+            methods: &[BTree, Fulltext, Spatial],
+            unique_methods: &[BTree],
+            prefix: true,
+            ..ruin_core::indexes::IndexSupport::PLAIN
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactional_ddl: false,
@@ -469,11 +502,13 @@ impl Dialect for MysqlDialect {
     /// A unique constraint is a unique index in MySQL, and RESTRICT is NO ACTION in InnoDB.
     fn normalize_schema(&self, schema: &mut Schema) {
         for table in schema.tables.values_mut() {
+            // Only a plain one: a unique index with expression, descending or prefix keys has no
+            // constraint form, and stays an index.
             let unique_indexes: Vec<String> =
-                table.indexes.values().filter(|i| i.unique).map(|i| i.name.clone()).collect();
+                table.indexes.values().filter(|i| i.unique && i.is_plain()).map(|i| i.name.clone()).collect();
             for name in unique_indexes {
                 let index = table.indexes.remove(&name).expect("listed above");
-                table.uniques.insert(name.clone(), Unique { name, columns: index.columns });
+                table.uniques.insert(name.clone(), Unique { name, columns: index.columns() });
             }
             for fk in &mut table.foreign_keys {
                 for action in [&mut fk.on_delete, &mut fk.on_update] {
@@ -501,10 +536,25 @@ impl Dialect for MysqlDialect {
         }
         self.validate_moves(schema)?;
         for table in schema.tables.values() {
-            let keyed = table
+            // A b-tree key on a whole column (a prefix length, or a fulltext or spatial index, can
+            // index TEXT and BLOB).
+            let index_keys: Vec<(&String, Vec<String>)> = table
                 .indexes
                 .values()
-                .map(|i| (&i.name, &i.columns))
+                .filter(|i| i.using.is_btree())
+                .map(|i| {
+                    let whole: Vec<String> = i
+                        .keys
+                        .iter()
+                        .filter(|k| k.prefix.is_none())
+                        .filter_map(|k| k.column().map(str::to_string))
+                        .collect();
+                    (&i.name, whole)
+                })
+                .collect();
+            let keyed = index_keys
+                .iter()
+                .map(|(n, c)| (*n, c))
                 .chain(table.uniques.values().map(|u| (&u.name, &u.columns)))
                 .chain(table.primary_key.iter().map(|pk| (&table.name, &pk.columns)))
                 .chain(table.foreign_keys.iter().map(|fk| (&fk.ref_table, &fk.columns)));
@@ -523,12 +573,18 @@ impl Dialect for MysqlDialect {
             }
             for fk in &table.foreign_keys {
                 let Some(target) = schema.tables.get(&fk.ref_table) else { continue };
+                let index_columns: Vec<Vec<String>> = target
+                    .indexes
+                    .values()
+                    .filter(|i| i.using.is_btree() && i.keys.iter().all(|k| k.prefix.is_none()))
+                    .map(|i| i.columns())
+                    .collect();
                 let keys: Vec<&Vec<String>> = target
                     .primary_key
                     .iter()
                     .map(|pk| &pk.columns)
                     .chain(target.uniques.values().map(|u| &u.columns))
-                    .chain(target.indexes.values().map(|i| &i.columns))
+                    .chain(index_columns.iter())
                     .collect();
                 if !keys.iter().any(|cols| cols.starts_with(&fk.ref_columns)) {
                     return Err(Error::Schema(format!(
@@ -645,6 +701,27 @@ impl Dialect for MysqlDialect {
             // Alone, a primary key can only be dropped by copying the table.
             LogicalOp::SetPrimaryKey { table, to: None, .. } => vec![copy(table)],
             LogicalOp::SetPrimaryKey { table, .. } => vec![online(table, Rewrite)],
+            // Functional key parts add (and dropping the index removes) a hidden virtual column
+            // each: for a unique index MySQL does that only by copying the table. Fulltext and
+            // spatial indexes can't be built online either.
+            LogicalOp::CreateIndex { table, index, .. } | LogicalOp::DropIndex { table, index, .. }
+                if index.has_expressions() && index.unique =>
+            {
+                vec![copy(table).with_note("a unique index with expression keys: MySQL copies the table")]
+            }
+            LogicalOp::CreateIndex { table, index, .. } if index.has_expressions() => {
+                vec![shared(table, Build).with_note("adds a hidden virtual column for each expression key")]
+            }
+            LogicalOp::CreateIndex { table, index, .. }
+                if index.using == ruin_core::IndexMethod::Fulltext =>
+            {
+                vec![shared(table, Build).with_note(
+                    "the first FULLTEXT index on a table also rebuilds it, adding the hidden FTS_DOC_ID column",
+                )]
+            }
+            LogicalOp::CreateIndex { table, index, .. } if index.using == ruin_core::IndexMethod::Spatial => {
+                vec![shared(table, Build)]
+            }
             LogicalOp::CreateIndex { table, .. } | LogicalOp::AddUnique { table, .. } => {
                 vec![online(table, Build)]
             }
@@ -687,6 +764,24 @@ impl Dialect for MysqlDialect {
             },
             _ => Vec::new(),
         }
+    }
+
+    /// MySQL runs nothing online (`LOCK=NONE`) on a table with a spatial index: what would let
+    /// writes through holds them instead.
+    fn schema_locks(&self, op: &LogicalOp, current: &Schema) -> Vec<Lock> {
+        let online_here = self.locks(op).into_iter().find(|l| l.mode.ends_with("LOCK=NONE"));
+        let Some(lock) = online_here else { return Vec::new() };
+        let spatial = current
+            .tables
+            .get(&lock.table)
+            .is_some_and(|t| t.indexes.values().any(|i| i.using == ruin_core::IndexMethod::Spatial));
+        if !spatial {
+            return Vec::new();
+        }
+        vec![
+            Lock::table(&lock.table, "LOCK=SHARED", Blocks::Writes, lock.duration)
+                .with_note("the table has a spatial index, so MySQL runs no change on it online"),
+        ]
     }
 
     fn lock_note(&self) -> Option<&'static str> {
@@ -744,7 +839,7 @@ impl Dialect for MysqlDialect {
                     format!("DROP INDEX {} ON {}", self.quote_ident(&name), self.quote_ident(table));
                 let drop_index_op = LogicalOp::DropIndex {
                     table: table.clone(),
-                    index: Index { name: name.clone(), columns: fk.columns.clone(), unique: false },
+                    index: Index::on_columns(name.clone(), fk.columns.clone(), false),
                     concurrently: false,
                 };
                 Ok(vec![
@@ -809,6 +904,11 @@ const INSTANT_LIMIT: &str =
 /// A change to the table's definition only: brief, but under an exclusive metadata lock.
 fn metadata(table: &str, mode: &str) -> Lock {
     Lock::table(table, mode, Blocks::ReadsAndWrites, Duration::Brief)
+}
+
+/// `ALGORITHM=INPLACE, LOCK=SHARED`: reads continue, writes wait while the work is done.
+fn shared(table: &str, duration: Duration) -> Lock {
+    Lock::table(table, "ALGORITHM=INPLACE, LOCK=SHARED", Blocks::Writes, duration)
 }
 
 /// `ALGORITHM=INPLACE, LOCK=NONE`: reads and writes continue while the work is done.

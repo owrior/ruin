@@ -53,8 +53,8 @@ use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
 use ruin_core::ignore::{Ignore, ObjectKind};
 use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stage, Stages};
 use ruin_core::schema::{
-    Check, Column, Enum, ForeignKey, Grant, Index, PrimaryKey, ReferentialAction, Role, Schema, Table,
-    Unique, ValueRename, View,
+    Check, Column, Enum, ForeignKey, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder, PrimaryKey,
+    ReferentialAction, Role, Schema, Table, Unique, ValueRename, View,
 };
 use ruin_core::types::{Family, LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
 
@@ -479,7 +479,7 @@ impl TableConstraint {
     /// The table's columns it uses (a check's are those its expression mentions).
     fn columns(&self) -> Vec<String> {
         match self {
-            TableConstraint::Index(i) => i.columns.clone(),
+            TableConstraint::Index(i) => i.referenced_columns(),
             TableConstraint::Unique(u) => u.columns.clone(),
             TableConstraint::Check(c) => ruin_core::views::referenced_columns(&c.expr).into_iter().collect(),
             TableConstraint::ForeignKey(fk) => fk.columns.clone(),
@@ -487,10 +487,10 @@ impl TableConstraint {
     }
 
     /// Columns whose values it keeps unique, if it does.
-    fn unique_key(&self) -> Option<&[String]> {
+    fn unique_key(&self) -> Option<Vec<String>> {
         match self {
-            TableConstraint::Index(i) if i.unique => Some(&i.columns),
-            TableConstraint::Unique(u) => Some(&u.columns),
+            TableConstraint::Index(i) if i.is_unique_key() && i.nulls_distinct => Some(i.columns()),
+            TableConstraint::Unique(u) => Some(u.columns.clone()),
             _ => None,
         }
     }
@@ -502,9 +502,7 @@ impl TableConstraint {
             cols.iter().map(|c| if c == old { new.to_string() } else { c.clone() }).collect()
         };
         Some(match self {
-            TableConstraint::Index(i) => {
-                TableConstraint::Index(Index { columns: swap(&i.columns), ..i.clone() })
-            }
+            TableConstraint::Index(i) => TableConstraint::Index(i.rename_column(old, new)?),
             TableConstraint::Unique(u) => {
                 TableConstraint::Unique(Unique { columns: swap(&u.columns), ..u.clone() })
             }
@@ -527,11 +525,22 @@ impl TableConstraint {
             cols
         };
         if let (Some(a), Some(b)) = (self.unique_key(), other.unique_key()) {
-            return sorted(a) == sorted(b);
+            return sorted(&a) == sorted(&b);
         }
         match (self, other) {
             (TableConstraint::Index(a), TableConstraint::Index(b)) => {
-                !a.unique && !b.unique && a.columns == b.columns
+                let canonical = |i: &Index| {
+                    let mut i = i.clone();
+                    i.name = String::new();
+                    let exprs: Vec<String> = i
+                        .expressions()
+                        .iter()
+                        .map(|e| ruin_core::views::canonical_expr(e).unwrap_or_else(|| e.clone()))
+                        .collect();
+                    i.set_expressions(&exprs);
+                    i
+                };
+                canonical(a) == canonical(b)
             }
             (TableConstraint::Check(a), TableConstraint::Check(b)) => {
                 let canonical =
@@ -677,8 +686,11 @@ impl Parser<'_> {
             if kind == "column" {
                 self.declared_columns.insert((name.clone(), child_name.clone()));
             }
-            let allowed_blocks: &[&str] =
-                if kind == "column" { &["from", "until", "replaces", "tighten"] } else { &["from", "until"] };
+            let allowed_blocks: &[&str] = match kind {
+                "column" => &["from", "until", "replaces", "tighten"],
+                "index" => &["from", "until", "key"],
+                _ => &["from", "until"],
+            };
             if let Some(nested) =
                 child.body.blocks().find(|b| !allowed_blocks.contains(&b.identifier.as_str()))
             {
@@ -1078,7 +1090,7 @@ impl Parser<'_> {
             .map(|t| {
                 let mut keys: Vec<Vec<String>> = t.primary_key.iter().map(|pk| pk.columns.clone()).collect();
                 keys.extend(t.uniques.values().map(|u| u.columns.clone()));
-                keys.extend(t.indexes.values().filter(|i| i.unique).map(|i| i.columns.clone()));
+                keys.extend(t.indexes.values().filter(|i| i.is_unique_key()).map(|i| i.columns()));
                 (t.name.clone(), keys)
             })
             .collect();
@@ -1097,8 +1109,9 @@ impl Parser<'_> {
             };
 
             table.indexes.retain(|name, index| {
-                tag(name, &index.columns);
-                !gone(&index.columns)
+                let cols = index.referenced_columns();
+                tag(name, &cols);
+                !gone(&cols)
             });
             table.uniques.retain(|name, unique| {
                 tag(name, &unique.columns);
@@ -1146,7 +1159,7 @@ impl Parser<'_> {
                 .collect();
             let mut lists: Vec<(&str, String, Vec<String>)> = Vec::new();
             for i in table.indexes.values() {
-                lists.push(("index", i.name.clone(), i.columns.clone()));
+                lists.push(("index", i.name.clone(), i.referenced_columns()));
             }
             for u in table.uniques.values() {
                 lists.push(("unique", u.name.clone(), u.columns.clone()));
@@ -1209,7 +1222,7 @@ impl Parser<'_> {
                 .get(target)
                 .into_iter()
                 .flatten()
-                .filter_map(|c| c.unique_key().map(<[String]>::to_vec))
+                .filter_map(|c| c.unique_key())
                 .collect();
             if let Some(pk) = self.schema.tables.get(target).and_then(|t| t.primary_key.as_ref()) {
                 keys.push(pk.columns.clone());
@@ -1660,7 +1673,7 @@ impl Parser<'_> {
                 }
             }
             for index in table.indexes.values() {
-                for col in &index.columns {
+                for col in &index.referenced_columns() {
                     check(&format!("table {t}, index {}", index.name), "column", format!("{t}.{col}"));
                 }
             }
@@ -2166,15 +2179,7 @@ fn parse_action(body: &Body, key: &str, ctx: &str) -> Result<ReferentialAction> 
 /// An `index`, `unique`, `check` or `foreign_key` block of a table.
 fn parse_constraint(block: &Block, kind: &str, name: &str, table_ctx: &str) -> Result<TableConstraint> {
     Ok(match kind {
-        "index" => {
-            let ictx = format!("{table_ctx}, index {name}");
-            check_attrs(&block.body, &ictx, &["columns", "unique", "enabled", "from", "until"])?;
-            TableConstraint::Index(Index {
-                name: name.to_string(),
-                columns: column_list(&block.body, &ictx)?,
-                unique: bool_attr(&block.body, "unique", false, &ictx)?,
-            })
-        }
+        "index" => TableConstraint::Index(parse_index(block, name, table_ctx)?),
         "unique" => {
             let uctx = format!("{table_ctx}, unique {name}");
             check_attrs(&block.body, &uctx, &["columns", "enabled", "from", "until"])?;
@@ -2190,6 +2195,137 @@ fn parse_constraint(block: &Block, kind: &str, name: &str, table_ctx: &str) -> R
 }
 
 /// `check "name" { expr = sql("balance >= 0") }`; a plain string works too.
+/// `index "name" { columns = [...] }`, or with `key { ... }` blocks, `using`, `include`,
+/// `where` and `nulls_distinct` (see docs/design/rich-indexes.md).
+fn parse_index(block: &Block, name: &str, table_ctx: &str) -> Result<Index> {
+    let ctx = format!("{table_ctx}, index {name}");
+    check_attrs(
+        &block.body,
+        &ctx,
+        &["columns", "unique", "using", "include", "where", "nulls_distinct", "enabled", "from", "until"],
+    )?;
+    // `from` and `until` blocks (lifecycle presence) are read by the caller.
+    let key_blocks: Vec<&Block> = block.body.blocks().filter(|b| b.identifier.as_str() == "key").collect();
+    let keys = match (attr(&block.body, "columns"), key_blocks.is_empty()) {
+        (Some(_), false) => {
+            return Err(invalid(format!("{ctx}: use either `columns` or `key` blocks, not both")));
+        }
+        (Some(_), true) => column_list(&block.body, &ctx)?.into_iter().map(IndexKey::on_column).collect(),
+        (None, false) => key_blocks
+            .iter()
+            .enumerate()
+            .map(|(n, b)| parse_index_key(b, &format!("{ctx}, key {}", n + 1)))
+            .collect::<Result<Vec<_>>>()?,
+        (None, true) => return Err(invalid(format!("{ctx}: needs `columns` or `key` blocks"))),
+    };
+    let using = match attr(&block.body, "using") {
+        None => IndexMethod::BTree,
+        Some(expr) => {
+            let word = match expr {
+                Expression::Variable(v) => v.as_str().to_string(),
+                Expression::String(s) => s.clone(),
+                _ => return Err(invalid(format!("{ctx}: `using` must be a method name"))),
+            };
+            IndexMethod::from_keyword(&word).ok_or_else(|| {
+                let all: Vec<&str> = IndexMethod::ALL.iter().map(|m| m.keyword()).collect();
+                invalid(format!("{ctx}: unknown index method `{word}` ({})", all.join(", ")))
+            })?
+        }
+    };
+    let include = match attr(&block.body, "include") {
+        None => Vec::new(),
+        Some(Expression::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Expression::String(s) => Ok(s.clone()),
+                _ => single_ref(item, "column")
+                    .ok_or_else(|| invalid(format!("{ctx}: `include` expects column.<name>"))),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => return Err(invalid(format!("{ctx}: `include` must be a list"))),
+    };
+    let predicate = attr(&block.body, "where").map(|e| sql_text(e, "where", &ctx)).transpose()?;
+    let mut keys = keys;
+    for k in &mut keys {
+        k.normalize_nulls();
+    }
+    Ok(Index {
+        name: name.to_string(),
+        unique: bool_attr(&block.body, "unique", false, &ctx)?,
+        keys,
+        using,
+        include,
+        predicate,
+        nulls_distinct: bool_attr(&block.body, "nulls_distinct", true, &ctx)?,
+    })
+}
+
+/// One `key { column = column.x | expr = sql("...") ... }` block of an index.
+fn parse_index_key(block: &Block, ctx: &str) -> Result<IndexKey> {
+    if !block.labels.is_empty() {
+        return Err(invalid(format!("{ctx}: `key` takes no label")));
+    }
+    check_attrs(&block.body, ctx, &["column", "expr", "desc", "nulls", "opclass", "collation", "prefix"])?;
+    let mut key = match (attr(&block.body, "column"), attr(&block.body, "expr")) {
+        (Some(_), Some(_)) => return Err(invalid(format!("{ctx}: use either `column` or `expr`, not both"))),
+        (Some(Expression::String(s)), None) => IndexKey::on_column(s.clone()),
+        (Some(e), None) => IndexKey::on_column(
+            single_ref(e, "column")
+                .ok_or_else(|| invalid(format!("{ctx}: `column` expects column.<name>")))?,
+        ),
+        (None, Some(e)) => IndexKey::on_expr(sql_text(e, "expr", ctx)?),
+        (None, None) => return Err(invalid(format!("{ctx}: needs `column` or `expr`"))),
+    };
+    key.desc = bool_attr(&block.body, "desc", false, ctx)?;
+    key.nulls = match attr(&block.body, "nulls") {
+        None => None,
+        Some(e) => match word(e).as_deref() {
+            Some("first") => Some(NullsOrder::First),
+            Some("last") => Some(NullsOrder::Last),
+            _ => return Err(invalid(format!("{ctx}: `nulls` must be first or last"))),
+        },
+    };
+    let text = |k: &str| -> Result<Option<String>> {
+        match attr(&block.body, k) {
+            None => Ok(None),
+            Some(Expression::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+            Some(_) => Err(invalid(format!("{ctx}: `{k}` must be a non-empty string"))),
+        }
+    };
+    key.opclass = text("opclass")?;
+    key.collation = text("collation")?;
+    key.prefix = match attr(&block.body, "prefix") {
+        None => None,
+        Some(Expression::Number(n)) => match n.as_u64() {
+            Some(v) if v > 0 && v <= u32::MAX as u64 => Some(v as u32),
+            _ => return Err(invalid(format!("{ctx}: `prefix` must be a positive whole number"))),
+        },
+        Some(_) => return Err(invalid(format!("{ctx}: `prefix` must be a number"))),
+    };
+    Ok(key)
+}
+
+/// `sql("...")` or a plain string, for SQL text attributes.
+fn sql_text(expr: &Expression, key: &str, ctx: &str) -> Result<String> {
+    match expr {
+        Expression::String(s) => Ok(s.clone()),
+        Expression::FuncCall(call) if call.name.name.as_str() == "sql" => match call.args.as_slice() {
+            [Expression::String(s)] => Ok(s.clone()),
+            _ => Err(invalid(format!("{ctx}: sql() takes one string argument"))),
+        },
+        _ => Err(invalid(format!("{ctx}: `{key}` must be sql(\"...\") or a string"))),
+    }
+}
+
+/// A bare word or string.
+fn word(expr: &Expression) -> Option<String> {
+    match expr {
+        Expression::Variable(v) => Some(v.as_str().to_string()),
+        Expression::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
 fn parse_check(block: &Block, table_ctx: &str) -> Result<Check> {
     let name = label(block)?;
     let ctx = format!("{table_ctx}, check {name}");
@@ -2380,10 +2516,64 @@ fn write_roles(out: &mut String, schema: &Schema) {
 
 /// `index "name" { ... }`, indented for a table body.
 fn index_hcl(index: &Index) -> String {
-    let mut out =
-        format!("  index {} {{\n    columns = {}\n", quote(&index.name), column_refs(&index.columns));
+    let mut out = format!("  index {} {{\n", quote(&index.name));
+    let mut attrs: Vec<(&str, String)> = Vec::new();
+    let plain_keys = index.keys.iter().all(|k| k.is_plain_column());
+    if plain_keys {
+        attrs.push(("columns", column_refs(&index.columns())));
+    }
     if index.unique {
-        out.push_str("    unique  = true\n");
+        attrs.push(("unique", "true".into()));
+    }
+    if !index.using.is_btree() {
+        attrs.push(("using", index.using.keyword().into()));
+    }
+    if !index.include.is_empty() {
+        attrs.push(("include", column_refs(&index.include)));
+    }
+    if let Some(p) = &index.predicate {
+        attrs.push(("where", format!("sql({})", quote(p))));
+    }
+    if !index.nulls_distinct {
+        attrs.push(("nulls_distinct", "false".into()));
+    }
+    let width = attrs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (k, v) in &attrs {
+        writeln!(out, "    {k:<width$} = {v}").unwrap();
+    }
+    if !plain_keys {
+        for key in &index.keys {
+            let mut kattrs: Vec<(&str, String)> = Vec::new();
+            match &key.part {
+                KeyPart::Column(c) => kattrs.push(("column", name_ref("column", &[c]))),
+                KeyPart::Expr(e) => kattrs.push(("expr", format!("sql({})", quote(e)))),
+            }
+            if key.desc {
+                kattrs.push(("desc", "true".into()));
+            }
+            if let Some(n) = key.nulls {
+                kattrs.push(("nulls", n.keyword().into()));
+            }
+            if let Some(o) = &key.opclass {
+                kattrs.push(("opclass", quote(o)));
+            }
+            if let Some(c) = &key.collation {
+                kattrs.push(("collation", quote(c)));
+            }
+            if let Some(n) = key.prefix {
+                kattrs.push(("prefix", n.to_string()));
+            }
+            if kattrs.len() == 1 {
+                writeln!(out, "    key {{ {} = {} }}", kattrs[0].0, kattrs[0].1).unwrap();
+            } else {
+                let w = kattrs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+                out.push_str("    key {\n");
+                for (k, v) in &kattrs {
+                    writeln!(out, "      {k:<w$} = {v}").unwrap();
+                }
+                out.push_str("    }\n");
+            }
+        }
     }
     out.push_str("  }\n");
     out
@@ -3138,7 +3328,7 @@ table "posts" {
             table.primary_key = Some(PrimaryKey { columns: vec![name.to_string()] });
             let cols = vec![name.to_string(), format!("{name}.x")];
             let (i_name, u_name, c_name) = (format!("i {name}"), format!("u {name}"), format!("c {name}"));
-            table.indexes.insert(i_name.clone(), Index { name: i_name, columns: cols.clone(), unique: true });
+            table.indexes.insert(i_name.clone(), Index::on_columns(i_name, cols.clone(), true));
             table.uniques.insert(u_name.clone(), Unique { name: u_name, columns: cols });
             table.checks.insert(c_name.clone(), Check { name: c_name, expr: format!("\"{name}\" > 0") });
             if i > 0 {
@@ -3372,7 +3562,7 @@ table "invites" {
         let users = &expand.schema.tables["users"];
         assert_eq!(users.uniques["users_email_address_key"].columns, ["email_address"]);
         assert!(users.uniques.contains_key("users_email_key"));
-        assert_eq!(users.indexes["users_team_email_address_idx"].columns, ["team", "email_address"]);
+        assert_eq!(users.indexes["users_team_email_address_idx"].columns(), ["team", "email_address"]);
         assert_eq!(users.checks["email_address_has_at"].expr, "email_address LIKE '%@%'");
         assert_eq!(users.checks["teams_differ_email_address"].expr, "team <> email_address");
         let fk = users

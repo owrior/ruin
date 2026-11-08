@@ -2,7 +2,8 @@
 //!
 //! Each directory in `fixtures/` holds:
 //!
-//! - `from.hcl`: starting schema, applied to an empty database
+//! - `from.hcl`: starting schema, applied to an empty database (`from.<dialect>.hcl`, and
+//!   likewise `to.<dialect>.hcl`, replace it on one engine, for what only that engine supports)
 //! - `seed.sql` (optional): rows inserted after `from` is applied
 //! - `to.hcl`: target schema
 //! - `after.sql` (optional): statements run after migrating, before the check (e.g. inserts
@@ -45,6 +46,7 @@ pub const FIXTURES: &[&str] = &[
     "expression_default",
     "foreign_key_cycle",
     "identity_on_existing_rows",
+    "index_expression_rename",
     "index_on_dependent_table",
     "key_change_with_foreign_keys",
     "literal_defaults",
@@ -56,6 +58,7 @@ pub const FIXTURES: &[&str] = &[
     "rename_foreign_key",
     "rename_table_and_column",
     "rename_table_with_rebuild",
+    "rich_indexes",
     "table_merge",
     "table_split",
     "tables_named_like_internals",
@@ -124,7 +127,10 @@ fn explain(plan: &Plan, db: &dyn Database) -> String {
 /// Runs one fixture and returns its plan as snapshot text.
 pub fn run_fixture(db: &mut dyn Database, name: &str) -> String {
     let dir = fixtures_dir().join(name);
-    apply_converged(db, &load(&dir.join("from.hcl")), &PlanOptions::default());
+    {
+        let schema = load(&schema_file(&dir, "from", db.dialect().name()));
+        apply_converged(db, &schema, &PlanOptions::default())
+    };
     if let Ok(seed) = std::fs::read_to_string(dir.join("seed.sql")) {
         db.execute_script(&seed).unwrap();
     }
@@ -132,7 +138,10 @@ pub fn run_fixture(db: &mut dyn Database, name: &str) -> String {
         check_prechecks(db, name, &dir, &expected);
     }
 
-    let plan = apply_converged(db, &load(&dir.join("to.hcl")), &PlanOptions::default());
+    let plan = {
+        let schema = load(&schema_file(&dir, "to", db.dialect().name()));
+        apply_converged(db, &schema, &PlanOptions::default())
+    };
     if let Ok(after) = std::fs::read_to_string(dir.join("after.sql")) {
         db.execute_script(&after).unwrap_or_else(|e| panic!("after.sql for {name}: {e}"));
     }
@@ -148,6 +157,13 @@ pub fn run_fixture(db: &mut dyn Database, name: &str) -> String {
     snapshot(&plan, db)
 }
 
+/// `<stem>.<dialect>.hcl` if the fixture has one (what only that engine supports), else
+/// `<stem>.hcl`.
+fn schema_file(dir: &Path, stem: &str, dialect: &str) -> PathBuf {
+    let specific = dir.join(format!("{stem}.{dialect}.hcl"));
+    if specific.exists() { specific } else { dir.join(format!("{stem}.hcl")) }
+}
+
 /// `<stem>.<dialect>.<ext>` if the fixture has one, else `<stem>.<ext>`, read.
 fn dialect_file(dir: &Path, stem: &str, ext: &str, dialect: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(format!("{stem}.{dialect}.{ext}")))
@@ -160,7 +176,7 @@ fn dialect_file(dir: &Path, stem: &str, ext: &str, dialect: &str) -> Option<Stri
 /// fixed the rows the pre-checks pass (the fixture then applies and converges as usual).
 fn check_prechecks(db: &mut dyn Database, name: &str, dir: &Path, expected: &str) {
     use ruin_core::prechecks::{DEFAULT_SAMPLE, run};
-    let desired = load(&dir.join("to.hcl"));
+    let desired = load(&schema_file(dir, "to", db.dialect().name()));
     let current = current_state_for(db, &desired).unwrap();
     let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
     let report = run(db, &p.logical, &current, DEFAULT_SAMPLE).unwrap();
@@ -180,11 +196,14 @@ fn check_prechecks(db: &mut dyn Database, name: &str, dir: &Path, expected: &str
 /// everything else.
 pub fn non_destructive_defers_drops(db: &mut dyn Database) -> String {
     let dir = fixtures_dir().join("rebuild_preserves_rows");
-    apply_converged(db, &load(&dir.join("from.hcl")), &PlanOptions::default());
+    {
+        let schema = load(&schema_file(&dir, "from", db.dialect().name()));
+        apply_converged(db, &schema, &PlanOptions::default())
+    };
     db.execute_script(&std::fs::read_to_string(dir.join("seed.sql")).unwrap()).unwrap();
     db.execute_script("CREATE TABLE scratch (x INTEGER)").unwrap();
 
-    let desired = load(&dir.join("to.hcl"));
+    let desired = load(&schema_file(&dir, "to", db.dialect().name()));
     let plan = apply_converged(db, &desired, &PlanOptions::non_destructive());
     assert!(!plan.is_destructive(), "{}", plan.logical.explain());
     let deferred: Vec<String> = plan.deferred.iter().map(ToString::to_string).collect();
@@ -2515,6 +2534,7 @@ macro_rules! fixture_tests {
             expression_default,
             foreign_key_cycle,
             identity_on_existing_rows,
+            index_expression_rename,
             index_on_dependent_table,
             key_change_with_foreign_keys,
             literal_defaults,
@@ -2526,6 +2546,7 @@ macro_rules! fixture_tests {
             rename_foreign_key,
             rename_table_and_column,
             rename_table_with_rebuild,
+            rich_indexes,
             table_merge,
             table_split,
             tables_named_like_internals,

@@ -1,0 +1,11 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (index_expression_rename))"
+---
+#0 ~ rename column accounts.mail -> email
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "accounts" RENAME COLUMN "mail" TO "email";

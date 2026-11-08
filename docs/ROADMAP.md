@@ -382,6 +382,36 @@ test templates, dev resets and restore tests.
   ring of three and a self-reference; a lifecycle walk where the closing key is retired), lowering
   snapshots for both engines, and through the CLI (apply from empty, dump round trip).
 
+## Done: rich indexes
+
+Design: [`design/rich-indexes.md`](design/rich-indexes.md). Step 1 of the coverage plan (see
+"Next"): the indexes real schemas use after plain ones, which Postgres and MySQL used to refuse.
+
+- `index` blocks take `key` blocks (a `column` or an `expr`, with `desc`, `nulls`, `opclass`,
+  `collation`, `prefix`), `using` (btree, hash, gin, gist, brin, spgist, fulltext, spatial),
+  `include`, `where` and `nulls_distinct`. `columns = [...]` stays for plain keys; `dump` writes
+  whichever form fits.
+- Each dialect declares what it can build (`Dialect::index_support`), checked before planning
+  with an error naming the index and the property: Postgres everything but prefixes (`INCLUDE`
+  from 11, `NULLS NOT DISTINCT` from 15); MySQL expression, descending and prefix keys, fulltext
+  and spatial (not `hash`, which InnoDB silently builds as a b-tree); SQLite expression keys,
+  partial indexes, descending keys and collations.
+- Introspection reads all of it on every engine (Postgres catalogs, MySQL `STATISTICS`, SQLite
+  `index_xinfo` plus the stored `CREATE INDEX` for expressions and `WHERE`). Still refused:
+  Postgres access methods from extensions (`bloom`, `rum`), MySQL invisible indexes.
+- Expressions and predicates are recorded in `_ruin_meta` as written and as rendered (like
+  defaults and checks), so engine rewrites don't churn; renames rewrite them.
+- Unique index pre-checks count duplicates over expressions, within the predicate, and with NULLs
+  equal for `NULLS NOT DISTINCT`. Unique indexes with expressions or a predicate are not keys a
+  foreign key can use.
+- MySQL: lock claims checked by forcing each algorithm on 8.0 and 8.4 (unique functional indexes
+  copy the table; other functional, fulltext and spatial indexes block writes; a spatial index
+  makes every change on its table block writes). Functional indexes are dropped and recreated
+  around renames of the columns they read, which MySQL otherwise refuses.
+- Tested by the `rich_indexes` (shared keys plus per-engine `to.<dialect>.hcl`) and
+  `index_expression_rename` fixtures on SQLite, Postgres 14–18 and MySQL 8.0/8.4, SQLite rebuild
+  and pre-check tests, a Postgres `NULLS NOT DISTINCT`/partial pre-check test, and HCL tests.
+
 ## E1–E5, expand/migrate/contract
 
 Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md).
@@ -477,23 +507,32 @@ Deferred:
 - Standalone sequences.
 - Schemas other than `current_schema()` (Postgres), and databases (MySQL).
 - Per-dialect options and the `dialect "postgres" {}` HCL block.
-- MariaDB, which is refused rather than half-supported.
-- MySQL column comments, per-column collations, invisible columns, and fulltext, spatial,
-  prefix, descending and invisible indexes: refused unless ignored, for now. Table options
+- MariaDB, which is refused rather than half-supported (planned as its own dialect, "Next" 7).
+- MySQL column comments, per-column collations, invisible columns and invisible indexes:
+  refused unless ignored, for now (fulltext, spatial, prefix and descending indexes are
+  supported, see "Done: rich indexes"). Table options
   (engine, default collation) and user triggers are not read at all.
 - MySQL `AUTO_INCREMENT` on a column that only a secondary index keys: `CREATE TABLE` fails,
   because indexes are created after the table.
 
 ## Next (backlog, in order)
 
-From a multi-engineer team using ruin on a live system (the api-market simulation, two iterations
-plus a written retrospective from all four engineers; all four said keep ruin, three with
-conditions). Where ruin clearly won: zero-downtime structural changes with old and new binaries
-side by side, several people changing one schema without migration-number contention, and
-"No changes" as the drift and convergence proof. Where hand-written migrations were simpler:
-one-off data steps, and (before fbe0438) CHECK changes on large tables.
+Coverage: what ruin refuses or defers today, plus two more engines (decided 2026-11-08).
 
-Every item of this backlog is done (see the "Done" sections above).
+1. ~~Rich indexes~~ (done, above).
+2. Constraint and column gaps: deferrable foreign keys and unique constraints, `MATCH FULL`,
+   exclusion constraints, domains, precise types (`timestamp(p)`, arrays, `timetz`) instead of
+   `native(...)`, column and table comments on every engine, MySQL collations and invisible
+   columns, and the MySQL `AUTO_INCREMENT`-on-a-secondary-index ordering bug.
+3. SQL Server (`ruin-mssql`, via `tiberius`): 2019, 2022 and 2025, tested in Docker in CI.
+4. Schemas other than the default (Postgres schemas, MySQL databases, SQL Server schemas).
+5. Postgres functions, triggers, row-level security policies and standalone sequences.
+6. Partitioned, unlogged and inherited tables.
+7. Per-dialect options and the `dialect {}` block, MySQL table options, and MariaDB as its own
+   dialect.
+
+The api-market retrospective's backlog (from a multi-engineer team using ruin on a simulated
+live system) is done; see the "Done" sections above.
 
 Out of scope by design: data changes with side effects (events, emails, external calls),
 cryptographic re-keying, business-rule migrations and archival jobs belong in the application;
@@ -503,11 +542,10 @@ ruin's part is ordering and verification (data steps, above).
 
 - Postgres planning refuses what ruin does not model yet, unless an `ignore` rule covers it,
   naming the object and property:
-  partitioned, inherited and unlogged tables; domain-typed columns; indexes other than plain
-  ascending b-trees on columns (other access methods, `DESC`/`NULLS FIRST`, `INCLUDE`,
-  expressions, `WHERE`, operator classes, collations, `NULLS NOT DISTINCT`); deferrable,
-  `MATCH FULL` and cross-schema foreign keys; deferrable or `INCLUDE` unique constraints and
-  primary keys; and exclusion constraints. Column types the neutral set can't hold exactly
+  partitioned, inherited and unlogged tables; domain-typed columns; indexes using an access
+  method from an extension (`bloom`, `rum`); deferrable, `MATCH FULL` and cross-schema foreign
+  keys; deferrable, `INCLUDE` or `NULLS NOT DISTINCT` unique constraints and primary keys (unique
+  indexes support both); and exclusion constraints. Column types the neutral set can't hold exactly
   (arrays, `timestamp(3)`, `time with time zone`) are kept as `native(...)`.
 - Postgres `serial` columns are read as `identity = true`; `GENERATED ALWAYS AS IDENTITY` is
   read as `identity = true` too, and ruin creates identity columns `BY DEFAULT`.

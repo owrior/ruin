@@ -304,7 +304,9 @@ pub fn isolate(schema: &mut Schema, rules: &Ignore) -> Vec<Unmanaged> {
             table.indexes.keys().filter(|i| hit(ObjectKind::Index, i)).cloned().collect();
         for i in indexes {
             let index = table.indexes.remove(&i).expect("listed above");
-            out.push(Unmanaged::ignored(ObjectKind::Index, Some(&t), &i).with_columns(index.columns));
+            out.push(
+                Unmanaged::ignored(ObjectKind::Index, Some(&t), &i).with_columns(index.referenced_columns()),
+            );
         }
         let uniques: Vec<String> =
             table.uniques.keys().filter(|u| hit(ObjectKind::Constraint, u)).cloned().collect();
@@ -363,12 +365,12 @@ pub fn isolate(schema: &mut Schema, rules: &Ignore) -> Vec<Unmanaged> {
             let names: Vec<String> = table
                 .indexes
                 .values()
-                .filter(|i| i.columns.iter().any(same))
+                .filter(|i| i.referenced_columns().iter().any(same))
                 .map(|i| i.name.clone())
                 .collect();
             for n in names {
                 let index = table.indexes.remove(&n).expect("listed");
-                out.push(implied(ObjectKind::Index, t, &n).with_columns(index.columns));
+                out.push(implied(ObjectKind::Index, t, &n).with_columns(index.referenced_columns()));
             }
             let names: Vec<String> = table
                 .uniques
@@ -621,10 +623,8 @@ mod tests {
             t.columns.insert(c.into(), Column::new(c, LogicalType::Text));
         }
         t.primary_key = Some(PrimaryKey { columns: vec!["id".into()] });
-        t.indexes.insert(
-            "shops_note_idx".into(),
-            Index { name: "shops_note_idx".into(), columns: vec!["note".into()], unique: false },
-        );
+        t.indexes
+            .insert("shops_note_idx".into(), Index::on_columns("shops_note_idx", vec!["note".into()], false));
         t.uniques.insert(
             "shops_name_key".into(),
             Unique { name: "shops_name_key".into(), columns: vec!["name".into()] },

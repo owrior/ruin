@@ -478,7 +478,7 @@ fn is_unique_key(table: &Table, key: &[String]) -> bool {
     let same = |cols: &[String]| cols.iter().collect::<BTreeSet<_>>() == set;
     table.primary_key.as_ref().is_some_and(|pk| same(&pk.columns))
         || table.uniques.values().any(|u| same(&u.columns))
-        || table.indexes.values().any(|i| i.unique && same(&i.columns))
+        || table.indexes.values().any(|i| i.is_unique_key() && same(&i.columns()))
 }
 
 /// A data block's rows in canonical form, references resolved to their parent's key. Problems

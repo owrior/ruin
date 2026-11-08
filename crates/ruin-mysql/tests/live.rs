@@ -205,12 +205,7 @@ fn modify_column_keeps_what_it_restates() {
 #[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
 fn unmodelled_features_are_refused() {
     for (ddl, message) in [
-        ("CREATE TABLE t (id INT, body TEXT, FULLTEXT KEY t_ft (body))", "index t.t_ft is a FULLTEXT index"),
-        (
-            "CREATE TABLE t (email VARCHAR(100), KEY t_pre (email(10)))",
-            "index t.t_pre indexes a prefix of email",
-        ),
-        ("CREATE TABLE t (a INT, KEY t_desc (a DESC))", "index t.t_desc sorts a descending"),
+        ("CREATE TABLE t (a INT, KEY t_inv (a) INVISIBLE)", "index t.t_inv is invisible"),
         ("CREATE TABLE t (a VARCHAR(10) CHARACTER SET latin1)", "column t.a has collation latin1_swedish_ci"),
         ("CREATE TABLE t (a INT COMMENT 'hello')", "column t.a has a column comment"),
         ("CREATE TABLE t (a INT, b INT INVISIBLE)", "column t.b is an invisible column"),
@@ -237,6 +232,7 @@ fn unmodelled_objects_can_be_ignored() {
            bio MEDIUMTEXT,
            UNIQUE KEY uq_email (email),
            KEY idx_email_prefix (email(10)),
+           KEY idx_email_inv (email) INVISIBLE,
            FULLTEXT KEY ft_bio (bio)
          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
          CREATE TABLE orders (
@@ -254,8 +250,7 @@ fn unmodelled_objects_can_be_ignored() {
     .unwrap();
     let (dumped, _) = dump_and_replan(&mut *db);
     for expected in [
-        "\"customers.idx_email_prefix\",",
-        "\"customers.ft_bio\",",
+        "\"customers.idx_email_inv\",",
         "\"orders.note\",",
         "\"orders.memo\",",
         "index orders.orders_note uses column orders.note",
@@ -263,18 +258,23 @@ fn unmodelled_objects_can_be_ignored() {
         assert!(dumped.contains(expected), "missing {expected:?} in:\n{dumped}");
     }
 
-    // Dropping email would drop the ignored prefix index on it.
+    // Prefix and fulltext indexes are modelled.
+    assert!(dumped.contains("prefix = 10") && dumped.contains("using   = fulltext"), "{dumped}");
+
+    // Dropping email would drop the ignored invisible index on it (and the prefix index, which
+    // the edited schema no longer declares).
     let current = current_state(&mut *db).unwrap();
     let without_email =
         dumped.replace("  column \"email\" {\n    type = varchar(191)\n    null = false\n  }\n", "");
     let without_email =
         without_email.replace("\n  unique \"uq_email\" {\n    columns = [column.email]\n  }\n", "");
+    let without_email = drop_block(&without_email, "  index \"idx_email_prefix\" {");
     assert_ne!(without_email, dumped);
     let desired = ruin_hcl::parse_str(&without_email).unwrap_or_else(|e| panic!("{e}\n{without_email}"));
     let err =
         ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
     assert!(
-        err.contains("dropping column customers.email would drop index customers.idx_email_prefix"),
+        err.contains("dropping column customers.email would drop index customers.idx_email_inv"),
         "{err}"
     );
 
@@ -283,7 +283,7 @@ fn unmodelled_objects_can_be_ignored() {
     assert_ne!(widened, dumped);
     apply_converged(&mut *db, &ruin_hcl::parse_str(&widened).unwrap(), &PlanOptions::default());
     let kept = db
-        .query_scalar("SELECT count(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME IN ('idx_email_prefix', 'ft_bio')")
+        .query_scalar("SELECT count(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME IN ('idx_email_inv', 'ft_bio')")
         .unwrap();
     assert_eq!(kept.as_deref(), Some("2"));
 }
@@ -427,10 +427,11 @@ fn init_adopts_a_legacy_database() {
         "\"legacy_events\",",
         "# reads legacy_events, which is not adopted",
         "\"event_users\",",
-        "\"users.users_bio_ft\",",
     ] {
         assert!(ignore.contains(expected), "missing {expected:?}:\n{ignore}");
     }
+    // A fulltext index is adopted like any other.
+    assert!(!ignore.contains("users_bio_ft") && read("schema/users.hcl").contains("index \"users_bio_ft\""));
     assert!(stdout.contains("(\"No changes\")"), "{stdout}");
     let meta = db
         .query_scalar(
@@ -491,4 +492,11 @@ fn declared_algorithms_are_accepted() {
         }
     }
     assert!(checked > 30, "only {checked} statements checked");
+}
+
+/// `text` without the block that starts at the line `header` and ends at its closing `  }`.
+fn drop_block(text: &str, header: &str) -> String {
+    let Some(start) = text.find(header) else { return text.to_string() };
+    let end = text[start..].find("\n  }\n").map(|e| start + e + "\n  }\n".len()).unwrap_or(text.len());
+    format!("{}{}", &text[..start], &text[end..])
 }

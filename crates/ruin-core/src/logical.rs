@@ -709,21 +709,33 @@ impl LogicalOp {
                 }
                 let had_unique = |cols: &[String]| {
                     from.uniques.values().any(|u| u.columns == cols)
-                        || from.indexes.values().any(|i| i.unique && i.columns == cols)
+                        || from.indexes.values().any(|i| i.is_unique_key() && i.columns() == cols)
                         || from.primary_key.as_ref().is_some_and(|pk| pk.columns == cols)
                 };
                 let new_uniques = to
                     .uniques
                     .values()
-                    .map(|u| &u.columns)
-                    .chain(to.indexes.values().filter(|i| i.unique).map(|i| &i.columns))
-                    .chain(to.primary_key.iter().map(|pk| &pk.columns));
+                    .map(|u| u.columns.clone())
+                    .chain(to.indexes.values().filter(|i| i.is_unique_key()).map(|i| i.columns()))
+                    .chain(to.primary_key.iter().map(|pk| pk.columns.clone()));
                 for cols in new_uniques.filter(|c| !had_unique(c)) {
                     hazards.push(Hazard::MayFail(format!(
                         "{}: fails if existing rows have duplicate ({})",
                         to.name,
                         cols.join(", ")
                     )));
+                }
+                // Unique indexes over expressions or with a predicate: new unless the same index
+                // was there.
+                for index in to.indexes.values().filter(|i| i.unique && !i.is_unique_key()) {
+                    if from.indexes.get(&index.name) != Some(index) {
+                        hazards.push(Hazard::MayFail(format!(
+                            "{}: fails if existing rows have duplicate ({}){}",
+                            to.name,
+                            index.key_text(),
+                            index.options_text()
+                        )));
+                    }
                 }
                 for fk in
                     to.foreign_keys.iter().filter(|fk| !from.foreign_keys.iter().any(|f| f.same_shape(fk)))
@@ -1042,10 +1054,11 @@ impl LogicalOp {
             }
             LogicalOp::CreateIndex { table, index, concurrently } => (
                 format!(
-                    "create {}index {} on {table} ({})",
+                    "create {}index {} on {table} ({}){}",
                     if index.unique { "unique " } else { "" },
                     index.name,
-                    index.columns.join(", ")
+                    index.key_text(),
+                    index.options_text()
                 ),
                 if *concurrently { vec!["concurrently, without blocking writes".into()] } else { Vec::new() },
             ),

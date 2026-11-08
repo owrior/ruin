@@ -17,8 +17,10 @@ use indexmap::IndexMap;
 use mysql::Conn;
 use mysql::prelude::Queryable;
 use ruin_core::schema::{
-    Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, SyncTrigger, Table, Unique, View,
+    Check, Column, ForeignKey, Index, IndexKey, IndexMethod, PrimaryKey, ReferentialAction, Schema,
+    SyncTrigger, Table, Unique, View,
 };
+use ruin_core::sql::strip_wrapping_parens;
 use ruin_core::{Dialect, Error, ObjectKind, Result, Unmanaged};
 
 use crate::database::my_err;
@@ -178,59 +180,80 @@ fn introspect_table(
     let mut primary_key = None;
     let mut indexes = BTreeMap::new();
     let mut uniques = BTreeMap::new();
-    type StatRow = (String, i64, Option<String>, String, Option<i64>, Option<String>, String);
+    type StatRow = (String, i64, Option<String>, Option<String>, String, Option<i64>, Option<String>, String);
     let stats: Vec<StatRow> = conn
         .exec(
-            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, SUB_PART, COLLATION, IS_VISIBLE \
+            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, EXPRESSION, INDEX_TYPE, SUB_PART, COLLATION, IS_VISIBLE \
              FROM information_schema.STATISTICS \
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX",
             (name,),
         )
         .map_err(my_err)?;
-    // (unique, columns, what ruin can't model about it, whether some part is an expression)
-    let mut grouped: IndexMap<String, (bool, Vec<String>, Option<String>, bool)> = IndexMap::new();
-    for (index, non_unique, col, index_type, sub_part, collation, visible) in stats {
-        let entry = grouped.entry(index).or_insert_with(|| (non_unique == 0, Vec::new(), None, false));
-        let Some(col) = col else {
-            entry.2.get_or_insert_with(|| "is on an expression".to_string());
-            entry.3 = true;
-            continue;
-        };
-        let quirk = if !index_type.eq_ignore_ascii_case("BTREE") && !index_type.eq_ignore_ascii_case("HASH") {
-            Some(format!("is a {index_type} index"))
-        } else if let Some(len) = sub_part {
-            Some(format!("indexes a prefix of {col} ({col}({len}))"))
-        } else if collation.as_deref() == Some("D") {
-            Some(format!("sorts {col} descending"))
-        } else if visible.eq_ignore_ascii_case("NO") {
-            Some("is invisible".to_string())
-        } else {
-            None
-        };
-        if let Some(quirk) = quirk {
-            entry.2.get_or_insert(quirk);
-        }
-        entry.1.push(col);
+    struct Grouped {
+        unique: bool,
+        method: IndexMethod,
+        keys: Vec<IndexKey>,
+        quirk: Option<String>,
     }
-    for (index, (unique, columns, quirk, expression)) in grouped {
-        if let Some(what) = quirk {
-            let refusal = unsupported(ObjectKind::Index, name, &index, what);
-            refused.push(if expression { refusal } else { refusal.with_columns(columns) });
+    let mut grouped: IndexMap<String, Grouped> = IndexMap::new();
+    for (index, non_unique, col, expression, index_type, sub_part, collation, visible) in stats {
+        let method = match index_type.to_ascii_uppercase().as_str() {
+            "FULLTEXT" => Some(IndexMethod::Fulltext),
+            "SPATIAL" => Some(IndexMethod::Spatial),
+            // InnoDB builds a b-tree for `USING HASH`, and reports BTREE.
+            "BTREE" | "HASH" => Some(IndexMethod::BTree),
+            _ => None,
+        };
+        let entry = grouped.entry(index).or_insert_with(|| Grouped {
+            unique: non_unique == 0,
+            method: method.unwrap_or_default(),
+            keys: Vec::new(),
+            quirk: None,
+        });
+        if method.is_none() {
+            entry.quirk.get_or_insert_with(|| format!("is a {index_type} index"));
+        }
+        if visible.eq_ignore_ascii_case("NO") {
+            entry.quirk.get_or_insert_with(|| "is invisible".to_string());
+        }
+        let mut key = match (col, expression) {
+            (Some(col), _) => IndexKey::on_column(col),
+            (None, Some(expr)) => IndexKey::on_expr(strip_wrapping_parens(&expr).to_string()),
+            (None, None) => {
+                entry.quirk.get_or_insert_with(|| "has a key ruin cannot read".to_string());
+                continue;
+            }
+        };
+        key.desc = collation.as_deref() == Some("D");
+        key.prefix = sub_part.and_then(|n| u32::try_from(n).ok());
+        entry.keys.push(key);
+    }
+    for (index, g) in grouped {
+        let mut built = Index::on_columns(index.clone(), Vec::new(), g.unique);
+        built.keys = g.keys;
+        built.using = g.method;
+        if let Some(what) = g.quirk {
+            refused.push(
+                unsupported(ObjectKind::Index, name, &index, what).with_columns(built.referenced_columns()),
+            );
             continue;
         }
+        let columns = built.columns();
         if index == "PRIMARY" {
             primary_key = Some(PrimaryKey { columns });
-        } else if unique {
+        } else if g.unique && built.is_plain() {
             uniques.insert(index.clone(), Unique { name: index, columns });
-        } else if foreign_keys.iter().any(|fk| {
-            fk.columns == columns
-                && (fk.name.as_deref() == Some(index.as_str()) || fk.columns.first() == Some(&index))
-        }) {
+        } else if built.is_plain()
+            && foreign_keys.iter().any(|fk| {
+                fk.columns == columns
+                    && (fk.name.as_deref() == Some(index.as_str()) || fk.columns.first() == Some(&index))
+            })
+        {
             // Created implicitly by MySQL to back a foreign key: named after the key, or, for a
             // key declared without a name, after its first column. MySQL drops such an index by
             // itself once another one covers the key, so it can't be managed as declared.
         } else {
-            indexes.insert(index.clone(), Index { name: index, columns, unique: false });
+            indexes.insert(index, built);
         }
     }
 

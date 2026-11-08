@@ -1,0 +1,46 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (rich_indexes))"
+---
+#0 - drop index users_name_idx on users
+      lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
+#1 + add column users.bio
+      bio text
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+#2 + create index users_bio_prefix on users (bio(32))  (after #1)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
+#3 + create unique index users_email_lower_uq on users ((lower(email)))  (after #1)
+      lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table); a unique index with expression keys: MySQL copies the table
+#4 + create index users_name_fulltext on users (name) using fulltext  (after #1)
+      lock: ALGORITHM=INPLACE, LOCK=SHARED on users: writes wait while it builds an index on users (time grows with the table); the first FULLTEXT index on a table also rebuilds it, adding the hidden FTS_DOC_ID column
+#5 + create index users_name_idx on users (name desc)  (after #1, #0)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
+#6 + create index users_recent_idx on users (created_at desc, id)  (after #1)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
+
+Linked steps:
+  replace index users_name_idx on users (#0, #5)
+      its definition changed: an index can't be altered, so it is dropped and created again
+
+Plan: 5 to add, 0 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP INDEX `users_name_idx` ON `users`;
+
+-- #1
+ALTER TABLE `users` ADD COLUMN `bio` TEXT;
+
+-- #2
+CREATE INDEX `users_bio_prefix` ON `users` (`bio`(32));
+
+-- #3
+CREATE UNIQUE INDEX `users_email_lower_uq` ON `users` ((lower(email)));
+
+-- #4
+CREATE FULLTEXT INDEX `users_name_fulltext` ON `users` (`name`);
+
+-- #5
+CREATE INDEX `users_name_idx` ON `users` (`name` DESC);
+
+-- #6
+CREATE INDEX `users_recent_idx` ON `users` (`created_at` DESC, `id`);

@@ -279,17 +279,10 @@ fn unmodelled_objects_are_refused() {
     let base = "CREATE TABLE t (id int PRIMARY KEY, a text, b int, c int, d timestamp);
                 CREATE TABLE r (x int, y int, PRIMARY KEY (x, y));";
     let mut cases = vec![
-        ("CREATE INDEX t_hash ON t USING hash (a)", "index t.t_hash uses the hash access method"),
-        ("CREATE INDEX t_brin ON t USING brin (d)", "index t.t_brin uses the brin access method"),
         (
-            "CREATE INDEX t_desc ON t (d DESC NULLS LAST)",
-            "index t.t_desc orders a column DESC or NULLS FIRST",
+            "CREATE EXTENSION IF NOT EXISTS bloom; CREATE INDEX t_bloom ON t USING bloom (b)",
+            "index t.t_bloom uses the bloom access method",
         ),
-        ("CREATE INDEX t_nf ON t (d NULLS FIRST)", "index t.t_nf orders a column DESC or NULLS FIRST"),
-        ("CREATE INDEX t_inc ON t (b) INCLUDE (a)", "index t.t_inc has INCLUDE columns"),
-        ("CREATE INDEX t_ops ON t (a text_pattern_ops)", "index t.t_ops uses a non-default operator class"),
-        ("CREATE INDEX t_coll ON t (a COLLATE \"C\")", "index t.t_coll uses a non-default collation"),
-        ("CREATE INDEX t_part ON t (b) WHERE b > 0", "index t.t_part uses expressions or a WHERE clause"),
         ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE (b) DEFERRABLE", "constraint t.t_u is DEFERRABLE"),
         ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE (b) INCLUDE (c)", "constraint t.t_u has INCLUDE columns"),
         (
@@ -322,7 +315,6 @@ fn unmodelled_objects_are_refused() {
     if fresh_db().dialect().version() >= ruin_core::Version::new(15, 0, 0) {
         cases.extend([
             ("ALTER TABLE t ADD CONSTRAINT t_u UNIQUE NULLS NOT DISTINCT (b)", "constraint t.t_u is NULLS NOT DISTINCT"),
-            ("CREATE UNIQUE INDEX t_nnd ON t (b) NULLS NOT DISTINCT", "index t.t_nnd uses NULLS NOT DISTINCT"),
             (
                 "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (b, c) REFERENCES r (x, y) ON DELETE SET NULL (b)",
                 "constraint t.t_fk (a foreign key) sets only some columns",
@@ -356,6 +348,7 @@ fn unmodelled_objects_can_be_ignored() {
            parent_id int,
            name text NOT NULL,
            created timestamp,
+           tag text,
            CONSTRAINT shops_region_fk FOREIGN KEY (country, region) REFERENCES regions(country, code)
              MATCH FULL DEFERRABLE INITIALLY DEFERRED,
            CONSTRAINT shops_parent_fk FOREIGN KEY (parent_id) REFERENCES shops(id) ON DELETE SET NULL
@@ -364,6 +357,8 @@ fn unmodelled_objects_can_be_ignored() {
          CREATE INDEX shops_created_desc ON shops (created DESC NULLS LAST);
          CREATE INDEX shops_country_inc ON shops (country) INCLUDE (name);
          CREATE INDEX shops_name_brin ON shops USING brin (created);
+         CREATE EXTENSION IF NOT EXISTS bloom;
+         CREATE INDEX shops_tag_bloom ON shops USING bloom (tag);
          ALTER TABLE shops ADD CONSTRAINT shops_name_len CHECK (length(name) < 100) NOT VALID;
          CREATE TABLE measurements (id bigint NOT NULL, logdate date NOT NULL, v int, PRIMARY KEY (id, logdate))
            PARTITION BY RANGE (logdate);
@@ -390,10 +385,7 @@ fn unmodelled_objects_can_be_ignored() {
         "table measurements is partitioned",
         "table parent_t is inherited by child_t",
         "table child_t inherits from parent_t",
-        "index shops.shops_name_hash uses the hash access method",
-        "index shops.shops_created_desc orders a column DESC",
-        "index shops.shops_country_inc has INCLUDE columns",
-        "index shops.shops_name_brin uses the brin access method",
+        "index shops.shops_tag_bloom uses the bloom access method",
         "constraint shops.shops_region_fk (a foreign key) is MATCH FULL",
         "constraint shops.shops_account_id_fkey (a foreign key) references billing.accounts",
     ] {
@@ -405,16 +397,19 @@ fn unmodelled_objects_can_be_ignored() {
     let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
     assert!(p.is_empty(), "{dumped}\n{}", p.logical.explain());
     assert!(
-        dumped.contains("\"shops.shops_name_hash\",") && dumped.contains("\"measurements\","),
+        dumped.contains("\"shops.shops_tag_bloom\",") && dumped.contains("\"measurements\","),
         "{dumped}"
     );
 
+    // The hash, descending, INCLUDE and brin indexes are modelled now, and dumped as such.
+    assert!(dumped.contains("index \"shops_country_inc\"") && dumped.contains("using   = brin"), "{dumped}");
+
     // Dropping a column an ignored index uses would drop the index too.
-    let without_created = dumped.replace("  column \"created\" {\n    type = timestamp\n  }\n", "");
-    assert_ne!(without_created, dumped);
-    let desired = ruin_hcl::parse_str(&without_created).unwrap();
+    let without_tag = dumped.replace("  column \"tag\" {\n    type = text\n  }\n", "");
+    assert_ne!(without_tag, dumped);
+    let desired = ruin_hcl::parse_str(&without_tag).unwrap();
     let err = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
-    assert!(err.contains("dropping column shops.created would drop index shops.shops_created_desc"), "{err}");
+    assert!(err.contains("dropping column shops.tag would drop index shops.shops_tag_bloom"), "{err}");
 
     // Changes that leave the ignored objects alone apply, and they survive.
     let with_extra = dumped.replace(
@@ -625,11 +620,12 @@ fn init_adopts_a_legacy_database() {
         "\"legacy_events\",",
         "# reads legacy_events, which is not adopted",
         "\"event_users\",",
-        "\"users.users_email_lower\",",
     ] {
         assert!(ignore.contains(expected), "missing {expected:?}:\n{ignore}");
     }
-    assert!(stderr.contains("index users.users_email_lower"), "{stderr}");
+    // An expression index is adopted like any other.
+    assert!(!ignore.contains("users_email_lower") && !stderr.contains("users_email_lower"), "{ignore}");
+    assert!(read("schema/users.hcl").contains("index \"users_email_lower\""));
     assert!(stdout.contains("Other migration tools: Alembic (alembic_version)"), "{stdout}");
     assert!(stdout.contains("(\"No changes\")"), "{stdout}");
     assert!(stdout.contains(&format!("  - {reader}: select on orders, users")), "{stdout}");
@@ -852,4 +848,61 @@ fn role_and_grant_locks_match_pg_locks() {
         ruin_core::roles::record(&mut *db, &plan.logical).unwrap();
     }
     assert_eq!(checked, 8, "create role, 2 grants; 2 revokes; 2 revokes, drop role");
+}
+
+/// Unique indexes with `NULLS NOT DISTINCT` (15+) or a predicate: pre-checks count duplicates
+/// the way the engine will (NULLs equal; only rows the predicate keeps), and the index applies
+/// once they are fixed. Before 15 the option is refused when planning.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn unique_index_prechecks_follow_nulls_and_predicates() {
+    use ruin_core::state::current_state;
+    use ruin_core::{PlanOptions, plan};
+    let base = r#"
+table "t" {
+  column "id" { type = int }
+  column "code" { type = text }
+  column "live" {
+    type    = boolean
+    null    = false
+    default = true
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let with = |index: &str| base.replace("  primary_key", &format!("{index}\n  primary_key"));
+    let nnd = with(
+        "  index \"t_code_uq\" {\n    unique         = true\n    columns        = [column.code]\n    nulls_distinct = false\n  }",
+    );
+    let partial = with(
+        "  index \"t_live_code_uq\" {\n    unique  = true\n    columns = [column.code]\n    where   = sql(\"live\")\n  }",
+    );
+
+    let mut db = fresh_db();
+    let parsed = |s: &str| ruin_hcl::parse_str(s).unwrap_or_else(|e| panic!("{e}\n{s}"));
+    ruin_testkit::apply_converged(&mut *db, &parsed(base), &PlanOptions::default());
+    db.execute_script("INSERT INTO t (id, code, live) VALUES (1, NULL, true), (2, NULL, true), (3, 'a', true), (4, 'a', false)")
+        .unwrap();
+
+    // Two live rows share no code, so the partial index is fine; 'a' twice is, but one is not live.
+    let current = current_state(&mut *db).unwrap();
+    let p = plan(&current, &parsed(&partial), db.dialect(), &PlanOptions::default()).unwrap();
+    let report = ruin_core::prechecks::run(&mut *db, &p.logical, &current, 5).unwrap();
+    assert!(!report.has_violations(), "{report}");
+
+    if db.dialect().version() < ruin_core::Version::new(15, 0, 0) {
+        let err =
+            plan(&current, &parsed(&nnd), db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("Postgres does not support `nulls_distinct = false`"), "{err}");
+        return;
+    }
+    // NULLS NOT DISTINCT: the two NULL codes collide (and 'a' does too).
+    let p = plan(&current, &parsed(&nnd), db.dialect(), &PlanOptions::default()).unwrap();
+    let report = ruin_core::prechecks::run(&mut *db, &p.logical, &current, 5).unwrap();
+    assert!(report.has_violations(), "{report}");
+    let text = report.to_string();
+    assert!(text.contains("t_code_uq") && text.contains("nulls not distinct"), "{text}");
+    db.execute_script("UPDATE t SET code = 'n' || id WHERE code IS NULL OR id = 4").unwrap();
+    ruin_testkit::apply_converged(&mut *db, &parsed(&nnd), &PlanOptions::default());
+    assert!(db.execute_script("INSERT INTO t (id, code) VALUES (9, NULL), (10, NULL)").is_err());
 }

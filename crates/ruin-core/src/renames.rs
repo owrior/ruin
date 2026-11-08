@@ -112,8 +112,12 @@ fn rename_column(schema: &mut Schema, table_name: &str, old: &str, new: &str) {
         if let Some(pk) = &mut table.primary_key {
             swap(&mut pk.columns);
         }
+        // Engines rewrite index expressions on RENAME COLUMN too; an expression ruin can't
+        // rewrite is left as written, and the index is rebuilt.
         for index in table.indexes.values_mut() {
-            swap(&mut index.columns);
+            *index = index.rename_column(old, new).unwrap_or_else(|| {
+                index.map_columns(|c| if c == old { new.to_string() } else { c.to_string() })
+            });
         }
         for unique in table.uniques.values_mut() {
             swap(&mut unique.columns);

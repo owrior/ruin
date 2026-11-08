@@ -487,22 +487,20 @@ fn dump_check_plans_the_dump_against_its_database() {
 
     let out = ruin(&dir, &["plan"]);
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("table kv is a WITHOUT ROWID table") && err.contains("index u.u_live has a WHERE"),
-        "{err}"
-    );
+    assert!(err.contains("table kv is a WITHOUT ROWID table") && !err.contains("u_live"), "{err}");
 
     let out = ruin(&dir, &["dump", "--check"]);
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
     assert!(stdout.contains("No changes. The dump plans clean"), "{stdout}");
-    assert!(stderr.contains("2 object(s) ruin can't represent are left unmanaged"), "{stderr}");
+    assert!(stderr.contains("1 object(s) ruin can't represent are left unmanaged"), "{stderr}");
     assert!(stderr.contains("table kv is a WITHOUT ROWID table"), "{stderr}");
 
-    // The plain dump goes to stdout, the summary to stderr.
+    // The plain dump goes to stdout, the summary to stderr. The partial index is modelled.
     let out = ruin(&dir, &["dump"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("ignore {") && !stdout.contains("left unmanaged, in the"), "{stdout}");
+    assert!(stdout.contains("where   = sql(\"w IS NOT NULL\")"), "{stdout}");
     std::fs::write(dir.join("schema/s.hcl"), stdout.as_bytes()).unwrap();
     assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
 }
@@ -908,11 +906,12 @@ fn init_adopts_a_database_one_file_per_table() {
     assert!(read(dir.join("schema/views.hcl")).contains("view \"user_emails\""));
     let ignore = read(dir.join("schema/ignore.hcl"));
     assert!(ignore.contains("# is a WITHOUT ROWID table") && ignore.contains("\"kv\","), "{ignore}");
-    assert!(ignore.contains("# has a WHERE clause") && ignore.contains("\"users.users_live\","), "{ignore}");
+    assert!(!ignore.contains("users_live"), "{ignore}");
+    assert!(read(dir.join("schema/users.hcl")).contains("index \"users_live\""));
 
     // What ruin can't model is listed on stderr; the summary and the check on stdout.
     assert!(
-        err.contains("2 object(s) ruin can't represent") && err.contains("table kv is a WITHOUT ROWID"),
+        err.contains("1 object(s) ruin can't represent") && err.contains("table kv is a WITHOUT ROWID"),
         "{err}"
     );
     for expected in [

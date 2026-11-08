@@ -2093,7 +2093,7 @@ fn dump_data(db: &mut dyn Database, current: &Schema, name: &str) -> Result<Stri
         .as_ref()
         .map(|pk| pk.columns.clone())
         .or_else(|| table.uniques.values().next().map(|u| u.columns.clone()))
-        .or_else(|| table.indexes.values().find(|i| i.unique).map(|i| i.columns.clone()))
+        .or_else(|| table.indexes.values().find(|i| i.is_unique_key()).map(|i| i.columns()))
         .with_context(|| {
             format!("dump --data {name}: the table has no primary or unique key to identify rows by")
         })?;

@@ -11,7 +11,10 @@ use crate::error::{Error, Result};
 use crate::lifecycle::BackfillSource;
 use crate::logical::LogicalOp;
 use crate::physical::{Statement, StepKind};
-use crate::schema::{Check, Column, Enum, ForeignKey, Index, ReferentialAction, Role, Table, Unique, View};
+use crate::schema::{
+    Check, Column, Enum, ForeignKey, Index, IndexKey, KeyPart, NullsOrder, ReferentialAction, Role, Table,
+    Unique, View,
+};
 use crate::types::LogicalType;
 
 pub trait SqlWriter {
@@ -343,14 +346,63 @@ pub trait SqlWriter {
         format!("ALTER TABLE {} ADD PRIMARY KEY ({})", self.quote_ident(table), self.quote_list(columns))
     }
 
+    /// `CREATE [UNIQUE] INDEX name ON table [USING m] (keys) [INCLUDE (...)]
+    /// [NULLS NOT DISTINCT] [WHERE ...]`, the standard (Postgres) form. Dialects validate which
+    /// properties they accept before planning, and override the pieces that differ.
     fn create_index(&self, table: &str, index: &Index) -> String {
-        format!(
-            "CREATE {}INDEX {} ON {} ({})",
+        let mut sql = format!(
+            "CREATE {}INDEX {} ON {}",
             if index.unique { "UNIQUE " } else { "" },
             self.quote_ident(&index.name),
             self.quote_ident(table),
-            self.quote_list(&index.columns)
-        )
+        );
+        if !index.using.is_btree() {
+            sql.push_str(&format!(" USING {}", index.using.keyword()));
+        }
+        sql.push_str(&format!(" ({})", self.index_keys(index)));
+        if !index.include.is_empty() {
+            sql.push_str(&format!(" INCLUDE ({})", self.quote_list(&index.include)));
+        }
+        if !index.nulls_distinct {
+            sql.push_str(" NULLS NOT DISTINCT");
+        }
+        if let Some(p) = &index.predicate {
+            sql.push_str(&format!(" WHERE {p}"));
+        }
+        sql
+    }
+
+    /// The comma-separated keys of `index`.
+    fn index_keys(&self, index: &Index) -> String {
+        index.keys.iter().map(|k| self.index_key(k)).collect::<Vec<_>>().join(", ")
+    }
+
+    /// One key: a quoted column or a parenthesised expression, then `COLLATE`, the operator
+    /// class, `DESC` and `NULLS FIRST/LAST` as set.
+    fn index_key(&self, key: &IndexKey) -> String {
+        let mut s = match &key.part {
+            KeyPart::Column(c) => self.quote_ident(c),
+            KeyPart::Expr(e) => format!("({e})"),
+        };
+        if let Some(n) = key.prefix {
+            s.push_str(&format!("({n})"));
+        }
+        if let Some(c) = &key.collation {
+            s.push_str(&format!(" COLLATE {}", self.quote_ident(c)));
+        }
+        if let Some(o) = &key.opclass {
+            s.push(' ');
+            s.push_str(o);
+        }
+        if key.desc {
+            s.push_str(" DESC");
+        }
+        match key.nulls {
+            Some(NullsOrder::First) => s.push_str(" NULLS FIRST"),
+            Some(NullsOrder::Last) => s.push_str(" NULLS LAST"),
+            None => {}
+        }
+        s
     }
 
     fn drop_index(&self, _table: &str, index: &Index) -> String {

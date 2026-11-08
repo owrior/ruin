@@ -186,6 +186,71 @@ view "active_users" {
 }
 ```
 
+### Indexes beyond plain columns
+
+`key` blocks, in order, replace `columns` when a key needs more than a column name (use one or
+the other):
+
+```hcl
+index "users_email_lower_uq" {
+  unique = true
+  key { expr = sql("lower(email)") }        # expression key
+}
+index "posts_live_recent" {
+  key { column = column.user_id }
+  key {
+    column = column.created_at
+    desc   = true
+    nulls  = last                            # first | last (Postgres)
+  }
+  include = [column.title]                   # INCLUDE (Postgres 11+)
+  where   = sql("deleted_at IS NULL")        # partial index (Postgres, SQLite)
+}
+index "docs_body_gin" {
+  using = gin                                # btree hash gin gist brin spgist (Postgres); fulltext spatial (MySQL)
+  key {
+    column  = column.body
+    opclass = "jsonb_path_ops"               # Postgres operator class
+  }
+}
+index "users_name_prefix" {
+  key {
+    column = column.name
+    prefix = 16                              # MySQL prefix length (lets MySQL index text)
+  }
+}
+index "orders_ref_uq" {
+  unique         = true
+  columns        = [column.ref]
+  nulls_distinct = false                     # NULLS NOT DISTINCT (Postgres 15+)
+}
+```
+
+`collation = "C"` on a key sets its collation (Postgres, SQLite). Each engine refuses what it
+can't build before planning, naming the index and the property:
+
+| | Postgres | MySQL 8 | SQLite |
+|---|---|---|---|
+| `expr` keys | yes | yes | yes |
+| `where` | yes | no | yes |
+| `desc` | yes | yes | yes |
+| `nulls`, `opclass` | yes | no | no |
+| `include` | 11+ | no | no |
+| `collation` | yes | no | yes |
+| `prefix` | no | yes | no |
+| `nulls_distinct = false` | 15+ | no | no |
+
+- Only b-tree indexes can be `unique`. A unique index with expression keys or a `where` can't be
+  referenced by a foreign key; use a `unique` constraint for that.
+- Engines rewrite expressions as they store them; ruin records what you wrote, so plans compare
+  your text, not the engine's. Renaming a column rewrites the expressions that read it.
+- MySQL: a unique index with expression keys is built and dropped by copying the table (writes
+  wait); fulltext, spatial and other expression indexes block writes while they build; a table
+  with a spatial index runs no change online. Plans say so per statement.
+- A new unique index is pre-checked against existing rows the way the engine will count
+  duplicates: over its expressions, only rows its `where` keeps, NULLs equal when
+  `nulls_distinct = false`.
+
 Names that aren't HCL identifiers (spaces, dots, quotes, leading digits) use index syntax in any
 reference: `columns = [column["sel ect"]]`, `references = [table["Order Items"].column["ID"]]`,
 `type = enum["Mood"]`. `ruin dump` writes this form when needed. The string form
@@ -197,8 +262,8 @@ time timestamp timestamptz uuid json enum.<name> native("engine_type")`.
 Notes per engine:
 
 - SQLite rebuilds tables for most changes, and copies rows across.
-- MySQL can't index `text`, `bytes` or `json`. Use `varchar(n)` for anything indexed, unique or
-  referenced.
+- MySQL can't index whole `text`, `bytes` or `json` columns. Use `varchar(n)` for anything
+  indexed, unique or referenced, or index a `prefix` of the column (not for keys).
 - MySQL commits DDL statement by statement, so a failed apply leaves earlier steps done.
 - Enums are native on Postgres, and a generated `CHECK` elsewhere.
 

@@ -467,6 +467,25 @@ impl Dialect for PostgresDialect {
         }
     }
 
+    /// Everything but prefix lengths; `INCLUDE` from 11, `NULLS NOT DISTINCT` from 15. Only
+    /// b-trees enforce uniqueness.
+    fn index_support(&self) -> ruin_core::indexes::IndexSupport {
+        use ruin_core::IndexMethod::*;
+        ruin_core::indexes::IndexSupport {
+            expressions: true,
+            predicate: true,
+            desc: true,
+            nulls: true,
+            include: self.version >= Version::new(11, 0, 0),
+            methods: &[BTree, Hash, Gin, Gist, Brin, SpGist],
+            unique_methods: &[BTree],
+            opclass: true,
+            collation: true,
+            prefix: false,
+            nulls_not_distinct: self.version >= Version::new(15, 0, 0),
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactional_ddl: true,

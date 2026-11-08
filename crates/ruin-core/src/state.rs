@@ -47,6 +47,10 @@ pub struct ExpressionSources {
     /// column is text plus a check, and this is how `dump` names the enum again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub enum_columns: BTreeMap<String, String>,
+    /// Expression keys and predicate of each index that has them (`Index::expressions`),
+    /// keyed `table.index`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub indexes: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +71,16 @@ pub struct ExpressionMeta {
     /// As in [`ExpressionSources`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub enum_columns: BTreeMap<String, String>,
+    /// Index expressions as written and as rendered, keyed `table.index`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub indexes: BTreeMap<String, RecordedList>,
+}
+
+/// Like [`Recorded`], for an index's list of expressions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedList {
+    pub source: Vec<String>,
+    pub rendered: Vec<String>,
 }
 
 fn key(table: &str, item: &str) -> String {
@@ -87,6 +101,9 @@ pub fn expression_sources(schema: &Schema) -> ExpressionSources {
         }
         for check in t.checks.values() {
             sources.checks.insert(key(&t.name, &check.name), check.expr.clone());
+        }
+        for index in t.indexes.values().filter(|i| i.has_expressions()) {
+            sources.indexes.insert(key(&t.name, &index.name), index.expressions());
         }
     }
     for v in schema.views.values() {
@@ -122,6 +139,13 @@ pub fn reconcile(schema: &mut Schema, meta: &ExpressionMeta) {
         for check in table.checks.values_mut() {
             restore(meta.checks.get(&key(&table.name, &check.name)), &mut check.expr);
         }
+        for index in table.indexes.values_mut() {
+            if let Some(rec) = meta.indexes.get(&key(&table.name, &index.name))
+                && index.expressions() == rec.rendered
+            {
+                index.set_expressions(&rec.source);
+            }
+        }
     }
     for view in schema.views.values_mut() {
         restore(meta.views.get(&view.name), &mut view.sql);
@@ -155,6 +179,15 @@ pub fn record(sources: &ExpressionSources, introspected: &Schema) -> ExpressionM
             let k = key(&table.name, &check.name);
             if let Some(source) = sources.checks.get(&k) {
                 meta.checks.insert(k, pair(source, &check.expr));
+            }
+        }
+        for index in table.indexes.values() {
+            let k = key(&table.name, &index.name);
+            let rendered = index.expressions();
+            if let Some(source) = sources.indexes.get(&k)
+                && source.len() == rendered.len()
+            {
+                meta.indexes.insert(k, RecordedList { source: source.clone(), rendered });
             }
         }
     }

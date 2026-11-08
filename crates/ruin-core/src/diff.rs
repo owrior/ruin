@@ -156,7 +156,7 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
                 index: index.clone(),
                 concurrently: false,
             }),
-            Some(old) if old != index => {
+            Some(old) if !indexes_equivalent(old, index, dialect) => {
                 ops.push(LogicalOp::DropIndex {
                     table: table.clone(),
                     index: old.clone(),
@@ -316,6 +316,21 @@ fn replaceable_in_place(
             .any(|c| want.columns.get(&c.name).is_none_or(|w| !dialect.types_equivalent(&c.ty, &w.ty)))
     };
     !reads.iter().any(|r| reshaped(r))
+}
+
+/// Whether two indexes are the same, comparing expression keys and predicates in the dialect's
+/// normalised form (as checks are), since engines rewrite them.
+fn indexes_equivalent(a: &crate::schema::Index, b: &crate::schema::Index, dialect: &dyn Dialect) -> bool {
+    let norm = |i: &crate::schema::Index| {
+        let mut i = i.clone();
+        let exprs: Vec<String> = i.expressions().iter().map(|e| dialect.normalize_check(e)).collect();
+        i.set_expressions(&exprs);
+        for k in &mut i.keys {
+            k.normalize_nulls();
+        }
+        i
+    };
+    a == b || norm(a) == norm(b)
 }
 
 /// Whether the desired table declares a foreign key under `fk`'s name (so `fk` is not renamed).

@@ -41,22 +41,6 @@ fn unmodelled_table_features_are_refused() {
             "column u.email uses COLLATE NOCASE",
         ),
         (
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT); CREATE INDEX t_live ON t(id) WHERE b IS NOT NULL",
-            "index t.t_live has a WHERE clause",
-        ),
-        (
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, e TEXT); CREATE INDEX t_lower ON t(lower(e))",
-            "index t.t_lower is on an expression",
-        ),
-        (
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, e TEXT); CREATE INDEX t_e ON t(e DESC)",
-            "index t.t_e orders e DESC",
-        ),
-        (
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, e TEXT); CREATE INDEX t_e ON t(e COLLATE NOCASE)",
-            "index t.t_e uses COLLATE NOCASE on e",
-        ),
-        (
             "CREATE TABLE t (id INTEGER PRIMARY KEY); CREATE VIEW v AS SELECT id FROM t;
              CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN INSERT INTO t (id) VALUES (NEW.id); END",
             "trigger v.v_ins is a trigger on a view",
@@ -266,15 +250,14 @@ fn every_unmodelled_object_is_reported_at_once() {
     let err = introspect_err(UNMODELLED);
     for expected in [
         "table kv is a WITHOUT ROWID table",
-        "index loose.loose_live has a WHERE clause",
-        "index loose.loose_lower is on an expression",
         "column loose.n uses COLLATE NOCASE",
         "trigger v.v_ins is a trigger on a view",
     ] {
         assert!(err.contains(expected), "missing {expected:?} in:\n{err}");
     }
-    // The table's own index is covered by ignoring the table; it isn't listed separately.
-    assert!(!err.contains("kv.kv_v"), "{err}");
+    // The table's own index is covered by ignoring the table; it isn't listed separately. Partial
+    // and expression indexes are modelled.
+    assert!(!err.contains("kv.kv_v") && !err.contains("loose_live") && !err.contains("loose_lower"), "{err}");
 }
 
 /// `dump` writes the ignore block, and the dump plans clean.
@@ -293,11 +276,13 @@ fn dump_ignores_what_it_cannot_model() {
     let dumped = dump_with_ignores(&mut db);
     for expected in [
         "\"kv\",",
-        "\"loose.loose_live\",",
         "\"loose.n\",",
         "\"v.v_ins\",",
-        "# has a WHERE clause (a partial index)",
         "constraint loose.loose_n_key uses column loose.n",
+        "index \"loose_live\"",
+        "where   = sql(\"w IS NOT NULL\")",
+        "index \"loose_lower\"",
+        "key { expr = sql(\"lower(w)\") }",
     ] {
         assert!(dumped.contains(expected), "missing {expected:?} in:\n{dumped}");
     }
@@ -310,13 +295,12 @@ fn changes_that_would_drop_ignored_objects_are_refused() {
     let dumped = dump_with_ignores(&mut db);
     let current = current_state(&mut db).unwrap();
 
-    // Adding NOT NULL rebuilds the table, which would lose its ignored indexes.
+    // Adding NOT NULL rebuilds the table, which would lose its ignored column.
     let retyped = dumped.replace("type = decimal(5, 2)\n", "type = decimal(5, 2)\n    null = false\n");
     assert_ne!(retyped, dumped);
     let desired = ruin_hcl::parse_str(&retyped).unwrap();
     let err = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
     assert!(err.contains("rebuilding table loose"), "{err}");
-    assert!(err.contains("would drop index loose.loose_live"), "{err}");
     assert!(err.contains("would drop column loose.n"), "{err}");
 
     // An in-place change is fine, and the ignored objects survive it.

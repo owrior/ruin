@@ -1,0 +1,25 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (index_expression_rename))"
+---
+#0 - drop index accounts_mail_lower_uq on accounts
+      lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table); a unique index with expression keys: MySQL copies the table
+#1 ~ rename column accounts.mail -> email  (after #0)
+      lock: ALGORITHM=INPLACE on accounts: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
+#2 + create unique index accounts_mail_lower_uq on accounts ((lower(email)))  (after #1, #0)
+      lock: ALGORITHM=COPY, LOCK=SHARED on accounts: writes wait while it rewrites accounts (time grows with the table); a unique index with expression keys: MySQL copies the table
+
+Linked steps:
+  recreate index accounts_mail_lower_uq on accounts (#0, #2)
+      dropped and created again unchanged, around other changes to its table
+
+Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP INDEX `accounts_mail_lower_uq` ON `accounts`;
+
+-- #1
+ALTER TABLE `accounts` RENAME COLUMN `mail` TO `email`;
+
+-- #2
+CREATE UNIQUE INDEX `accounts_mail_lower_uq` ON `accounts` ((lower(email)));

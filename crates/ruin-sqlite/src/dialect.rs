@@ -236,6 +236,17 @@ impl Dialect for SqliteDialect {
         }
     }
 
+    /// Expression keys, partial indexes, descending keys and per-key collations.
+    fn index_support(&self) -> ruin_core::indexes::IndexSupport {
+        ruin_core::indexes::IndexSupport {
+            expressions: true,
+            predicate: true,
+            desc: true,
+            collation: true,
+            ..ruin_core::indexes::IndexSupport::PLAIN
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactional_ddl: true,
@@ -652,7 +663,7 @@ fn column_is_droppable(current: &Schema, table: &str, column: &str) -> bool {
     let Some(t) = current.tables.get(table) else { return false };
     let named = |cols: &[String]| cols.iter().any(|c| c == column);
     let in_pk = t.primary_key.as_ref().is_some_and(|pk| named(&pk.columns));
-    let in_index = t.indexes.values().any(|i| named(&i.columns));
+    let in_index = t.indexes.values().any(|i| named(&i.referenced_columns()));
     let in_fk = t.foreign_keys.iter().any(|fk| named(&fk.columns));
     let referenced = current
         .tables

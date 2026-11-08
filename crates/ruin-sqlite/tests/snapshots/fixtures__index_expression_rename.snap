@@ -1,0 +1,10 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (index_expression_rename))"
+---
+#0 ~ rename column accounts.mail -> email
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "accounts" RENAME COLUMN "mail" TO "email";

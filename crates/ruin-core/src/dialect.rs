@@ -19,8 +19,9 @@ pub struct Capabilities {
     /// Named enum types (`CREATE TYPE ... AS ENUM`). Without them, enum columns are stored as text
     /// and no enum operations are planned.
     pub native_enums: bool,
-    /// `RENAME COLUMN` rewrites check constraints that mention the column. Where it doesn't
-    /// (MySQL refuses the rename), such checks are dropped before and recreated after.
+    /// `RENAME COLUMN` rewrites check constraints and index expressions that mention the column.
+    /// Where it doesn't (MySQL refuses the rename), such checks and indexes are dropped before and
+    /// recreated after.
     pub rename_rewrites_checks: bool,
     /// `ALTER TABLE ... RENAME CONSTRAINT` renames a foreign key in place. Without it a renamed
     /// foreign key is dropped and added again.
@@ -90,6 +91,11 @@ pub trait Dialect: SqlWriter {
     /// SQL runs (e.g. MySQL cannot index TEXT columns).
     fn validate_schema(&self, _schema: &Schema) -> Result<()> {
         Ok(())
+    }
+
+    /// Which index properties the engine can build; checked before [`Dialect::validate_schema`].
+    fn index_support(&self) -> crate::indexes::IndexSupport {
+        crate::indexes::IndexSupport::PLAIN
     }
 
     /// The engine's naming and size rules (which names share a namespace, identifier length),

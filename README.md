@@ -123,6 +123,9 @@ clean against it.
 
 - Tables, columns, primary keys, unique constraints, indexes, foreign keys (including cycles),
   check constraints, views and enums, on all three engines.
+- Indexes beyond plain columns, where the engine has them: expression keys, partial indexes
+  (`where`), descending keys, `INCLUDE`, Postgres access methods (gin, gist, brin, hash, spgist),
+  operator classes and collations, `NULLS NOT DISTINCT`, and MySQL prefix and fulltext indexes.
 - Renames (`renamed_from`), so a renamed column keeps its data.
 - **Feature flags** (`feature` blocks, `enabled = feature.x`) for schema that is still in
   development, switched on per environment.
@@ -166,9 +169,8 @@ schema across dev, staging and prod, but not yet in production elsewhere. Suppor
 engines: SQLite, Postgres 14–18 and MySQL 8.0/8.4. MariaDB is refused rather than
 half-supported.
 
-Postgres planning refuses objects ruin doesn't model yet (partitioned tables, expression and
-partial indexes, exclusion constraints, deferrable keys and others) unless an `ignore` rule
-covers them. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's done, what's deferred and the
+Postgres planning refuses objects ruin doesn't model yet (partitioned tables, exclusion
+constraints, deferrable keys and others) unless an `ignore` rule covers them. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's done, what's deferred and the
 known limitations, and [`docs/design/`](docs/design) for the design of each feature.
 
 ## Development

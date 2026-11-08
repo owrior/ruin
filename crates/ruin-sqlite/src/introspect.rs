@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use ruin_core::schema::{
-    Check, Column, ForeignKey, Index, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
+    Check, Column, ForeignKey, Index, IndexKey, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
 };
 use ruin_core::types::split_type_name;
 use ruin_core::{Dialect, Error, ObjectKind, Result, Unmanaged, Version};
@@ -262,6 +262,8 @@ fn introspect_indexes(
     let mut cols_stmt = conn
         .prepare("SELECT cid, name, \"desc\", coll FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno")
         .map_err(db_err)?;
+    let mut sql_stmt =
+        conn.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1").map_err(db_err)?;
     let mut indexes = BTreeMap::new();
     for (name, unique, partial) in list {
         let parts: Vec<(i64, Option<String>, bool, Option<String>)> = cols_stmt
@@ -269,39 +271,85 @@ fn introspect_indexes(
             .map_err(db_err)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_err)?;
-        let mut columns = Vec::new();
-        let mut problem = partial.then(|| "has a WHERE clause (a partial index)".to_string());
-        let mut on_expression = false;
-        for (cid, column, desc, coll) in parts {
-            let Some(column) = column.filter(|_| cid >= 0) else {
-                on_expression = true;
-                problem.get_or_insert_with(|| "is on an expression".to_string());
-                continue;
+        // Expression keys and the WHERE clause live only in the stored statement.
+        let needs_sql = partial || parts.iter().any(|(cid, ..)| *cid < 0);
+        let parsed = if needs_sql {
+            let sql: Option<String> = sql_stmt.query_row([&name], |r| r.get(0)).map_err(db_err)?;
+            match sql.as_deref().map(parse_create_index) {
+                Some(Some(parsed)) => Some(parsed),
+                _ => {
+                    refused.push(refuse(
+                        ObjectKind::Index,
+                        Some(table),
+                        &name,
+                        "has a definition ruin cannot parse".to_string(),
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut keys = Vec::new();
+        for (n, (cid, column, desc, coll)) in parts.into_iter().enumerate() {
+            let mut key = match column.filter(|_| cid >= 0) {
+                Some(column) => IndexKey::on_column(column),
+                None => match parsed.as_ref().and_then(|p| p.exprs.get(n).cloned().flatten()) {
+                    Some(expr) => IndexKey::on_expr(expr),
+                    None => {
+                        refused.push(refuse(
+                            ObjectKind::Index,
+                            Some(table),
+                            &name,
+                            "has an expression key ruin cannot read".to_string(),
+                        ));
+                        keys.clear();
+                        break;
+                    }
+                },
             };
-            if desc {
-                problem.get_or_insert_with(|| format!("orders {column} DESC"));
-            }
-            if let Some(coll) = coll.filter(|c| !c.eq_ignore_ascii_case("BINARY")) {
-                problem.get_or_insert_with(|| format!("uses COLLATE {coll} on {column}"));
-            }
-            columns.push(column);
+            key.desc = desc;
+            key.collation = coll.filter(|c| !c.eq_ignore_ascii_case("BINARY"));
+            keys.push(key);
         }
-        match problem {
-            Some(problem) => {
-                let refusal = refuse(
-                    ObjectKind::Index,
-                    Some(table),
-                    &name,
-                    format!("{problem}, which ruin does not model yet"),
-                );
-                refused.push(if on_expression { refusal } else { refusal.with_columns(columns) });
-            }
-            None => {
-                indexes.insert(name.clone(), Index { name, columns, unique });
-            }
+        if keys.is_empty() {
+            continue;
         }
+        let mut index = Index::on_columns(name.clone(), Vec::new(), unique);
+        index.keys = keys;
+        index.predicate = parsed.and_then(|p| p.predicate);
+        indexes.insert(name, index);
     }
     Ok(indexes)
+}
+
+/// What only the stored `CREATE INDEX` holds: each key's expression (`None` for a plain
+/// column), in order, and the `WHERE` clause, in sqlparser's canonical rendering.
+struct ParsedIndex {
+    exprs: Vec<Option<String>>,
+    predicate: Option<String>,
+}
+
+fn parse_create_index(sql: &str) -> Option<ParsedIndex> {
+    let statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
+    let Some(Statement::CreateIndex(create)) = statements.into_iter().next() else { return None };
+    let exprs = create
+        .columns
+        .iter()
+        .map(|c| {
+            // The collation is read from pragma_index_xinfo.
+            let expr = match &c.column.expr {
+                Expr::Collate { expr, .. } => expr.as_ref(),
+                other => other,
+            };
+            match expr {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => None,
+                Expr::Nested(inner) => Some(inner.to_string()),
+                other => Some(other.to_string()),
+            }
+        })
+        .collect();
+    Some(ParsedIndex { exprs, predicate: create.predicate.map(|p| p.to_string()) })
 }
 
 fn introspect_foreign_keys(conn: &Connection, table: &str) -> Result<Vec<ForeignKey>> {

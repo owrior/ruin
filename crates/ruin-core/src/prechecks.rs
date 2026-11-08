@@ -302,13 +302,52 @@ impl Names {
 
 /// The constraint a plan adds, before deciding how to check it.
 enum Candidate {
-    Unique { label: String, columns: Vec<String> },
+    /// `shape` is set for a unique index with expression keys, a predicate or
+    /// `NULLS NOT DISTINCT`; `columns` then lists every column it reads.
+    Unique {
+        label: String,
+        columns: Vec<String>,
+        shape: Option<UniqueShape>,
+    },
     ForeignKey(ForeignKey),
     Check(Check),
     NotNull(String),
     NewNotNull(String),
-    Converts { column: String, from: LogicalType, to: LogicalType },
-    EnumValues { column: String, name: String, removed: Vec<String> },
+    Converts {
+        column: String,
+        from: LogicalType,
+        to: LogicalType,
+    },
+    EnumValues {
+        column: String,
+        name: String,
+        removed: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct UniqueShape {
+    keys: Vec<crate::schema::KeyPart>,
+    predicate: Option<String>,
+    nulls_distinct: bool,
+}
+
+/// The pre-check candidate for a unique index.
+fn unique_index(index: &crate::schema::Index) -> Candidate {
+    let label = format!("unique {} ({}){}", index.name, index.key_text(), index.options_text());
+    if index.has_expressions() || !index.nulls_distinct {
+        Candidate::Unique {
+            label,
+            columns: index.referenced_columns(),
+            shape: Some(UniqueShape {
+                keys: index.keys.iter().map(|k| k.part.clone()).collect(),
+                predicate: index.predicate.clone(),
+                nulls_distinct: index.nulls_distinct,
+            }),
+        }
+    } else {
+        Candidate::Unique { label, columns: index.columns(), shape: None }
+    }
 }
 
 /// The pre-checks for a plan's operations, one per constraint, by table. Constraints on
@@ -435,16 +474,16 @@ fn candidates(op: &LogicalOp, dialect: &dyn Dialect) -> Vec<(String, Candidate)>
     let unique = |kind: &str, name: &str, columns: &[String]| Candidate::Unique {
         label: format!("{kind} {name} ({})", columns.join(", ")),
         columns: columns.to_vec(),
+        shape: None,
     };
     let primary_key = |columns: &[String]| Candidate::Unique {
         label: format!("primary key ({})", columns.join(", ")),
         columns: columns.to_vec(),
+        shape: None,
     };
     let (table, found): (&str, Vec<Candidate>) = match op {
         LogicalOp::AddUnique { table, unique: u } => (table, vec![unique("unique", &u.name, &u.columns)]),
-        LogicalOp::CreateIndex { table, index, .. } if index.unique => {
-            (table, vec![unique("unique", &index.name, &index.columns)])
-        }
+        LogicalOp::CreateIndex { table, index, .. } if index.unique => (table, vec![unique_index(index)]),
         LogicalOp::SetPrimaryKey { table, to: Some(pk), .. } => (table, vec![primary_key(&pk.columns)]),
         LogicalOp::AddForeignKey { table, fk, .. } => (table, vec![Candidate::ForeignKey(fk.clone())]),
         LogicalOp::AddCheck { table, check, .. } => (table, vec![Candidate::Check(check.clone())]),
@@ -495,9 +534,7 @@ fn candidates(op: &LogicalOp, dialect: &dyn Dialect) -> Vec<(String, Candidate)>
         LogicalOp::RebuildTable { from, to } => {
             let mut out = Vec::new();
             out.extend(to.uniques.values().map(|u| unique("unique", &u.name, &u.columns)));
-            out.extend(
-                to.indexes.values().filter(|i| i.unique).map(|i| unique("unique", &i.name, &i.columns)),
-            );
+            out.extend(to.indexes.values().filter(|i| i.unique).map(unique_index));
             out.extend(to.primary_key.iter().map(|pk| primary_key(&pk.columns)));
             out.extend(to.foreign_keys.iter().cloned().map(Candidate::ForeignKey));
             out.extend(to.checks.values().cloned().map(Candidate::Check));
@@ -562,10 +599,14 @@ fn already_holds(
     dialect: &dyn Dialect,
 ) -> bool {
     match candidate {
+        // A shaped unique index holds only if the same index is already there.
+        Candidate::Unique { shape: Some(_), label, .. } => have.indexes.values().any(|i| {
+            i.unique && format!("unique {} ({}){}", i.name, i.key_text(), i.options_text()) == *label
+        }),
         Candidate::Unique { columns, .. } => {
             let cols = names.columns(table, columns);
             have.uniques.values().any(|u| u.columns == cols)
-                || have.indexes.values().any(|i| i.unique && i.columns == cols)
+                || have.indexes.values().any(|i| i.is_unique_key() && i.columns() == cols)
                 || have.primary_key.as_ref().is_some_and(|pk| pk.columns == cols)
         }
         Candidate::ForeignKey(fk) => {
@@ -675,7 +716,63 @@ impl Ctx<'_> {
         };
 
         match candidate {
-            Candidate::Unique { label, columns } => {
+            Candidate::Unique { label, columns, shape: Some(shape) } => {
+                if let Some(why) = self.changed_by_plan(table, &columns) {
+                    return make(label, Kind::Unique, How::AtApply(why));
+                }
+                // Expressions are written against the desired column names; a renamed column
+                // can only be checked once the rename has run.
+                if self.names.columns(table, &columns) != columns {
+                    return make(
+                        label,
+                        Kind::Unique,
+                        How::AtApply("it reads a column the plan renames".into()),
+                    );
+                }
+                let terms: Vec<String> = shape
+                    .keys
+                    .iter()
+                    .map(|k| match k {
+                        crate::schema::KeyPart::Column(c) => self.q(c),
+                        crate::schema::KeyPart::Expr(e) => format!("({e})"),
+                    })
+                    .collect();
+                let list = terms.join(", ");
+                let mut conds: Vec<String> = Vec::new();
+                // NULLs are distinct unless NULLS NOT DISTINCT: a row with any NULL key never
+                // duplicates another.
+                if shape.nulls_distinct {
+                    conds.extend(terms.iter().map(|t| format!("{t} IS NOT NULL")));
+                }
+                if let Some(p) = &shape.predicate {
+                    conds.push(format!("({p})"));
+                }
+                let filter =
+                    if conds.is_empty() { String::new() } else { format!(" WHERE {}", conds.join(" AND ")) };
+                let dups = format!("FROM {}{filter} GROUP BY {list} HAVING count(*) > 1", self.q(&t));
+                let how = How::Query {
+                    count: format!(
+                        "SELECT count(*), coalesce(sum(n), 0) FROM (SELECT count(*) AS n {dups}) AS ruin_dups"
+                    ),
+                    sample: format!(
+                        "SELECT {list}, count(*) {dups} ORDER BY count(*) DESC, {list} LIMIT {}",
+                        self.sample
+                    ),
+                    columns: shape
+                        .keys
+                        .iter()
+                        .map(|k| match k {
+                            crate::schema::KeyPart::Column(c) => sample_col(c, false),
+                            crate::schema::KeyPart::Expr(e) => {
+                                SampleColumn { name: format!("({e})"), key: false, quoted: true }
+                            }
+                        })
+                        .collect(),
+                    groups: true,
+                };
+                make(label, Kind::Unique, how)
+            }
+            Candidate::Unique { label, columns, shape: None } => {
                 if let Some(why) = self.changed_by_plan(table, &columns) {
                     return make(label, Kind::Unique, How::AtApply(why));
                 }

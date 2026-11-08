@@ -61,7 +61,7 @@ impl OptimizerRule for RecreateForeignKeysAroundKeyChanges {
                     keys.extend(pairs(table, &pk.columns))
                 }
                 LogicalOp::DropUnique { table, unique } => keys.extend(pairs(table, &unique.columns)),
-                LogicalOp::DropIndex { table, index, .. } => keys.extend(pairs(table, &index.columns)),
+                LogicalOp::DropIndex { table, index, .. } => keys.extend(pairs(table, &index.columns())),
                 LogicalOp::AlterColumn { table, from, to }
                     if !ctx.dialect.alter_type_keeps_foreign_keys()
                         && !ctx.dialect.types_equivalent(&from.ty, &to.ty) =>
@@ -351,7 +351,9 @@ impl OptimizerRule for ValidateConstraintsSeparately {
 }
 
 /// Where `RENAME COLUMN` does not rewrite check constraints (MySQL refuses the rename), drops
-/// the checks that mention a renamed column before the rename and recreates them after.
+/// the checks that mention a renamed column before the rename and recreates them after. Indexes
+/// whose expression keys or predicate read the column are handled the same way (MySQL refuses
+/// to rename a column a functional index reads).
 pub struct RecreateChecksAroundRenames;
 
 impl OptimizerRule for RecreateChecksAroundRenames {
@@ -364,14 +366,16 @@ impl OptimizerRule for RecreateChecksAroundRenames {
             return Ok(plan);
         }
         let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
-        let renames: Vec<(String, String)> = ops
+        let renames: Vec<(String, String, String)> = ops
             .iter()
             .filter_map(|op| match op {
-                LogicalOp::RenameColumn { table, to, .. } => Some((table.clone(), to.clone())),
+                LogicalOp::RenameColumn { table, from, to } => {
+                    Some((table.clone(), from.clone(), to.clone()))
+                }
                 _ => None,
             })
             .collect();
-        for (table, column) in renames {
+        for (table, old, column) in renames {
             // `ctx.current` already has renames applied, checks included.
             let Some(have) = ctx.current.tables.get(&table) else { continue };
             for check in have.checks.values() {
@@ -396,6 +400,32 @@ impl OptimizerRule for RecreateChecksAroundRenames {
                         table: table.clone(),
                         check: want.clone(),
                         validate_separately: false,
+                    });
+                }
+            }
+            for index in have.indexes.values().filter(|i| i.has_expressions()) {
+                // The expression may still name the old column, if ruin couldn't rewrite it.
+                let mentions = index.expressions().iter().any(|e| {
+                    crate::views::may_read_column(e, &column) || crate::views::may_read_column(e, &old)
+                });
+                let handled = ops.iter().any(|op| {
+                    matches!(op, LogicalOp::DropIndex { table: t, index: i, .. } if *t == table && i.name == index.name)
+                });
+                if !mentions || handled {
+                    continue;
+                }
+                ops.push(LogicalOp::DropIndex {
+                    table: table.clone(),
+                    index: index.clone(),
+                    concurrently: false,
+                });
+                if let Some(want) = ctx.desired.tables.get(&table).and_then(|t| t.indexes.get(&index.name))
+                    && !ops.iter().any(|op| matches!(op, LogicalOp::CreateIndex { table: t, index: i, .. } if *t == table && i.name == want.name))
+                {
+                    ops.push(LogicalOp::CreateIndex {
+                        table: table.clone(),
+                        index: want.clone(),
+                        concurrently: false,
                     });
                 }
             }
@@ -1124,6 +1154,9 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         // A check that blocks a rename is dropped first (see RecreateChecksAroundRenames).
         (DropCheck { .. }, RenameColumn { .. }) => true,
         (RenameColumn { .. }, DropCheck { .. }) => false,
+        // Likewise an index whose expressions read the column.
+        (DropIndex { index, .. }, RenameColumn { .. }) if index.has_expressions() => true,
+        (RenameColumn { .. }, DropIndex { index, .. }) if index.has_expressions() => false,
         // Renames come first: everything else already uses the new names. A table rename
         // precedes column renames on it; column renames are independent of each other.
         (RenameTable { .. }, _) => true,

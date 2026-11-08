@@ -24,6 +24,7 @@ pub mod error;
 pub mod features;
 pub mod identity;
 pub mod ignore;
+pub mod indexes;
 pub mod lifecycle;
 pub mod linked;
 pub mod locks;
@@ -52,8 +53,9 @@ pub use logical::{Hazard, LogicalOp, LogicalPlan, NodeId};
 pub use physical::{ExecReport, PhysicalPlan, Statement, Step, StepKind};
 pub use planner::{Deferred, DestructiveChange, Plan, PlanOptions, plan};
 pub use schema::{
-    Check, Column, Enum, ForeignKey, Grant, Index, PrimaryKey, ReferentialAction, Role, Schema, SyncReverse,
-    SyncTrigger, Table, TableLink, Unique, ValueRename, ValueRewrite, View,
+    Check, Column, Enum, ForeignKey, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder, PrimaryKey,
+    ReferentialAction, Role, Schema, SyncReverse, SyncTrigger, Table, TableLink, Unique, ValueRename,
+    ValueRewrite, View,
 };
 pub use sql::SqlWriter;
 pub use types::LogicalType;

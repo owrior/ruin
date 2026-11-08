@@ -62,6 +62,7 @@ pub fn validate_for(schema: &Schema, dialect: &dyn crate::Dialect) -> crate::Res
     let mut normalized = schema.clone();
     normalized.normalize();
     dialect.normalize_schema(&mut normalized);
+    crate::indexes::validate(&normalized, dialect.name(), &dialect.index_support())?;
     dialect.validate_schema(&normalized)
 }
 
@@ -268,13 +269,13 @@ fn table_problems(schema: &Schema, table: &Table, problems: &mut Vec<String>) {
     if table.primary_key.as_ref().is_some_and(|pk| pk.columns.is_empty()) {
         problems.push(format!("table {t}, primary_key: no columns"));
     }
-    for (kind, name, columns) in table
+    for (kind, name, empty) in table
         .indexes
         .values()
-        .map(|i| ("index", &i.name, &i.columns))
-        .chain(table.uniques.values().map(|u| ("unique", &u.name, &u.columns)))
+        .map(|i| ("index", &i.name, i.keys.is_empty()))
+        .chain(table.uniques.values().map(|u| ("unique", &u.name, u.columns.is_empty())))
     {
-        if columns.is_empty() {
+        if empty {
             problems.push(format!("table {t}, {kind} {name}: no columns"));
         }
     }
@@ -444,7 +445,7 @@ mod tests {
         let mut t = table("_ruin_meta", &[("a", LogicalType::Text), ("b", LogicalType::Text)]);
         t.columns["a"].renamed_from = vec!["x".into()];
         t.columns["b"].renamed_from = vec!["x".into()];
-        t.indexes.insert("i".into(), Index { name: "i".into(), columns: vec![], unique: false });
+        t.indexes.insert("i".into(), Index::on_columns("i", vec![], false));
         t.checks.insert("i".into(), Check { name: "i".into(), expr: "a > 0".into() });
         let p = neutral_problems(&schema(vec![t])).join("\n");
         assert!(p.contains("table `_ruin_meta`: names starting with `_ruin_` are reserved"), "{p}");
@@ -458,10 +459,8 @@ mod tests {
                 .iter()
                 .map(|(t, i)| {
                     let mut t = table(t, &[("id", LogicalType::Int { bits: 32 })]);
-                    t.indexes.insert(
-                        i.to_string(),
-                        Index { name: i.to_string(), columns: vec!["id".into()], unique: false },
-                    );
+                    t.indexes
+                        .insert(i.to_string(), Index::on_columns(i.to_string(), vec!["id".into()], false));
                     t
                 })
                 .collect(),
