@@ -161,7 +161,8 @@ Claude Code, so an agent working in a project that uses ruin knows how to drive 
 
 ## Status
 
-ruin is young (0.1) but has been used by a multi-engineer team on a live system. Supported
+ruin is young (0.1). It has been field-tested in a simulated team of engineers changing one
+schema across dev, staging and prod, but not yet in production elsewhere. Supported
 engines: SQLite, Postgres 14–18 and MySQL 8.0/8.4. MariaDB is refused rather than
 half-supported.
 
@@ -180,3 +181,12 @@ scripts/test-mysql.sh [8.0 8.4]        # live MySQL in Docker
 
 Every fixture in [`fixtures/`](fixtures) is applied on each engine and must converge: a second
 plan is empty.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+ruin by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.
