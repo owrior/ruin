@@ -377,7 +377,11 @@ impl Dialect for SqliteDialect {
 
     fn lock_note(&self) -> Option<&'static str> {
         Some(
-            "SQLite applies the plan in one transaction holding the database's write lock: other connections'              writes wait (up to their busy timeout) until it commits. In WAL mode reads continue throughout; in              rollback-journal mode they wait while SQLite writes to the database file (at commit, or earlier when              the changes outgrow its page cache, as a large copy does).",
+            "SQLite applies the plan in one transaction holding the database's write lock: other \
+             connections' writes wait (up to their busy timeout) until it commits. In WAL mode \
+             reads continue throughout; in rollback-journal mode they wait while SQLite writes to \
+             the database file (at commit, or earlier when the changes outgrow its page cache, as \
+             a large copy does).",
         )
     }
 
