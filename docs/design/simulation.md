@@ -1,0 +1,100 @@
+# Simulation testing (`ruin-sim`)
+
+Status: spike (SQLite). Modelled on TigerBeetle's VOPR and fuzzers.
+
+## Why
+
+Fixtures check cases someone thought of. The api-market simulation found what nobody thought
+of, but needs a team of agents and days. `ruin-sim` searches the space between: thousands of
+random but reproducible runs a minute, each a sequence of schema edits, application writes and
+saved-plan checks against a live database, with ruin's invariants asserted after every round.
+
+## One seed, one run
+
+- `ruin-sim run <seed>` takes a number or a git commit hash (its first 16 hex digits). The seed
+  feeds one generator (`prng.rs`, Xoshiro256++ seeded through SplitMix64, owned here so runs
+  don't change with dependency versions, integer probabilities only) that decides everything:
+  the run's shape, every edit, every row. A failure prints the seed and the commit (with
+  `-dirty` for uncommitted changes); `run <seed> --events-max <round> --verbose` replays it.
+- Nothing else is random: no wall clock or hash-map order reaches a run (ruin's schema types
+  are ordered maps). `loop` draws its seeds from the clock, outside the runs.
+- Exit codes: 0 passed, 127 ruin panicked, 129 an assertion failed.
+
+## Swarm options
+
+Each seed first draws the run's shape, printed before round 1: which round kinds and which edit
+kinds are enabled at all (a random subset, the rest weighted 1-100), how many tables the run
+tends towards, rows per write, edits per round. Uniform weights average away the combinations
+bugs need (many renames and no drops; constant default changes on few tables); swarm runs reach
+them.
+
+Edit kinds are one enum matched exhaustively (`EditKind`), so a new kind can't be added without
+generating it.
+
+## The model
+
+The model holds the desired schema and every row the database should hold (every table has an
+`id bigint` primary key the simulator assigns). Edits change the model directly, by their own
+rules, never through ruin's planner: renames move rows' values, dropped columns lose them, new
+columns on existing tables take their default, `ON DELETE SET NULL` clears references. The
+workload writes rows that satisfy the model's constraints (distinct text values, integers within
+checks, references to existing parents).
+
+## Rounds and assertions
+
+- **Edit round** (1-4 edits): add/drop/rename tables and columns, widen types, set/drop
+  `NOT NULL` (NULLs filled first), defaults, indexes (plain, unique, expression, descending,
+  partial, as the engine supports), checks, foreign keys. Then:
+  - the schema prints as HCL and parses back to the same schema;
+  - the pre-checks report a violation exactly when the model has one (a unique index over
+    duplicates, a check existing rows break), naming it; the edit is then not applied. Where
+    they defer to apply time (a constraint on a column the plan adds), the apply must fail and
+    leave the database and its rows as they were;
+  - the plan is destructive exactly when the model loses a table or column;
+  - the statements executed are the plan's statements (a recording `Database`);
+  - re-planning after apply shows no changes;
+  - every row equals the model's.
+- **Workload round**: inserts, updates and deletes; rows equal the model's after.
+- **Saved plan round**: a saved plan is accepted by an unchanged database and refused
+  ("stale") once a table appears behind it.
+
+## Running
+
+- `ruin-sim smoke`: 12 fixed seeds × 60 rounds, a few seconds; CI runs it, and one seed from
+  the commit hash with 1000 rounds.
+- `ruin-sim loop --runs N`: random seeds until one fails.
+
+## Found so far
+
+- **Pre-checks skip constraints on columns the plan adds.** A new column with a constant
+  default, on a table with rows, under a unique index (every row gets the same value) or a
+  foreign key (the default is no parent's id): the pre-checks say "checked when applied", the
+  plan says "may fail", and the apply fails and rolls back cleanly. They could predict it: the
+  rows the column will hold are known. The simulator asserts the deferred case (the apply must
+  fail and leave the database as it was) and, for foreign keys, avoids defaults until the
+  pre-checks handle it.
+
+## Next
+
+1. Postgres and MySQL (the point of this: real locking, non-transactional DDL on MySQL). The
+   seed still fixes everything ruin is given; the servers themselves aren't deterministic.
+2. Concurrent application transactions during apply. Two levels:
+   - *Interleaved at statement boundaries* (deterministic): the recording `Database` runs a
+     batch of seeded application writes from a second connection between plan statements
+     where the engine lets them through (Postgres and MySQL; between a plan's non-transactional
+     steps, e.g. concurrent index builds and batched backfills), and the model applies them.
+     Asserts: writes the plan's lock claims say can proceed do proceed; rows are never lost or
+     corrupted by a rebuild or backfill racing them; sync triggers keep old and new columns
+     equal.
+   - *Truly concurrent* (not deterministic): application threads writing continuously while
+     the apply runs, checking afterwards against a log of acknowledged writes; failures report
+     the seed and are re-run several times.
+3. Lifecycle features: expand/migrate/contract moves (advance, set, walk, finish) with old-
+   and new-version application writers that must keep working at every stage.
+4. Crash injection: stop after statement k; on transactional engines the database must be the
+   before or after state, on MySQL an allowed intermediate one, and the next plan must recover.
+5. More edits: enums and value renames, data blocks, data steps, roles and grants, table
+   splits and merges, column type changes that convert values.
+6. Shrinking: replay a failing seed's op list with ops removed until it still fails.
+7. Coverage marks: assert the simulator reaches rare paths (SQLite rebuilds with foreign keys
+   on, foreign key cycles, rename-then-drop in one plan).

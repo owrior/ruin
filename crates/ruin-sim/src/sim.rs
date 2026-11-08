@@ -1,0 +1,1198 @@
+//! One simulation run: a seed picks the run's shape (swarm options), then rounds of schema edits,
+//! application writes and saved-plan checks are applied to a live database and to a model, with
+//! assertions after every round. See `docs/design/simulation.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use ruin_core::indexes::IndexSupport;
+use ruin_core::state::{apply, current_state};
+use ruin_core::{
+    Check, Column, Database, ForeignKey, Index, IndexKey, LogicalType, PlanOptions, ReferentialAction,
+    Schema, StepKind, Table, plan,
+};
+
+use crate::prng::{Prng, ratio};
+use crate::recorder::Recorder;
+
+/// A failed assertion: what the simulator checked and what it found. Raised with
+/// `std::panic::panic_any` so the binary can tell it from a crash inside ruin.
+#[derive(Debug)]
+pub struct Failure {
+    pub round: u64,
+    pub check: &'static str,
+    pub detail: String,
+}
+
+pub struct Options {
+    pub seed: u64,
+    pub events_max: u64,
+    pub verbose: bool,
+}
+
+/// What a run did, for the summary line.
+#[derive(Debug, Default)]
+pub struct Summary {
+    pub rounds: u64,
+    pub applies: u64,
+    pub reverted: u64,
+    pub statements: u64,
+    pub rows_written: u64,
+    pub log: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Swarm options
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundKind {
+    Edit,
+    Workload,
+    StaleSavedPlan,
+}
+
+impl RoundKind {
+    const ALL: [RoundKind; 3] = [RoundKind::Edit, RoundKind::Workload, RoundKind::StaleSavedPlan];
+}
+
+/// Every kind of schema edit. Matched exhaustively in [`Sim::try_edit`], so a new kind can't be
+/// added without generating it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    AddTable,
+    DropTable,
+    RenameTable,
+    AddColumn,
+    DropColumn,
+    RenameColumn,
+    WidenColumn,
+    SetNotNull,
+    DropNotNull,
+    ChangeDefault,
+    AddIndex,
+    DropIndex,
+    AddCheck,
+    DropCheck,
+    AddForeignKey,
+    DropForeignKey,
+}
+
+impl EditKind {
+    const ALL: [EditKind; 16] = [
+        EditKind::AddTable,
+        EditKind::DropTable,
+        EditKind::RenameTable,
+        EditKind::AddColumn,
+        EditKind::DropColumn,
+        EditKind::RenameColumn,
+        EditKind::WidenColumn,
+        EditKind::SetNotNull,
+        EditKind::DropNotNull,
+        EditKind::ChangeDefault,
+        EditKind::AddIndex,
+        EditKind::DropIndex,
+        EditKind::AddCheck,
+        EditKind::DropCheck,
+        EditKind::AddForeignKey,
+        EditKind::DropForeignKey,
+    ];
+}
+
+/// The run's shape, all drawn from the seed and printed before the first round.
+#[derive(Debug)]
+struct Swarm {
+    round_weights: Vec<u64>,
+    edit_weights: Vec<u64>,
+    /// Tables the run tends towards: adding is likelier below it, dropping above.
+    tables_target: usize,
+    rows_per_table_max: u64,
+    edits_per_round_max: u64,
+}
+
+impl Swarm {
+    fn generate(prng: &mut Prng) -> Swarm {
+        let mut round_weights = prng.swarm_weights(RoundKind::ALL.len());
+        // Every run edits the schema: it is what's under test.
+        round_weights[0] = round_weights[0].max(prng.range_inclusive(20, 100));
+        let mut edit_weights = prng.swarm_weights(EditKind::ALL.len());
+        // A schema starts from nothing, so tables must be addable.
+        edit_weights[0] = edit_weights[0].max(prng.range_inclusive(5, 40));
+        Swarm {
+            round_weights,
+            edit_weights,
+            tables_target: prng.range_inclusive(1, 6) as usize,
+            rows_per_table_max: prng.int_skewed(6),
+            edits_per_round_max: prng.range_inclusive(1, 4),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let named = |names: Vec<String>, weights: &[u64]| -> String {
+            names
+                .iter()
+                .zip(weights)
+                .filter(|(_, w)| **w > 0)
+                .map(|(n, w)| format!("{n}={w}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        format!(
+            "rounds[{}] edits[{}] tables_target={} rows_max={} edits_per_round_max={}",
+            named(RoundKind::ALL.iter().map(|k| format!("{k:?}")).collect(), &self.round_weights),
+            named(EditKind::ALL.iter().map(|k| format!("{k:?}")).collect(), &self.edit_weights),
+            self.tables_target,
+            self.rows_per_table_max,
+            self.edits_per_round_max,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The model
+
+/// A row: column -> value as the database returns it as text (`None` for NULL).
+type Row = BTreeMap<String, Option<String>>;
+
+/// What the database should hold: the desired schema, and every row by table and id. Every
+/// table has an `id bigint` primary key the simulator assigns.
+#[derive(Debug, Clone, Default)]
+struct Model {
+    schema: Schema,
+    rows: BTreeMap<String, BTreeMap<i64, Row>>,
+}
+
+/// What an edit means beyond the new schema.
+#[derive(Debug, Default)]
+struct Effect {
+    description: String,
+    /// The constraint the model says existing rows violate: the pre-checks must report it and
+    /// the edit is then not applied.
+    violates: Option<String>,
+    /// Statements to run before planning (filling NULLs before `NOT NULL`), already applied to
+    /// the candidate's rows.
+    fills: Vec<String>,
+    /// The same fills as (table, column, id, value), under the database's names, for the model:
+    /// they stay whether or not the round's edits are applied.
+    filled: Vec<(String, String, i64, String)>,
+}
+
+pub struct Sim<'a> {
+    db: &'a mut dyn Database,
+    prng: Prng,
+    swarm: Swarm,
+    support: IndexSupport,
+    model: Model,
+    counter: u64,
+    next_id: i64,
+    round: u64,
+    verbose: bool,
+    summary: Summary,
+}
+
+fn fail(round: u64, check: &'static str, detail: String) -> ! {
+    std::panic::panic_any(Failure { round, check, detail })
+}
+
+impl<'a> Sim<'a> {
+    pub fn new(db: &'a mut dyn Database, opts: &Options) -> Sim<'a> {
+        let mut prng = Prng::from_seed(opts.seed);
+        let swarm = Swarm::generate(&mut prng);
+        let support = db.dialect().index_support();
+        Sim {
+            db,
+            prng,
+            swarm,
+            support,
+            model: Model::default(),
+            counter: 0,
+            next_id: 1,
+            round: 0,
+            verbose: opts.verbose,
+            summary: Summary::default(),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        self.swarm.describe()
+    }
+
+    pub fn run(mut self, events_max: u64) -> Summary {
+        for round in 1..=events_max {
+            self.round = round;
+            match RoundKind::ALL[self.prng.weighted(&self.swarm.round_weights)] {
+                RoundKind::Edit => self.edit_round(),
+                RoundKind::Workload => self.workload_round(),
+                RoundKind::StaleSavedPlan => self.stale_plan_round(),
+            }
+            self.summary.rounds = round;
+        }
+        self.summary
+    }
+
+    fn log(&mut self, line: String) {
+        if self.verbose {
+            eprintln!("{line}");
+        }
+        self.summary.log.push(line);
+        if self.summary.log.len() > 40 {
+            self.summary.log.remove(0);
+        }
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("{prefix}{}", self.counter)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Edit rounds
+
+    fn edit_round(&mut self) {
+        let mut cand = self.model.clone();
+        let mut effects = Vec::new();
+        let edits = self.prng.range_inclusive(1, self.swarm.edits_per_round_max);
+        for _ in 0..edits {
+            for _attempt in 0..8 {
+                let kind = EditKind::ALL[self.prng.weighted(&self.edit_weights_now(&cand))];
+                if let Some(effect) = self.try_edit(kind, &mut cand) {
+                    effects.push(effect);
+                    break;
+                }
+            }
+        }
+        if effects.is_empty() {
+            return;
+        }
+        let description: Vec<&str> = effects.iter().map(|e| e.description.as_str()).collect();
+        let description = description.join("; ");
+        fill_new_columns(&self.model.schema, &mut cand);
+
+        // Fills run now and stay, whether or not the edits do.
+        for e in &effects {
+            for sql in &e.fills {
+                self.db
+                    .execute_script(sql)
+                    .unwrap_or_else(|err| fail(self.round, "fill", format!("{sql}: {err}")));
+            }
+        }
+        for (table, col, id, value) in effects.iter().flat_map(|e| &e.filled) {
+            if let Some(row) = self.model.rows.get_mut(table).and_then(|r| r.get_mut(id)) {
+                row.insert(col.clone(), Some(value.clone()));
+            }
+        }
+
+        self.check_hcl_round_trip(&cand.schema);
+        let current =
+            current_state(self.db).unwrap_or_else(|e| fail(self.round, "introspect", e.to_string()));
+        let p =
+            plan(&current, &cand.schema, self.db.dialect(), &PlanOptions::default()).unwrap_or_else(|e| {
+                fail(
+                    self.round,
+                    "plan",
+                    format!(
+                        "{description}\nplanning refused the schema: {e}\n{}",
+                        ruin_hcl::to_hcl(&cand.schema)
+                    ),
+                )
+            });
+
+        // Pre-checks report a violation exactly when the model has one.
+        let report = ruin_core::prechecks::run(self.db, &p.logical, &current, 5)
+            .unwrap_or_else(|e| fail(self.round, "prechecks", e.to_string()));
+        // Only constraints still there after the round's later edits (a dropped table takes its
+        // check with it).
+        let present = |name: &String| {
+            cand.schema.tables.values().any(|t| t.checks.contains_key(name) || t.indexes.contains_key(name))
+        };
+        let expected: Vec<&String> =
+            effects.iter().filter_map(|e| e.violates.as_ref()).filter(|n| present(n)).collect();
+        // A constraint on a column the plan adds is checked when applied, not before: then the
+        // apply must fail and leave the database exactly as it was.
+        let text = report.to_string();
+        let deferred = text.split("Checked when applied").nth(1).unwrap_or("");
+        if !report.has_violations()
+            && !expected.is_empty()
+            && expected.iter().all(|n| deferred.contains(n.as_str()))
+        {
+            if let Ok(r) = apply(self.db, &p) {
+                fail(
+                    self.round,
+                    "an apply the model says violates a constraint fails",
+                    format!(
+                        "{description}
+expected {expected:?} to fail; applied: {r:?}"
+                    ),
+                );
+            }
+            self.check_converged(&description);
+            self.check_rows("after a failed apply");
+            self.summary.reverted += 1;
+            self.log(format!(
+                "r{:<5} edit {description} -> failed at apply and rolled back (as the model predicted)",
+                self.round
+            ));
+            return;
+        }
+        if report.has_violations() == expected.is_empty() {
+            fail(
+                self.round,
+                "prechecks agree with the model",
+                format!(
+                    "{description}\nmodel expects violations of {expected:?}; pre-checks report:\n{report}"
+                ),
+            );
+        }
+        if !expected.is_empty() {
+            let text = report.to_string();
+            for name in &expected {
+                if !text.contains(name.as_str()) {
+                    fail(
+                        self.round,
+                        "prechecks name the constraint",
+                        format!("{name} missing from:\n{text}"),
+                    );
+                }
+            }
+            self.summary.reverted += 1;
+            self.log(format!(
+                "r{:<5} edit {description} -> refused by pre-checks (as the model predicted)",
+                self.round
+            ));
+            return;
+        }
+
+        // DATA LOSS is flagged exactly when the model loses a table or column.
+        let loses = loses_data(&self.model.schema, &cand.schema);
+        if p.is_destructive() == loses.is_empty() {
+            fail(
+                self.round,
+                "data loss is flagged exactly when data is lost",
+                format!("{description}\nmodel loses {loses:?}; plan:\n{}", p.logical.explain()),
+            );
+        }
+
+        let mut rec = Recorder::new(&mut *self.db);
+        let report = apply(&mut rec, &p).unwrap_or_else(|e| {
+            fail(self.round, "apply", format!("{description}\n{e}\n{}", p.logical.explain()))
+        });
+        let executed = rec.executed;
+        let planned: Vec<String> = p
+            .physical
+            .steps
+            .iter()
+            .filter(|s| !matches!(s.kind, StepKind::Data { .. }))
+            .map(|s| s.sql.clone())
+            .collect();
+        if executed != planned {
+            fail(
+                self.round,
+                "the SQL run is the SQL shown",
+                format!("planned {planned:#?}\nexecuted {executed:#?}"),
+            );
+        }
+        self.summary.applies += 1;
+        self.summary.statements += planned.len() as u64;
+        let _ = report;
+
+        self.model = cand;
+        self.check_converged(&description);
+        self.check_rows(&description);
+        self.log(format!("r{:<5} edit {description} -> {} statements", self.round, planned.len()));
+        if self.verbose {
+            for s in &planned {
+                eprintln!("        {s}");
+            }
+        }
+    }
+
+    /// Edit weights adjusted to the model: drops are impossible with no tables, adds are
+    /// likelier below the target size.
+    fn edit_weights_now(&self, cand: &Model) -> Vec<u64> {
+        let tables = cand.schema.tables.len();
+        let mut w = self.swarm.edit_weights.clone();
+        if tables == 0 {
+            for (i, k) in EditKind::ALL.iter().enumerate() {
+                if *k != EditKind::AddTable {
+                    w[i] = 0;
+                }
+            }
+            w[0] = w[0].max(1);
+        } else if tables < self.swarm.tables_target {
+            w[0] = w[0].saturating_mul(3);
+        } else if tables > self.swarm.tables_target {
+            w[1] = w[1].saturating_mul(3).max(1);
+        }
+        w
+    }
+
+    /// Applies one edit of `kind` to `cand`, or `None` if nothing in the model fits it.
+    fn try_edit(&mut self, kind: EditKind, cand: &mut Model) -> Option<Effect> {
+        match kind {
+            EditKind::AddTable => {
+                let name = self.fresh("t");
+                let mut t = Table::new(name.clone());
+                let mut id = Column::new("id", LogicalType::Int { bits: 64 });
+                id.nullable = false;
+                t.columns.insert("id".into(), id);
+                t.primary_key = Some(ruin_core::PrimaryKey { columns: vec!["id".into()] });
+                for _ in 0..self.prng.range_inclusive(1, 3) {
+                    let col = self.gen_column(false);
+                    t.columns.insert(col.name.clone(), col);
+                }
+                cand.schema.tables.insert(name.clone(), t);
+                cand.rows.insert(name.clone(), BTreeMap::new());
+                Some(Effect { description: format!("add table {name}"), ..Default::default() })
+            }
+            EditKind::DropTable => {
+                let name = self.pick_table(cand)?;
+                cand.schema.tables.remove(&name);
+                cand.rows.remove(&name);
+                for t in cand.schema.tables.values_mut() {
+                    t.foreign_keys.retain(|fk| fk.ref_table != name);
+                }
+                Some(Effect { description: format!("drop table {name}"), ..Default::default() })
+            }
+            EditKind::RenameTable => {
+                let old = self.pick_table(cand)?;
+                let new = self.fresh("t");
+                let mut t = cand.schema.tables.remove(&old).expect("picked");
+                t.name = new.clone();
+                t.renamed_from.push(old.clone());
+                cand.schema.tables.insert(new.clone(), t);
+                for t in cand.schema.tables.values_mut() {
+                    for fk in &mut t.foreign_keys {
+                        if fk.ref_table == old {
+                            fk.ref_table = new.clone();
+                        }
+                    }
+                }
+                let rows = cand.rows.remove(&old).unwrap_or_default();
+                cand.rows.insert(new.clone(), rows);
+                Some(Effect { description: format!("rename table {old} -> {new}"), ..Default::default() })
+            }
+            EditKind::AddColumn => {
+                let table = self.pick_table(cand)?;
+                let col = self.gen_column(true);
+                let value = col.default.as_deref().map(literal_value);
+                for row in cand.rows.get_mut(&table).into_iter().flat_map(|r| r.values_mut()) {
+                    row.insert(col.name.clone(), value.clone());
+                }
+                let d = format!("add column {table}.{} {}", col.name, describe_column(&col));
+                cand.schema.tables.get_mut(&table).expect("picked").columns.insert(col.name.clone(), col);
+                Some(Effect { description: d, ..Default::default() })
+            }
+            EditKind::DropColumn => {
+                let (table, col) = self.pick_column(cand, |_, _| true)?;
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                t.columns.shift_remove(&col);
+                t.indexes.retain(|_, i| !i.referenced_columns().contains(&col));
+                t.checks.retain(|_, c| !ruin_core::views::referenced_columns(&c.expr).contains(&col));
+                t.foreign_keys.retain(|fk| !fk.columns.contains(&col));
+                for row in cand.rows.get_mut(&table).into_iter().flat_map(|r| r.values_mut()) {
+                    row.remove(&col);
+                }
+                Some(Effect { description: format!("drop column {table}.{col}"), ..Default::default() })
+            }
+            EditKind::RenameColumn => {
+                let (table, old) = self.pick_column(cand, |_, _| true)?;
+                let new = self.fresh("c");
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                let mut columns = std::mem::take(&mut t.columns);
+                t.columns = columns
+                    .drain(..)
+                    .map(|(name, mut c)| {
+                        if name == old {
+                            c.name = new.clone();
+                            c.renamed_from.push(old.clone());
+                            (new.clone(), c)
+                        } else {
+                            (name, c)
+                        }
+                    })
+                    .collect();
+                for index in t.indexes.values_mut() {
+                    *index = index.rename_column(&old, &new).unwrap_or_else(|| {
+                        index.map_columns(|c| if c == old { new.clone() } else { c.to_string() })
+                    });
+                }
+                for check in t.checks.values_mut() {
+                    if let Some(e) = ruin_core::views::rename_column_in_expr(&check.expr, &old, &new) {
+                        check.expr = e;
+                    }
+                }
+                for fk in &mut t.foreign_keys {
+                    for c in &mut fk.columns {
+                        if *c == old {
+                            *c = new.clone();
+                        }
+                    }
+                }
+                for row in cand.rows.get_mut(&table).into_iter().flat_map(|r| r.values_mut()) {
+                    if let Some(v) = row.remove(&old) {
+                        row.insert(new.clone(), v);
+                    }
+                }
+                Some(Effect {
+                    description: format!("rename column {table}.{old} -> {new}"),
+                    ..Default::default()
+                })
+            }
+            EditKind::WidenColumn => {
+                let (table, col) = self.pick_column(cand, |_, c| {
+                    matches!(c.ty, LogicalType::Int { bits: 32 } | LogicalType::Varchar { len: Some(_) })
+                })?;
+                let c = cand
+                    .schema
+                    .tables
+                    .get_mut(&table)
+                    .expect("picked")
+                    .columns
+                    .get_mut(&col)
+                    .expect("picked");
+                let from = c.ty.clone();
+                c.ty = match c.ty {
+                    LogicalType::Int { .. } => LogicalType::Int { bits: 64 },
+                    LogicalType::Varchar { len: Some(n) } if self.prng.boolean() => {
+                        LogicalType::Varchar { len: Some(n + self.prng.range_inclusive(1, 64) as u32) }
+                    }
+                    _ => LogicalType::Text,
+                };
+                Some(Effect {
+                    description: format!("widen {table}.{col} {from} -> {}", c.ty),
+                    ..Default::default()
+                })
+            }
+            EditKind::SetNotNull => {
+                let in_fk_or_unique = |t: &Table, c: &Column| {
+                    t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name))
+                        || t.indexes.values().any(|i| i.unique && i.referenced_columns().contains(&c.name))
+                };
+                // Only columns already in the database: their NULLs are filled before planning.
+                let live: BTreeSet<(String, String)> = self
+                    .model
+                    .schema
+                    .tables
+                    .values()
+                    .flat_map(|t| {
+                        t.columns
+                            .values()
+                            .filter(|c| !in_fk_or_unique(t, c))
+                            .map(|c| (t.name.clone(), c.name.clone()))
+                    })
+                    .collect();
+                let (table, col) = self.pick_column(cand, |t, c| {
+                    c.nullable && !in_fk_or_unique(t, c) && live.contains(&(t.name.clone(), c.name.clone()))
+                })?;
+                let c = cand
+                    .schema
+                    .tables
+                    .get_mut(&table)
+                    .expect("picked")
+                    .columns
+                    .get_mut(&col)
+                    .expect("picked");
+                c.nullable = false;
+                let (fill_sql, fill): (String, Box<dyn Fn(i64) -> String>) =
+                    if matches!(c.ty, LogicalType::Int { .. }) {
+                        ("0".into(), Box::new(|_| "0".to_string()))
+                    } else {
+                        ("'f' || \"id\"".into(), Box::new(|id| format!("f{id}")))
+                    };
+                // The table and column are live under these names (see above), so the fill runs
+                // against the database as it is now.
+                let mut fills = Vec::new();
+                let mut filled = Vec::new();
+                for (id, row) in cand.rows.get_mut(&table).into_iter().flat_map(|r| r.iter_mut()) {
+                    if row.get(&col).is_some_and(Option::is_none) {
+                        row.insert(col.clone(), Some(fill(*id)));
+                        filled.push((table.clone(), col.clone(), *id, fill(*id)));
+                    }
+                }
+                if !filled.is_empty() {
+                    fills.push(format!(
+                        "UPDATE \"{table}\" SET \"{col}\" = {fill_sql} WHERE \"{col}\" IS NULL"
+                    ));
+                }
+                Some(Effect {
+                    description: format!("set not null {table}.{col}"),
+                    fills,
+                    filled,
+                    ..Default::default()
+                })
+            }
+            EditKind::DropNotNull => {
+                let (table, col) = self.pick_column(cand, |_, c| !c.nullable)?;
+                let c = cand
+                    .schema
+                    .tables
+                    .get_mut(&table)
+                    .expect("picked")
+                    .columns
+                    .get_mut(&col)
+                    .expect("picked");
+                c.nullable = true;
+                Some(Effect { description: format!("drop not null {table}.{col}"), ..Default::default() })
+            }
+            // Not on foreign key columns: a default a parent doesn't have would fail on existing
+            // rows (ruin's pre-checks don't predict that for a new column yet; see the design doc).
+            EditKind::ChangeDefault => {
+                let (table, col) = self.pick_column(cand, |t, c| {
+                    !t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name))
+                })?;
+                let c = cand
+                    .schema
+                    .tables
+                    .get_mut(&table)
+                    .expect("picked")
+                    .columns
+                    .get_mut(&col)
+                    .expect("picked");
+                let new = if c.nullable && c.default.is_some() && self.prng.boolean() {
+                    None
+                } else {
+                    Some(default_for(&c.ty, self.prng.int_inclusive(9)))
+                };
+                c.default = new.clone();
+                Some(Effect {
+                    description: format!("default {table}.{col} = {}", new.as_deref().unwrap_or("none")),
+                    ..Default::default()
+                })
+            }
+            EditKind::AddIndex => self.add_index(cand),
+            EditKind::DropIndex => {
+                let table = self.pick_table_where(cand, |t| !t.indexes.is_empty())?;
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                let names: Vec<String> = t.indexes.keys().cloned().collect();
+                let name = self.prng.pick(&names).clone();
+                t.indexes.remove(&name);
+                Some(Effect { description: format!("drop index {table}.{name}"), ..Default::default() })
+            }
+            EditKind::AddCheck => {
+                let (table, col) = self.pick_column(cand, |_, c| matches!(c.ty, LogicalType::Int { .. }))?;
+                let name = self.fresh("ck");
+                let (expr, bound) = if self.prng.boolean() {
+                    (format!("{col} >= 0"), None)
+                } else {
+                    let k = self.prng.range_inclusive(1, 1000) as i64;
+                    (format!("{col} < {k}"), Some(k))
+                };
+                let violated = bound.is_some_and(|k| {
+                    cand.rows[&table].values().any(|r| {
+                        r.get(&col)
+                            .cloned()
+                            .flatten()
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .is_some_and(|v| v >= k)
+                    })
+                });
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                t.checks.insert(name.clone(), Check { name: name.clone(), expr: expr.clone() });
+                Some(Effect {
+                    description: format!("add check {table}.{name} ({expr})"),
+                    violates: violated.then(|| name.clone()),
+                    ..Default::default()
+                })
+            }
+            EditKind::DropCheck => {
+                let table = self.pick_table_where(cand, |t| !t.checks.is_empty())?;
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                let names: Vec<String> = t.checks.keys().cloned().collect();
+                let name = self.prng.pick(&names).clone();
+                t.checks.remove(&name);
+                Some(Effect { description: format!("drop check {table}.{name}"), ..Default::default() })
+            }
+            EditKind::AddForeignKey => {
+                // A new nullable column referencing a parent's id: existing rows hold NULL.
+                let child = self.pick_table(cand)?;
+                let parent = self.pick_table(cand)?;
+                let col_name = self.fresh("c");
+                let fk_name = self.fresh("fk");
+                let t = cand.schema.tables.get_mut(&child).expect("picked");
+                t.columns
+                    .insert(col_name.clone(), Column::new(col_name.clone(), LogicalType::Int { bits: 64 }));
+                t.foreign_keys.push(ForeignKey {
+                    name: Some(fk_name.clone()),
+                    columns: vec![col_name.clone()],
+                    ref_table: parent.clone(),
+                    ref_columns: vec!["id".into()],
+                    on_delete: ReferentialAction::SetNull,
+                    on_update: ReferentialAction::NoAction,
+                });
+                for row in cand.rows.get_mut(&child).into_iter().flat_map(|r| r.values_mut()) {
+                    row.insert(col_name.clone(), None);
+                }
+                Some(Effect {
+                    description: format!("add {child}.{col_name} with foreign key {fk_name} -> {parent}(id)"),
+                    ..Default::default()
+                })
+            }
+            EditKind::DropForeignKey => {
+                let table = self.pick_table_where(cand, |t| !t.foreign_keys.is_empty())?;
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                let i = self.prng.index(t.foreign_keys.len());
+                let fk = t.foreign_keys.remove(i);
+                Some(Effect {
+                    description: format!("drop foreign key {table}.{}", fk.name.unwrap_or_default()),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    fn add_index(&mut self, cand: &mut Model) -> Option<Effect> {
+        let table = self.pick_table_where(cand, |t| t.columns.len() > 1)?;
+        let t = &cand.schema.tables[&table];
+        let cols: Vec<&Column> = t.columns.values().filter(|c| c.name != "id").collect();
+        let texts: Vec<&Column> = cols.iter().copied().filter(|c| is_text(&c.ty)).collect();
+        let name = self.fresh("i");
+        let s = self.support;
+        // Unique indexes only on text columns, whose values the workload keeps distinct.
+        let unique = !texts.is_empty() && self.prng.chance(ratio(1, 3));
+        let mut index = if unique {
+            let c = self.prng.pick(&texts).name.clone();
+            Index::on_columns(name.clone(), vec![c], true)
+        } else {
+            let n = self.prng.range_inclusive(1, cols.len().min(2) as u64) as usize;
+            let mut picked: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
+            self.prng.shuffle(&mut picked);
+            picked.truncate(n);
+            Index::on_columns(name.clone(), picked, false)
+        };
+        // Rich forms, where the engine has them.
+        if s.expressions && self.prng.chance(ratio(1, 3)) {
+            let target = if unique {
+                index.keys[0].column().map(str::to_string)
+            } else {
+                texts.first().map(|c| c.name.clone())
+            };
+            if let Some(c) = target {
+                index.keys[0] = IndexKey::on_expr(format!("lower({c})"));
+            }
+        }
+        if s.desc && self.prng.chance(ratio(1, 4)) {
+            let i = self.prng.index(index.keys.len());
+            index.keys[i].desc = true;
+        }
+        if s.predicate && self.prng.chance(ratio(1, 4)) {
+            let c = index.referenced_columns()[0].clone();
+            index.predicate = Some(format!("{c} IS NOT NULL"));
+        }
+        let violated = unique && has_duplicates(&cand.rows[&table], &index);
+        let d = format!(
+            "add {}index {table}.{name} ({}){}",
+            if unique { "unique " } else { "" },
+            index.key_text(),
+            index.options_text()
+        );
+        cand.schema.tables.get_mut(&table).expect("picked").indexes.insert(name.clone(), index);
+        Some(Effect { description: d, violates: violated.then_some(name), ..Default::default() })
+    }
+
+    /// A user column (never `id`). With `for_existing`, a `NOT NULL` column always has a default,
+    /// since existing rows need a value.
+    fn gen_column(&mut self, for_existing: bool) -> Column {
+        let name = self.fresh("c");
+        let ty = match self.prng.index(4) {
+            0 => LogicalType::Int { bits: 32 },
+            1 => LogicalType::Int { bits: 64 },
+            2 => LogicalType::Varchar { len: Some(self.prng.range_inclusive(16, 64) as u32) },
+            _ => LogicalType::Text,
+        };
+        let mut col = Column::new(name, ty);
+        let not_null = self.prng.chance(ratio(1, 3));
+        if not_null || self.prng.chance(ratio(1, 4)) {
+            col.default = Some(default_for(&col.ty, self.prng.int_inclusive(9)));
+        }
+        if not_null && (col.default.is_some() || !for_existing) {
+            col.nullable = false;
+            if col.default.is_none() {
+                col.default = Some(default_for(&col.ty, 0));
+            }
+        }
+        col
+    }
+
+    fn pick_table(&mut self, cand: &Model) -> Option<String> {
+        self.pick_table_where(cand, |_| true)
+    }
+
+    fn pick_table_where(&mut self, cand: &Model, keep: impl Fn(&Table) -> bool) -> Option<String> {
+        let names: Vec<String> =
+            cand.schema.tables.values().filter(|t| keep(t)).map(|t| t.name.clone()).collect();
+        (!names.is_empty()).then(|| self.prng.pick(&names).clone())
+    }
+
+    /// A user column (not `id`) satisfying `keep`, as (table, column).
+    fn pick_column(
+        &mut self,
+        cand: &Model,
+        keep: impl Fn(&Table, &Column) -> bool,
+    ) -> Option<(String, String)> {
+        let all: Vec<(String, String)> = cand
+            .schema
+            .tables
+            .values()
+            .flat_map(|t| {
+                t.columns
+                    .values()
+                    .filter(|c| c.name != "id" && keep(t, c))
+                    .map(|c| (t.name.clone(), c.name.clone()))
+            })
+            .collect();
+        (!all.is_empty()).then(|| self.prng.pick(&all).clone())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Workload rounds: what the application writes between schema changes
+
+    fn workload_round(&mut self) {
+        let tables: Vec<String> = self.model.schema.tables.keys().cloned().collect();
+        if tables.is_empty() {
+            return;
+        }
+        let mut sql = String::new();
+        let mut writes = 0;
+        for table in &tables {
+            let inserts = self.prng.int_inclusive(self.swarm.rows_per_table_max);
+            for _ in 0..inserts {
+                let id = self.next_id;
+                self.next_id += 1;
+                let row = self.gen_row(table, id);
+                let cols: Vec<&String> = row.keys().collect();
+                let vals: Vec<String> = row.iter().map(|(c, v)| self.sql_value(table, c, v)).collect();
+                let _ = writeln!(
+                    sql,
+                    "INSERT INTO \"{table}\" ({}) VALUES ({});",
+                    cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "),
+                    vals.join(", ")
+                );
+                self.model.rows.entry(table.clone()).or_default().insert(id, row);
+                writes += 1;
+            }
+            // Updates and deletes of existing rows.
+            let ids: Vec<i64> =
+                self.model.rows.get(table).map(|r| r.keys().copied().collect()).unwrap_or_default();
+            if ids.is_empty() {
+                continue;
+            }
+            for _ in 0..self.prng.int_inclusive(inserts.min(4)) {
+                let id = *self.prng.pick(&ids);
+                if !self.model.rows[table].contains_key(&id) {
+                    continue;
+                }
+                let fresh = self.gen_row(table, id);
+                let cols: Vec<String> = fresh.keys().filter(|c| *c != "id").cloned().collect();
+                if cols.is_empty() {
+                    continue;
+                }
+                let col = self.prng.pick(&cols).clone();
+                let v = fresh[&col].clone();
+                let _ = writeln!(
+                    sql,
+                    "UPDATE \"{table}\" SET \"{col}\" = {} WHERE \"id\" = {id};",
+                    self.sql_value(table, &col, &v)
+                );
+                self.model
+                    .rows
+                    .get_mut(table)
+                    .expect("has rows")
+                    .get_mut(&id)
+                    .expect("has row")
+                    .insert(col, v);
+                writes += 1;
+            }
+            if self.prng.chance(ratio(1, 3)) {
+                let id = *self.prng.pick(&ids);
+                if self.model.rows[table].contains_key(&id) {
+                    let _ = writeln!(sql, "DELETE FROM \"{table}\" WHERE \"id\" = {id};");
+                    self.delete_row(table, id);
+                    writes += 1;
+                }
+            }
+        }
+        if sql.is_empty() {
+            return;
+        }
+        self.db
+            .execute_script(&sql)
+            .unwrap_or_else(|e| fail(self.round, "application writes", format!("{e}\n{sql}")));
+        self.summary.rows_written += writes;
+        self.check_rows("after application writes");
+        self.log(format!("r{:<5} workload {writes} writes", self.round));
+    }
+
+    /// A row valid for the model's constraints: distinct text values, integers within every
+    /// check, foreign keys pointing at existing parents or NULL.
+    fn gen_row(&mut self, table: &str, id: i64) -> Row {
+        let t = self.model.schema.tables[table].clone();
+        let mut row = Row::new();
+        row.insert("id".into(), Some(id.to_string()));
+        for c in t.columns.values().filter(|c| c.name != "id") {
+            let fk = t.foreign_keys.iter().find(|fk| fk.columns.contains(&c.name));
+            let bound = t.checks.values().filter_map(|ck| upper_bound(&ck.expr, &c.name)).min();
+            let v = if let Some(fk) = fk {
+                let parents: Vec<i64> = self
+                    .model
+                    .rows
+                    .get(&fk.ref_table)
+                    .map(|r| r.keys().copied().filter(|id| bound.is_none_or(|k| *id < k)).collect())
+                    .unwrap_or_default();
+                let own = fk.ref_table == table;
+                if parents.is_empty() || (own && self.prng.boolean()) || self.prng.chance(ratio(1, 4)) {
+                    None
+                } else {
+                    Some(self.prng.pick(&parents).to_string())
+                }
+            } else if c.nullable && self.prng.chance(ratio(1, 5)) {
+                None
+            } else if matches!(c.ty, LogicalType::Int { .. }) {
+                let max = bound.unwrap_or(1000);
+                Some(self.prng.int_inclusive((max - 1) as u64).to_string())
+            } else {
+                self.counter += 1;
+                Some(format!("v{}", self.counter))
+            };
+            // A NOT NULL foreign key column can't be NULL; the generator never makes one.
+            row.insert(c.name.clone(), v);
+        }
+        row
+    }
+
+    fn sql_value(&self, table: &str, col: &str, v: &Option<String>) -> String {
+        match v {
+            None => "NULL".into(),
+            Some(s) => {
+                let ty = &self.model.schema.tables[table].columns[col].ty;
+                if matches!(ty, LogicalType::Int { .. }) {
+                    s.clone()
+                } else {
+                    format!("'{}'", s.replace('\'', "''"))
+                }
+            }
+        }
+    }
+
+    /// Deletes a row and applies `ON DELETE SET NULL` to rows referencing it.
+    fn delete_row(&mut self, table: &str, id: i64) {
+        self.model.rows.get_mut(table).expect("has rows").remove(&id);
+        let refs: Vec<(String, String)> = self
+            .model
+            .schema
+            .tables
+            .values()
+            .flat_map(|t| {
+                t.foreign_keys
+                    .iter()
+                    .filter(|fk| fk.ref_table == table)
+                    .map(|fk| (t.name.clone(), fk.columns[0].clone()))
+            })
+            .collect();
+        let idv = Some(id.to_string());
+        for (child, col) in refs {
+            for row in self.model.rows.get_mut(&child).into_iter().flat_map(|r| r.values_mut()) {
+                if row.get(&col) == Some(&idv) {
+                    row.insert(col.clone(), None);
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Saved plans
+
+    /// A saved plan is refused once the database changes under it, and accepted when it hasn't.
+    fn stale_plan_round(&mut self) {
+        let current =
+            current_state(self.db).unwrap_or_else(|e| fail(self.round, "introspect", e.to_string()));
+        let p = plan(&current, &self.model.schema, self.db.dialect(), &PlanOptions::default())
+            .unwrap_or_else(|e| fail(self.round, "plan", e.to_string()));
+        if let Err(e) = p.verify_against(&current_state(self.db).unwrap()) {
+            fail(self.round, "an unchanged database accepts its saved plan", e.to_string());
+        }
+        let drift = self.fresh("drift");
+        self.db.execute_script(&format!("CREATE TABLE \"{drift}\" (x INTEGER)")).unwrap();
+        match p.verify_against(&current_state(self.db).unwrap()) {
+            Err(e) if e.to_string().contains("stale") => {}
+            other => fail(self.round, "a changed database refuses a saved plan", format!("{other:?}")),
+        }
+        self.db.execute_script(&format!("DROP TABLE \"{drift}\"")).unwrap();
+        self.log(format!("r{:<5} saved plan refused after drift ({drift})", self.round));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Checks
+
+    fn check_hcl_round_trip(&mut self, schema: &Schema) {
+        let hcl = ruin_hcl::to_hcl(schema);
+        let parsed = ruin_hcl::parse_str(&hcl)
+            .unwrap_or_else(|e| fail(self.round, "HCL round trip", format!("{e}\n{hcl}")));
+        let p = plan(schema, &parsed, self.db.dialect(), &PlanOptions::default())
+            .unwrap_or_else(|e| fail(self.round, "HCL round trip", format!("{e}\n{hcl}")));
+        if !p.is_empty() {
+            fail(self.round, "HCL round trip", format!("{hcl}\n{}", p.logical.explain()));
+        }
+    }
+
+    fn check_converged(&mut self, description: &str) {
+        let current =
+            current_state(self.db).unwrap_or_else(|e| fail(self.round, "introspect", e.to_string()));
+        let p = plan(&current, &self.model.schema, self.db.dialect(), &PlanOptions::default())
+            .unwrap_or_else(|e| fail(self.round, "converges", e.to_string()));
+        if !p.is_empty() {
+            fail(
+                self.round,
+                "re-planning after apply shows no changes",
+                format!("{description}\n{}\n{}", p.logical.explain(), ruin_hcl::to_hcl(&self.model.schema)),
+            );
+        }
+    }
+
+    /// Every table's rows equal the model's, value for value.
+    fn check_rows(&mut self, after: &str) {
+        let tables: Vec<Table> = self.model.schema.tables.values().cloned().collect();
+        for t in &tables {
+            let table = &t.name;
+            let cols: Vec<&String> = t.columns.keys().collect();
+            let sql = format!(
+                "SELECT {} FROM \"{table}\" ORDER BY \"id\"",
+                cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")
+            );
+            let got = self.db_rows(&sql);
+            let want: Vec<Vec<Option<String>>> = self
+                .model
+                .rows
+                .get(table)
+                .map(|rows| {
+                    rows.values()
+                        .map(|r| cols.iter().map(|c| r.get(*c).cloned().flatten()).collect())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if got != want {
+                let diff = first_difference(&cols, &want, &got);
+                fail(self.round, "rows match the model", format!("{after}: table {table}: {diff}"));
+            }
+        }
+    }
+
+    fn db_rows(&mut self, sql: &str) -> Vec<Vec<Option<String>>> {
+        let round = self.round;
+        self.db.query_rows(sql).unwrap_or_else(|e| fail(round, "read rows", format!("{sql}: {e}")))
+    }
+}
+
+/// Columns new to a table that already exists: existing rows hold the column's final default
+/// (or NULL), as the engine fills them, whatever edits in the round came before.
+fn fill_new_columns(old: &Schema, cand: &mut Model) {
+    for t in cand.schema.tables.values() {
+        let Some(o) = old.tables.values().find(|o| o.name == t.name || t.renamed_from.contains(&o.name))
+        else {
+            continue;
+        };
+        for c in t.columns.values() {
+            let existed = o.columns.values().any(|oc| oc.name == c.name || c.renamed_from.contains(&oc.name));
+            if existed {
+                continue;
+            }
+            let value = c.default.as_deref().map(literal_value);
+            for row in cand.rows.get_mut(&t.name).into_iter().flat_map(|r| r.values_mut()) {
+                row.insert(c.name.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Tables and columns of `old` that `new` no longer has (following renames), as names.
+fn loses_data(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut lost = Vec::new();
+    for t in old.tables.values() {
+        let renamed = new.tables.values().find(|n| n.name == t.name || n.renamed_from.contains(&t.name));
+        let Some(n) = renamed else {
+            lost.push(format!("table {}", t.name));
+            continue;
+        };
+        for c in t.columns.values() {
+            if !n.columns.values().any(|nc| nc.name == c.name || nc.renamed_from.contains(&c.name)) {
+                lost.push(format!("column {}.{}", t.name, c.name));
+            }
+        }
+    }
+    lost
+}
+
+/// Whether two rows share the index's key, among rows its predicate keeps (NULLs distinct).
+fn has_duplicates(rows: &BTreeMap<i64, Row>, index: &Index) -> bool {
+    let mut seen = BTreeSet::new();
+    for row in rows.values() {
+        if let Some(p) = &index.predicate {
+            let col = p.trim_end_matches(" IS NOT NULL");
+            if row.get(col).is_none_or(Option::is_none) {
+                continue;
+            }
+        }
+        let mut key = Vec::new();
+        for k in &index.keys {
+            let (col, lower) = match (k.column(), k.expr()) {
+                (Some(c), _) => (c.to_string(), false),
+                (None, Some(e)) => (e.trim_start_matches("lower(").trim_end_matches(')').to_string(), true),
+                _ => unreachable!(),
+            };
+            match row.get(&col).cloned().flatten() {
+                None => {
+                    key.clear();
+                    break;
+                }
+                Some(v) => key.push(if lower { v.to_lowercase() } else { v }),
+            }
+        }
+        if !key.is_empty() && !seen.insert(key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `k` for a check `col < k`.
+fn upper_bound(expr: &str, col: &str) -> Option<i64> {
+    expr.strip_prefix(&format!("{col} < ")).and_then(|k| k.parse().ok())
+}
+
+fn is_text(ty: &LogicalType) -> bool {
+    matches!(ty, LogicalType::Varchar { .. } | LogicalType::Text)
+}
+
+fn default_for(ty: &LogicalType, n: u64) -> String {
+    if matches!(ty, LogicalType::Int { .. }) { n.to_string() } else { format!("'d{n}'") }
+}
+
+/// What a default literal reads back as: `'d3'` -> `d3`, `7` -> `7`.
+fn literal_value(default: &str) -> String {
+    default.trim_matches('\'').to_string()
+}
+
+fn describe_column(c: &Column) -> String {
+    let mut s = c.ty.to_string();
+    if !c.nullable {
+        s.push_str(" not null");
+    }
+    if let Some(d) = &c.default {
+        s.push_str(&format!(" default {d}"));
+    }
+    s
+}
+
+fn first_difference(cols: &[&String], want: &[Vec<Option<String>>], got: &[Vec<Option<String>>]) -> String {
+    if want.len() != got.len() {
+        return format!(
+            "model has {} rows, database {} (columns {cols:?})\nmodel {want:?}\ndatabase {got:?}",
+            want.len(),
+            got.len()
+        );
+    }
+    for (w, g) in want.iter().zip(got) {
+        if w != g {
+            return format!("columns {cols:?}\nmodel    {w:?}\ndatabase {g:?}");
+        }
+    }
+    "no difference".into()
+}

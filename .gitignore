@@ -2,3 +2,4 @@ target/
 *.db
 .DS_Store
 .claude/worktrees/
+ruin-sim-failures.log

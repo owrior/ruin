@@ -1,0 +1,19 @@
+[package]
+name = "ruin-sim"
+description = "Seeded randomized simulation testing for ruin: one seed, a reproducible run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "ruin-sim"
+path = "src/main.rs"
+
+[dependencies]
+ruin-core.workspace = true
+ruin-hcl.workspace = true
+ruin-sqlite.workspace = true
+clap.workspace = true

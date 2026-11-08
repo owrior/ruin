@@ -1398,6 +1398,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruin-sim"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "ruin-core",
+ "ruin-hcl",
+ "ruin-sqlite",
+]
+
+[[package]]
 name = "ruin-sqlite"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,246 @@
+//! `ruin-sim`: run a seed, the smoke set, or random seeds in a loop. A failure prints the seed
+//! and commit that replay it.
+
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use ruin_sim::prng::{Prng, parse_seed};
+use ruin_sim::{COMMIT, Options, Outcome, run_seed};
+
+#[derive(Parser)]
+#[command(name = "ruin-sim", about = "Seeded randomized simulation testing for ruin")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run one seed (a number, or a git commit hash). Replays exactly at the same commit.
+    Run {
+        seed: String,
+        /// Rounds to run.
+        #[arg(long, default_value_t = 200)]
+        events_max: u64,
+        /// Log every round and the SQL it ran.
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// A fixed set of short seeds, for CI (seconds).
+    Smoke,
+    /// Random seeds, in parallel, with a progress line; failures go to a log file.
+    Loop {
+        /// Seeds to run.
+        #[arg(long, default_value_t = 1000)]
+        runs: u64,
+        #[arg(long, default_value_t = 300)]
+        events_max: u64,
+        /// Seeds run at once (default: one per CPU).
+        #[arg(short, long)]
+        jobs: Option<usize>,
+        /// Where failing seeds are appended.
+        #[arg(long, default_value = "ruin-sim-failures.log")]
+        failures: PathBuf,
+        /// Stop at the first failure instead of finishing the runs.
+        #[arg(long)]
+        stop_on_failure: bool,
+    },
+}
+
+const SMOKE_SEEDS: u64 = 12;
+
+fn main() {
+    let cli = Cli::parse();
+    let looping = matches!(cli.command, Command::Loop { .. });
+    // Failures are reported by the simulator; in a loop, crashes are too (their message is
+    // caught), so the progress line isn't interrupted by panic output.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !looping && info.payload().downcast_ref::<ruin_sim::Failure>().is_none() {
+            default_hook(info);
+        }
+    }));
+    let code = match cli.command {
+        Command::Run { seed, events_max, verbose } => {
+            let Some(seed) = parse_seed(&seed) else {
+                eprintln!("ruin-sim: not a seed: {seed} (a number or a commit hash)");
+                std::process::exit(2);
+            };
+            let opts = Options { seed, events_max, verbose };
+            let started = Instant::now();
+            let outcome = run_seed(&opts, |swarm| eprintln!("SEED={seed} commit={COMMIT} {swarm}"));
+            println!("{}", report(seed, events_max, &outcome, started.elapsed()));
+            outcome.exit_code()
+        }
+        Command::Smoke => {
+            let mut worst = 0;
+            for seed in 1..=SMOKE_SEEDS {
+                let started = Instant::now();
+                let outcome = run_seed(&Options { seed, events_max: 60, verbose: false }, |_| {});
+                println!("{}", report(seed, 60, &outcome, started.elapsed()));
+                worst = worst.max(outcome.exit_code());
+            }
+            worst
+        }
+        Command::Loop { runs, events_max, jobs, failures, stop_on_failure } => {
+            run_loop(runs, events_max, jobs, &failures, stop_on_failure)
+        }
+    };
+    std::process::exit(code);
+}
+
+/// One line for a passing seed; the failure, its details and how to replay it otherwise.
+fn report(seed: u64, events_max: u64, outcome: &Outcome, took: Duration) -> String {
+    let ms = took.as_millis();
+    match outcome {
+        Outcome::Passed(s) => format!(
+            "ok   seed={seed} rounds={} applies={} refused={} statements={} rows={} ({ms} ms)",
+            s.rounds, s.applies, s.reverted, s.statements, s.rows_written
+        ),
+        Outcome::Incorrect(f) => format!(
+            "FAIL seed={seed} commit={COMMIT} round={} check: {}\n{}\nreplay: cargo run -p ruin-sim -- run {seed} --events-max {} --verbose",
+            f.round, f.check, f.detail, f.round
+        ),
+        Outcome::Crashed(msg) => format!(
+            "CRASH seed={seed} commit={COMMIT}: {msg}\nreplay: cargo run -p ruin-sim -- run {seed} --events-max {events_max} --verbose"
+        ),
+    }
+}
+
+/// Shared between the workers and the progress line.
+struct Progress {
+    done: AtomicU64,
+    failed: AtomicU64,
+    rounds: AtomicU64,
+    stop: AtomicBool,
+}
+
+fn run_loop(runs: u64, events_max: u64, jobs: Option<usize>, log: &PathBuf, stop_on_failure: bool) -> i32 {
+    let jobs =
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1);
+    // Seeds are drawn outside the simulation, from the clock; each run is then fully determined.
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seeds: Arc<Vec<u64>> = Arc::new({
+        let mut p = Prng::from_seed(base);
+        (0..runs).map(|_| p.next_u64()).collect()
+    });
+    let next = Arc::new(AtomicU64::new(0));
+    let progress = Arc::new(Progress {
+        done: AtomicU64::new(0),
+        failed: AtomicU64::new(0),
+        rounds: AtomicU64::new(0),
+        stop: AtomicBool::new(false),
+    });
+    let failures: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let tty = std::io::stderr().is_terminal();
+    let started = Instant::now();
+    eprintln!(
+        "ruin-sim loop: {runs} seeds x {events_max} rounds, {jobs} jobs, commit {COMMIT}; failures -> {}",
+        log.display()
+    );
+
+    let workers: Vec<_> = (0..jobs)
+        .map(|_| {
+            let (seeds, next, progress, failures) =
+                (seeds.clone(), next.clone(), progress.clone(), failures.clone());
+            std::thread::spawn(move || {
+                loop {
+                    if progress.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&seed) = seeds.get(i as usize) else { break };
+                    let t = Instant::now();
+                    let outcome = run_seed(&Options { seed, events_max, verbose: false }, |_| {});
+                    if let Outcome::Passed(s) = &outcome {
+                        progress.rounds.fetch_add(s.rounds, Ordering::Relaxed);
+                    } else {
+                        progress.failed.fetch_add(1, Ordering::Relaxed);
+                        failures
+                            .lock()
+                            .unwrap()
+                            .push((seed, report(seed, events_max, &outcome, t.elapsed())));
+                        if stop_on_failure {
+                            progress.stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    progress.done.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+
+    let mut log_file = std::fs::OpenOptions::new().create(true).append(true).open(log).ok();
+    let mut last_plain = Instant::now();
+    loop {
+        let finished = workers.iter().all(|w| w.is_finished());
+        // Failures print above the progress line and go to the log as they come in.
+        let new: Vec<(u64, String)> = std::mem::take(&mut *failures.lock().unwrap());
+        for (seed, text) in &new {
+            if tty {
+                eprint!("\r\x1b[2K");
+            }
+            println!("{text}\n");
+            if let Some(f) = log_file.as_mut() {
+                let when = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = writeln!(
+                    f,
+                    "# unix={when} commit={COMMIT} seed={seed} events_max={events_max}\n{text}\n"
+                );
+            }
+        }
+        let line = progress_line(&progress, runs, started.elapsed());
+        if tty {
+            eprint!("\r\x1b[2K{line}");
+            let _ = std::io::stderr().flush();
+        } else if finished || last_plain.elapsed() >= Duration::from_secs(10) {
+            eprintln!("{line}");
+            last_plain = Instant::now();
+        }
+        if finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for w in workers {
+        let _ = w.join();
+    }
+    if tty {
+        eprintln!();
+    }
+    let (done, failed) = (progress.done.load(Ordering::Relaxed), progress.failed.load(Ordering::Relaxed));
+    eprintln!(
+        "{done} seeds, {failed} failed, {} rounds in {:.1}s{}",
+        progress.rounds.load(Ordering::Relaxed),
+        started.elapsed().as_secs_f64(),
+        if failed > 0 { format!("; failing seeds appended to {}", log.display()) } else { String::new() }
+    );
+    if failed > 0 { 1 } else { 0 }
+}
+
+/// `[#####.....] 1234/3000 seeds  2 failed  57.1 seeds/s  eta 0:31`
+fn progress_line(p: &Progress, runs: u64, elapsed: Duration) -> String {
+    let done = p.done.load(Ordering::Relaxed);
+    let failed = p.failed.load(Ordering::Relaxed);
+    const WIDTH: u64 = 30;
+    let filled = (done * WIDTH).checked_div(runs).unwrap_or(WIDTH);
+    let rate = done as f64 / elapsed.as_secs_f64().max(0.001);
+    let eta = if rate > 0.0 { ((runs - done) as f64 / rate) as u64 } else { 0 };
+    format!(
+        "[{}{}] {done}/{runs} seeds  {failed} failed  {rate:.1} seeds/s  eta {}:{:02}",
+        "#".repeat(filled as usize),
+        ".".repeat((WIDTH - filled) as usize),
+        eta / 60,
+        eta % 60
+    )
+}

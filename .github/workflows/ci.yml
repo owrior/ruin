@@ -67,6 +67,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: scripts/test-mysql.sh ${{ matrix.mysql }}
 
+  sim:
+    name: simulation (smoke + this commit's seed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p ruin-sim --locked
+      - run: target/release/ruin-sim smoke
+      # A fresh seed per commit, replayable from the commit hash alone.
+      - run: target/release/ruin-sim run ${{ github.sha }} --events-max 1000
+
   features:
     name: feature combinations
     runs-on: ubuntu-latest
