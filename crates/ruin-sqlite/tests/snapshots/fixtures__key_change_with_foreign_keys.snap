@@ -22,6 +22,6 @@ CREATE TABLE "_ruin_new_t" (
   PRIMARY KEY ("a", "b"),
   CONSTRAINT "t_a_key" UNIQUE ("a")
 );
-INSERT INTO "_ruin_new_t" ("a", "b") SELECT "a", "b" FROM "t";
+INSERT INTO "_ruin_new_t" (rowid, "a", "b") SELECT rowid, "a", "b" FROM "t";
 DROP TABLE "t";
 ALTER TABLE "_ruin_new_t" RENAME TO "t";

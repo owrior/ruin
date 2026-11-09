@@ -534,9 +534,10 @@ Coverage: what ruin refuses or defers today, plus two more engines (decided 2026
 From real use (nible: a small SQLite database built by scripts and shipped inside an app,
 migrated v1 -> v2 with `ruin apply`; feedback 2026-11-09). Ahead of step 2, in this order:
 
-1. **SQLite rebuilds keep rowids.** A rebuild copies columns only, so a rowid table without an
-   `INTEGER PRIMARY KEY` gets new rowids: anything holding them (an FTS5 external-content index,
-   the application) silently points at the wrong rows. Copy `rowid` too.
+1. ~~**SQLite rebuilds keep rowids.**~~ Done: a rebuild copies `rowid` too, unless the new
+   table's key is the rowid. Before, a rowid table without an `INTEGER PRIMARY KEY` got new
+   rowids, and anything holding them (an FTS5 external-content index, the application) silently
+   pointed at the wrong rows.
 2. **`validate` without a resolvable URL**: run the engine rules when the engine is known
    otherwise (a `dialect` key in `ruin.toml`, or `--dialect`).
 3. **FTS5 and R-tree tables.** `CREATE VIRTUAL TABLE ... USING fts5(..., content=foods,

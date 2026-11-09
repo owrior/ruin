@@ -29,6 +29,6 @@ CREATE TABLE "_ruin_new_nodes" (
   PRIMARY KEY ("id"),
   CONSTRAINT "nodes_owner_fk" FOREIGN KEY ("owner_id") REFERENCES "nodes" ("id") ON DELETE SET NULL
 );
-INSERT INTO "_ruin_new_nodes" ("id", "label", "old_parent_id") SELECT "id", "label", "old_parent_id" FROM "nodes";
+INSERT INTO "_ruin_new_nodes" (rowid, "id", "label", "old_parent_id") SELECT rowid, "id", "label", "old_parent_id" FROM "nodes";
 DROP TABLE "nodes";
 ALTER TABLE "_ruin_new_nodes" RENAME TO "nodes";

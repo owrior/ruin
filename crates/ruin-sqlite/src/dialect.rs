@@ -69,6 +69,40 @@ pub struct SqliteDialect {
 }
 
 impl SqliteDialect {
+    /// The identity column, which SQLite makes the rowid alias; an error if it can't be.
+    fn identity_column<'t>(&self, table: &'t Table) -> Result<Option<&'t str>> {
+        let identity: Vec<&Column> = table.columns.values().filter(|c| c.identity).collect();
+        match identity.as_slice() {
+            [] => Ok(None),
+            [col] if table.primary_key.as_ref().is_some_and(|pk| pk.columns == [col.name.clone()]) => {
+                Ok(Some(col.name.as_str()))
+            }
+            _ => Err(Error::Schema(format!(
+                "{}: on sqlite an identity column must be the table's sole primary key column",
+                table.name
+            ))),
+        }
+    }
+
+    /// The column that is the table's rowid as created: the identity column, or a lone primary
+    /// key column declared exactly `INTEGER`.
+    fn rowid_alias<'t>(&self, table: &'t Table) -> Result<Option<&'t str>> {
+        if let Some(c) = self.identity_column(table)? {
+            return Ok(Some(c));
+        }
+        Ok(match table.primary_key.as_ref().map(|pk| pk.columns.as_slice()) {
+            Some([c])
+                if table
+                    .columns
+                    .get(c)
+                    .is_some_and(|col| self.render_type(&col.ty).eq_ignore_ascii_case("INTEGER")) =>
+            {
+                Some(table.columns[c].name.as_str())
+            }
+            _ => None,
+        })
+    }
+
     pub fn new(version: Version) -> Result<Self> {
         if version < MIN_VERSION {
             return Err(Error::UnsupportedVersion {
@@ -175,19 +209,7 @@ impl SqlWriter for SqliteDialect {
     /// An identity column must be SQLite's rowid alias: a lone `INTEGER PRIMARY KEY`, declared
     /// inline.
     fn create_table(&self, table: &Table, name: &str) -> Result<String> {
-        let identity: Vec<&Column> = table.columns.values().filter(|c| c.identity).collect();
-        let rowid = match identity.as_slice() {
-            [] => None,
-            [col] if table.primary_key.as_ref().is_some_and(|pk| pk.columns == [col.name.clone()]) => {
-                Some(col.name.as_str())
-            }
-            _ => {
-                return Err(Error::Schema(format!(
-                    "{}: on sqlite an identity column must be the table's sole primary key column",
-                    table.name
-                )));
-            }
-        };
+        let rowid = self.identity_column(table)?;
 
         let mut lines: Vec<String> = table
             .columns
@@ -444,7 +466,12 @@ impl Dialect for SqliteDialect {
         let shared: Vec<String> =
             to.columns.keys().filter(|c| from.columns.contains_key(*c)).cloned().collect();
         if !shared.is_empty() {
-            let cols = self.quote_list(&shared);
+            // Rows keep their rowids: an FTS5 external-content index, or the application, may
+            // hold them. Where the new table's key is the rowid itself, the key carries it.
+            let mut cols = self.quote_list(&shared);
+            if self.rowid_alias(to)?.is_none() {
+                cols = format!("rowid, {cols}");
+            }
             sql.push(
                 Statement::from(format!(
                     "INSERT INTO {} ({cols}) SELECT {cols} FROM {}",

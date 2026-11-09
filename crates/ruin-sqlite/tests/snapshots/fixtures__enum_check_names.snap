@@ -30,7 +30,7 @@ CREATE TABLE "_ruin_new_a" (
   "b_c" TEXT,
   CONSTRAINT "a_b_c_enum_662f0bbb" CHECK ("b_c" IN ('a', 'b', 'c'))
 );
-INSERT INTO "_ruin_new_a" ("b_c") SELECT "b_c" FROM "a";
+INSERT INTO "_ruin_new_a" (rowid, "b_c") SELECT rowid, "b_c" FROM "a";
 DROP TABLE "a";
 ALTER TABLE "_ruin_new_a" RENAME TO "a";
 
@@ -39,7 +39,7 @@ CREATE TABLE "_ruin_new_a_b" (
   "c" TEXT,
   CONSTRAINT "a_b_c_enum_0c1d18f5" CHECK ("c" IN ('a', 'b', 'c'))
 );
-INSERT INTO "_ruin_new_a_b" ("c") SELECT "c" FROM "a_b";
+INSERT INTO "_ruin_new_a_b" (rowid, "c") SELECT rowid, "c" FROM "a_b";
 DROP TABLE "a_b";
 ALTER TABLE "_ruin_new_a_b" RENAME TO "a_b";
 
@@ -48,6 +48,6 @@ CREATE TABLE "_ruin_new_tttttttttttttttttttttttttttttttttttttttt" (
   "ccccccccccccccccccccccccc" TEXT,
   CONSTRAINT "tttttttttttttttttttttttttttttttttttttttt_ccccccccc_enum_55410c20" CHECK ("ccccccccccccccccccccccccc" IN ('a', 'b', 'c'))
 );
-INSERT INTO "_ruin_new_tttttttttttttttttttttttttttttttttttttttt" ("ccccccccccccccccccccccccc") SELECT "ccccccccccccccccccccccccc" FROM "tttttttttttttttttttttttttttttttttttttttt";
+INSERT INTO "_ruin_new_tttttttttttttttttttttttttttttttttttttttt" (rowid, "ccccccccccccccccccccccccc") SELECT rowid, "ccccccccccccccccccccccccc" FROM "tttttttttttttttttttttttttttttttttttttttt";
 DROP TABLE "tttttttttttttttttttttttttttttttttttttttt";
 ALTER TABLE "_ruin_new_tttttttttttttttttttttttttttttttttttttttt" RENAME TO "tttttttttttttttttttttttttttttttttttttttt";
