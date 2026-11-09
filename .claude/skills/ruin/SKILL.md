@@ -262,11 +262,30 @@ time timestamp timestamptz uuid json enum.<name> native("engine_type")`.
 
 Notes per engine:
 
-- SQLite rebuilds tables for most changes, and copies rows across.
+- SQLite rebuilds tables for most changes, and copies rows across, rowids included.
 - MySQL can't index whole `text`, `bytes` or `json` columns. Use `varchar(n)` for anything
   indexed, unique or referenced, or index a `prefix` of the column (not for keys).
 - MySQL commits DDL statement by statement, so a failed apply leaves earlier steps done.
 - Enums are native on Postgres, and a generated `CHECK` elsewhere.
+
+### Virtual tables (SQLite: FTS5, R-tree)
+
+```hcl
+virtual_table "foods_fts" {
+  using = "fts5"
+  args  = "name, display_name, content=foods, content_rowid=fdc_id, tokenize='trigram'"
+}
+```
+
+- `args` is the text inside `USING fts5(...)`, passed through. Comments and spacing don't count
+  as changes.
+- Shadow tables (`foods_fts_data`, `_idx`, ...) are SQLite's: never declare or ignore them.
+- With `content=` (FTS5 external content), `validate` checks that the table and the listed
+  columns exist. ruin creates the index after the table and fills it (`'rebuild'`).
+- Changing `args` replaces the table: free for an external-content index, which is rebuilt
+  from its table; DATA LOSS for one holding its own rows.
+- Keeping the index in sync after writes is the application's job (triggers or `'rebuild'`).
+- An `ignore { tables = [...] }` naming a virtual table still leaves it unmanaged.
 
 ## Roles and privileges (`role`, `grant`)
 

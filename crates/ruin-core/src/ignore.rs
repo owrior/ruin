@@ -281,6 +281,16 @@ pub fn isolate(schema: &mut Schema, rules: &Ignore) -> Vec<Unmanaged> {
         let refs = table.foreign_keys.iter().map(|fk| fk.ref_table.clone()).collect();
         out.push(Unmanaged::ignored(ObjectKind::Table, None, &name).with_depends_on(refs));
     }
+    // Virtual tables are tables to the ignore rules (they were, before ruin modelled them).
+    let virtual_tables: Vec<String> =
+        schema.virtual_tables.keys().filter(|t| rules.matches(ObjectKind::Table, t)).cloned().collect();
+    for name in virtual_tables {
+        let vt = schema.virtual_tables.remove(&name).expect("listed above");
+        out.push(
+            Unmanaged::ignored(ObjectKind::Table, None, &name)
+                .with_depends_on(vt.content_table().into_iter().collect()),
+        );
+    }
     let views: Vec<String> =
         schema.views.keys().filter(|v| rules.matches(ObjectKind::View, v)).cloned().collect();
     for name in views {
@@ -489,6 +499,9 @@ pub fn declared_and_ignored(schema: &Schema) -> Vec<String> {
             ));
         }
     };
+    for name in schema.virtual_tables.keys() {
+        clash(ObjectKind::Table, name.clone());
+    }
     for (name, table) in &schema.tables {
         clash(ObjectKind::Table, name.clone());
         for c in table.columns.keys() {

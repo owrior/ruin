@@ -179,6 +179,13 @@ pub enum LogicalOp {
     DropView {
         view: View,
     },
+    /// See docs/design/virtual-tables.md.
+    CreateVirtualTable {
+        vt: crate::schema::VirtualTable,
+    },
+    DropVirtualTable {
+        vt: crate::schema::VirtualTable,
+    },
     /// Fill a new column for rows that do not have a value yet (`WHERE column IS NULL`), in
     /// batches of `batch_size` rows located by `key` (primary key columns; empty means the
     /// dialect's row locator, or one unbatched statement).
@@ -421,6 +428,8 @@ impl LogicalOp {
         match self {
             LogicalOp::CreateView { view } => Some((true, format!("view {}", view.name))),
             LogicalOp::DropView { view } => Some((false, format!("view {}", view.name))),
+            LogicalOp::CreateVirtualTable { vt } => Some((true, format!("virtual table {}", vt.name))),
+            LogicalOp::DropVirtualTable { vt } => Some((false, format!("virtual table {}", vt.name))),
             LogicalOp::AddCheck { table, check, .. } => Some((true, format!("check {table}.{}", check.name))),
             LogicalOp::AddUnique { table, unique } => Some((true, format!("unique {table}.{}", unique.name))),
             LogicalOp::DropUnique { table, unique } => {
@@ -467,6 +476,7 @@ impl LogicalOp {
             LogicalOp::RebuildTable { to, .. } => &to.name,
             LogicalOp::RenameTable { to, .. } => to,
             LogicalOp::CreateView { view } | LogicalOp::DropView { view } => &view.name,
+            LogicalOp::CreateVirtualTable { vt } | LogicalOp::DropVirtualTable { vt } => &vt.name,
             LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => &sync.table,
             LogicalOp::CopyAcross { link, .. } => &link.to,
             LogicalOp::CreateEnum { r#enum } | LogicalOp::DropEnum { r#enum } => &r#enum.name,
@@ -539,6 +549,10 @@ impl LogicalOp {
             }
             LogicalOp::DropColumn { table, column } => {
                 vec![Hazard::DataLoss(format!("drops column {table}.{}", column.name))]
+            }
+            // An external-content index is rebuilt from its table; anything else holds its own rows.
+            LogicalOp::DropVirtualTable { vt } if vt.content_table().is_none() => {
+                vec![Hazard::DataLoss(format!("drops virtual table {} and all its rows", vt.name))]
             }
             LogicalOp::AddColumn { table, column } if !column.nullable && column.default.is_none() => {
                 vec![Hazard::MayFail(format!(
@@ -764,6 +778,7 @@ impl LogicalOp {
             | LogicalOp::AddUnique { .. }
             | LogicalOp::CreateSync { .. }
             | LogicalOp::CreateView { .. }
+            | LogicalOp::CreateVirtualTable { .. }
             | LogicalOp::CreateEnum { .. }
             | LogicalOp::AddEnumValue { .. }
             | LogicalOp::CreateRole { .. }
@@ -777,6 +792,7 @@ impl LogicalOp {
             | LogicalOp::DropUnique { .. }
             | LogicalOp::DropSync { .. }
             | LogicalOp::DropView { .. }
+            | LogicalOp::DropVirtualTable { .. }
             | LogicalOp::DropEnum { .. }
             | LogicalOp::DropRole { .. }
             | LogicalOp::RevokePrivileges { .. }
@@ -989,6 +1005,11 @@ impl LogicalOp {
                 view.sql.trim().lines().map(str::trim).map(String::from).collect(),
             ),
             LogicalOp::DropView { view } => (format!("drop view {}", view.name), Vec::new()),
+            LogicalOp::CreateVirtualTable { vt } => (
+                format!("create virtual table {}", vt.name),
+                vec![format!("using {}({})", vt.module, vt.arg_list().join(", "))],
+            ),
+            LogicalOp::DropVirtualTable { vt } => (format!("drop virtual table {}", vt.name), Vec::new()),
             LogicalOp::CreateEnum { r#enum } => {
                 (format!("create enum {}", r#enum.name), vec![format!("({})", r#enum.values.join(", "))])
             }

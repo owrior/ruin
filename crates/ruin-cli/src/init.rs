@@ -227,7 +227,7 @@ pub fn split_files(schema: &Schema, split: Split) -> Vec<SchemaFile> {
     }
 
     let mut taken: BTreeSet<String> =
-        ["enums", "views", "roles", "ignore"].into_iter().map(String::from).collect();
+        ["enums", "views", "virtual_tables", "roles", "ignore"].into_iter().map(String::from).collect();
     let mut files = Vec::new();
     for (key, members) in &groups {
         let name = unique_file_name(key, &mut taken);
@@ -250,6 +250,14 @@ pub fn split_files(schema: &Schema, split: Split) -> Vec<SchemaFile> {
     if !schema.views.is_empty() {
         let hcl = only(&|s| s.views = schema.views.clone());
         files.push(SchemaFile { name: "views.hcl".into(), hcl, holds: plural(schema.views.len(), "view") });
+    }
+    if !schema.virtual_tables.is_empty() {
+        let hcl = only(&|s| s.virtual_tables = schema.virtual_tables.clone());
+        files.push(SchemaFile {
+            name: "virtual_tables.hcl".into(),
+            hcl,
+            holds: plural(schema.virtual_tables.len(), "virtual table"),
+        });
     }
     if !schema.roles.is_empty() {
         files.push(SchemaFile {
@@ -669,8 +677,13 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
     } else {
         format!(" Not adopted yet: {}.", plural(adoption.unadopted.len(), "table"))
     };
+    let virtual_tables = if s.virtual_tables.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", plural(s.virtual_tables.len(), "virtual table"))
+    };
     println!(
-        "\nAdopted: {}, {}, {}.{pending}",
+        "\nAdopted: {}, {}, {}{virtual_tables}.{pending}",
         plural(s.tables.len(), "table"),
         plural(s.views.len(), "view"),
         plural(s.enums.len(), "enum")

@@ -683,6 +683,24 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             ),
         ],
         LogicalOp::CreateView { view } => vec![(d.create_view(view), None)],
+        LogicalOp::CreateVirtualTable { vt } => {
+            let mut sql = vec![(
+                format!(
+                    "CREATE VIRTUAL TABLE {} USING {}({})",
+                    d.quote_ident(&vt.name),
+                    vt.module,
+                    vt.arg_list().join(", ")
+                ),
+                None,
+            )];
+            // An external-content index starts empty: fill it from its table.
+            if vt.content_table().is_some() {
+                let name = d.quote_ident(&vt.name);
+                sql.push((format!("INSERT INTO {name}({name}) VALUES('rebuild')"), None));
+            }
+            sql
+        }
+        LogicalOp::DropVirtualTable { vt } => vec![(format!("DROP TABLE {}", d.quote_ident(&vt.name)), None)],
         LogicalOp::CreateEnum { r#enum } => vec![(d.create_enum(r#enum), None)],
         LogicalOp::DropEnum { r#enum } => vec![(d.drop_enum(r#enum), None)],
         LogicalOp::DropView { view } => vec![(d.drop_view(view), None)],

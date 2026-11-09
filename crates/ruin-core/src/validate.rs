@@ -58,6 +58,15 @@ impl Default for Rules {
 /// engine's naming rules, and what the engine can represent.
 pub fn validate_for(schema: &Schema, dialect: &dyn crate::Dialect) -> crate::Result<()> {
     schema.validate().map_err(crate::Error::Schema)?;
+    if let Some(vt) = schema.virtual_tables.values().next()
+        && !dialect.supports_virtual_tables()
+    {
+        return Err(crate::Error::Schema(format!(
+            "virtual_table {}: {} has no virtual tables (they are SQLite's: FTS5, R-tree)",
+            vt.name,
+            dialect.name()
+        )));
+    }
     check_rules(schema, dialect)?;
     let mut normalized = schema.clone();
     normalized.normalize();

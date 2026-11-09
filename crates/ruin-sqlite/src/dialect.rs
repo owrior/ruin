@@ -239,6 +239,10 @@ impl SqlWriter for SqliteDialect {
 }
 
 impl Dialect for SqliteDialect {
+    fn supports_virtual_tables(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "sqlite"
     }
@@ -312,6 +316,8 @@ impl Dialect for SqliteDialect {
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::DropView { .. }
+            | LogicalOp::CreateVirtualTable { .. }
+            | LogicalOp::DropVirtualTable { .. }
             | LogicalOp::RebuildTable { .. }
             | LogicalOp::Backfill { .. }
             | LogicalOp::CopyAcross { .. }

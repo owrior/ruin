@@ -224,6 +224,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
                 }
                 "table" => parser.table(block, file)?,
                 "view" => parser.view(block, file)?,
+                "virtual_table" => parser.virtual_table(block, file)?,
                 "enum" => parser.enumeration(block, file)?,
                 "ignore" => parse_ignore(block, file, &mut parser.schema.ignore)?,
                 "role" => parser.role(block, file)?,
@@ -1594,6 +1595,25 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// `virtual_table "name" { using = "fts5"  args = "..." }`: passed through as written.
+    fn virtual_table(&mut self, block: &Block, file: &str) -> Result<()> {
+        let name = label(block)?;
+        let ctx = format!("virtual_table {name}");
+        check_attrs(&block.body, &ctx, &["using", "args"])?;
+        if self.schema.virtual_tables.contains_key(&name) {
+            return Err(invalid(format!("{file}: virtual_table `{name}` defined twice")));
+        }
+        let text = |key: &str| -> Result<String> {
+            match attr(&block.body, key) {
+                Some(expr) => string_value(expr).map_err(|e| invalid(format!("{ctx}: `{key}` {e}"))),
+                None => Err(invalid(format!("{ctx}: missing `{key}`"))),
+            }
+        };
+        let (module, args) = (text("using")?, text("args")?);
+        self.schema.virtual_tables.insert(name.clone(), ruin_core::VirtualTable { name, module, args });
+        Ok(())
+    }
+
     /// Data blocks may only use tables and columns present at this stage and with these flags;
     /// one data block per table.
     fn check_data(&mut self, sets: Vec<ruin_core::data::DataSet>) -> Result<()> {
@@ -2460,6 +2480,15 @@ pub fn to_hcl(schema: &Schema) -> String {
                 .collect();
             writeln!(out, "  depends_on = [{}]", deps.join(", ")).unwrap();
         }
+        out.push_str("}\n");
+    }
+    for vt in schema.virtual_tables.values() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        writeln!(out, "virtual_table {} {{", quote(&vt.name)).unwrap();
+        writeln!(out, "  using = {}", quote(&vt.module)).unwrap();
+        writeln!(out, "  args  = {}", quote(&vt.arg_list().join(", "))).unwrap();
         out.push_str("}\n");
     }
     write_roles(&mut out, schema);

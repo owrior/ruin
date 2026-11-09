@@ -115,6 +115,12 @@ pub trait Dialect: SqlWriter {
         false
     }
 
+    /// Whether the engine has virtual tables (`CREATE VIRTUAL TABLE ... USING module(...)`):
+    /// SQLite's FTS5, R-tree and the like.
+    fn supports_virtual_tables(&self) -> bool {
+        false
+    }
+
     /// Whether a column's type can change while a foreign key uses it (either side). Postgres
     /// re-checks the key itself; MySQL refuses (`ERROR 3780`), so the optimizer drops the
     /// key first and adds it back afterwards.

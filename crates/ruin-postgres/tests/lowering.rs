@@ -248,3 +248,20 @@ fn roles_and_grants() {
         format!("{explained}\n\n{}", plan.physical.to_sql_with_locks())
     );
 }
+
+/// Virtual tables are SQLite's: refused here before planning.
+#[test]
+fn virtual_tables_are_refused() {
+    let schema = ruin_hcl::parse_str(
+        r#"
+virtual_table "notes" {
+  using = "fts5"
+  args  = "body"
+}
+"#,
+    )
+    .unwrap();
+    let err =
+        ruin_core::validate::validate_for(&schema, &ruin_postgres::PostgresDialect::default()).unwrap_err();
+    assert!(err.to_string().contains("postgres has no virtual tables"), "{err}");
+}

@@ -18,6 +18,9 @@ pub struct Schema {
     pub tables: BTreeMap<String, Table>,
     #[serde(default)]
     pub views: BTreeMap<String, View>,
+    /// Virtual tables (SQLite: FTS5, R-tree, ...), by name. See docs/design/virtual-tables.md.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub virtual_tables: BTreeMap<String, VirtualTable>,
     #[serde(default)]
     pub enums: BTreeMap<String, Enum>,
     /// Dual-write triggers ruin maintains during a lifecycle migration, by name.
@@ -270,6 +273,148 @@ pub struct View {
     /// `views::resolve_dependencies`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+}
+
+/// A virtual table: a module (`fts5`, `rtree`, ...) and its arguments, passed through as
+/// written. See docs/design/virtual-tables.md.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualTable {
+    pub name: String,
+    /// The module, after `USING`.
+    pub module: String,
+    /// The text inside the module's parentheses.
+    pub args: String,
+}
+
+impl VirtualTable {
+    /// The arguments split at top-level commas, comments and surrounding whitespace removed.
+    pub fn arg_list(&self) -> Vec<String> {
+        split_args(&strip_sql_comments(&self.args))
+    }
+
+    /// The value of a `key=value` argument, unquoted (FTS5's `content=foods`).
+    pub fn option(&self, key: &str) -> Option<String> {
+        self.arg_list().into_iter().find_map(|a| {
+            let (k, v) = a.split_once('=')?;
+            k.trim().eq_ignore_ascii_case(key).then(|| unquote(v.trim()))
+        })
+    }
+
+    /// The table an FTS5 external-content index reads (`content=...`; not contentless `''`).
+    pub fn content_table(&self) -> Option<String> {
+        if !self.module.eq_ignore_ascii_case("fts5") {
+            return None;
+        }
+        self.option("content").filter(|c| !c.is_empty())
+    }
+
+    /// Arguments that aren't `key=value`: FTS5's columns (with `UNINDEXED`), R-tree's columns.
+    pub fn columns(&self) -> Vec<String> {
+        self.arg_list()
+            .into_iter()
+            .filter(|a| !a.contains('='))
+            .filter_map(|a| a.split_whitespace().next().map(unquote))
+            .collect()
+    }
+
+    /// Whether two definitions are the same: module ignoring case, arguments ignoring comments
+    /// and whitespace.
+    pub fn same_definition(&self, other: &VirtualTable) -> bool {
+        self.module.eq_ignore_ascii_case(&other.module) && self.arg_list() == other.arg_list()
+    }
+}
+
+/// `sql` without `-- ...` and `/* ... */` comments (outside quotes).
+fn strip_sql_comments(sql: &str) -> String {
+    let mut out = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for c in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Splits at commas outside quotes and parentheses; each part with whitespace collapsed.
+fn split_args(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let (mut depth, mut quote) = (0i32, None::<char>);
+    for c in text.chars() {
+        match (quote, c) {
+            (Some(q), _) if c == q => {
+                quote = None;
+                current.push(c);
+            }
+            (Some(_), _) => current.push(c),
+            (None, '\'' | '"' | '`') => {
+                quote = Some(c);
+                current.push(c);
+            }
+            (None, '(') => {
+                depth += 1;
+                current.push(c);
+            }
+            (None, ')') => {
+                depth -= 1;
+                current.push(c);
+            }
+            (None, ',') if depth == 0 => parts.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts
+        .into_iter()
+        .map(|p| {
+            // Whitespace collapsed, and none around `=`.
+            let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+            p.replace(" =", "=").replace("= ", "=")
+        })
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn unquote(s: &str) -> String {
+    let s = s.trim();
+    for q in ['\'', '"', '`'] {
+        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
+            return s[1..s.len() - 1].replace(&format!("{q}{q}"), &q.to_string());
+        }
+    }
+    s.to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -916,10 +1061,81 @@ impl Schema {
                 problems.push(format!("view {}: reads {col}, which does not exist", view.name));
             }
         }
+        for vt in self.virtual_tables.values() {
+            if self.tables.contains_key(&vt.name) || self.views.contains_key(&vt.name) {
+                problems.push(format!("virtual table {} has the same name as a table or view", vt.name));
+            }
+            let Some(content) = vt.content_table() else { continue };
+            let Some(table) = self.tables.get(&content) else {
+                if !self.ignore.matches(crate::ignore::ObjectKind::Table, &content) {
+                    problems.push(format!(
+                        "virtual table {}: its content table {content} does not exist",
+                        vt.name
+                    ));
+                }
+                continue;
+            };
+            let missing: Vec<String> = vt
+                .columns()
+                .into_iter()
+                .chain(vt.option("content_rowid").filter(|c| !c.eq_ignore_ascii_case("rowid")))
+                .filter(|c| !table.columns.keys().any(|k| k.eq_ignore_ascii_case(c)))
+                .collect();
+            for c in missing {
+                problems.push(format!(
+                    "virtual table {}: reads column {c} of its content table {content}, which has no such column",
+                    vt.name
+                ));
+            }
+        }
         problems.extend(crate::ignore::declared_and_ignored(self));
         problems.extend(crate::data::validate(self));
         problems.extend(crate::roles::validate(self));
         problems.extend(crate::validate::neutral_problems(self));
         if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vt(module: &str, args: &str) -> VirtualTable {
+        VirtualTable { name: "f".into(), module: module.into(), args: args.into() }
+    }
+
+    /// nible's two indexes, as SQLite stores them (comment included).
+    #[test]
+    fn fts5_arguments_parse() {
+        let foods = vt(
+            "fts5",
+            "\n    name, display_name, display_uk, display_us,\n    content=foods, content_rowid=fdc_id",
+        );
+        assert_eq!(foods.content_table().as_deref(), Some("foods"));
+        assert_eq!(foods.option("content_rowid").as_deref(), Some("fdc_id"));
+        assert_eq!(foods.columns(), ["name", "display_name", "display_uk", "display_us"]);
+
+        let nodes = vt(
+            "fts5",
+            "\n    text,\n    tokenize = 'trigram',         -- case-insensitive (default)\n    content = search_nodes, content_rowid = id",
+        );
+        assert_eq!(nodes.content_table().as_deref(), Some("search_nodes"));
+        assert_eq!(nodes.option("tokenize").as_deref(), Some("trigram"));
+        assert_eq!(nodes.columns(), ["text"]);
+        // Comments and spacing don't make a difference.
+        assert!(nodes.same_definition(&vt(
+            "FTS5",
+            "text, tokenize='trigram', content=search_nodes, content_rowid=id"
+        )));
+        assert!(
+            !nodes.same_definition(&vt(
+                "fts5",
+                "text, tokenize='porter', content=search_nodes, content_rowid=id"
+            ))
+        );
+
+        assert_eq!(vt("fts5", "a, content=''").content_table(), None, "contentless");
+        assert_eq!(vt("fts5", "a, b UNINDEXED").columns(), ["a", "b"]);
+        assert_eq!(vt("rtree", "id, x0, x1").content_table(), None);
     }
 }

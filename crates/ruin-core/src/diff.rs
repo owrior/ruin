@@ -45,6 +45,22 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
         }
     }
 
+    for vt in desired.virtual_tables.values() {
+        match current.virtual_tables.get(&vt.name) {
+            None => ops.push(LogicalOp::CreateVirtualTable { vt: vt.clone() }),
+            Some(old) if !old.same_definition(vt) => {
+                ops.push(LogicalOp::DropVirtualTable { vt: old.clone() });
+                ops.push(LogicalOp::CreateVirtualTable { vt: vt.clone() });
+            }
+            Some(_) => {}
+        }
+    }
+    for vt in current.virtual_tables.values() {
+        if !desired.virtual_tables.contains_key(&vt.name) {
+            ops.push(LogicalOp::DropVirtualTable { vt: vt.clone() });
+        }
+    }
+
     for view in desired.views.values() {
         match current.views.get(&view.name) {
             None => ops.push(LogicalOp::CreateView { view: view.clone() }),

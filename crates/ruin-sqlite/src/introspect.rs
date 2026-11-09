@@ -48,7 +48,50 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
 
     let mut schema = Schema::default();
     let mut refused = Vec::new();
+    // Virtual tables (FTS5, R-tree) are modelled as such; their shadow tables are SQLite's
+    // business, neither managed nor reported.
+    let kinds = table_kinds(conn);
+    // Without `table_list`: shadow tables by the names FTS3/4/5 and R-tree give them.
+    let virtual_names: Vec<&String> =
+        tables.iter().filter(|(_, sql)| is_virtual(sql)).map(|(n, _)| n).collect();
+    let shadow_by_name = |name: &str| {
+        const SUFFIXES: [&str; 11] = [
+            "data", "idx", "content", "docsize", "config", "segments", "segdir", "stat", "node", "rowid",
+            "parent",
+        ];
+        virtual_names.iter().any(|v| {
+            name.strip_prefix(v.as_str())
+                .and_then(|r| r.strip_prefix('_'))
+                .is_some_and(|s| SUFFIXES.contains(&s))
+        })
+    };
+    let shadows: Vec<String> = tables
+        .iter()
+        .filter(|(n, _)| match kinds.get(n) {
+            Some(kind) => kind == "shadow",
+            None => shadow_by_name(n),
+        })
+        .map(|(n, _)| n.clone())
+        .collect();
     for (name, sql) in tables {
+        let kind = kinds.get(&name).map(String::as_str);
+        if shadows.contains(&name) {
+            continue;
+        }
+        if kind == Some("virtual") || is_virtual(&sql) {
+            match parse_virtual_table(&name, &sql) {
+                Some(vt) => {
+                    schema.virtual_tables.insert(name, vt);
+                }
+                None => refused.push(refuse(
+                    ObjectKind::Table,
+                    None,
+                    &name,
+                    "is a virtual table whose definition ruin could not read",
+                )),
+            }
+            continue;
+        }
         if let Some(table) = introspect_table(conn, dialect, &name, &sql, &mut refused)? {
             schema.tables.insert(name, table);
         }
@@ -103,6 +146,40 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
 }
 
 /// `None` when the table as a whole is refused (recorded in `refused`).
+/// `PRAGMA table_list`'s type for each table (`table`, `virtual`, `shadow`), where the library
+/// has it (3.37+) and it can be read (a virtual table whose module isn't loaded makes it fail).
+fn table_kinds(conn: &Connection) -> BTreeMap<String, String> {
+    let read = || -> rusqlite::Result<BTreeMap<String, String>> {
+        let mut stmt = conn.prepare("SELECT name, type FROM pragma_table_list WHERE schema = 'main'")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    };
+    read().unwrap_or_default()
+}
+
+fn is_virtual(sql: &str) -> bool {
+    let words: Vec<String> = sql.split_whitespace().take(3).map(str::to_ascii_uppercase).collect();
+    words == ["CREATE", "VIRTUAL", "TABLE"]
+}
+
+/// `CREATE VIRTUAL TABLE name USING module(args)`: the module and the text inside its
+/// parentheses, as stored.
+fn parse_virtual_table(name: &str, sql: &str) -> Option<ruin_core::VirtualTable> {
+    let upper = sql.to_ascii_uppercase();
+    let using = upper.find(" USING ")? + " USING ".len();
+    let rest = &sql[using..];
+    let (module, args) = match rest.find('(') {
+        Some(open) => {
+            let close = rest.rfind(')')?;
+            (rest[..open].trim(), rest[open + 1..close].to_string())
+        }
+        None => (rest.trim(), String::new()),
+    };
+    if module.is_empty() {
+        return None;
+    }
+    Some(ruin_core::VirtualTable { name: name.to_string(), module: module.to_string(), args })
+}
+
 fn introspect_table(
     conn: &Connection,
     dialect: &SqliteDialect,

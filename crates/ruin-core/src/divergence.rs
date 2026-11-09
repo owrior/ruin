@@ -325,6 +325,9 @@ pub fn divergence(plan: &Plan) -> Divergence {
                     .dropped
                     .insert(Object { kind: Kind::View, name: view.name.clone() }, Some(view.sql.clone()));
             }
+            // Counted as tables: to a reader of the summary they are tables.
+            LogicalOp::CreateVirtualTable { vt } => tally.create(Kind::Table, vt.name.clone()),
+            LogicalOp::DropVirtualTable { vt } => tally.drop(Kind::Table, vt.name.clone()),
             LogicalOp::InsertRow { table, .. } => tally.create(Kind::Row, table.clone()),
             LogicalOp::UpdateRow { table, .. } => tally.change(Kind::Row, table.clone()),
             LogicalOp::DeleteRow { table, .. } => tally.drop(Kind::Row, table.clone()),

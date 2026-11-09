@@ -540,13 +540,11 @@ migrated v1 -> v2 with `ruin apply`; feedback 2026-11-09). Ahead of step 2, in t
    pointed at the wrong rows.
 2. ~~**`validate` without a resolvable URL**~~ Done: `validate --dialect`, or `dialect = "..."` on
    the environment in `ruin.toml` (it must agree with the URL when the URL says).
-3. **FTS5 and R-tree tables.** `CREATE VIRTUAL TABLE ... USING fts5(..., content=foods,
-   content_rowid=fdc_id, tokenize='trigram')` fails to parse (key=value options; a comment in
-   the stored definition), and the shadow tables come out inconsistently (`_data` and
-   `_docsize` as ordinary managed tables). A virtual table becomes one object, with its
-   definition passed through and its shadow tables hidden. ruin knows its backing table
-   (`content=`) and notes on any rebuild of it that the index reads by rowid. ruin doesn't
-   manage the sync (nible's scripts run `'rebuild'`).
+3. ~~**FTS5 and R-tree tables.**~~ Done ([`design/virtual-tables.md`](design/virtual-tables.md)):
+   `virtual_table` blocks pass the module and arguments through, shadow tables are hidden, an
+   external-content index is created after its table and filled, and `validate` checks the
+   content table and its columns. A rebuild of the content table keeps rowids (item 1), so the
+   index stays valid.
 4. **`apply --no-state`**: for databases built from scratch and shipped (ruin never runs on
    them again), leave no `_ruin_meta` / `_ruin_features` behind. It refuses with lifecycle
    features, which need the state.

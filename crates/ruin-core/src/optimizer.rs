@@ -907,6 +907,7 @@ fn change_phase(op: &LogicalOp) -> u8 {
         | LogicalOp::RenameColumn { .. }
         | LogicalOp::RenameForeignKey { .. }
         | LogicalOp::DropView { .. }
+        | LogicalOp::DropVirtualTable { .. }
         | LogicalOp::DropSync { .. } => 0,
         // Rows rewritten for an enum value rename go first where nothing forces otherwise: on
         // Postgres and MySQL they commit batch by batch, and the DDL around them (views dropped
@@ -931,7 +932,7 @@ fn change_phase(op: &LogicalOp) -> u8 {
         | LogicalOp::AddUnique { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
         LogicalOp::CreateSync { .. } => 5,
-        LogicalOp::CreateView { .. } => 7,
+        LogicalOp::CreateView { .. } | LogicalOp::CreateVirtualTable { .. } => 7,
         // Backfills come last unless something must follow them (tightening, dropping the
         // source): they may run outside the transaction, batch by batch, and views recreated
         // around the plan's DDL should be back before that starts rather than missing until the
@@ -998,7 +999,6 @@ fn released_references(op: &LogicalOp) -> Vec<&str> {
     }
 }
 
-/// Whether `a` must run before `b`.
 /// Whether an index's expressions (keys or predicate) read a column named `from` or `to`.
 fn index_reads(index: &crate::schema::Index, from: &str, to: &str) -> bool {
     index.has_expressions()
@@ -1008,8 +1008,30 @@ fn index_reads(index: &crate::schema::Index, from: &str, to: &str) -> bool {
             .any(|c| c.eq_ignore_ascii_case(from) || c.eq_ignore_ascii_case(to))
 }
 
+/// Whether `a` must run before `b`.
 fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     use LogicalOp::*;
+
+    // A virtual table reading a table (FTS5 external content) is created once the table has its
+    // shape, and dropped before the table goes or changes shape; one replaced is dropped first.
+    if let CreateVirtualTable { vt } = b {
+        if let DropVirtualTable { vt: old } = a {
+            return old.name == vt.name;
+        }
+        if let Some(content) = vt.content_table()
+            && a.table_name() == content
+            && !matches!(a, DropVirtualTable { .. } | CreateVirtualTable { .. })
+        {
+            return true;
+        }
+    }
+    if let DropVirtualTable { vt } = a
+        && let Some(content) = vt.content_table()
+        && b.table_name() == content
+        && matches!(b, DropTable { .. } | RenameTable { .. } | RenameColumn { .. } | DropColumn { .. })
+    {
+        return true;
+    }
 
     // Enum types exist before columns use them and are dropped after the last use goes.
     if let CreateEnum { r#enum: e } = a

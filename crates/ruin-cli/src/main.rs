@@ -1670,7 +1670,15 @@ fn main() -> Result<()> {
             }
             match &dialect {
                 Some(d) => {
-                    println!("Schema is valid for {}: {} table(s).", d.name(), desired.schema.tables.len())
+                    let virtual_tables = match desired.schema.virtual_tables.len() {
+                        0 => String::new(),
+                        n => format!(", {n} virtual table(s)"),
+                    };
+                    println!(
+                        "Schema is valid for {}: {} table(s){virtual_tables}.",
+                        d.name(),
+                        desired.schema.tables.len()
+                    )
                 }
                 None => println!(
                     "Schema is valid: {} table(s). Engine-specific rules (name clashes, identifier length) \
