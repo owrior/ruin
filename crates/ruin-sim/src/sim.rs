@@ -314,6 +314,19 @@ impl<'a> Sim<'a> {
             && !expected.is_empty()
             && expected.iter().all(|n| deferred.contains(n.as_str()))
         {
+            // Where part of the plan commits on its own (MySQL DDL, Postgres concurrent index
+            // builds), a failed apply leaves what ran before it: modelling that is the
+            // crash-injection step (see the design doc). Until then such a round is skipped.
+            let atomic = self.db.dialect().capabilities().transactional_ddl
+                && p.physical.steps.iter().all(|s| s.transactional);
+            if !atomic {
+                self.summary.reverted += 1;
+                self.log(format!(
+                    "r{:<5} edit {description} -> would fail at apply in a plan that isn't atomic; skipped",
+                    self.round
+                ));
+                return;
+            }
             if let Ok(r) = apply(self.db, &p) {
                 fail(
                     self.round,
@@ -541,6 +554,12 @@ expected {expected:?} to fail; applied: {r:?}"
                 let (table, col) = self.pick_column(cand, |_, c| {
                     matches!(c.ty, LogicalType::Int { bits: 32 } | LogicalType::Varchar { len: Some(_) })
                 })?;
+                // Not to TEXT where an index uses the column and the engine can't index TEXT whole.
+                let indexed = self.support.prefix
+                    && cand.schema.tables[&table]
+                        .indexes
+                        .values()
+                        .any(|i| i.referenced_columns().contains(&col));
                 let c = cand
                     .schema
                     .tables
@@ -552,6 +571,11 @@ expected {expected:?} to fail; applied: {r:?}"
                 let from = c.ty.clone();
                 c.ty = match c.ty {
                     LogicalType::Int { .. } => LogicalType::Int { bits: 64 },
+                    // Indexed on MySQL: at most 300 characters, so two keys stay under InnoDB's
+                    // 3072-byte limit (ruin refuses longer keys when planning).
+                    LogicalType::Varchar { len: Some(n) } if indexed => LogicalType::Varchar {
+                        len: Some((n + self.prng.range_inclusive(1, 64) as u32).min(n.max(300))),
+                    },
                     LogicalType::Varchar { len: Some(n) } if self.prng.boolean() => {
                         LogicalType::Varchar { len: Some(n + self.prng.range_inclusive(1, 64) as u32) }
                     }
@@ -596,7 +620,7 @@ expected {expected:?} to fail; applied: {r:?}"
                     if matches!(c.ty, LogicalType::Int { .. }) {
                         ("0".into(), Box::new(|_| "0".to_string()))
                     } else {
-                        ("'f' || \"id\"".into(), Box::new(|id| format!("f{id}")))
+                        (concat_id(self.db.dialect().name()), Box::new(|id| format!("f{id}")))
                     };
                 // The table and column are live under these names (see above), so the fill runs
                 // against the database as it is now.
@@ -609,9 +633,7 @@ expected {expected:?} to fail; applied: {r:?}"
                     }
                 }
                 if !filled.is_empty() {
-                    fills.push(format!(
-                        "UPDATE \"{table}\" SET \"{col}\" = {fill_sql} WHERE \"{col}\" IS NULL"
-                    ));
+                    fills.push(format!("UPDATE {table} SET {col} = {fill_sql} WHERE {col} IS NULL"));
                 }
                 Some(Effect {
                     description: format!("set not null {table}.{col}"),
@@ -668,7 +690,13 @@ expected {expected:?} to fail; applied: {r:?}"
                 Some(Effect { description: format!("drop index {table}.{name}"), ..Default::default() })
             }
             EditKind::AddCheck => {
-                let (table, col) = self.pick_column(cand, |_, c| matches!(c.ty, LogicalType::Int { .. }))?;
+                // MySQL refuses checks on columns a foreign key's action writes (ruin says so when
+                // planning); the simulator's keys are all ON DELETE SET NULL.
+                let mysql = self.db.dialect().name() == "mysql";
+                let (table, col) = self.pick_column(cand, |t, c| {
+                    matches!(c.ty, LogicalType::Int { .. })
+                        && !(mysql && t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name)))
+                })?;
                 let name = self.fresh("ck");
                 let (expr, bound) = if self.prng.boolean() {
                     (format!("{col} >= 0"), None)
@@ -759,12 +787,18 @@ expected {expected:?} to fail; applied: {r:?}"
             Index::on_columns(name.clone(), picked, false)
         };
         // Rich forms, where the engine has them.
+        // Where the engine needs a prefix to index TEXT (MySQL), an expression over TEXT can't be
+        // indexed at all: expressions go on varchar columns only.
+        let long = |c: &str| matches!(t.columns[c].ty, LogicalType::Varchar { len: Some(n) } if n > 300);
+        let expr_ok =
+            |c: &str| !s.prefix || (matches!(t.columns[c].ty, LogicalType::Varchar { .. }) && !long(c));
         if s.expressions && self.prng.chance(ratio(1, 3)) {
             let target = if unique {
                 index.keys[0].column().map(str::to_string)
             } else {
-                texts.first().map(|c| c.name.clone())
-            };
+                texts.iter().map(|c| c.name.clone()).find(|c| expr_ok(c))
+            }
+            .filter(|c| expr_ok(c));
             if let Some(c) = target {
                 index.keys[0] = IndexKey::on_expr(format!("lower({c})"));
             }
@@ -776,6 +810,14 @@ expected {expected:?} to fail; applied: {r:?}"
         if s.predicate && self.prng.chance(ratio(1, 4)) {
             let c = index.referenced_columns()[0].clone();
             index.predicate = Some(format!("{c} IS NOT NULL"));
+        }
+        if s.prefix {
+            for k in &mut index.keys {
+                if k.column().is_some_and(|c| t.columns[c].ty == LogicalType::Text || long(c)) {
+                    // Longer than any value the simulator writes, so uniqueness is unchanged.
+                    k.prefix = Some(32);
+                }
+            }
         }
         let violated = unique && has_duplicates(&cand.rows[&table], &index);
         let d = format!(
@@ -862,8 +904,8 @@ expected {expected:?} to fail; applied: {r:?}"
                 let vals: Vec<String> = row.iter().map(|(c, v)| self.sql_value(table, c, v)).collect();
                 let _ = writeln!(
                     sql,
-                    "INSERT INTO \"{table}\" ({}) VALUES ({});",
-                    cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "),
+                    "INSERT INTO {table} ({}) VALUES ({});",
+                    cols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "),
                     vals.join(", ")
                 );
                 self.model.rows.entry(table.clone()).or_default().insert(id, row);
@@ -889,7 +931,7 @@ expected {expected:?} to fail; applied: {r:?}"
                 let v = fresh[&col].clone();
                 let _ = writeln!(
                     sql,
-                    "UPDATE \"{table}\" SET \"{col}\" = {} WHERE \"id\" = {id};",
+                    "UPDATE {table} SET {col} = {} WHERE id = {id};",
                     self.sql_value(table, &col, &v)
                 );
                 self.model
@@ -904,7 +946,7 @@ expected {expected:?} to fail; applied: {r:?}"
             if self.prng.chance(ratio(1, 3)) {
                 let id = *self.prng.pick(&ids);
                 if self.model.rows[table].contains_key(&id) {
-                    let _ = writeln!(sql, "DELETE FROM \"{table}\" WHERE \"id\" = {id};");
+                    let _ = writeln!(sql, "DELETE FROM {table} WHERE id = {id};");
                     self.delete_row(table, id);
                     writes += 1;
                 }
@@ -1010,12 +1052,12 @@ expected {expected:?} to fail; applied: {r:?}"
             fail(self.round, "an unchanged database accepts its saved plan", e.to_string());
         }
         let drift = self.fresh("drift");
-        self.db.execute_script(&format!("CREATE TABLE \"{drift}\" (x INTEGER)")).unwrap();
+        self.db.execute_script(&format!("CREATE TABLE {drift} (x INTEGER)")).unwrap();
         match p.verify_against(&current_state(self.db).unwrap()) {
             Err(e) if e.to_string().contains("stale") => {}
             other => fail(self.round, "a changed database refuses a saved plan", format!("{other:?}")),
         }
-        self.db.execute_script(&format!("DROP TABLE \"{drift}\"")).unwrap();
+        self.db.execute_script(&format!("DROP TABLE {drift}")).unwrap();
         self.log(format!("r{:<5} saved plan refused after drift ({drift})", self.round));
     }
 
@@ -1054,8 +1096,8 @@ expected {expected:?} to fail; applied: {r:?}"
             let table = &t.name;
             let cols: Vec<&String> = t.columns.keys().collect();
             let sql = format!(
-                "SELECT {} FROM \"{table}\" ORDER BY \"id\"",
-                cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")
+                "SELECT {} FROM {table} ORDER BY id",
+                cols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")
             );
             let got = self.db_rows(&sql);
             let want: Vec<Vec<Option<String>>> = self
@@ -1150,6 +1192,12 @@ fn has_duplicates(rows: &BTreeMap<i64, Row>, index: &Index) -> bool {
         }
     }
     false
+}
+
+/// `'f' || id` in SQL: `CONCAT` on MySQL, where `||` is OR. The simulator's names are plain
+/// lowercase identifiers, so its SQL needs no quoting on any engine.
+fn concat_id(dialect: &str) -> String {
+    if dialect == "mysql" { "CONCAT('f', id)".into() } else { "'f' || id".into() }
 }
 
 /// `k` for a check `col < k`.

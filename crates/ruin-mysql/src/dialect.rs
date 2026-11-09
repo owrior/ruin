@@ -79,6 +79,42 @@ impl Default for MysqlDialect {
 }
 
 /// Types MySQL cannot index (without a prefix length, which would change what "unique" means).
+/// InnoDB's limit on an index key (DYNAMIC and COMPRESSED row formats, the default).
+const MAX_KEY_BYTES: u64 = 3072;
+
+/// The most bytes `index`'s key can take, counting utf8mb4 characters as 4 bytes; `None` when a
+/// key's size isn't known (an expression other than `lower`/`upper` of a column, a native type).
+fn key_bytes(table: &ruin_core::Table, index: &ruin_core::Index) -> Option<u64> {
+    let mut total = 0;
+    for key in &index.keys {
+        let col = match (key.column(), key.expr()) {
+            (Some(c), _) => c.to_string(),
+            (None, Some(e)) => {
+                let lower = e.trim().to_ascii_lowercase();
+                let inner = lower
+                    .strip_prefix("lower(")
+                    .or_else(|| lower.strip_prefix("upper("))
+                    .and_then(|r| r.strip_suffix(')'))?;
+                inner.trim().trim_matches('`').to_string()
+            }
+            _ => return None,
+        };
+        let ty = &table.columns.values().find(|c| c.name.eq_ignore_ascii_case(&col))?.ty;
+        let chars = |n: u32| u64::from(key.prefix.map_or(n, |p| p.min(n))) * 4;
+        total += match ty {
+            LogicalType::Varchar { len: Some(n) } | LogicalType::Char { len: Some(n) } => chars(*n),
+            LogicalType::Text | LogicalType::Bytes => u64::from(key.prefix?) * 4,
+            LogicalType::Int { bits } => u64::from(*bits / 8),
+            LogicalType::Bool => 1,
+            LogicalType::Decimal { .. } | LogicalType::Float { .. } => 16,
+            LogicalType::Date | LogicalType::Time | LogicalType::Timestamp { .. } => 8,
+            LogicalType::Uuid => 36 * 4,
+            _ => return None,
+        };
+    }
+    Some(total)
+}
+
 fn unindexable(ty: &LogicalType) -> bool {
     match ty {
         LogicalType::Text | LogicalType::Bytes | LogicalType::Json => true,
@@ -417,6 +453,10 @@ impl Dialect for MysqlDialect {
         }
     }
 
+    fn foreign_keys_need_an_index(&self) -> bool {
+        true
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactional_ddl: false,
@@ -536,6 +576,54 @@ impl Dialect for MysqlDialect {
         }
         self.validate_moves(schema)?;
         for table in schema.tables.values() {
+            // MySQL refuses a check on a column a foreign key's referential action writes
+            // (ERROR 3823), and only when the statement runs: by then earlier DDL has committed.
+            for fk in &table.foreign_keys {
+                // ON DELETE CASCADE deletes the row rather than writing the column, so it's allowed.
+                let writes = |a: &ReferentialAction| {
+                    matches!(a, ReferentialAction::SetNull | ReferentialAction::SetDefault)
+                };
+                let action = [(fk.on_delete, "on_delete"), (fk.on_update, "on_update")]
+                    .into_iter()
+                    .find(|(a, side)| writes(a) || (*side == "on_update" && *a == ReferentialAction::Cascade))
+                    .map(|(a, _)| a);
+                let Some(action) = action else { continue };
+                for check in table.checks.values() {
+                    let reads = ruin_core::views::referenced_columns(&check.expr);
+                    if let Some(col) =
+                        fk.columns.iter().find(|c| reads.iter().any(|r| r.eq_ignore_ascii_case(c)))
+                    {
+                        return Err(Error::Schema(format!(
+                            "table {}: check {} uses column {col}, which foreign key {} changes ({}); MySQL \
+                             refuses checks on columns a foreign key's ON DELETE/ON UPDATE action writes: drop the \
+                             check, or make the action no_action or restrict",
+                            table.name,
+                            check.name,
+                            fk.display_name(&table.name),
+                            action.as_sql().to_lowercase()
+                        )));
+                    }
+                }
+            }
+            // InnoDB keys hold at most 3072 bytes; MySQL says so only when the index is built,
+            // after earlier DDL has committed (ERROR 1071).
+            let unique_keys: Vec<ruin_core::Index> = table
+                .uniques
+                .values()
+                .map(|u| ruin_core::Index::on_columns(u.name.clone(), u.columns.clone(), true))
+                .collect();
+            for index in table.indexes.values().filter(|i| i.using.is_btree()).chain(&unique_keys) {
+                if let Some(bytes) = key_bytes(table, index)
+                    && bytes > MAX_KEY_BYTES
+                {
+                    return Err(Error::Schema(format!(
+                        "table {}, index {}: its key can be {bytes} bytes, and InnoDB keys hold at most \
+                         {MAX_KEY_BYTES} (utf8mb4 characters take up to 4 bytes): shorten the varchar columns, index \
+                         a prefix of them, or use fewer keys",
+                        table.name, index.name
+                    )));
+                }
+            }
             // A b-tree key on a whole column (a prefix length, or a fulltext or spatial index, can
             // index TEXT and BLOB).
             let index_keys: Vec<(&String, Vec<String>)> = table
@@ -1152,6 +1240,77 @@ mod tests {
             default: default.map(Into::into),
             identity: false,
             renamed_from: Vec::new(),
+        }
+    }
+
+    /// ERROR 1071 comes only when the index is built: refused when planning. Found by `ruin-sim`.
+    #[test]
+    fn keys_over_innodbs_limit_are_refused() {
+        let schema = |len: u32, extra: &str| {
+            ruin_hcl::parse_str(&format!(
+                r#"
+table "t" {{
+  column "id" {{ type = bigint }}
+  column "a" {{ type = varchar({len}) }}
+  primary_key {{ columns = [column.id] }}
+  index "t_a" {{
+    key {{ expr = sql("lower(a)") }}
+    key {{
+      column = column.a
+      {extra}
+    }}
+  }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        let d = MysqlDialect::default();
+        let err = d.validate_schema(&schema(442, "")).unwrap_err().to_string();
+        assert!(err.contains("table t, index t_a: its key can be 3536 bytes"), "{err}");
+        d.validate_schema(&schema(384, "")).unwrap();
+        d.validate_schema(&schema(442, "prefix = 64")).unwrap();
+    }
+
+    /// MySQL's ERROR 3823 comes only when the `ADD CONSTRAINT` runs, after earlier DDL has
+    /// committed: refused when planning instead. Found by `ruin-sim`.
+    #[test]
+    fn checks_on_columns_a_foreign_key_action_writes_are_refused() {
+        let schema = |action: &str| {
+            ruin_hcl::parse_str(&format!(
+                r#"
+table "p" {{
+  column "id" {{ type = bigint }}
+  primary_key {{ columns = [column.id] }}
+}}
+table "c" {{
+  column "id" {{ type = bigint }}
+  column "p_id" {{ type = bigint }}
+  primary_key {{ columns = [column.id] }}
+  check "c_p_small" {{ expr = sql("p_id < 100") }}
+  foreign_key "c_p_fk" {{
+    columns    = [column.p_id]
+    references = [table.p.column.id]
+    {action}
+  }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        let d = MysqlDialect::default();
+        for action in
+            ["on_delete = set_null", "on_delete = set_default", "on_update = cascade", "on_update = set_null"]
+        {
+            let err = d.validate_schema(&schema(action)).unwrap_err().to_string();
+            assert!(
+                err.contains("check c_p_small uses column p_id, which foreign key c_p_fk changes"),
+                "{err}"
+            );
+        }
+        // ON DELETE CASCADE deletes rows without writing the column: MySQL accepts it.
+        for action in ["on_delete = no_action", "on_delete = restrict", "on_delete = cascade"] {
+            d.validate_schema(&schema(action)).unwrap();
         }
     }
 

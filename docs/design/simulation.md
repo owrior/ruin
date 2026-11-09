@@ -62,7 +62,13 @@ checks, references to existing parents).
 
 - `ruin-sim smoke`: 12 fixed seeds × 60 rounds, a few seconds; CI runs it, and one seed from
   the commit hash with 1000 rounds.
-- `ruin-sim loop --runs N`: random seeds until one fails.
+- `ruin-sim loop --runs N [--jobs J]`: random seeds in parallel with a progress bar; failures
+  print with their replay command and are appended to `ruin-sim-failures.log`.
+  `--seeds-from <log>` reruns a log's seeds; `--stop-on-failure` stops at the first.
+- `--url <admin url>` (or `RUIN_SIM_URL`) runs on Postgres or MySQL: each seed creates its own
+  database, dropped unless the seed fails (then kept, and named in the report).
+  `scripts/sim-server.sh postgres 17 -- loop --runs 100` starts the server in Docker and runs
+  the simulator against it.
 
 ## Found so far
 
@@ -74,11 +80,21 @@ checks, references to existing parents).
   fail and leave the database as it was) and, for foreign keys, avoids defaults until the
   pre-checks handle it.
 
+- **MySQL refuses checks on columns a foreign key's action writes** (ERROR 3823: ON UPDATE
+  CASCADE, SET NULL or SET DEFAULT; ON DELETE SET NULL or SET DEFAULT), when the statement
+  runs, after earlier DDL has committed. ruin now refuses the schema up front.
+- **MySQL can't drop the index a foreign key uses** (ERROR 1553) when no other index covers
+  its columns. The optimizer now drops the foreign key before the index and re-adds it after
+  the new one.
+- **InnoDB keys hold at most 3072 bytes** (ERROR 1071; utf8mb4 counts 4 bytes a character).
+  ruin now computes a key's size and refuses an oversized index or unique constraint.
+
 ## Next
 
-1. Postgres and MySQL (the point of this: real locking, non-transactional DDL on MySQL). The
-   seed still fixes everything ruin is given; the servers themselves aren't deterministic.
-2. Concurrent application transactions during apply. Two levels:
+Postgres and MySQL run now (`--url`); the seed fixes everything ruin is given, though the
+servers themselves aren't deterministic.
+
+1. Concurrent application transactions during apply. Two levels:
    - *Interleaved at statement boundaries* (deterministic): the recording `Database` runs a
      batch of seeded application writes from a second connection between plan statements
      where the engine lets them through (Postgres and MySQL; between a plan's non-transactional
@@ -89,12 +105,12 @@ checks, references to existing parents).
    - *Truly concurrent* (not deterministic): application threads writing continuously while
      the apply runs, checking afterwards against a log of acknowledged writes; failures report
      the seed and are re-run several times.
-3. Lifecycle features: expand/migrate/contract moves (advance, set, walk, finish) with old-
+2. Lifecycle features: expand/migrate/contract moves (advance, set, walk, finish) with old-
    and new-version application writers that must keep working at every stage.
-4. Crash injection: stop after statement k; on transactional engines the database must be the
+3. Crash injection: stop after statement k; on transactional engines the database must be the
    before or after state, on MySQL an allowed intermediate one, and the next plan must recover.
-5. More edits: enums and value renames, data blocks, data steps, roles and grants, table
+4. More edits: enums and value renames, data blocks, data steps, roles and grants, table
    splits and merges, column type changes that convert values.
-6. Shrinking: replay a failing seed's op list with ops removed until it still fails.
-7. Coverage marks: assert the simulator reaches rare paths (SQLite rebuilds with foreign keys
+5. Shrinking: replay a failing seed's op list with ops removed until it still fails.
+6. Coverage marks: assert the simulator reaches rare paths (SQLite rebuilds with foreign keys
    on, foreign key cycles, rename-then-drop in one plan).

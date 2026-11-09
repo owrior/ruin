@@ -108,6 +108,13 @@ pub trait Dialect: SqlWriter {
     /// Anything unsupported on a table is folded into a full table rebuild by the optimizer.
     fn supports_in_place(&self, op: &LogicalOp, current: &Schema) -> bool;
 
+    /// A foreign key needs an index whose leading columns are its own (MySQL): the engine
+    /// refuses to drop the last such index while the key exists, so dropping it recreates the
+    /// key around the drop (the engine then makes its own index again).
+    fn foreign_keys_need_an_index(&self) -> bool {
+        false
+    }
+
     /// Whether a column's type can change while a foreign key uses it (either side). Postgres
     /// re-checks the key itself; MySQL refuses (`ERROR 3780`), so the optimizer drops the
     /// key first and adds it back afterwards.

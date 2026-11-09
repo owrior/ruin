@@ -16,4 +16,11 @@ path = "src/main.rs"
 ruin-core.workspace = true
 ruin-hcl.workspace = true
 ruin-sqlite.workspace = true
-clap.workspace = true
+ruin-postgres = { workspace = true, optional = true }
+ruin-mysql = { workspace = true, optional = true }
+clap = { workspace = true, features = ["env"] }
+
+[features]
+default = ["postgres", "mysql"]
+postgres = ["dep:ruin-postgres"]
+mysql = ["dep:ruin-mysql"]

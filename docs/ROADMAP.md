@@ -533,8 +533,8 @@ Coverage: what ruin refuses or defers today, plus two more engines (decided 2026
 
 In parallel: simulation testing (`ruin-sim`, design in
 [`design/simulation.md`](design/simulation.md)), seeded randomized runs asserting ruin's
-invariants; next for it are Postgres and MySQL, concurrent application writes during apply,
-lifecycle stages and crash injection.
+invariants on SQLite, Postgres and MySQL; next for it are concurrent application writes
+during apply, lifecycle stages and crash injection.
 
 The api-market retrospective's backlog (from a multi-engineer team using ruin on a simulated
 live system) is done; see the "Done" sections above.

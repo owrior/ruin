@@ -1404,6 +1404,8 @@ dependencies = [
  "clap",
  "ruin-core",
  "ruin-hcl",
+ "ruin-mysql",
+ "ruin-postgres",
  "ruin-sqlite",
 ]
 

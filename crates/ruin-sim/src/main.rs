@@ -9,11 +9,15 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use ruin_sim::prng::{Prng, parse_seed};
-use ruin_sim::{COMMIT, Options, Outcome, run_seed};
+use ruin_sim::{COMMIT, Options, Outcome, Target, run_seed};
 
 #[derive(Parser)]
 #[command(name = "ruin-sim", about = "Seeded randomized simulation testing for ruin")]
 struct Cli {
+    /// Run on a server instead of SQLite in memory: an admin URL (`postgres://...` or
+    /// `mysql://...`); each seed creates its own database, dropped unless the seed fails.
+    #[arg(long, global = true, env = "RUIN_SIM_URL")]
+    url: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -48,6 +52,9 @@ enum Command {
         /// Stop at the first failure instead of finishing the runs.
         #[arg(long)]
         stop_on_failure: bool,
+        /// Rerun the seeds in a failure log (`seed=...` lines) instead of random ones.
+        #[arg(long)]
+        seeds_from: Option<PathBuf>,
     },
 }
 
@@ -64,6 +71,7 @@ fn main() {
             default_hook(info);
         }
     }));
+    let target = cli.url.map(Target::Server).unwrap_or(Target::Sqlite);
     let code = match cli.command {
         Command::Run { seed, events_max, verbose } => {
             let Some(seed) = parse_seed(&seed) else {
@@ -72,41 +80,69 @@ fn main() {
             };
             let opts = Options { seed, events_max, verbose };
             let started = Instant::now();
-            let outcome = run_seed(&opts, |swarm| eprintln!("SEED={seed} commit={COMMIT} {swarm}"));
-            println!("{}", report(seed, events_max, &outcome, started.elapsed()));
+            let (outcome, kept) = run_seed(&target, &opts, |swarm| {
+                eprintln!("SEED={seed} commit={COMMIT} on {} {swarm}", target.describe())
+            });
+            println!("{}", report(seed, events_max, &outcome, kept.as_deref(), started.elapsed()));
             outcome.exit_code()
         }
         Command::Smoke => {
             let mut worst = 0;
             for seed in 1..=SMOKE_SEEDS {
                 let started = Instant::now();
-                let outcome = run_seed(&Options { seed, events_max: 60, verbose: false }, |_| {});
-                println!("{}", report(seed, 60, &outcome, started.elapsed()));
+                let (outcome, kept) =
+                    run_seed(&target, &Options { seed, events_max: 60, verbose: false }, |_| {});
+                println!("{}", report(seed, 60, &outcome, kept.as_deref(), started.elapsed()));
                 worst = worst.max(outcome.exit_code());
             }
             worst
         }
-        Command::Loop { runs, events_max, jobs, failures, stop_on_failure } => {
-            run_loop(runs, events_max, jobs, &failures, stop_on_failure)
+        Command::Loop { runs, events_max, jobs, failures, stop_on_failure, seeds_from } => {
+            let seeds = match seeds_from {
+                Some(path) => match std::fs::read_to_string(&path) {
+                    Ok(text) => Some(logged_seeds(&text)),
+                    Err(e) => {
+                        eprintln!("ruin-sim: can't read {}: {e}", path.display());
+                        std::process::exit(2);
+                    }
+                },
+                None => None,
+            };
+            run_loop(&target, seeds, runs, events_max, jobs, &failures, stop_on_failure)
         }
     };
     std::process::exit(code);
 }
 
+/// The distinct `seed=N` values in a failure log, in order.
+fn logged_seeds(text: &str) -> Vec<u64> {
+    let mut seeds = Vec::new();
+    for word in text.split_whitespace() {
+        if let Some(n) = word.strip_prefix("seed=").and_then(|n| n.parse::<u64>().ok())
+            && !seeds.contains(&n)
+        {
+            seeds.push(n);
+        }
+    }
+    seeds
+}
+
 /// One line for a passing seed; the failure, its details and how to replay it otherwise.
-fn report(seed: u64, events_max: u64, outcome: &Outcome, took: Duration) -> String {
+fn report(seed: u64, events_max: u64, outcome: &Outcome, kept: Option<&str>, took: Duration) -> String {
     let ms = took.as_millis();
+    let kept = kept.map(|db| format!("\ndatabase kept for inspection: {db}")).unwrap_or_default();
+    let replay_url = if kept.is_empty() { "" } else { " --url $RUIN_SIM_URL" };
     match outcome {
         Outcome::Passed(s) => format!(
             "ok   seed={seed} rounds={} applies={} refused={} statements={} rows={} ({ms} ms)",
             s.rounds, s.applies, s.reverted, s.statements, s.rows_written
         ),
         Outcome::Incorrect(f) => format!(
-            "FAIL seed={seed} commit={COMMIT} round={} check: {}\n{}\nreplay: cargo run -p ruin-sim -- run {seed} --events-max {} --verbose",
+            "FAIL seed={seed} commit={COMMIT} round={} check: {}\n{}{kept}\nreplay: cargo run -p ruin-sim --{replay_url} run {seed} --events-max {} --verbose",
             f.round, f.check, f.detail, f.round
         ),
         Outcome::Crashed(msg) => format!(
-            "CRASH seed={seed} commit={COMMIT}: {msg}\nreplay: cargo run -p ruin-sim -- run {seed} --events-max {events_max} --verbose"
+            "CRASH seed={seed} commit={COMMIT}: {msg}{kept}\nreplay: cargo run -p ruin-sim --{replay_url} run {seed} --events-max {events_max} --verbose"
         ),
     }
 }
@@ -119,7 +155,15 @@ struct Progress {
     stop: AtomicBool,
 }
 
-fn run_loop(runs: u64, events_max: u64, jobs: Option<usize>, log: &PathBuf, stop_on_failure: bool) -> i32 {
+fn run_loop(
+    target: &Target,
+    given: Option<Vec<u64>>,
+    runs: u64,
+    events_max: u64,
+    jobs: Option<usize>,
+    log: &PathBuf,
+    stop_on_failure: bool,
+) -> i32 {
     let jobs =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1);
     // Seeds are drawn outside the simulation, from the clock; each run is then fully determined.
@@ -127,10 +171,11 @@ fn run_loop(runs: u64, events_max: u64, jobs: Option<usize>, log: &PathBuf, stop
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let seeds: Arc<Vec<u64>> = Arc::new({
+    let seeds: Arc<Vec<u64>> = Arc::new(given.unwrap_or_else(|| {
         let mut p = Prng::from_seed(base);
         (0..runs).map(|_| p.next_u64()).collect()
-    });
+    }));
+    let runs = seeds.len() as u64;
     let next = Arc::new(AtomicU64::new(0));
     let progress = Arc::new(Progress {
         done: AtomicU64::new(0),
@@ -142,7 +187,8 @@ fn run_loop(runs: u64, events_max: u64, jobs: Option<usize>, log: &PathBuf, stop
     let tty = std::io::stderr().is_terminal();
     let started = Instant::now();
     eprintln!(
-        "ruin-sim loop: {runs} seeds x {events_max} rounds, {jobs} jobs, commit {COMMIT}; failures -> {}",
+        "ruin-sim loop: {runs} seeds x {events_max} rounds on {}, {jobs} jobs, commit {COMMIT}; failures -> {}",
+        target.describe(),
         log.display()
     );
 
@@ -150,6 +196,7 @@ fn run_loop(runs: u64, events_max: u64, jobs: Option<usize>, log: &PathBuf, stop
         .map(|_| {
             let (seeds, next, progress, failures) =
                 (seeds.clone(), next.clone(), progress.clone(), failures.clone());
+            let target = target.clone();
             std::thread::spawn(move || {
                 loop {
                     if progress.stop.load(Ordering::Relaxed) {
@@ -158,7 +205,8 @@ fn run_loop(runs: u64, events_max: u64, jobs: Option<usize>, log: &PathBuf, stop
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&seed) = seeds.get(i as usize) else { break };
                     let t = Instant::now();
-                    let outcome = run_seed(&Options { seed, events_max, verbose: false }, |_| {});
+                    let (outcome, kept) =
+                        run_seed(&target, &Options { seed, events_max, verbose: false }, |_| {});
                     if let Outcome::Passed(s) = &outcome {
                         progress.rounds.fetch_add(s.rounds, Ordering::Relaxed);
                     } else {
@@ -166,7 +214,7 @@ fn run_loop(runs: u64, events_max: u64, jobs: Option<usize>, log: &PathBuf, stop
                         failures
                             .lock()
                             .unwrap()
-                            .push((seed, report(seed, events_max, &outcome, t.elapsed())));
+                            .push((seed, report(seed, events_max, &outcome, kept.as_deref(), t.elapsed())));
                         if stop_on_failure {
                             progress.stop.store(true, Ordering::Relaxed);
                         }

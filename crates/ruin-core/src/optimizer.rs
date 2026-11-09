@@ -39,6 +39,10 @@ pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
 /// MySQL refuses to change the type of a column on either side of a foreign key. Where the
 /// dialect changes keys in place, every foreign key touching such a key is recreated around the
 /// change. (Table rebuilds recreate their keys anyway, and are left alone.)
+///
+/// Where a foreign key needs an index over its own columns (`Dialect::foreign_keys_need_an_index`,
+/// MySQL: `Cannot drop index ...: needed in a foreign key constraint`), dropping the last index
+/// covering a key's columns recreates that key too.
 pub struct RecreateForeignKeysAroundKeyChanges;
 
 impl OptimizerRule for RecreateForeignKeysAroundKeyChanges {
@@ -71,7 +75,17 @@ impl OptimizerRule for RecreateForeignKeysAroundKeyChanges {
                 _ => {}
             }
         }
-        if keys.is_empty() && retyped.is_empty() {
+        // Indexes dropped, by table: on engines where a foreign key needs one, the referencing
+        // side depends on them too.
+        let mut dropped_indexes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if ctx.dialect.foreign_keys_need_an_index() {
+            for op in &ops {
+                if let LogicalOp::DropIndex { table, index, .. } = op {
+                    dropped_indexes.entry(table.clone()).or_default().insert(index.name.clone());
+                }
+            }
+        }
+        if keys.is_empty() && retyped.is_empty() && dropped_indexes.is_empty() {
             return Ok(LogicalPlan::from_ops(ops));
         }
         // Tables whose foreign keys are handled wholesale: created, dropped or rebuilt.
@@ -96,9 +110,25 @@ impl OptimizerRule for RecreateForeignKeysAroundKeyChanges {
                 let touches = |set: &BTreeSet<(String, String)>, t: &str, cols: &[String]| {
                     cols.iter().any(|c| set.contains(&(t.to_string(), c.clone())))
                 };
+                // The last index over the key's own columns is dropped: none of the table's other
+                // indexes, unique constraints or primary key starts with them.
+                let loses_its_index = dropped_indexes.get(name).is_some_and(|dropped| {
+                    let covers = |cols: &[String]| cols.starts_with(&fk.columns);
+                    let any_dropped_covers =
+                        table.indexes.values().any(|i| dropped.contains(&i.name) && covers(&i.columns()));
+                    let others_cover = table
+                        .indexes
+                        .values()
+                        .filter(|i| !dropped.contains(&i.name) && i.using.is_btree())
+                        .any(|i| covers(&i.columns()))
+                        || table.uniques.values().any(|u| covers(&u.columns))
+                        || table.primary_key.as_ref().is_some_and(|pk| covers(&pk.columns));
+                    any_dropped_covers && !others_cover
+                });
                 let depends = touches(&keys, &fk.ref_table, &fk.ref_columns)
                     || touches(&retyped, &fk.ref_table, &fk.ref_columns)
-                    || touches(&retyped, name, &fk.columns);
+                    || touches(&retyped, name, &fk.columns)
+                    || loses_its_index;
                 let drop = LogicalOp::DropForeignKey { table: name.clone(), fk: fk.clone() };
                 if !depends || !ctx.dialect.supports_in_place(&drop, ctx.current) {
                     continue;
@@ -1174,6 +1204,8 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         // A foreign key may rely on an index of its table over its columns (MySQL refuses to drop
         // that index while the key exists): drop the key first.
         (DropForeignKey { .. }, DropIndex { .. } | DropUnique { .. }) => true,
+        // ...and adds it back once the index is gone (the engine makes its own).
+        (DropIndex { table: a, .. }, AddForeignKey { table: b, .. }) => a == b,
         // Replacing a unique constraint with the same name.
         (DropUnique { unique: old, .. }, AddUnique { unique: new, .. }) => old.name == new.name,
         (AddColumn { .. } | AlterColumn { .. }, AddUnique { .. }) => true,
