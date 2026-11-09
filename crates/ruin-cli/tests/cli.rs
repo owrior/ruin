@@ -546,6 +546,42 @@ fn config_urls_read_environment_variables() {
     assert!(out.status.success(), "{}", stderr(&out));
 }
 
+/// A URL that is all `${VAR}` hides the engine where the variable isn't set (CI, a laptop
+/// without secrets): `dialect` on the environment, or `--dialect`, says which rules to check.
+#[test]
+fn validate_takes_the_engine_from_config_or_flag_when_the_url_hides_it() {
+    let schema =
+        "table \"t\" {\n  column \"id\" { type = int }\n  primary_key { columns = [column.id] }\n}\n";
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ruin"))
+            .args(args)
+            .current_dir(dir)
+            .env_remove("RUIN_HIDDEN_URL")
+            .output()
+            .unwrap()
+    };
+    let hidden = "[env.dev]\nurl = \"${RUIN_HIDDEN_URL}\"\nschema = \"schema\"\n";
+    let dir = project("validate-hidden", hidden, schema);
+    let out = run(&dir, &["validate"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("engine rules skipped") && text.contains("--dialect"), "{text}");
+    let text = String::from_utf8_lossy(&run(&dir, &["validate", "--dialect", "sqlite"]).stdout).to_string();
+    assert!(text.contains("Schema is valid for sqlite"), "{text}");
+
+    let configured = format!("{hidden}dialect = \"sqlite\"\n");
+    let dir = project("validate-configured", &configured, schema);
+    let text = String::from_utf8_lossy(&run(&dir, &["validate"]).stdout).to_string();
+    assert!(text.contains("Schema is valid for sqlite"), "{text}");
+
+    // A URL that says the engine must agree with `dialect`.
+    let clash = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\ndialect = \"postgres\"\n";
+    let dir = project("validate-clash", clash, schema);
+    let out = run(&dir, &["validate"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("dialect is postgres but its url is a sqlite url"), "{}", stderr(&out));
+}
+
 #[test]
 fn apply_without_a_terminal_refuses_instead_of_waiting() {
     let dir = project(

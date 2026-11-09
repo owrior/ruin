@@ -140,7 +140,12 @@ enum Command {
         force: bool,
     },
     /// Check schema files for errors without touching a database.
-    Validate,
+    Validate {
+        /// The engine whose rules to check, optionally with a version (`sqlite`, `postgres@14`):
+        /// for when the URL doesn't say (it comes from an unset environment variable).
+        #[arg(long)]
+        dialect: Option<String>,
+    },
     /// Show every feature's value in every environment, and migrations in progress.
     ///
     /// Applications read the values applied to their database from its `_ruin_features` table;
@@ -293,6 +298,11 @@ struct EnvConfig {
     /// `--allow-destructive`, and lifecycle features walk through the stages they are behind.
     #[serde(default)]
     disposable: bool,
+    /// The engine, for commands that don't connect (`validate`) when `url` doesn't say: a URL
+    /// that is all `${VAR}`, unset where validation runs. Optionally with a version
+    /// (`postgres@14`). If the URL does say, the two must agree.
+    #[serde(default)]
+    dialect: Option<String>,
     /// Lets each checkout's `ruin.local.toml` mark this environment disposable. Without it, the
     /// local file can't, so a stray local file never makes a shared database disposable.
     #[serde(default)]
@@ -1602,25 +1612,45 @@ fn main() -> Result<()> {
             )?;
         }
 
-        Command::Validate => {
+        Command::Validate { dialect: flag } => {
             let desired = cli.desired()?;
-            // The engine's rules (name clashes, identifier lengths) need to know the engine, which
-            // the URL says; no connection is made.
-            // A `${VAR}` that isn't set here (no secrets on this machine) only costs the engine
-            // rules when the scheme itself comes from the variable.
+            // The engine's rules (name clashes, identifier lengths) need to know the engine: from
+            // --dialect, else the URL's scheme, else the environment's `dialect`. No connection is
+            // made. A `${VAR}` that isn't set here (no secrets on this machine) hides the scheme
+            // only when the whole URL comes from the variable.
+            let env = if cli.url.is_some() { None } else { cli.env_config()? };
             let url = match &cli.url {
                 Some(url) => Some(url.clone()),
-                None => cli
-                    .env_config()?
-                    .map(|e| e.resolved_url(cli.env_name()).unwrap_or_else(|_| e.url.clone())),
-            };
-            let dialect = match url.as_deref() {
-                Some(url) if url.starts_with("${") => {
-                    println!("Note: the url comes from an unset environment variable; engine rules skipped.");
-                    None
+                None => {
+                    env.as_ref().map(|e| e.resolved_url(cli.env_name()).unwrap_or_else(|_| e.url.clone()))
                 }
+            };
+            let configured = env.as_ref().and_then(|e| e.dialect.clone());
+            let from_url = match url.as_deref() {
+                Some(url) if url.starts_with("${") => None,
                 Some(url) => Some(registry::dialect_for_url(url)?),
                 None => None,
+            };
+            if let (Some(u), Some(c)) = (&from_url, &configured) {
+                let named = registry::dialect(c)?;
+                if named.name() != u.name() {
+                    bail!("the environment's dialect is {} but its url is a {} url", named.name(), u.name());
+                }
+            }
+            let dialect = match (flag, from_url, configured) {
+                (Some(spec), _, _) => Some(registry::dialect(spec)?),
+                (None, Some(d), _) => Some(d),
+                (None, None, Some(spec)) => Some(registry::dialect(&spec)?),
+                (None, None, None) => {
+                    if url.is_some() {
+                        println!(
+                            "Note: the url comes from an unset environment variable, so it doesn't say which \
+                             engine; engine rules skipped (set `dialect = \"...\"` on the environment in \
+                             ruin.toml, or pass --dialect)."
+                        );
+                    }
+                    None
+                }
             };
             match &dialect {
                 Some(dialect) => ruin_core::validate::validate_for(&desired.schema, dialect.as_ref())?,
@@ -1644,7 +1674,7 @@ fn main() -> Result<()> {
                 }
                 None => println!(
                     "Schema is valid: {} table(s). Engine-specific rules (name clashes, identifier length) \
-                     were not checked: pass --url or define an environment to check them.",
+                     were not checked: pass --dialect or --url, or define an environment, to check them.",
                     desired.schema.tables.len()
                 ),
             }

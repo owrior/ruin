@@ -538,8 +538,8 @@ migrated v1 -> v2 with `ruin apply`; feedback 2026-11-09). Ahead of step 2, in t
    table's key is the rowid. Before, a rowid table without an `INTEGER PRIMARY KEY` got new
    rowids, and anything holding them (an FTS5 external-content index, the application) silently
    pointed at the wrong rows.
-2. **`validate` without a resolvable URL**: run the engine rules when the engine is known
-   otherwise (a `dialect` key in `ruin.toml`, or `--dialect`).
+2. ~~**`validate` without a resolvable URL**~~ Done: `validate --dialect`, or `dialect = "..."` on
+   the environment in `ruin.toml` (it must agree with the URL when the URL says).
 3. **FTS5 and R-tree tables.** `CREATE VIRTUAL TABLE ... USING fts5(..., content=foods,
    content_rowid=fdc_id, tokenize='trigram')` fails to parse (key=value options; a comment in
    the stored definition), and the shadow tables come out inconsistently (`_data` and
