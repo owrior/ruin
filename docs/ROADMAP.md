@@ -545,9 +545,9 @@ migrated v1 -> v2 with `ruin apply`; feedback 2026-11-09). Ahead of step 2, in t
    external-content index is created after its table and filled, and `validate` checks the
    content table and its columns. A rebuild of the content table keeps rowids (item 1), so the
    index stays valid.
-4. **`apply --no-state`**: for databases built from scratch and shipped (ruin never runs on
-   them again), leave no `_ruin_meta` / `_ruin_features` behind. It refuses with lifecycle
-   features, which need the state.
+4. ~~**`apply --no-state`**~~ Done: removes `_ruin_meta` and `_ruin_features` after the
+   apply, for databases built from scratch and shipped; refused with lifecycle features or data
+   steps, which need them.
 5. **Data tools** ([`design/data-tools.md`](design/data-tools.md)): `ruin data diff A B` (rows
    matched by key, or as a multiset with surrogate ids ignored; counts per table and column with
    examples; JSON; exit 1 on differences), then `assert` blocks with `ruin check` (queries that

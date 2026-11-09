@@ -1976,3 +1976,34 @@ table "user_profiles" {
     assert!(written.contains("column \"bio\" {\n    type = text\n  }"), "{written}");
     assert!(ok(&dir, &["plan"]).contains("No changes"));
 }
+
+/// A database built from scratch and shipped keeps none of ruin's tables (reported from real
+/// use: nible dropped them by hand); planning against it still works.
+#[test]
+fn apply_no_state_leaves_no_bookkeeping() {
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n";
+    let dir = project("no-state", toml, ONE_TABLE);
+    let out = ok(&dir, &["apply", "--auto-approve", "--no-state"]);
+    assert!(out.contains("Removed ruin's own tables"), "{out}");
+    let conn = rusqlite::Connection::open(dir.join("dev.db")).unwrap();
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(names, ["t"]);
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}");
+
+    // Data steps run once, which needs the record.
+    std::fs::write(dir.join("schema/s.hcl"), format!("{ONE_TABLE}{RETIRE_STEP}")).unwrap();
+    let out = ruin(&dir, &["apply", "--auto-approve", "--no-state"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("data step retire"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

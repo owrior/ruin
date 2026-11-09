@@ -89,6 +89,12 @@ enum Command {
         plan: Option<PathBuf>,
         #[command(flatten)]
         flags: ApplyFlags,
+        /// Leave none of ruin's own tables (`_ruin_meta`, `_ruin_features`) in the database:
+        /// for a database built from scratch and shipped (inside an app, say), which ruin never
+        /// applies to again. Refused when the schema has lifecycle features or data steps, which
+        /// need what those tables record.
+        #[arg(long)]
+        no_state: bool,
     },
     /// Print the live database schema as HCL.
     ///
@@ -1563,8 +1569,33 @@ fn main() -> Result<()> {
             }
         }
 
-        Command::Apply { plan: plan_file, flags } => {
-            run_apply(&cli, plan_file.as_deref(), flags, "ruin apply")?;
+        Command::Apply { plan: plan_file, flags, no_state } => {
+            if *no_state {
+                let desired = cli.desired()?;
+                if let Some((name, _)) =
+                    desired.features.iter().find(|(_, v)| matches!(v, FeatureValue::Stage(_)))
+                {
+                    bail!(
+                        "--no-state: lifecycle feature {name} needs the stages ruin records in the database; \
+                         apply without --no-state"
+                    );
+                }
+                if let Some(step) = desired.schema.steps.keys().next() {
+                    bail!(
+                        "--no-state: data step {step} runs once, which ruin records in the database; apply \
+                         without --no-state"
+                    );
+                }
+            }
+            let applied = run_apply(&cli, plan_file.as_deref(), flags, "ruin apply")?;
+            if *no_state && matches!(applied, Applied::Done | Applied::NoChanges) {
+                let mut db = connect(&cli.url()?)?;
+                db.execute_script("DROP TABLE IF EXISTS _ruin_meta")?;
+                db.execute_script("DROP TABLE IF EXISTS _ruin_features")?;
+                println!(
+                    "Removed ruin's own tables (--no-state): the database holds only the schema's objects."
+                );
+            }
         }
 
         Command::Dump { check, data } => {
@@ -3091,7 +3122,7 @@ mod tests {
     #[test]
     fn allow_destructive_optionally_names_features() {
         let parse = |args: &[&str]| match cli(args).command {
-            Command::Apply { plan, flags } => (plan, flags.allow_destructive),
+            Command::Apply { plan, flags, .. } => (plan, flags.allow_destructive),
             _ => unreachable!(),
         };
         assert_eq!(parse(&["apply"]), (None, None));
