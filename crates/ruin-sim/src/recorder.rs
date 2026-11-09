@@ -1,18 +1,47 @@
 //! A `Database` that records the statements of every plan it executes, so the simulator can
-//! assert that what ruin runs is exactly what the plan showed.
+//! assert that what ruin runs is exactly what the plan showed. With a [`Between`] hook it runs
+//! the plan one commit unit at a time and lets the application write in between, as a live
+//! application would.
 
 use ruin_core::steps::StepUnit;
-use ruin_core::{Database, Dialect, ExecReport, PhysicalPlan, Result, Schema};
+use ruin_core::{Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema};
+
+/// Application writes made while a plan runs, at the points where nothing of the plan is open.
+pub trait Between {
+    /// Called after a commit unit ended with statement `after`; the plan continues after it.
+    fn between(&mut self, db: &mut dyn Database, after: &str) -> std::result::Result<(), String>;
+}
 
 pub struct Recorder<'a> {
     inner: &'a mut dyn Database,
+    between: Option<&'a mut dyn Between>,
     pub executed: Vec<String>,
+    /// The application write that failed between two statements, if one did.
+    pub write_error: Option<String>,
 }
 
 impl<'a> Recorder<'a> {
-    pub fn new(inner: &'a mut dyn Database) -> Self {
-        Recorder { inner, executed: Vec::new() }
+    pub fn new(inner: &'a mut dyn Database, between: Option<&'a mut dyn Between>) -> Self {
+        Recorder { inner, between, executed: Vec::new(), write_error: None }
     }
+}
+
+/// A plan split where it commits: each statement where DDL isn't transactional (MySQL), else
+/// each run of transactional statements and each statement that runs outside a transaction
+/// (Postgres' concurrent index builds, batched backfills). Executing the units in order is
+/// executing the plan.
+pub fn commit_units(plan: &PhysicalPlan, transactional_ddl: bool) -> Vec<PhysicalPlan> {
+    let mut units: Vec<PhysicalPlan> = Vec::new();
+    let mut joinable = false;
+    for step in &plan.steps {
+        let joins = transactional_ddl && step.transactional;
+        match units.last_mut() {
+            Some(unit) if joins && joinable => unit.steps.push(step.clone()),
+            _ => units.push(PhysicalPlan { dialect: plan.dialect.clone(), steps: vec![step.clone()] }),
+        }
+        joinable = joins;
+    }
+    units
 }
 
 impl Database for Recorder<'_> {
@@ -27,7 +56,25 @@ impl Database for Recorder<'_> {
     }
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport> {
         self.executed.extend(plan.steps.iter().map(|s| s.sql.clone()));
-        self.inner.execute(plan)
+        let Some(between) = self.between.as_mut() else {
+            return self.inner.execute(plan);
+        };
+        let units = commit_units(plan, self.inner.dialect().capabilities().transactional_ddl);
+        let mut report = ExecReport::default();
+        for (i, unit) in units.iter().enumerate() {
+            if i > 0 {
+                let after = &units[i - 1].steps.last().expect("units aren't empty").sql;
+                if let Err(e) = between.between(&mut *self.inner, after) {
+                    self.write_error = Some(e);
+                    return Err(Error::Database("an application write failed between statements".into()));
+                }
+            }
+            let r = self.inner.execute(unit)?;
+            report.rows += r.rows;
+            report.batches += r.batches;
+            report.steps.extend(r.steps);
+        }
+        Ok(report)
     }
     fn execute_script(&mut self, sql: &str) -> Result<()> {
         self.inner.execute_script(sql)
@@ -55,5 +102,34 @@ impl Database for Recorder<'_> {
     }
     fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
         self.inner.read_roles(managed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruin_core::{Step, StepKind};
+
+    fn step(sql: &str, transactional: bool) -> Step {
+        Step {
+            node: Default::default(),
+            sql: sql.into(),
+            transactional,
+            kind: StepKind::Exec,
+            locks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn units_split_where_the_plan_commits() {
+        let plan = PhysicalPlan {
+            dialect: "x".into(),
+            steps: vec![step("a", true), step("b", true), step("c", false), step("d", true)],
+        };
+        let sqls = |units: Vec<PhysicalPlan>| -> Vec<Vec<String>> {
+            units.into_iter().map(|u| u.steps.into_iter().map(|s| s.sql).collect()).collect()
+        };
+        assert_eq!(sqls(commit_units(&plan, true)), [vec!["a", "b"], vec!["c"], vec!["d"]]);
+        assert_eq!(sqls(commit_units(&plan, false)), [vec!["a"], vec!["b"], vec!["c"], vec!["d"]]);
     }
 }

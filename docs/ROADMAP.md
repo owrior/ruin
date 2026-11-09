@@ -531,6 +531,32 @@ Coverage: what ruin refuses or defers today, plus two more engines (decided 2026
 7. Per-dialect options and the `dialect {}` block, MySQL table options, and MariaDB as its own
    dialect.
 
+From real use (nible: a small SQLite database built by scripts and shipped inside an app,
+migrated v1 -> v2 with `ruin apply`; feedback 2026-11-09). Ahead of step 2, in this order:
+
+1. **SQLite rebuilds keep rowids.** A rebuild copies columns only, so a rowid table without an
+   `INTEGER PRIMARY KEY` gets new rowids: anything holding them (an FTS5 external-content index,
+   the application) silently points at the wrong rows. Copy `rowid` too.
+2. **`validate` without a resolvable URL**: run the engine rules when the engine is known
+   otherwise (a `dialect` key in `ruin.toml`, or `--dialect`).
+3. **FTS5 and R-tree tables.** `CREATE VIRTUAL TABLE ... USING fts5(..., content=foods,
+   content_rowid=fdc_id, tokenize='trigram')` fails to parse (key=value options; a comment in
+   the stored definition), and the shadow tables come out inconsistently (`_data` and
+   `_docsize` as ordinary managed tables). A virtual table becomes one object, with its
+   definition passed through and its shadow tables hidden. ruin knows its backing table
+   (`content=`) and notes on any rebuild of it that the index reads by rowid. ruin doesn't
+   manage the sync (nible's scripts run `'rebuild'`).
+4. **`apply --no-state`**: for databases built from scratch and shipped (ruin never runs on
+   them again), leave no `_ruin_meta` / `_ruin_features` behind. It refuses with lifecycle
+   features, which need the state.
+5. **Data tools** ([`design/data-tools.md`](design/data-tools.md)): `ruin data diff A B` (rows
+   matched by key, or as a multiset with surrogate ids ignored; counts per table and column with
+   examples; JSON; exit 1 on differences), then `assert` blocks with `ruin check` (queries that
+   must return no rows, or a pinned `expect = N`; `--list --json` so other test suites share
+   the rules), then `ruin fingerprint` (order-independent data and schema hashes per table).
+6. **`COLLATE` on columns** (`COLLATE NOCASE` on SQLite, collations elsewhere): folded into
+   coverage step 2.
+
 In parallel: simulation testing (`ruin-sim`, design in
 [`design/simulation.md`](design/simulation.md)), seeded randomized runs asserting ruin's
 invariants on SQLite, Postgres and MySQL; next for it are concurrent application writes

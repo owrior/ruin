@@ -18,6 +18,11 @@ struct Cli {
     /// `mysql://...`); each seed creates its own database, dropped unless the seed fails.
     #[arg(long, global = true, env = "RUIN_SIM_URL")]
     url: Option<String>,
+    /// Application writer threads running during every apply, each on its own connection
+    /// (servers only). They write during statements, not only between them; what lands when
+    /// varies, so a failure may need a few reruns of its seed.
+    #[arg(long, global = true, default_value_t = 0)]
+    threads: usize,
     #[command(subcommand)]
     command: Command,
 }
@@ -60,8 +65,12 @@ enum Command {
 
 const SMOKE_SEEDS: u64 = 12;
 
+/// `--threads`, for replay commands.
+static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn main() {
     let cli = Cli::parse();
+    THREADS.store(cli.threads, Ordering::Relaxed);
     let looping = matches!(cli.command, Command::Loop { .. });
     // Failures are reported by the simulator; in a loop, crashes are too (their message is
     // caught), so the progress line isn't interrupted by panic output.
@@ -78,7 +87,7 @@ fn main() {
                 eprintln!("ruin-sim: not a seed: {seed} (a number or a commit hash)");
                 std::process::exit(2);
             };
-            let opts = Options { seed, events_max, verbose };
+            let opts = Options { seed, events_max, verbose, threads: cli.threads };
             let started = Instant::now();
             let (outcome, kept) = run_seed(&target, &opts, |swarm| {
                 eprintln!("SEED={seed} commit={COMMIT} on {} {swarm}", target.describe())
@@ -90,8 +99,11 @@ fn main() {
             let mut worst = 0;
             for seed in 1..=SMOKE_SEEDS {
                 let started = Instant::now();
-                let (outcome, kept) =
-                    run_seed(&target, &Options { seed, events_max: 60, verbose: false }, |_| {});
+                let (outcome, kept) = run_seed(
+                    &target,
+                    &Options { seed, events_max: 60, verbose: false, threads: cli.threads },
+                    |_| {},
+                );
                 println!("{}", report(seed, 60, &outcome, kept.as_deref(), started.elapsed()));
                 worst = worst.max(outcome.exit_code());
             }
@@ -131,11 +143,15 @@ fn logged_seeds(text: &str) -> Vec<u64> {
 fn report(seed: u64, events_max: u64, outcome: &Outcome, kept: Option<&str>, took: Duration) -> String {
     let ms = took.as_millis();
     let kept = kept.map(|db| format!("\ndatabase kept for inspection: {db}")).unwrap_or_default();
-    let replay_url = if kept.is_empty() { "" } else { " --url $RUIN_SIM_URL" };
+    let mut replay_url = if kept.is_empty() { String::new() } else { " --url $RUIN_SIM_URL".to_string() };
+    let threads = THREADS.load(Ordering::Relaxed);
+    if threads > 0 {
+        replay_url.push_str(&format!(" --threads {threads}"));
+    }
     match outcome {
         Outcome::Passed(s) => format!(
-            "ok   seed={seed} rounds={} applies={} refused={} statements={} rows={} ({ms} ms)",
-            s.rounds, s.applies, s.reverted, s.statements, s.rows_written
+            "ok   seed={seed} rounds={} applies={} refused={} statements={} rows={} during_apply={} ({ms} ms)",
+            s.rounds, s.applies, s.reverted, s.statements, s.rows_written, s.concurrent_writes
         ),
         Outcome::Incorrect(f) => format!(
             "FAIL seed={seed} commit={COMMIT} round={} check: {}\n{}{kept}\nreplay: cargo run -p ruin-sim --{replay_url} run {seed} --events-max {} --verbose",
@@ -152,6 +168,7 @@ struct Progress {
     done: AtomicU64,
     failed: AtomicU64,
     rounds: AtomicU64,
+    during: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -164,6 +181,7 @@ fn run_loop(
     log: &PathBuf,
     stop_on_failure: bool,
 ) -> i32 {
+    let threads = THREADS.load(Ordering::Relaxed);
     let jobs =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1);
     // Seeds are drawn outside the simulation, from the clock; each run is then fully determined.
@@ -181,6 +199,7 @@ fn run_loop(
         done: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         rounds: AtomicU64::new(0),
+        during: AtomicU64::new(0),
         stop: AtomicBool::new(false),
     });
     let failures: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -206,9 +225,10 @@ fn run_loop(
                     let Some(&seed) = seeds.get(i as usize) else { break };
                     let t = Instant::now();
                     let (outcome, kept) =
-                        run_seed(&target, &Options { seed, events_max, verbose: false }, |_| {});
+                        run_seed(&target, &Options { seed, events_max, verbose: false, threads }, |_| {});
                     if let Outcome::Passed(s) = &outcome {
                         progress.rounds.fetch_add(s.rounds, Ordering::Relaxed);
+                        progress.during.fetch_add(s.concurrent_writes, Ordering::Relaxed);
                     } else {
                         progress.failed.fetch_add(1, Ordering::Relaxed);
                         failures
@@ -268,8 +288,9 @@ fn run_loop(
     }
     let (done, failed) = (progress.done.load(Ordering::Relaxed), progress.failed.load(Ordering::Relaxed));
     eprintln!(
-        "{done} seeds, {failed} failed, {} rounds in {:.1}s{}",
+        "{done} seeds, {failed} failed, {} rounds, {} writes during applies, in {:.1}s{}",
         progress.rounds.load(Ordering::Relaxed),
+        progress.during.load(Ordering::Relaxed),
         started.elapsed().as_secs_f64(),
         if failed > 0 { format!("; failing seeds appended to {}", log.display()) } else { String::new() }
     );

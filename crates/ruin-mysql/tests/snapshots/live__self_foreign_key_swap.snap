@@ -1,0 +1,40 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (self_foreign_key_swap))"
+---
+#0 ~ rename column nodes.parent_id -> old_parent_id
+      lock: ALGORITHM=INPLACE on nodes: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
+#1 - drop foreign key nodes_parent_fk on nodes(old_parent_id) -> nodes  (after #0)
+      lock: ALGORITHM=INPLACE on nodes: reads and writes wait, briefly
+#2 - drop index nodes_label on nodes  (after #0, #1)
+      lock: ALGORITHM=INPLACE on nodes: reads and writes wait, briefly
+#3 + add column nodes.owner_id  (after #0)
+      owner_id bigint
+      lock: ALGORITHM=INSTANT on nodes: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+#4 + add foreign key nodes_owner_fk on nodes(owner_id) -> nodes(id)  (after #0, #3, #2)
+      lock: ALGORITHM=COPY, LOCK=SHARED on nodes: writes wait while it rewrites nodes (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
+
+Linked steps:
+  drop foreign key nodes_parent_fk on nodes(old_parent_id) -> nodes (#1)
+      the index MySQL created for the key is dropped with it, if it exists (left behind, it would read as an index the schema doesn't declare)
+
+Plan: 2 to add, 1 to change, 2 to destroy.
+
+-- #0
+ALTER TABLE `nodes` RENAME COLUMN `parent_id` TO `old_parent_id`;
+
+-- #1
+ALTER TABLE `nodes` DROP FOREIGN KEY `nodes_parent_fk`;
+SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'nodes' AND INDEX_NAME = 'nodes_parent_fk') > 0, 'DROP INDEX `nodes_parent_fk` ON `nodes`', 'DO 0');
+PREPARE ruin_ddl FROM @ruin_ddl;
+EXECUTE ruin_ddl;
+DEALLOCATE PREPARE ruin_ddl;
+
+-- #2
+DROP INDEX `nodes_label` ON `nodes`;
+
+-- #3
+ALTER TABLE `nodes` ADD COLUMN `owner_id` BIGINT;
+
+-- #4
+ALTER TABLE `nodes` ADD CONSTRAINT `nodes_owner_fk` FOREIGN KEY (`owner_id`) REFERENCES `nodes` (`id`) ON DELETE SET NULL;

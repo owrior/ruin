@@ -8,8 +8,8 @@ use ruin_mysql::MysqlDialect;
 
 fn run(name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name);
-    let mut from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
-    let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
+    let mut from = ruin_hcl::parse_path(&ruin_testkit::schema_file(&dir, "from", "mysql")).unwrap();
+    let to = ruin_hcl::parse_path(&ruin_testkit::schema_file(&dir, "to", "mysql")).unwrap();
     // `from`'s data blocks stand for the rows already there, as in `ruin diff`.
     ruin_core::data::assume_applied(&mut from, &to).unwrap();
     let dialect = MysqlDialect::default();

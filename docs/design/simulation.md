@@ -55,6 +55,8 @@ checks, references to existing parents).
   - re-planning after apply shows no changes;
   - every row equals the model's.
 - **Workload round**: inserts, updates and deletes; rows equal the model's after.
+- **During an apply** (servers): application writes valid under both schemas at each commit
+  point of the plan; all succeed, and rows equal the model's after.
 - **Saved plan round**: a saved plan is accepted by an unchanged database and refused
   ("stale") once a table appears behind it.
 
@@ -71,6 +73,9 @@ checks, references to existing parents).
   the simulator against it.
 
 ## Found so far
+
+The full ledger, with how hard each was to find without the simulator, is
+[`../sim-findings.md`](../sim-findings.md).
 
 - **Pre-checks skip constraints on columns the plan adds.** A new column with a constant
   default, on a table with rows, under a unique index (every row gets the same value) or a
@@ -95,16 +100,23 @@ Postgres and MySQL run now (`--url`); the seed fixes everything ruin is given, t
 servers themselves aren't deterministic.
 
 1. Concurrent application transactions during apply. Two levels:
-   - *Interleaved at statement boundaries* (deterministic): the recording `Database` runs a
-     batch of seeded application writes from a second connection between plan statements
-     where the engine lets them through (Postgres and MySQL; between a plan's non-transactional
-     steps, e.g. concurrent index builds and batched backfills), and the model applies them.
-     Asserts: writes the plan's lock claims say can proceed do proceed; rows are never lost or
-     corrupted by a rebuild or backfill racing them; sync triggers keep old and new columns
-     equal.
-   - *Truly concurrent* (not deterministic): application threads writing continuously while
-     the apply runs, checking afterwards against a log of acknowledged writes; failures report
-     the seed and are re-run several times.
+   - *Interleaved at commit points* (deterministic, **done**): on servers the recorder runs a
+     plan one commit unit at a time (each statement on MySQL; each run of transactional
+     statements, and each non-transactional statement, on Postgres) and the application writes
+     in between: seeded inserts, updates and deletes valid under both the old and the new schema
+     (shared columns only; values within both schemas' checks and foreign keys; no inserts where
+     a column only one schema has needs a value). Asserts: every such write succeeds whatever
+     intermediate state the plan is in, and afterwards the rows equal the model's (a write lost
+     or altered by a copy, or a default set after its column was added, fails). Swarm option
+     `concurrent_writes_max` (0 turns it off for a run). Next at this level: writes between a
+     batched backfill's batches.
+   - *Truly concurrent* (`--threads N`, **done**, not deterministic): N writer threads, each on
+     its own connection, write continuously during every apply, so writes land during statements,
+     not only between them. Each thread owns the rows with `id % N == k`, so the outcome doesn't
+     depend on how they interleave; afterwards their rows go into the model and must equal the
+     database's. Deadlocks and lock timeouts are retried, and any other rejection of a valid write
+     fails the run. A failure may need a few reruns of its seed. Next at this level: asserting the
+     lock claims (writes the plan says can proceed don't block).
 2. Lifecycle features: expand/migrate/contract moves (advance, set, walk, finish) with old-
    and new-version application writers that must keep working at every stage.
 3. Crash injection: stop after statement k; on transactional engines the database must be the

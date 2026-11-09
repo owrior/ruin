@@ -12,6 +12,9 @@ use ruin_core::{
     Schema, StepKind, Table, plan,
 };
 
+mod concurrent;
+pub mod threads;
+
 use crate::prng::{Prng, ratio};
 use crate::recorder::Recorder;
 
@@ -28,6 +31,8 @@ pub struct Options {
     pub seed: u64,
     pub events_max: u64,
     pub verbose: bool,
+    /// Writer threads running during every apply (servers; 0 for none). Not deterministic.
+    pub threads: usize,
 }
 
 /// What a run did, for the summary line.
@@ -38,6 +43,8 @@ pub struct Summary {
     pub reverted: u64,
     pub statements: u64,
     pub rows_written: u64,
+    /// Application writes made while plans ran.
+    pub concurrent_writes: u64,
     pub log: Vec<String>,
 }
 
@@ -107,6 +114,9 @@ struct Swarm {
     tables_target: usize,
     rows_per_table_max: u64,
     edits_per_round_max: u64,
+    /// Application writes at each point a plan commits and continues, at most (servers only;
+    /// 0 turns them off for the run).
+    concurrent_writes_max: u64,
 }
 
 impl Swarm {
@@ -121,8 +131,9 @@ impl Swarm {
             round_weights,
             edit_weights,
             tables_target: prng.range_inclusive(1, 6) as usize,
-            rows_per_table_max: prng.int_skewed(6),
-            edits_per_round_max: prng.range_inclusive(1, 4),
+            rows_per_table_max: prng.int_skewed(8),
+            edits_per_round_max: prng.range_inclusive(1, 8),
+            concurrent_writes_max: if prng.chance(ratio(1, 4)) { 0 } else { prng.range_inclusive(1, 16) },
         }
     }
 
@@ -137,12 +148,13 @@ impl Swarm {
                 .join(" ")
         };
         format!(
-            "rounds[{}] edits[{}] tables_target={} rows_max={} edits_per_round_max={}",
+            "rounds[{}] edits[{}] tables_target={} rows_max={} edits_per_round_max={} concurrent_writes_max={}",
             named(RoundKind::ALL.iter().map(|k| format!("{k:?}")).collect(), &self.round_weights),
             named(EditKind::ALL.iter().map(|k| format!("{k:?}")).collect(), &self.edit_weights),
             self.tables_target,
             self.rows_per_table_max,
             self.edits_per_round_max,
+            self.concurrent_writes_max,
         )
     }
 }
@@ -187,6 +199,9 @@ pub struct Sim<'a> {
     round: u64,
     verbose: bool,
     summary: Summary,
+    threads: usize,
+    connect: Option<threads::Connect>,
+    seed: u64,
 }
 
 fn fail(round: u64, check: &'static str, detail: String) -> ! {
@@ -194,7 +209,7 @@ fn fail(round: u64, check: &'static str, detail: String) -> ! {
 }
 
 impl<'a> Sim<'a> {
-    pub fn new(db: &'a mut dyn Database, opts: &Options) -> Sim<'a> {
+    pub fn new(db: &'a mut dyn Database, opts: &Options, connect: Option<threads::Connect>) -> Sim<'a> {
         let mut prng = Prng::from_seed(opts.seed);
         let swarm = Swarm::generate(&mut prng);
         let support = db.dialect().index_support();
@@ -209,6 +224,9 @@ impl<'a> Sim<'a> {
             round: 0,
             verbose: opts.verbose,
             summary: Summary::default(),
+            threads: opts.threads,
+            connect,
+            seed: opts.seed,
         }
     }
 
@@ -384,11 +402,69 @@ expected {expected:?} to fail; applied: {r:?}"
             );
         }
 
-        let mut rec = Recorder::new(&mut *self.db);
-        let report = apply(&mut rec, &p).unwrap_or_else(|e| {
+        // On servers, the application keeps writing while the plan runs (SQLite runs a plan in
+        // one transaction: there is no point in between).
+        let old = self.model.schema.clone();
+        // With writer threads, they write instead: during statements, not only between them.
+        let running = match (&self.connect, self.threads) {
+            (Some(connect), n) if n > 0 => Some(threads::spawn(
+                connect,
+                n,
+                self.seed ^ self.round,
+                &old,
+                &cand,
+                self.next_id,
+                self.counter,
+            )),
+            _ => None,
+        };
+        let concurrent =
+            running.is_none() && self.swarm.concurrent_writes_max > 0 && self.db.dialect().name() != "sqlite";
+        let mut writer = concurrent.then(|| concurrent::Writer {
+            prng: &mut self.prng,
+            old: &old,
+            cand: &mut cand,
+            counter: &mut self.counter,
+            next_id: &mut self.next_id,
+            max: self.swarm.concurrent_writes_max,
+            writes: 0,
+            log: Vec::new(),
+            owners: (1, 0),
+            touched: Vec::new(),
+        });
+        let mut rec =
+            Recorder::new(&mut *self.db, writer.as_mut().map(|w| w as &mut dyn crate::recorder::Between));
+        let result = apply(&mut rec, &p);
+        let executed = std::mem::take(&mut rec.executed);
+        let write_error = rec.write_error.take();
+        drop(rec);
+        let (mut writes, mut writes_log) = writer.map(|w| (w.writes, w.log)).unwrap_or_default();
+        if let Some(running) = running {
+            let done = running.finish(&mut cand, &mut self.next_id, &mut self.counter);
+            writes += done.writes;
+            writes_log.extend(done.log);
+            if !done.errors.is_empty() {
+                fail(
+                    self.round,
+                    "application writes valid under both schemas succeed while a plan runs",
+                    format!(
+                        "{description}\nwriter threads: {}\n{}",
+                        done.errors.join("\n"),
+                        p.logical.explain()
+                    ),
+                );
+            }
+        }
+        if let Some(e) = write_error {
+            fail(
+                self.round,
+                "application writes valid under both schemas succeed while a plan runs",
+                format!("{description}\n{e}\n{}", p.logical.explain()),
+            );
+        }
+        let report = result.unwrap_or_else(|e| {
             fail(self.round, "apply", format!("{description}\n{e}\n{}", p.logical.explain()))
         });
-        let executed = rec.executed;
         let planned: Vec<String> = p
             .physical
             .steps
@@ -407,10 +483,21 @@ expected {expected:?} to fail; applied: {r:?}"
         self.summary.statements += planned.len() as u64;
         let _ = report;
 
+        self.summary.concurrent_writes += writes;
+
         self.model = cand;
         self.check_converged(&description);
-        self.check_rows(&description);
-        self.log(format!("r{:<5} edit {description} -> {} statements", self.round, planned.len()));
+        let after = if writes == 0 {
+            description.clone()
+        } else {
+            format!(
+                "{description}\nwith {writes} application writes while it ran; the last:\n{}",
+                writes_log.join("\n")
+            )
+        };
+        self.check_rows(&after);
+        let during = if writes > 0 { format!(", {writes} writes during") } else { String::new() };
+        self.log(format!("r{:<5} edit {description} -> {} statements{during}", self.round, planned.len()));
         if self.verbose {
             for s in &planned {
                 eprintln!("        {s}");

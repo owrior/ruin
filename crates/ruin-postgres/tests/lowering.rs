@@ -8,8 +8,8 @@ use ruin_postgres::PostgresDialect;
 
 fn run(name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name);
-    let mut from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
-    let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
+    let mut from = ruin_hcl::parse_path(&ruin_testkit::schema_file(&dir, "from", "postgres")).unwrap();
+    let to = ruin_hcl::parse_path(&ruin_testkit::schema_file(&dir, "to", "postgres")).unwrap();
     // `from`'s data blocks stand for the rows already there, as in `ruin diff`.
     ruin_core::data::assume_applied(&mut from, &to).unwrap();
     let dialect = PostgresDialect::default();
@@ -198,8 +198,8 @@ fn data_link_prune() {
 #[test]
 fn non_destructive_defers_pruned_rows() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data_link_prune");
-    let mut from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
-    let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
+    let mut from = ruin_hcl::parse_path(&ruin_testkit::schema_file(&dir, "from", "postgres")).unwrap();
+    let to = ruin_hcl::parse_path(&ruin_testkit::schema_file(&dir, "to", "postgres")).unwrap();
     ruin_core::data::assume_applied(&mut from, &to).unwrap();
     let plan = plan(&from, &to, &PostgresDialect::default(), &PlanOptions::non_destructive()).unwrap();
     assert!(!plan.is_destructive(), "{}", plan.logical.explain());
@@ -213,8 +213,8 @@ fn non_destructive_defers_pruned_rows() {
 #[test]
 fn non_destructive_defers_lossy_type_changes() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/narrow_types");
-    let from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
-    let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
+    let from = ruin_hcl::parse_path(&ruin_testkit::schema_file(&dir, "from", "postgres")).unwrap();
+    let to = ruin_hcl::parse_path(&ruin_testkit::schema_file(&dir, "to", "postgres")).unwrap();
     let plan = plan(&from, &to, &PostgresDialect::default(), &PlanOptions::non_destructive()).unwrap();
     assert!(!plan.is_destructive(), "{}", plan.logical.explain());
     let deferred: Vec<String> = plan.deferred.iter().map(ToString::to_string).collect();

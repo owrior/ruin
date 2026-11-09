@@ -59,6 +59,7 @@ pub const FIXTURES: &[&str] = &[
     "rename_table_and_column",
     "rename_table_with_rebuild",
     "rich_indexes",
+    "self_foreign_key_swap",
     "table_merge",
     "table_split",
     "tables_named_like_internals",
@@ -159,7 +160,7 @@ pub fn run_fixture(db: &mut dyn Database, name: &str) -> String {
 
 /// `<stem>.<dialect>.hcl` if the fixture has one (what only that engine supports), else
 /// `<stem>.hcl`.
-fn schema_file(dir: &Path, stem: &str, dialect: &str) -> PathBuf {
+pub fn schema_file(dir: &Path, stem: &str, dialect: &str) -> PathBuf {
     let specific = dir.join(format!("{stem}.{dialect}.hcl"));
     if specific.exists() { specific } else { dir.join(format!("{stem}.hcl")) }
 }
@@ -2547,6 +2548,7 @@ macro_rules! fixture_tests {
             rename_table_and_column,
             rename_table_with_rebuild,
             rich_indexes,
+            self_foreign_key_swap,
             table_merge,
             table_split,
             tables_named_like_internals,

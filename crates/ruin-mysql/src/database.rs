@@ -4,6 +4,18 @@ use ruin_core::steps::StepUnit;
 use ruin_core::{Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema, StepKind, Version};
 
 use crate::dialect::MysqlDialect;
+
+/// Runs every statement of `sql`, failing on the first error. (`query_drop` reports only the
+/// first statement's: dropping its result discards the errors of the rest.)
+fn run_all(conn: &mut impl Queryable, sql: &str) -> std::result::Result<(), mysql::Error> {
+    let mut result = conn.query_iter(sql)?;
+    while let Some(set) = result.iter() {
+        for row in set {
+            row?;
+        }
+    }
+    Ok(())
+}
 use crate::introspect::introspect;
 
 pub struct MysqlDatabase {
@@ -103,7 +115,7 @@ impl Database for MysqlDatabase {
                 ))
             };
             match &step.kind {
-                StepKind::Exec => self.conn.query_drop(&step.sql).map_err(fail)?,
+                StepKind::Exec => run_all(&mut self.conn, &step.sql).map_err(fail)?,
                 StepKind::Batched => loop {
                     self.conn.query_drop(&step.sql).map_err(fail)?;
                     let changed = self.conn.affected_rows();
@@ -127,7 +139,7 @@ impl Database for MysqlDatabase {
     }
 
     fn execute_script(&mut self, sql: &str) -> Result<()> {
-        self.conn.query_drop(sql).map_err(my_err)
+        run_all(&mut self.conn, sql).map_err(my_err)
     }
 
     fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {

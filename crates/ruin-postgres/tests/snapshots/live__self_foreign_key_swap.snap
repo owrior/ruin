@@ -1,0 +1,45 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (self_foreign_key_swap))"
+---
+#0 ~ rename column nodes.parent_id -> old_parent_id
+      lock: ACCESS EXCLUSIVE on nodes: reads and writes wait, briefly
+#1 - drop foreign key nodes_parent_fk on nodes(old_parent_id) -> nodes  (after #0)
+      lock: ACCESS EXCLUSIVE on nodes: reads and writes wait, briefly
+#2 - drop index nodes_label on nodes  (after #0, #1)
+      lock: SHARE UPDATE EXCLUSIVE on nodes: reads and writes continue; waits for transactions already using the table
+#3 + add column nodes.owner_id  (after #0)
+      owner_id bigint
+      lock: ACCESS EXCLUSIVE on nodes: reads and writes wait, briefly
+#4 + add foreign key nodes_owner_fk on nodes(owner_id) -> nodes(id)  (after #0, #3, #2)
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      lock: ACCESS EXCLUSIVE on nodes: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on nodes: reads and writes continue while it scans nodes (time grows with the table)
+
+Linked steps:
+  add foreign key nodes_owner_fk on nodes(owner_id) -> nodes(id) (#4)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
+
+Plan: 2 to add, 1 to change, 2 to destroy.
+
+-- #0
+ALTER TABLE "nodes" RENAME COLUMN "parent_id" TO "old_parent_id";
+
+-- #1
+ALTER TABLE "nodes" DROP CONSTRAINT "nodes_parent_fk";
+
+-- #2
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY "nodes_label";
+
+-- #3
+ALTER TABLE "nodes" ADD COLUMN "owner_id" bigint;
+
+-- #4
+ALTER TABLE "nodes" DROP CONSTRAINT IF EXISTS "nodes_owner_fk";
+ALTER TABLE "nodes" ADD CONSTRAINT "nodes_owner_fk" FOREIGN KEY ("owner_id") REFERENCES "nodes" ("id") ON DELETE SET NULL NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "nodes" VALIDATE CONSTRAINT "nodes_owner_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "nodes" DROP CONSTRAINT "nodes_owner_fk"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"nodes"'::regclass AND conname = 'nodes_owner_fk';

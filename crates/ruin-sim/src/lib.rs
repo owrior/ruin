@@ -67,6 +67,8 @@ fn redact(url: &str) -> String {
 pub struct Opened {
     pub db: Box<dyn Database>,
     cleanup: Option<Cleanup>,
+    /// The seed's database URL (server targets), for more connections.
+    url: Option<String>,
 }
 
 struct Cleanup {
@@ -83,7 +85,7 @@ pub fn open(target: &Target, seed: u64) -> Result<Opened, String> {
             let mut db = ruin_sqlite::SqliteDatabase::open_in_memory().map_err(|e| e.to_string())?;
             // As applications use it: foreign keys enforced.
             db.execute_script("PRAGMA foreign_keys = ON").map_err(|e| e.to_string())?;
-            Ok(Opened { db: Box::new(db), cleanup: None })
+            Ok(Opened { db: Box::new(db), cleanup: None, url: None })
         }
         Target::Server(admin_url) => {
             let n = NEXT_DB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -91,8 +93,9 @@ pub fn open(target: &Target, seed: u64) -> Result<Opened, String> {
             let mut admin = connect(admin_url)?;
             let quoted = admin.dialect().quote_ident(&name);
             admin.execute_script(&format!("CREATE DATABASE {quoted}")).map_err(|e| e.to_string())?;
-            let db = connect(&with_database(admin_url, &name))?;
-            Ok(Opened { db, cleanup: Some(Cleanup { admin_url: admin_url.clone(), name }) })
+            let url = with_database(admin_url, &name);
+            let db = connect(&url)?;
+            Ok(Opened { db, cleanup: Some(Cleanup { admin_url: admin_url.clone(), name }), url: Some(url) })
         }
     }
 }
@@ -100,7 +103,7 @@ pub fn open(target: &Target, seed: u64) -> Result<Opened, String> {
 impl Opened {
     /// Drops the seed's database (server targets), or keeps it and returns its name.
     pub fn finish(self, keep: bool) -> Option<String> {
-        let Opened { db, cleanup } = self;
+        let Opened { db, cleanup, .. } = self;
         drop(db);
         let c = cleanup?;
         if keep {
@@ -149,7 +152,9 @@ pub fn run_seed(target: &Target, opts: &Options, describe: impl FnOnce(&str)) ->
         Ok(o) => o,
         Err(e) => return (Outcome::Crashed(format!("could not open a database: {e}")), None),
     };
-    let sim = sim::Sim::new(&mut *opened.db, opts);
+    let more: Option<sim::threads::Connect> =
+        opened.url.clone().map(|url| std::sync::Arc::new(move || connect(&url)) as sim::threads::Connect);
+    let sim = sim::Sim::new(&mut *opened.db, opts, more);
     describe(&sim.describe());
     let events = opts.events_max;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || sim.run(events)));

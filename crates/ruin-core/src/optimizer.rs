@@ -851,7 +851,25 @@ impl OptimizerRule for DependencyOrder {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            return Err(Error::Cycle(stuck.join(", ")));
+            // Name one loop of steps, each of which has to come before the next: that is the bug
+            // to report.
+            let mut path = vec![(0..n).find(|i| !order.contains(i)).expect("something is stuck")];
+            while let Some(&next) =
+                before[*path.last().expect("not empty")].iter().find(|a| !order.contains(a))
+            {
+                if let Some(start) = path.iter().position(|&p| p == next) {
+                    path.drain(..start);
+                    break;
+                }
+                path.push(next);
+            }
+            path.reverse();
+            let loop_text: Vec<String> = path.iter().map(|&i| ops[i].headline()).collect();
+            return Err(Error::Cycle(format!(
+                "{} (each must run before the next: {} -> back to the first)",
+                stuck.join(", "),
+                loop_text.join(" -> ")
+            )));
         }
 
         let position: BTreeMap<usize, usize> = order.iter().enumerate().map(|(pos, &i)| (i, pos)).collect();
@@ -981,6 +999,15 @@ fn released_references(op: &LogicalOp) -> Vec<&str> {
 }
 
 /// Whether `a` must run before `b`.
+/// Whether an index's expressions (keys or predicate) read a column named `from` or `to`.
+fn index_reads(index: &crate::schema::Index, from: &str, to: &str) -> bool {
+    index.has_expressions()
+        && index
+            .referenced_columns()
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(from) || c.eq_ignore_ascii_case(to))
+}
+
 fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     use LogicalOp::*;
 
@@ -1184,9 +1211,11 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         // A check that blocks a rename is dropped first (see RecreateChecksAroundRenames).
         (DropCheck { .. }, RenameColumn { .. }) => true,
         (RenameColumn { .. }, DropCheck { .. }) => false,
-        // Likewise an index whose expressions read the column.
-        (DropIndex { index, .. }, RenameColumn { .. }) if index.has_expressions() => true,
-        (RenameColumn { .. }, DropIndex { index, .. }) if index.has_expressions() => false,
+        // Likewise an index whose expressions read the column (under either name). Only that
+        // column: an index on the same table that doesn't read it waits like anything else, or a
+        // foreign key dropped before the index but after the rename closes a loop.
+        (DropIndex { index, .. }, RenameColumn { from, to, .. }) if index_reads(index, from, to) => true,
+        (RenameColumn { from, to, .. }, DropIndex { index, .. }) if index_reads(index, from, to) => false,
         // Renames come first: everything else already uses the new names. A table rename
         // precedes column renames on it; column renames are independent of each other.
         (RenameTable { .. }, _) => true,

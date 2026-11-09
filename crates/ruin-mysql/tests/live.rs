@@ -143,6 +143,19 @@ CREATE TABLE orders (
 CREATE VIEW big_orders AS SELECT o.id, c.email FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.amount > 100;
 ";
 
+/// A script fails when any of its statements does, not only the first (found by `ruin-sim`:
+/// a failed write later in a batch was silently dropped).
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn scripts_fail_on_any_statement() {
+    let mut db = fresh_db();
+    db.execute_script("CREATE TABLE s (id BIGINT PRIMARY KEY)").unwrap();
+    let err = db
+        .execute_script("INSERT INTO s VALUES (1); INSERT INTO s VALUES (2); INSERT INTO s VALUES (1)")
+        .unwrap_err();
+    assert!(err.to_string().contains("Duplicate entry"), "{err}");
+}
+
 /// Exact column types (unsigned, zerofill, tinyint, mediumtext, fractional seconds),
 /// `ON UPDATE`, numeric and quoted defaults, checks with string literals, native ENUM and SET,
 /// and views all survive dump and replan, on the same database and on a fresh one.
@@ -462,11 +475,15 @@ fn declared_algorithms_are_accepted() {
             continue;
         }
         let mut db = fresh_db();
-        apply_converged(&mut *db, &ruin_testkit::load(&dir.join("from.hcl")), &PlanOptions::default());
+        apply_converged(
+            &mut *db,
+            &ruin_testkit::load(&ruin_testkit::schema_file(&dir, "from", "mysql")),
+            &PlanOptions::default(),
+        );
         if let Ok(seed) = std::fs::read_to_string(dir.join("seed.sql")) {
             db.execute_script(&seed).unwrap();
         }
-        let desired = ruin_testkit::load(&dir.join("to.hcl"));
+        let desired = ruin_testkit::load(&ruin_testkit::schema_file(&dir, "to", "mysql"));
         let current = ruin_core::state::current_state_for(&mut *db, &desired).unwrap();
         let plan = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
         for step in &plan.physical.steps {

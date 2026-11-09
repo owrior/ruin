@@ -1,0 +1,34 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (self_foreign_key_swap))"
+---
+#0 ~ rename column nodes.parent_id -> old_parent_id
+#1 ± rebuild table nodes  (after #0)
+      + owner_id bigint
+      + foreign key (owner_id) -> nodes(id)
+      - foreign key (old_parent_id) -> nodes
+      ! table rewrite: nodes is recreated and its rows copied
+      ! may fail: nodes: fails if existing rows violate foreign key (owner_id) -> nodes
+      lock: write lock on the database: writes wait while it rewrites nodes (time grows with the table)
+
+Linked steps:
+  rebuild table nodes (#1)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "nodes" RENAME COLUMN "parent_id" TO "old_parent_id";
+
+-- #1
+CREATE TABLE "_ruin_new_nodes" (
+  "id" BIGINT NOT NULL,
+  "label" TEXT NOT NULL DEFAULT 'x',
+  "old_parent_id" BIGINT,
+  "owner_id" BIGINT,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "nodes_owner_fk" FOREIGN KEY ("owner_id") REFERENCES "nodes" ("id") ON DELETE SET NULL
+);
+INSERT INTO "_ruin_new_nodes" ("id", "label", "old_parent_id") SELECT "id", "label", "old_parent_id" FROM "nodes";
+DROP TABLE "nodes";
+ALTER TABLE "_ruin_new_nodes" RENAME TO "nodes";
