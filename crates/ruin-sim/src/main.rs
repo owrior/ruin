@@ -170,6 +170,7 @@ struct Progress {
     failed: AtomicU64,
     rounds: AtomicU64,
     during: AtomicU64,
+    crashes: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -201,6 +202,7 @@ fn run_loop(
         failed: AtomicU64::new(0),
         rounds: AtomicU64::new(0),
         during: AtomicU64::new(0),
+        crashes: AtomicU64::new(0),
         stop: AtomicBool::new(false),
     });
     let failures: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -230,6 +232,7 @@ fn run_loop(
                     if let Outcome::Passed(s) = &outcome {
                         progress.rounds.fetch_add(s.rounds, Ordering::Relaxed);
                         progress.during.fetch_add(s.concurrent_writes, Ordering::Relaxed);
+                        progress.crashes.fetch_add(s.crashes, Ordering::Relaxed);
                     } else {
                         progress.failed.fetch_add(1, Ordering::Relaxed);
                         failures
@@ -289,9 +292,10 @@ fn run_loop(
     }
     let (done, failed) = (progress.done.load(Ordering::Relaxed), progress.failed.load(Ordering::Relaxed));
     eprintln!(
-        "{done} seeds, {failed} failed, {} rounds, {} writes during applies, in {:.1}s{}",
+        "{done} seeds, {failed} failed, {} rounds, {} writes during applies, {} crashes recovered, in {:.1}s{}",
         progress.rounds.load(Ordering::Relaxed),
         progress.during.load(Ordering::Relaxed),
+        progress.crashes.load(Ordering::Relaxed),
         started.elapsed().as_secs_f64(),
         if failed > 0 { format!("; failing seeds appended to {}", log.display()) } else { String::new() }
     );

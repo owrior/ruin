@@ -65,6 +65,7 @@ checks, references to existing parents, now and then a bigint too big for an int
 - **Workload round**: inserts, updates and deletes; rows equal the model's after.
 - **During an apply** (servers): application writes valid under both schemas at each commit
   point of the plan; all succeed, and rows equal the model's after.
+- **Crashed apply** (`crash_percent` of edit rounds): see Next, item 3.
 - **Saved plan round**: a saved plan is accepted by an unchanged database and refused
   ("stale") once a table appears behind it.
 
@@ -127,8 +128,12 @@ servers themselves aren't deterministic.
      lock claims (writes the plan says can proceed don't block).
 2. Lifecycle features: expand/migrate/contract moves (advance, set, walk, finish) with old-
    and new-version application writers that must keep working at every stage.
-3. Crash injection: stop after statement k; on transactional engines the database must be the
-   before or after state, on MySQL an allowed intermediate one, and the next plan must recover.
+3. Crash injection (**done**): swarm option `crash_percent` (0 for a quarter of runs) stops an
+   apply after a random commit unit, as if ruin or its connection died (a crash inside a unit
+   rolls it back, so stopping between units covers every outcome). A plan that is one unit
+   (SQLite; Postgres without concurrent index builds) must leave the database and rows as they
+   were; whatever the state, planning again must apply cleanly and reach the round's schema and
+   rows. First runs: 120+ server seeds, hundreds of MySQL partial applies, all recovered.
 4. More edits: views over changing columns, enums and value renames, composite foreign keys,
    data blocks, data steps, roles and grants, table splits and merges.
 5. Shrinking: replay a failing seed's op list with ops removed until it still fails.
