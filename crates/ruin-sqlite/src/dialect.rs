@@ -298,6 +298,27 @@ impl Dialect for SqliteDialect {
         affinity(&self.render_type(a)) == affinity(&self.render_type(b))
     }
 
+    fn unconverted_values(&self) -> &'static str {
+        "SQLite keeps a value that does not convert as it is (a column's type is only an affinity)"
+    }
+
+    /// SQLite never refuses a value: a column's type is an affinity, and a rebuild copying a value
+    /// that doesn't convert to INTEGER keeps it as it is (`'v1'` stays text, `3.5` stays real).
+    /// The test is what the copy stores: an integer, a real with no fraction, or text that reads
+    /// as an integer (`' 12 '`, `'007'`, `'1e3'`; compared with NUMERIC affinity, `'12abc'`
+    /// doesn't). Other target affinities aren't tested.
+    fn cast_fails(&self, column: &str, from: &LogicalType, to: &LogicalType) -> Option<String> {
+        if affinity(&self.render_type(to)) != Affinity::Integer
+            || affinity(&self.render_type(from)) == Affinity::Integer
+        {
+            return None;
+        }
+        Some(format!(
+            "NOT (CASE typeof({column}) WHEN 'integer' THEN 1 WHEN 'real' THEN {column} = CAST({column} AS INTEGER) \
+             ELSE {column} = CAST({column} AS NUMERIC) AND typeof(CAST({column} AS NUMERIC)) = 'integer' END)"
+        ))
+    }
+
     fn normalize_default(&self, expr: &str) -> String {
         let mut s = expr.trim();
         while let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {

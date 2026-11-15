@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::casts::{CastSafety, classify_cast};
+use crate::casts::CastSafety;
 use crate::dialect::{Database, Dialect};
 use crate::error::Result;
 use crate::logical::{Hazard, LogicalOp, LogicalPlan};
@@ -396,7 +396,7 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
             }
             LogicalOp::AlterColumn { table, from, to }
                 if !dialect.types_equivalent(&from.ty, &to.ty)
-                    && classify_cast(&from.ty, &to.ty) != CastSafety::Safe =>
+                    && dialect.classify_cast(&from.ty, &to.ty) != CastSafety::Safe =>
             {
                 changed.insert(
                     (table.clone(), to.name.clone()),
@@ -494,7 +494,7 @@ fn candidates(op: &LogicalOp, dialect: &dyn Dialect) -> Vec<(String, Candidate)>
         LogicalOp::AlterColumn { table, from, to } => {
             let mut out = Vec::new();
             if !dialect.types_equivalent(&from.ty, &to.ty)
-                && matches!(classify_cast(&from.ty, &to.ty), CastSafety::MayFail(_))
+                && matches!(dialect.classify_cast(&from.ty, &to.ty), CastSafety::MayFail(_))
             {
                 out.push(Candidate::Converts {
                     column: to.name.clone(),
@@ -540,11 +540,23 @@ fn candidates(op: &LogicalOp, dialect: &dyn Dialect) -> Vec<(String, Candidate)>
             out.extend(to.checks.values().cloned().map(Candidate::Check));
             for col in to.columns.values() {
                 match from.columns.get(&col.name) {
-                    Some(old) if old.nullable && !col.nullable => {
-                        out.push(Candidate::NotNull(col.name.clone()))
-                    }
                     None if new_not_null(col) => out.push(Candidate::NewNotNull(col.name.clone())),
-                    _ => {}
+                    None => {}
+                    Some(old) => {
+                        // The copy converts each value, as an in-place type change would.
+                        if !dialect.types_equivalent(&old.ty, &col.ty)
+                            && matches!(dialect.classify_cast(&old.ty, &col.ty), CastSafety::MayFail(_))
+                        {
+                            out.push(Candidate::Converts {
+                                column: col.name.clone(),
+                                from: old.ty.clone(),
+                                to: col.ty.clone(),
+                            });
+                        }
+                        if old.nullable && !col.nullable {
+                            out.push(Candidate::NotNull(col.name.clone()));
+                        }
+                    }
                 }
             }
             (&to.name, out)
@@ -891,10 +903,10 @@ impl Ctx<'_> {
                         label,
                         Kind::Converts,
                         How::Unchecked(format!(
-                            "{} {} cannot test a conversion without running it; the apply stops at the first value \
-                             that does not convert",
+                            "{} {} cannot test a conversion without running it; {}",
                             self.dialect.name(),
-                            self.dialect.version()
+                            self.dialect.version(),
+                            self.dialect.unconverted_values()
                         )),
                     ),
                 }

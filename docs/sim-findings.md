@@ -20,6 +20,10 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 4 | [Keys over InnoDB's 3072 bytes (ERROR 1071)](#4-keys-over-innodbs-3072-bytes-mysql-error-1071) | MySQL | high | partial apply; index lost | fixed 4f5dd16 |
 | 5 | [MySQL scripts ignored errors after their first statement](#5-mysql-scripts-ignored-errors-after-their-first-statement) | MySQL | high | silent: steps half-run, reported as done | fixed |
 | 6 | [Planner refused a valid change: "dependency cycle"](#6-planner-refused-a-valid-change-dependency-cycle) | Postgres | medium | plan refused | fixed |
+| 7 | [SQLite kept text that doesn't convert in an INTEGER column](#7-sqlite-kept-text-that-doesnt-convert-in-an-integer-column) | SQLite | medium | silent: wrong-typed values kept | fixed |
+| 8 | [Shortening a column: "truncated" on MySQL, which refuses](#8-shortening-a-column-truncated-on-mysql-which-refuses) | MySQL | low | partial apply; wrong warning | fixed |
+| 9 | [Column leaving the primary key changed too early](#9-column-leaving-the-primary-key-changed-too-early) | Postgres, MySQL | medium | failed apply | fixed |
+| 10 | [Key changed while a dropped table's foreign key still used it](#10-key-changed-while-a-dropped-tables-foreign-key-still-used-it) | MySQL, Postgres | medium | partial apply | fixed |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -116,10 +120,69 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   a refusal naming only the table, with no workaround other than splitting the change into
   several applies.
 
+### 7. SQLite kept text that doesn't convert in an INTEGER column
+
+- **Found**: SQLite, seeds 15711366470631813760, 13854661891582916484 and 3715965864029950704,
+  as soon as the simulator learned to convert columns between integer and text.
+- **Shape**: change a `text` column holding `'v461'` to `bigint`. SQLite makes the change by
+  rebuilding the table.
+- **What happened**: two gaps together. Pre-checks tested conversions only for in-place
+  type changes, not for those a rebuild makes, so the change wasn't checked at all. And had it
+  been listed, SQLite's entry said "the apply stops at the first value that does not convert",
+  which is false: SQLite never refuses a value, and the copy kept `'v461'` as text in the
+  INTEGER column. The plan applied cleanly. The first sign was a later `CHECK (c < 419)`
+  failing on rows that "were" integers.
+  Now a rebuild's type changes are pre-checked like in-place ones, and SQLite tests what its
+  copy would store (an integer, or text that reads as one: `' 12 '`, `'007'`, `'1e3'`). The
+  message for conversions SQLite can't test says what it does instead.
+- **Without the simulator**: hard. Nothing fails at the time; an app reading the column as an
+  integer gets text back for some rows, possibly much later.
+
+### 8. Shortening a column: "truncated" on MySQL, which refuses
+
+- **Found**: MySQL 8.4, seeds 9910610769613333242, 9693939832375663729, 15904291158706488026
+  and 1999209181211610931, once the simulator narrowed columns.
+- **Shape**: `text` (or `varchar(50)`) to `varchar(3)` with a longer value in a row.
+- **What happened**: the plan said "DATA LOSS: longer values are truncated", which is
+  Postgres's behaviour (`USING col::varchar(3)` truncates). MySQL's strict mode, the default,
+  refuses instead: `ERROR 1406 Data too long`. That happens at apply time, part-way through a
+  plan MySQL can't roll back, and nothing pre-checked it. On MySQL the change is now "may
+  fail", and the pre-checks count values longer than the new length (`CHAR_LENGTH`).
+- **Without the simulator**: easy to hit (shrinking a column is common), and the warning
+  pointed the wrong way: an operator who accepted "truncated" got a failed apply instead.
+
+### 9. Column leaving the primary key changed too early
+
+- **Found**: Postgres 17, seed 9822992402102255573 (round 122); then MySQL 8.4, seed
+  8691838115557656240 (round 145), the same rule with a type change.
+- **Shape**: primary key `(id, region)` to `(id)`, and `region` becomes nullable, in one plan.
+  Fixture `primary_key_column_leaves`.
+- **What happened**: the rule "columns reach their final shape before keys are set" ordered
+  `DROP NOT NULL` before the key change, and Postgres refused: `column "region" is in a
+  primary key`. On MySQL, converting such a column to `text` failed the same way
+  (`ERROR 1170`: TEXT in a key needs a length). Now any change to a column leaving the key runs
+  after the key changes.
+- **Without the simulator**: a plausible refactor (dropping a column from a composite key),
+  but rare enough that it could have gone unnoticed for a long time. The fix was to split the
+  change into two applies.
+
+### 10. Key changed while a dropped table's foreign key still used it
+
+- **Found**: MySQL 8.4, seed 17406096397745928007 (round 299).
+- **Shape**: drop a table with a foreign key to `regions(id)`, and change `regions`' primary
+  key, in one plan. Fixture `key_change_drops_child`.
+- **What happened**: dropped tables go last, so the key change ran first, while the doomed
+  table's foreign key still needed the old key: `ERROR 1553 Cannot drop index 'PRIMARY':
+  needed in a foreign key constraint`, with the earlier statements already committed. Postgres
+  refuses the same change too. A dropped table now goes before a key change on a table it
+  references.
+- **Without the simulator**: plausible in a consolidation (retire a child table, rekey the
+  parent), and the error points at the parent, not at the table being dropped.
+
 ## Tally
 
 | Engine | Seeds run | ruin bugs |
 |---|---|---|
-| SQLite | thousands | 1 (limitation, open) |
-| Postgres 17 | 140+ | 1 (fixed) |
-| MySQL 8.4 | 200+ | 4 (fixed) |
+| SQLite | thousands | 2 (1 limitation open, 1 fixed) |
+| Postgres 17 | 160+ | 2 (fixed) |
+| MySQL 8.4 | 330+ | 6 (fixed) |

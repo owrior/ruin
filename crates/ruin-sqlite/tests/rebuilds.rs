@@ -69,3 +69,35 @@ table "foods" {
     assert!(!copy.contains("rowid"), "{copy}");
     assert_eq!(now, was);
 }
+
+/// A type change SQLite makes by rebuilding is pre-checked like one made in place: SQLite itself
+/// never refuses a value (a text value copied into an INTEGER column stays text), so values that
+/// don't convert must be found before the copy (found by ruin-sim).
+#[test]
+fn conversions_in_a_rebuild_are_prechecked() {
+    use ruin_core::state::current_state;
+    let before = r#"
+table "codes" {
+  column "id" { type = int }
+  column "code" { type = text }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let after = before.replace("column \"code\" { type = text }", "column \"code\" { type = bigint }");
+    let mut db = SqliteDatabase::open_in_memory().unwrap();
+    apply_converged(&mut db, &ruin_hcl::parse_str(before).unwrap(), &PlanOptions::default());
+    // Integers, as SQLite reads them (spaces, zeros, a sign, an exponent), and what isn't one.
+    db.execute_script("INSERT INTO codes VALUES (1, '007'), (2, ' 12 '), (3, '-3'), (4, '1e3'), (5, NULL);")
+        .unwrap();
+    let desired = ruin_hcl::parse_str(&after).unwrap();
+    let current = current_state(&mut db).unwrap();
+    let p = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(p.logical.explain().contains("rebuild table codes"), "{}", p.logical.explain());
+    let report = ruin_core::prechecks::run(&mut db, &p.logical, &current, 5).unwrap();
+    assert!(!report.has_violations(), "{report}");
+
+    db.execute_script("INSERT INTO codes VALUES (6, 'v1'), (7, '3.5'), (8, '12abc');").unwrap();
+    let report = ruin_core::prechecks::run(&mut db, &p.logical, &current, 5).unwrap();
+    let text = report.to_string();
+    assert!(text.contains("FAILS  codes: code from text to bigint: 3 values do not convert"), "{text}");
+}

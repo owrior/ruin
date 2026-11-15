@@ -1,0 +1,27 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (primary_key_column_leaves))"
+---
+#0 ± rebuild table codes
+      ~ region: drop not null
+      ~ primary key: (id, region) -> (id)
+      ! table rewrite: codes is recreated and its rows copied
+      ! may fail: codes: fails if existing rows have duplicate (id)
+      lock: write lock on the database: writes wait while it rewrites codes (time grows with the table)
+
+Linked steps:
+  rebuild table codes (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_codes" (
+  "id" BIGINT NOT NULL,
+  "region" VARCHAR(16),
+  "label" TEXT,
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_codes" (rowid, "id", "region", "label") SELECT rowid, "id", "region", "label" FROM "codes";
+DROP TABLE "codes";
+ALTER TABLE "_ruin_new_codes" RENAME TO "codes";

@@ -18,11 +18,17 @@ pub struct Recorder<'a> {
     pub executed: Vec<String>,
     /// The application write that failed between two statements, if one did.
     pub write_error: Option<String>,
+    /// Stop with a simulated crash once this many commit units have run (a crash inside a
+    /// unit rolls it back, so stopping between units covers every outcome).
+    pub crash_after: Option<usize>,
 }
+
+/// The error a simulated crash returns.
+pub const CRASH: &str = "ruin-sim: simulated crash";
 
 impl<'a> Recorder<'a> {
     pub fn new(inner: &'a mut dyn Database, between: Option<&'a mut dyn Between>) -> Self {
-        Recorder { inner, between, executed: Vec::new(), write_error: None }
+        Recorder { inner, between, executed: Vec::new(), write_error: None, crash_after: None }
     }
 }
 
@@ -56,13 +62,18 @@ impl Database for Recorder<'_> {
     }
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport> {
         self.executed.extend(plan.steps.iter().map(|s| s.sql.clone()));
-        let Some(between) = self.between.as_mut() else {
+        if self.between.is_none() && self.crash_after.is_none() {
             return self.inner.execute(plan);
-        };
+        }
         let units = commit_units(plan, self.inner.dialect().capabilities().transactional_ddl);
         let mut report = ExecReport::default();
         for (i, unit) in units.iter().enumerate() {
-            if i > 0 {
+            if self.crash_after == Some(i) {
+                return Err(Error::Database(CRASH.into()));
+            }
+            if i > 0
+                && let Some(between) = self.between.as_mut()
+            {
                 let after = &units[i - 1].steps.last().expect("units aren't empty").sql;
                 if let Err(e) = between.between(&mut *self.inner, after) {
                     self.write_error = Some(e);

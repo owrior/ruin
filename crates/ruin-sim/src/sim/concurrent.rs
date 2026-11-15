@@ -109,10 +109,10 @@ impl Writer<'_> {
         let omitted = |name: &str| old_only.iter().chain(&new_only).any(|c| c.name == name);
         old_only.iter().all(|c| fills(c))
             && new_only.iter().all(|c| fills(c) && c.renamed_from.is_empty())
-            && ![old, new]
-                .iter()
-                .flat_map(|t| t.indexes.values())
-                .any(|i| i.unique && i.referenced_columns().iter().any(|r| omitted(r)))
+            && ![old, new].iter().any(|t| {
+                t.indexes.values().any(|i| i.unique && i.referenced_columns().iter().any(|r| omitted(r)))
+                    || t.uniques.values().any(|u| u.columns.iter().any(|r| omitted(r)))
+            })
     }
 
     /// A value for a shared column valid under both schemas, as the database reads it back
@@ -121,6 +121,10 @@ impl Writer<'_> {
         let (old, new) = self.tables(table);
         let nullable = old.columns[col].nullable && new.columns[col].nullable;
         let ty = new.columns[col].ty.clone();
+        // A column whose type the plan changes: no value is sure to suit both while it runs.
+        if old.columns[col].ty != ty {
+            return nullable.then_some(None);
+        }
         let bound = [old, new]
             .iter()
             .flat_map(|t| t.checks.values())
@@ -166,7 +170,7 @@ impl Writer<'_> {
         }
         debug_assert!(is_text(&ty));
         *self.counter += 1;
-        Some(Some(format!("v{}", self.counter)))
+        Some(Some(super::text_value(&ty, *self.counter)))
     }
 
     fn sql_value(&self, table: &str, col: &str, v: &Option<String>) -> String {

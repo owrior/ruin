@@ -128,6 +128,12 @@ pub trait Dialect: SqlWriter {
         true
     }
 
+    /// What changing a column's type from `from` to `to` does to existing values on this engine
+    /// (see [`crate::casts::classify_cast`], which is true of most).
+    fn classify_cast(&self, from: &LogicalType, to: &LogicalType) -> crate::casts::CastSafety {
+        crate::casts::classify_cast(from, to)
+    }
+
     /// Risks of an operation on this engine and version. The default covers what is true
     /// everywhere (data loss, possible failures); dialects add engine-specific costs such as
     /// table rewrites and long locks.
@@ -142,6 +148,12 @@ pub trait Dialect: SqlWriter {
     /// pre-checked.
     fn cast_fails(&self, _column: &str, _from: &LogicalType, _to: &LogicalType) -> Option<String> {
         None
+    }
+
+    /// What a type change does with a value that doesn't convert, when [`Dialect::cast_fails`]
+    /// can't test for it beforehand.
+    fn unconverted_values(&self) -> &'static str {
+        "the apply stops at the first value that does not convert"
     }
 
     /// What the one statement [`lower_standard`] lowers `op` to locks on this engine and version

@@ -999,6 +999,20 @@ fn released_references(op: &LogicalOp) -> Vec<&str> {
     }
 }
 
+/// Whether `child` has a foreign key to `parent` (other than to itself).
+fn references(child: &crate::schema::Table, parent: &str) -> bool {
+    child.name != parent && child.foreign_keys.iter().any(|fk| fk.ref_table == parent)
+}
+
+/// Whether `column` is in the primary key `old` and not in `new`.
+fn leaves_key(
+    old: &crate::schema::PrimaryKey,
+    new: Option<&crate::schema::PrimaryKey>,
+    column: &str,
+) -> bool {
+    old.columns.iter().any(|c| c == column) && !new.is_some_and(|n| n.columns.iter().any(|c| c == column))
+}
+
 /// Whether an index's expressions (keys or predicate) read a column named `from` or `to`.
 fn index_reads(index: &crate::schema::Index, from: &str, to: &str) -> bool {
     index.has_expressions()
@@ -1186,6 +1200,14 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         return true;
     }
 
+    // A dropped table's foreign keys hold its parents' keys: it goes before a parent's primary
+    // key changes (engines refuse to drop a key a foreign key uses).
+    if let (DropTable { table: child }, SetPrimaryKey { table: parent, .. }) = (a, b)
+        && references(child, parent)
+    {
+        return true;
+    }
+
     if !same_table {
         return false;
     }
@@ -1266,6 +1288,18 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (AddColumn { .. } | AlterColumn { .. }, AddCheck { .. } | ReplaceCheck { .. }) => true,
         // Replacing an index with the same name.
         (DropIndex { index: old, .. }, CreateIndex { index: new, .. }) => old.name == new.name,
+        // A column leaving the primary key changes once it has left: engines refuse NULLs in a
+        // key column, and MySQL a TEXT one.
+        (SetPrimaryKey { table: a, from: Some(old), to: new }, AlterColumn { table: b, to: col, .. })
+            if a == b && leaves_key(old, new.as_ref(), &col.name) =>
+        {
+            true
+        }
+        (AlterColumn { table: b, to: col, .. }, SetPrimaryKey { table: a, from: Some(old), to: new })
+            if a == b && leaves_key(old, new.as_ref(), &col.name) =>
+        {
+            false
+        }
         // New indexes and keys need their columns in final shape.
         (
             AddColumn { .. } | AlterColumn { .. },

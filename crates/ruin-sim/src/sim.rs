@@ -45,6 +45,8 @@ pub struct Summary {
     pub rows_written: u64,
     /// Application writes made while plans ran.
     pub concurrent_writes: u64,
+    /// Applies stopped by a simulated crash (and recovered).
+    pub crashes: u64,
     pub log: Vec<String>,
 }
 
@@ -82,10 +84,16 @@ enum EditKind {
     DropCheck,
     AddForeignKey,
     DropForeignKey,
+    AddUnique,
+    DropUnique,
+    ChangePrimaryKey,
+    NarrowColumn,
+    ConvertColumn,
+    ChangeForeignKeyAction,
 }
 
 impl EditKind {
-    const ALL: [EditKind; 16] = [
+    const ALL: [EditKind; 22] = [
         EditKind::AddTable,
         EditKind::DropTable,
         EditKind::RenameTable,
@@ -102,6 +110,12 @@ impl EditKind {
         EditKind::DropCheck,
         EditKind::AddForeignKey,
         EditKind::DropForeignKey,
+        EditKind::AddUnique,
+        EditKind::DropUnique,
+        EditKind::ChangePrimaryKey,
+        EditKind::NarrowColumn,
+        EditKind::ConvertColumn,
+        EditKind::ChangeForeignKeyAction,
     ];
 }
 
@@ -117,6 +131,8 @@ struct Swarm {
     /// Application writes at each point a plan commits and continues, at most (servers only;
     /// 0 turns them off for the run).
     concurrent_writes_max: u64,
+    /// Applies (in percent) stopped part-way by a simulated crash; 0 turns crashes off.
+    crash_percent: u64,
 }
 
 impl Swarm {
@@ -134,6 +150,7 @@ impl Swarm {
             rows_per_table_max: prng.int_skewed(8),
             edits_per_round_max: prng.range_inclusive(1, 8),
             concurrent_writes_max: if prng.chance(ratio(1, 4)) { 0 } else { prng.range_inclusive(1, 16) },
+            crash_percent: if prng.chance(ratio(1, 4)) { 0 } else { prng.range_inclusive(1, 30) },
         }
     }
 
@@ -148,13 +165,15 @@ impl Swarm {
                 .join(" ")
         };
         format!(
-            "rounds[{}] edits[{}] tables_target={} rows_max={} edits_per_round_max={} concurrent_writes_max={}",
+            "rounds[{}] edits[{}] tables_target={} rows_max={} edits_per_round_max={} concurrent_writes_max={} \
+             crash_percent={}",
             named(RoundKind::ALL.iter().map(|k| format!("{k:?}")).collect(), &self.round_weights),
             named(EditKind::ALL.iter().map(|k| format!("{k:?}")).collect(), &self.edit_weights),
             self.tables_target,
             self.rows_per_table_max,
             self.edits_per_round_max,
             self.concurrent_writes_max,
+            self.crash_percent,
         )
     }
 }
@@ -180,6 +199,10 @@ struct Effect {
     /// The constraint the model says existing rows violate: the pre-checks must report it and
     /// the edit is then not applied.
     violates: Option<String>,
+    /// A type change the model says existing values don't survive, as (table, column): the
+    /// pre-checks must report it, or say it is checked when applied (and then the apply fails).
+    /// Such an edit is the round's last, so the column keeps its name.
+    violates_column: Option<(String, String)>,
     /// Statements to run before planning (filling NULLs before `NOT NULL`), already applied to
     /// the candidate's rows.
     fills: Vec<String>,
@@ -269,11 +292,15 @@ impl<'a> Sim<'a> {
         let mut cand = self.model.clone();
         let mut effects = Vec::new();
         let edits = self.prng.range_inclusive(1, self.swarm.edits_per_round_max);
-        for _ in 0..edits {
+        'edits: for _ in 0..edits {
             for _attempt in 0..8 {
                 let kind = EditKind::ALL[self.prng.weighted(&self.edit_weights_now(&cand))];
                 if let Some(effect) = self.try_edit(kind, &mut cand) {
+                    let last = effect.violates_column.is_some();
                     effects.push(effect);
+                    if last {
+                        break 'edits;
+                    }
                     break;
                 }
             }
@@ -320,18 +347,19 @@ impl<'a> Sim<'a> {
         // Only constraints still there after the round's later edits (a dropped table takes its
         // check with it).
         let present = |name: &String| {
-            cand.schema.tables.values().any(|t| t.checks.contains_key(name) || t.indexes.contains_key(name))
+            cand.schema.tables.values().any(|t| {
+                t.checks.contains_key(name) || t.indexes.contains_key(name) || t.uniques.contains_key(name)
+            })
         };
-        let expected: Vec<&String> =
+        let mut expected: Vec<&String> =
             effects.iter().filter_map(|e| e.violates.as_ref()).filter(|n| present(n)).collect();
-        // A constraint on a column the plan adds is checked when applied, not before: then the
-        // apply must fail and leave the database exactly as it was.
-        let text = report.to_string();
-        let deferred = text.split("Checked when applied").nth(1).unwrap_or("");
-        if !report.has_violations()
-            && !expected.is_empty()
-            && expected.iter().all(|n| deferred.contains(n.as_str()))
-        {
+        expected.extend(effects.iter().filter_map(|e| e.violates_column.as_ref()).map(|(_, c)| c));
+        // A constraint on a column the plan adds is checked when applied, not before, and some
+        // conversions can't be tested without running them: then the apply must fail and leave
+        // the database exactly as it was.
+        let later =
+            |n: &String| report.at_apply.iter().chain(&report.unchecked).any(|c| mentions(&c.constraint, n));
+        if !report.has_violations() && !expected.is_empty() && expected.iter().all(|n| later(n)) {
             // Where part of the plan commits on its own (MySQL DDL, Postgres concurrent index
             // builds), a failed apply leaves what ran before it: modelling that is the
             // crash-injection step (see the design doc). Until then such a round is skipped.
@@ -376,7 +404,7 @@ expected {expected:?} to fail; applied: {r:?}"
         if !expected.is_empty() {
             let text = report.to_string();
             for name in &expected {
-                if !text.contains(name.as_str()) {
+                if !mentions(&text, name) {
                     fail(
                         self.round,
                         "prechecks name the constraint",
@@ -393,13 +421,18 @@ expected {expected:?} to fail; applied: {r:?}"
         }
 
         // DATA LOSS is flagged exactly when the model loses a table or column.
-        let loses = loses_data(&self.model.schema, &cand.schema);
+        let loses = loses_data(&self.model.schema, &cand.schema, self.db.dialect().name());
         if p.is_destructive() == loses.is_empty() {
             fail(
                 self.round,
                 "data loss is flagged exactly when data is lost",
                 format!("{description}\nmodel loses {loses:?}; plan:\n{}", p.logical.explain()),
             );
+        }
+
+        if self.prng.chance(ratio(self.swarm.crash_percent, 100)) {
+            self.crash_round(&p, cand, &description);
+            return;
         }
 
         // On servers, the application keeps writing while the plan runs (SQLite runs a plan in
@@ -505,6 +538,84 @@ expected {expected:?} to fail; applied: {r:?}"
         }
     }
 
+    /// The apply stops after a random commit unit, as if ruin or its connection died. A plan
+    /// that is one unit must leave the database as it was; then, whatever state the database is
+    /// in, planning again must apply cleanly and reach the round's schema and rows.
+    fn crash_round(&mut self, p: &ruin_core::Plan, cand: Model, description: &str) {
+        let units =
+            crate::recorder::commit_units(&p.physical, self.db.dialect().capabilities().transactional_ddl);
+        if units.is_empty() {
+            return;
+        }
+        let k = self.prng.index(units.len());
+        let mut rec = Recorder::new(&mut *self.db, None);
+        rec.crash_after = Some(k);
+        match apply(&mut rec, p) {
+            Err(e) if e.to_string().contains(crate::recorder::CRASH) => {}
+            other => fail(
+                self.round,
+                "a crashed apply reports the crash",
+                format!(
+                    "{description}
+crash after unit {k} of {}: {other:?}",
+                    units.len()
+                ),
+            ),
+        }
+        if units.len() == 1 {
+            self.check_converged(&format!(
+                "{description}
+after a crash before the plan's only unit"
+            ));
+            self.check_rows("after a crash before the plan's only unit");
+        }
+        let check = "planning again after a crash applies cleanly";
+        let current = current_state(self.db).unwrap_or_else(|e| fail(self.round, check, e.to_string()));
+        let again =
+            plan(&current, &cand.schema, self.db.dialect(), &PlanOptions::default()).unwrap_or_else(|e| {
+                fail(
+                    self.round,
+                    check,
+                    format!(
+                        "{description}
+crashed after unit {k} of {}
+plan: {e}",
+                        units.len()
+                    ),
+                )
+            });
+        if let Err(e) = apply(self.db, &again) {
+            fail(
+                self.round,
+                check,
+                format!(
+                    "{description}
+crashed after unit {k} of {}
+{e}
+{}",
+                    units.len(),
+                    again.logical.explain()
+                ),
+            );
+        }
+        self.summary.applies += 1;
+        self.summary.crashes += 1;
+        self.model = cand;
+        let after = format!(
+            "{description}
+recovered after a crash after unit {k} of {}",
+            units.len()
+        );
+        self.check_converged(&after);
+        self.check_rows(&after);
+        self.log(format!(
+            "r{:<5} edit {description} -> crashed after unit {k} of {}, recovered in {} statements",
+            self.round,
+            units.len(),
+            again.physical.steps.len()
+        ));
+    }
+
     /// Edit weights adjusted to the model: drops are impossible with no tables, adds are
     /// likelier below the target size.
     fn edit_weights_now(&self, cand: &Model) -> Vec<u64> {
@@ -588,6 +699,10 @@ expected {expected:?} to fail; applied: {r:?}"
                 t.indexes.retain(|_, i| !i.referenced_columns().contains(&col));
                 t.checks.retain(|_, c| !ruin_core::views::referenced_columns(&c.expr).contains(&col));
                 t.foreign_keys.retain(|fk| !fk.columns.contains(&col));
+                t.uniques.retain(|_, u| !u.columns.contains(&col));
+                if let Some(pk) = &mut t.primary_key {
+                    pk.columns.retain(|c| *c != col);
+                }
                 for row in cand.rows.get_mut(&table).into_iter().flat_map(|r| r.values_mut()) {
                     row.remove(&col);
                 }
@@ -620,11 +735,15 @@ expected {expected:?} to fail; applied: {r:?}"
                         check.expr = e;
                     }
                 }
-                for fk in &mut t.foreign_keys {
-                    for c in &mut fk.columns {
-                        if *c == old {
-                            *c = new.clone();
-                        }
+                let named = t
+                    .foreign_keys
+                    .iter_mut()
+                    .flat_map(|fk| fk.columns.iter_mut())
+                    .chain(t.uniques.values_mut().flat_map(|u| u.columns.iter_mut()))
+                    .chain(t.primary_key.iter_mut().flat_map(|pk| pk.columns.iter_mut()));
+                for c in named {
+                    if *c == old {
+                        *c = new.clone();
                     }
                 }
                 for row in cand.rows.get_mut(&table).into_iter().flat_map(|r| r.values_mut()) {
@@ -642,11 +761,11 @@ expected {expected:?} to fail; applied: {r:?}"
                     matches!(c.ty, LogicalType::Int { bits: 32 } | LogicalType::Varchar { len: Some(_) })
                 })?;
                 // Not to TEXT where an index uses the column and the engine can't index TEXT whole.
+                let t = &cand.schema.tables[&table];
                 let indexed = self.support.prefix
-                    && cand.schema.tables[&table]
-                        .indexes
-                        .values()
-                        .any(|i| i.referenced_columns().contains(&col));
+                    && (t.indexes.values().any(|i| i.referenced_columns().contains(&col))
+                        || t.uniques.values().any(|u| u.columns.contains(&col))
+                        || pk_columns(t).contains(&col));
                 let c = cand
                     .schema
                     .tables
@@ -677,6 +796,7 @@ expected {expected:?} to fail; applied: {r:?}"
                 let in_fk_or_unique = |t: &Table, c: &Column| {
                     t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name))
                         || t.indexes.values().any(|i| i.unique && i.referenced_columns().contains(&c.name))
+                        || t.uniques.values().any(|u| u.columns.contains(&c.name))
                 };
                 // Only columns already in the database: their NULLs are filled before planning.
                 let live: BTreeSet<(String, String)> = self
@@ -691,8 +811,14 @@ expected {expected:?} to fail; applied: {r:?}"
                             .map(|c| (t.name.clone(), c.name.clone()))
                     })
                     .collect();
+                // Not a column whose type this round changes: the fill suits the type it has now.
+                let model = self.model.schema.clone();
+                let same_type = |t: &Table, c: &Column| model.tables[&t.name].columns[&c.name].ty == c.ty;
                 let (table, col) = self.pick_column(cand, |t, c| {
-                    c.nullable && !in_fk_or_unique(t, c) && live.contains(&(t.name.clone(), c.name.clone()))
+                    c.nullable
+                        && !in_fk_or_unique(t, c)
+                        && live.contains(&(t.name.clone(), c.name.clone()))
+                        && same_type(t, c)
                 })?;
                 let c = cand
                     .schema
@@ -703,9 +829,13 @@ expected {expected:?} to fail; applied: {r:?}"
                     .get_mut(&col)
                     .expect("picked");
                 c.nullable = false;
+                // The fill runs now, so it suits the column's type in the database.
+                let live_ty = self.model.schema.tables[&table].columns[&col].ty.clone();
                 let (fill_sql, fill): (String, Box<dyn Fn(i64) -> String>) =
-                    if matches!(c.ty, LogicalType::Int { .. }) {
+                    if matches!(live_ty, LogicalType::Int { .. }) {
                         ("0".into(), Box::new(|_| "0".to_string()))
+                    } else if matches!(live_ty, LogicalType::Varchar { len: Some(m) } if m < 12) {
+                        ("'f'".into(), Box::new(|_| "f".to_string()))
                     } else {
                         (concat_id(self.db.dialect().name()), Box::new(|id| format!("f{id}")))
                     };
@@ -730,7 +860,8 @@ expected {expected:?} to fail; applied: {r:?}"
                 })
             }
             EditKind::DropNotNull => {
-                let (table, col) = self.pick_column(cand, |_, c| !c.nullable)?;
+                let (table, col) =
+                    self.pick_column(cand, |t, c| !c.nullable && !pk_columns(t).contains(&c.name))?;
                 let c = cand
                     .schema
                     .tables
@@ -819,7 +950,8 @@ expected {expected:?} to fail; applied: {r:?}"
             EditKind::AddForeignKey => {
                 // A new nullable column referencing a parent's id: existing rows hold NULL.
                 let child = self.pick_table(cand)?;
-                let parent = self.pick_table(cand)?;
+                let parent = self.pick_table_where(cand, |t| pk_columns(t) == ["id"])?;
+                let on_delete = self.pick_action();
                 let col_name = self.fresh("c");
                 let fk_name = self.fresh("fk");
                 let t = cand.schema.tables.get_mut(&child).expect("picked");
@@ -830,16 +962,213 @@ expected {expected:?} to fail; applied: {r:?}"
                     columns: vec![col_name.clone()],
                     ref_table: parent.clone(),
                     ref_columns: vec!["id".into()],
-                    on_delete: ReferentialAction::SetNull,
+                    on_delete,
                     on_update: ReferentialAction::NoAction,
                 });
                 for row in cand.rows.get_mut(&child).into_iter().flat_map(|r| r.values_mut()) {
                     row.insert(col_name.clone(), None);
                 }
                 Some(Effect {
-                    description: format!("add {child}.{col_name} with foreign key {fk_name} -> {parent}(id)"),
+                    description: format!(
+                        "add {child}.{col_name} with foreign key {fk_name} -> {parent}(id) on delete {}",
+                        on_delete.as_sql()
+                    ),
                     ..Default::default()
                 })
+            }
+            EditKind::AddUnique => {
+                // On text columns the workload keeps distinct (long enough not to repeat), and
+                // where keys need a prefix (MySQL), not TEXT: a constraint has no prefix.
+                let s = self.support;
+                let live = self.live_columns();
+                let (table, col) = self.pick_column(cand, |t, c| {
+                    unique_ok(&c.ty, s.prefix)
+                        && live.contains(&(t.name.clone(), c.name.clone()))
+                        && !t.uniques.values().any(|u| u.columns == [c.name.clone()])
+                })?;
+                let name = self.fresh("uq");
+                let mut columns = vec![col.clone()];
+                // Sometimes with a second column: still unique, since the first is.
+                if let Some(other) = cand.schema.tables[&table]
+                    .columns
+                    .values()
+                    .find(|c| c.name != col && matches!(c.ty, LogicalType::Int { .. }))
+                    .filter(|_| self.prng.chance(ratio(1, 3)))
+                {
+                    columns.push(other.name.clone());
+                }
+                let violated =
+                    has_duplicates(&cand.rows[&table], &Index::on_columns(&name, columns.clone(), true));
+                let d = format!("add unique {table}.{name} ({})", columns.join(", "));
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                t.uniques.insert(name.clone(), ruin_core::Unique { name: name.clone(), columns });
+                Some(Effect { description: d, violates: violated.then_some(name), ..Default::default() })
+            }
+            EditKind::DropUnique => {
+                let table = self.pick_table_where(cand, |t| !t.uniques.is_empty())?;
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                let names: Vec<String> = t.uniques.keys().cloned().collect();
+                let name = self.prng.pick(&names).clone();
+                t.uniques.remove(&name);
+                Some(Effect { description: format!("drop unique {table}.{name}"), ..Default::default() })
+            }
+            EditKind::ChangePrimaryKey => {
+                // Between (id) and (id, c): never violated, since id is unique. Only on tables no
+                // foreign key references (they reference id, which must stay a key).
+                let referenced: BTreeSet<String> = cand
+                    .schema
+                    .tables
+                    .values()
+                    .flat_map(|t| t.foreign_keys.iter().map(|fk| fk.ref_table.clone()))
+                    .collect();
+                let s = self.support;
+                let table = self.pick_table_where(cand, |t| {
+                    !referenced.contains(&t.name)
+                        && (pk_columns(t).len() > 1 || t.columns.values().any(|c| pk_ok(t, c, s.prefix)))
+                })?;
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                let to = if pk_columns(t).len() > 1 {
+                    vec!["id".to_string()]
+                } else {
+                    let options: Vec<String> = t
+                        .columns
+                        .values()
+                        .filter(|c| pk_ok(t, c, s.prefix))
+                        .map(|c| c.name.clone())
+                        .collect();
+                    vec!["id".to_string(), self.prng.pick(&options).clone()]
+                };
+                let d = format!("primary key {table} ({}) -> ({})", pk_columns(t).join(", "), to.join(", "));
+                t.primary_key = Some(ruin_core::PrimaryKey { columns: to });
+                Some(Effect { description: d, ..Default::default() })
+            }
+            EditKind::NarrowColumn => {
+                let s = self.support;
+                let live = self.live_columns();
+                let (table, col) = self.pick_column(cand, |t, c| {
+                    narrow_ok(t, c, s.prefix) && live.contains(&(t.name.clone(), c.name.clone()))
+                })?;
+                let dialect = self.db.dialect().name();
+                let c = &cand.schema.tables[&table].columns[&col];
+                let from = c.ty.clone();
+                let to = match from {
+                    LogicalType::Int { .. } => LogicalType::Int { bits: 32 },
+                    _ => LogicalType::Varchar { len: Some(self.prng.range_inclusive(2, 8) as u32) },
+                };
+                let rows = cand.rows.get_mut(&table).expect("table has rows");
+                let mut violated = false;
+                match &to {
+                    // SQLite stores any integer whatever the declared type.
+                    LogicalType::Int { .. } => {
+                        violated = dialect != "sqlite"
+                            && rows.values().any(|r| {
+                                r.get(&col).cloned().flatten().is_some_and(|v| {
+                                    v.parse::<i64>().map_or(true, |v| i32::try_from(v).is_err())
+                                })
+                            });
+                    }
+                    // Postgres casts (truncating), MySQL refuses longer values (strict mode),
+                    // SQLite keeps them (it doesn't enforce lengths).
+                    LogicalType::Varchar { len: Some(m) } => {
+                        let m = *m as usize;
+                        for r in rows.values_mut() {
+                            if let Some(Some(v)) = r.get_mut(&col)
+                                && v.chars().count() > m
+                            {
+                                match dialect {
+                                    "postgres" => *v = v.chars().take(m).collect(),
+                                    "mysql" => violated = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let c = cand
+                    .schema
+                    .tables
+                    .get_mut(&table)
+                    .expect("picked")
+                    .columns
+                    .get_mut(&col)
+                    .expect("picked");
+                c.ty = to.clone();
+                Some(Effect {
+                    description: format!("narrow {table}.{col} {from} -> {to}"),
+                    violates_column: violated.then(|| (table.clone(), col.clone())),
+                    ..Default::default()
+                })
+            }
+            EditKind::ConvertColumn => {
+                // Once per round: the type it converts from is the database's.
+                let model = self.model.schema.clone();
+                let (table, col) = self.pick_column(cand, |t, c| {
+                    convert_ok(t, c)
+                        && model
+                            .tables
+                            .get(&t.name)
+                            .and_then(|m| m.columns.get(&c.name))
+                            .is_some_and(|m| m.ty == c.ty)
+                })?;
+                let c = &cand.schema.tables[&table].columns[&col];
+                let from = c.ty.clone();
+                let to = if matches!(from, LogicalType::Int { .. }) {
+                    LogicalType::Text
+                } else {
+                    LogicalType::Int { bits: 64 }
+                };
+                let rows = cand.rows.get_mut(&table).expect("table has rows");
+                let mut violated = false;
+                if matches!(to, LogicalType::Int { .. }) {
+                    // Values that convert read back as numbers ('007' -> 7); the others must be
+                    // refused (SQLite would keep them as text: ruin's pre-check refuses them).
+                    for r in rows.values_mut() {
+                        if let Some(Some(v)) = r.get_mut(&col) {
+                            match v.parse::<i64>() {
+                                Ok(n) => *v = n.to_string(),
+                                Err(_) => violated = true,
+                            }
+                        }
+                    }
+                }
+                let n = self.prng.int_inclusive(9);
+                let c = cand
+                    .schema
+                    .tables
+                    .get_mut(&table)
+                    .expect("picked")
+                    .columns
+                    .get_mut(&col)
+                    .expect("picked");
+                c.ty = to.clone();
+                // A default of the old type wouldn't be one of the new.
+                if c.default.is_some() {
+                    c.default = Some(default_for(&to, n));
+                }
+                Some(Effect {
+                    description: format!("convert {table}.{col} {from} -> {to}"),
+                    violates_column: violated.then(|| (table.clone(), col.clone())),
+                    ..Default::default()
+                })
+            }
+            EditKind::ChangeForeignKeyAction => {
+                let table = self.pick_table_where(cand, |t| !t.foreign_keys.is_empty())?;
+                let action = self.pick_action();
+                let t = cand.schema.tables.get_mut(&table).expect("picked");
+                let i = self.prng.index(t.foreign_keys.len());
+                let fk = &mut t.foreign_keys[i];
+                if fk.on_delete == action {
+                    return None;
+                }
+                let d = format!(
+                    "foreign key {table}.{} on delete {} -> {}",
+                    fk.name.clone().unwrap_or_default(),
+                    fk.on_delete.as_sql(),
+                    action.as_sql()
+                );
+                fk.on_delete = action;
+                Some(Effect { description: d, ..Default::default() })
             }
             EditKind::DropForeignKey => {
                 let table = self.pick_table_where(cand, |t| !t.foreign_keys.is_empty())?;
@@ -862,9 +1191,15 @@ expected {expected:?} to fail; applied: {r:?}"
         let name = self.fresh("i");
         let s = self.support;
         // Unique indexes only on text columns, whose values the workload keeps distinct.
-        let unique = !texts.is_empty() && self.prng.chance(ratio(1, 3));
+        let live = self.live_columns();
+        let distinct: Vec<&Column> = texts
+            .iter()
+            .copied()
+            .filter(|c| distinct_text(&c.ty) && live.contains(&(table.clone(), c.name.clone())))
+            .collect();
+        let unique = !distinct.is_empty() && self.prng.chance(ratio(1, 3));
         let mut index = if unique {
-            let c = self.prng.pick(&texts).name.clone();
+            let c = self.prng.pick(&distinct).name.clone();
             Index::on_columns(name.clone(), vec![c], true)
         } else {
             let n = self.prng.range_inclusive(1, cols.len().min(2) as u64) as usize;
@@ -939,6 +1274,28 @@ expected {expected:?} to fail; applied: {r:?}"
             }
         }
         col
+    }
+
+    /// Columns in the database under the same names (not added or renamed this round): their
+    /// rows hold what the model says, so constraints on them can be predicted now, before the
+    /// round's new columns are filled.
+    fn live_columns(&self) -> BTreeSet<(String, String)> {
+        self.model
+            .schema
+            .tables
+            .values()
+            .flat_map(|t| t.columns.keys().map(|c| (t.name.clone(), c.clone())))
+            .collect()
+    }
+
+    /// An `ON DELETE` action for a new or changed foreign key.
+    fn pick_action(&mut self) -> ReferentialAction {
+        match self.prng.index(8) {
+            0..=3 => ReferentialAction::SetNull,
+            4 | 5 => ReferentialAction::Cascade,
+            6 => ReferentialAction::Restrict,
+            _ => ReferentialAction::NoAction,
+        }
     }
 
     fn pick_table(&mut self, cand: &Model) -> Option<String> {
@@ -1032,7 +1389,9 @@ expected {expected:?} to fail; applied: {r:?}"
             }
             if self.prng.chance(ratio(1, 3)) {
                 let id = *self.prng.pick(&ids);
-                if self.model.rows[table].contains_key(&id) {
+                if self.model.rows[table].contains_key(&id)
+                    && !self.delete_blocked(table, id, &mut BTreeSet::new())
+                {
                     let _ = writeln!(sql, "DELETE FROM {table} WHERE id = {id};");
                     self.delete_row(table, id);
                     writes += 1;
@@ -1075,11 +1434,19 @@ expected {expected:?} to fail; applied: {r:?}"
             } else if c.nullable && self.prng.chance(ratio(1, 5)) {
                 None
             } else if matches!(c.ty, LogicalType::Int { .. }) {
-                let max = bound.unwrap_or(1000);
-                Some(self.prng.int_inclusive((max - 1) as u64).to_string())
+                // Now and then a bigint value an int can't hold.
+                if c.ty == (LogicalType::Int { bits: 64 })
+                    && bound.is_none()
+                    && self.prng.chance(ratio(1, 10))
+                {
+                    Some((3_000_000_000 + self.prng.int_inclusive(1000)).to_string())
+                } else {
+                    let max = bound.unwrap_or(1000);
+                    Some(self.prng.int_inclusive((max - 1) as u64).to_string())
+                }
             } else {
                 self.counter += 1;
-                Some(format!("v{}", self.counter))
+                Some(text_value(&c.ty, self.counter))
             };
             // A NOT NULL foreign key column can't be NULL; the generator never makes one.
             row.insert(c.name.clone(), v);
@@ -1101,26 +1468,59 @@ expected {expected:?} to fail; applied: {r:?}"
         }
     }
 
-    /// Deletes a row and applies `ON DELETE SET NULL` to rows referencing it.
-    fn delete_row(&mut self, table: &str, id: i64) {
-        self.model.rows.get_mut(table).expect("has rows").remove(&id);
-        let refs: Vec<(String, String)> = self
-            .model
-            .schema
-            .tables
-            .values()
-            .flat_map(|t| {
-                t.foreign_keys
-                    .iter()
-                    .filter(|fk| fk.ref_table == table)
-                    .map(|fk| (t.name.clone(), fk.columns[0].clone()))
-            })
-            .collect();
+    /// Rows referencing (table, id) through each foreign key: (child table, its column, action,
+    /// child ids).
+    fn referencing(&self, table: &str, id: i64) -> Vec<(String, String, ReferentialAction, Vec<i64>)> {
         let idv = Some(id.to_string());
-        for (child, col) in refs {
-            for row in self.model.rows.get_mut(&child).into_iter().flat_map(|r| r.values_mut()) {
-                if row.get(&col) == Some(&idv) {
-                    row.insert(col.clone(), None);
+        let mut out = Vec::new();
+        for t in self.model.schema.tables.values() {
+            for fk in t.foreign_keys.iter().filter(|fk| fk.ref_table == table) {
+                let col = &fk.columns[0];
+                let ids: Vec<i64> = self
+                    .model
+                    .rows
+                    .get(&t.name)
+                    .map(|rows| {
+                        rows.iter().filter(|(_, r)| r.get(col) == Some(&idv)).map(|(i, _)| *i).collect()
+                    })
+                    .unwrap_or_default();
+                if !ids.is_empty() {
+                    out.push((t.name.clone(), col.clone(), fk.on_delete, ids));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether deleting the row may fail: a `RESTRICT`/`NO ACTION` key references it, or a row
+    /// its cascades would delete.
+    fn delete_blocked(&self, table: &str, id: i64, seen: &mut BTreeSet<(String, i64)>) -> bool {
+        if !seen.insert((table.to_string(), id)) {
+            return false;
+        }
+        self.referencing(table, id).into_iter().any(|(child, _, action, ids)| match action {
+            ReferentialAction::Cascade => ids.iter().any(|i| self.delete_blocked(&child, *i, seen)),
+            ReferentialAction::SetNull => false,
+            // Even a row the same delete removes may block it (RESTRICT checks at once): such
+            // deletes are left out rather than modelled.
+            _ => true,
+        })
+    }
+
+    /// Deletes a row and applies each referencing key's `ON DELETE` action.
+    fn delete_row(&mut self, table: &str, id: i64) {
+        if self.model.rows.get_mut(table).and_then(|r| r.remove(&id)).is_none() {
+            return;
+        }
+        for (child, col, action, ids) in self.referencing(table, id) {
+            for i in ids {
+                match action {
+                    ReferentialAction::Cascade => self.delete_row(&child, i),
+                    _ => {
+                        if let Some(row) = self.model.rows.get_mut(&child).and_then(|r| r.get_mut(&i)) {
+                            row.insert(col.clone(), None);
+                        }
+                    }
                 }
             }
         }
@@ -1173,6 +1573,34 @@ expected {expected:?} to fail; applied: {r:?}"
                 "re-planning after apply shows no changes",
                 format!("{description}\n{}\n{}", p.logical.explain(), ruin_hcl::to_hcl(&self.model.schema)),
             );
+        }
+        self.check_adoption(&current, description);
+    }
+
+    /// The live database adopts cleanly, as `ruin init --from-db` and `ruin dump` read it: every
+    /// object is one ruin models (nothing ignored), and the dumped HCL parses and plans no changes
+    /// against the database it came from.
+    fn check_adoption(&mut self, current: &Schema, description: &str) {
+        let check = "the live database dumps to HCL that plans no changes";
+        let dumped = ruin_core::state::dump_state(self.db)
+            .unwrap_or_else(|e| fail(self.round, check, format!("{description}\ndump: {e}")));
+        if !dumped.ignore.is_empty() || !dumped.unmanaged.is_empty() {
+            fail(
+                self.round,
+                check,
+                format!("{description}\nthe dump ignores objects ruin made: {:?}", dumped.unmanaged),
+            );
+        }
+        let hcl = ruin_hcl::to_hcl(&dumped);
+        let parsed = ruin_hcl::parse_str(&hcl)
+            .unwrap_or_else(|e| fail(self.round, check, format!("{description}\nparse: {e}\n{hcl}")));
+        if let Err(e) = parsed.validate() {
+            fail(self.round, check, format!("{description}\nvalidate: {e}\n{hcl}"));
+        }
+        let p = plan(current, &parsed, self.db.dialect(), &PlanOptions::default())
+            .unwrap_or_else(|e| fail(self.round, check, format!("{description}\nplan: {e}\n{hcl}")));
+        if !p.is_empty() {
+            fail(self.round, check, format!("{description}\n{}\n{hcl}", p.logical.explain()));
         }
     }
 
@@ -1232,7 +1660,9 @@ fn fill_new_columns(old: &Schema, cand: &mut Model) {
 }
 
 /// Tables and columns of `old` that `new` no longer has (following renames), as names.
-fn loses_data(old: &Schema, new: &Schema) -> Vec<String> {
+/// Narrowing a column to a shorter varchar is data loss too on Postgres (values are truncated);
+/// MySQL refuses longer values instead (a pre-check), and SQLite doesn't enforce lengths.
+fn loses_data(old: &Schema, new: &Schema, dialect: &str) -> Vec<String> {
     let mut lost = Vec::new();
     for t in old.tables.values() {
         let renamed = new.tables.values().find(|n| n.name == t.name || n.renamed_from.contains(&t.name));
@@ -1241,8 +1671,23 @@ fn loses_data(old: &Schema, new: &Schema) -> Vec<String> {
             continue;
         };
         for c in t.columns.values() {
-            if !n.columns.values().any(|nc| nc.name == c.name || nc.renamed_from.contains(&c.name)) {
+            let Some(nc) =
+                n.columns.values().find(|nc| nc.name == c.name || nc.renamed_from.contains(&c.name))
+            else {
                 lost.push(format!("column {}.{}", t.name, c.name));
+                continue;
+            };
+            let shorter = match (&c.ty, &nc.ty) {
+                (LogicalType::Text, LogicalType::Varchar { len: Some(_) }) => true,
+                (LogicalType::Varchar { len: Some(a) }, LogicalType::Varchar { len: Some(b) }) => b < a,
+                // The longest integer's text: `-9223372036854775808`, `-2147483648`.
+                (LogicalType::Int { bits }, LogicalType::Varchar { len: Some(b) }) => {
+                    *b < if *bits == 64 { 20 } else { 11 }
+                }
+                _ => false,
+            };
+            if shorter && dialect == "postgres" {
+                lost.push(format!("column {}.{} narrowed", t.name, c.name));
             }
         }
     }
@@ -1285,6 +1730,87 @@ fn has_duplicates(rows: &BTreeMap<i64, Row>, index: &Index) -> bool {
 /// lowercase identifiers, so its SQL needs no quoting on any engine.
 fn concat_id(dialect: &str) -> String {
     if dialect == "mysql" { "CONCAT('f', id)".into() } else { "'f' || id".into() }
+}
+
+/// A text value the workload writes: `v<n>`, distinct, unless the column is too short for it
+/// (narrowed), when it is the last digits of `n` (and may repeat: such columns are never unique).
+fn text_value(ty: &LogicalType, n: u64) -> String {
+    let v = format!("v{n}");
+    match ty {
+        LogicalType::Varchar { len: Some(m) } if v.len() > *m as usize => {
+            let d = n.to_string();
+            d[d.len().saturating_sub(*m as usize)..].to_string()
+        }
+        _ => v,
+    }
+}
+
+/// A text type whose values the workload keeps distinct.
+fn distinct_text(ty: &LogicalType) -> bool {
+    match ty {
+        LogicalType::Text | LogicalType::Varchar { len: None } => true,
+        LogicalType::Varchar { len: Some(m) } => *m >= 12,
+        _ => false,
+    }
+}
+
+/// A column a unique constraint can cover: distinct text, and on engines that need a prefix to
+/// index TEXT (a constraint has none), short enough to index whole.
+fn unique_ok(ty: &LogicalType, prefix: bool) -> bool {
+    distinct_text(ty) && (!prefix || matches!(ty, LogicalType::Varchar { len: Some(m) } if *m <= 300))
+}
+
+fn pk_columns(t: &Table) -> Vec<String> {
+    t.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default()
+}
+
+/// A second primary key column: NOT NULL, an integer or a varchar short enough to index whole.
+fn pk_ok(t: &Table, c: &Column, prefix: bool) -> bool {
+    c.name != "id"
+        && !c.nullable
+        && !t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name))
+        && match c.ty {
+            LogicalType::Int { .. } => true,
+            LogicalType::Varchar { len: Some(m) } => !prefix || m <= 300,
+            _ => false,
+        }
+}
+
+/// Columns used by a constraint other than a plain index or the primary key.
+fn constrained(t: &Table, c: &str) -> bool {
+    t.foreign_keys.iter().any(|fk| fk.columns.iter().any(|x| x == c))
+        || t.uniques.values().any(|u| u.columns.iter().any(|x| x == c))
+        || t.checks.values().any(|ck| ruin_core::views::referenced_columns(&ck.expr).iter().any(|x| x == c))
+}
+
+/// A bigint (to int) or a text column (to a short varchar) to narrow: not in a foreign key or a
+/// unique constraint or index (truncating could make duplicates), nor an index key with a
+/// prefix or an expression.
+fn narrow_ok(t: &Table, c: &Column, _prefix: bool) -> bool {
+    let ty_ok =
+        matches!(c.ty, LogicalType::Int { bits: 64 } | LogicalType::Text | LogicalType::Varchar { .. });
+    let keyed = t.indexes.values().any(|i| {
+        i.referenced_columns().contains(&c.name)
+            && (i.unique || i.keys.iter().any(|k| k.prefix.is_some() || k.column().is_none()))
+    });
+    ty_ok
+        && !keyed
+        && !t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name))
+        && !t.uniques.values().any(|u| u.columns.contains(&c.name))
+        && !(matches!(c.ty, LogicalType::Varchar { len: Some(m) } if m <= 8))
+}
+
+/// A column to convert between integer and text: used by no index, key or constraint.
+fn convert_ok(t: &Table, c: &Column) -> bool {
+    matches!(c.ty, LogicalType::Int { .. } | LogicalType::Text | LogicalType::Varchar { .. })
+        && !constrained(t, &c.name)
+        && !pk_columns(t).contains(&c.name)
+        && !t.indexes.values().any(|i| i.referenced_columns().contains(&c.name))
+}
+
+/// Whether `text` names `name` as a whole word (`c1` is not in `c12`).
+fn mentions(text: &str, name: &str) -> bool {
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).any(|w| w == name)
 }
 
 /// `k` for a check `col < k`.

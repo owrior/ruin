@@ -4,7 +4,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (narrow_types))"
 ---
 #0 ~ alter column t.name
       type varchar(20) -> varchar(5)
-      ! DATA LOSS: t.name: changing varchar(20) to varchar(5): longer values are truncated
+      ! may fail: t.name: changing varchar(20) to varchar(5): fails if a value is longer than 5 characters (strict mode refuses to truncate)
       ! table rewrite: t.name: changing varchar(20) to varchar(5) copies the table
       lock: ALGORITHM=COPY, LOCK=SHARED on t: writes wait while it rewrites t (time grows with the table)
 #1 ~ alter column t.price

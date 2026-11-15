@@ -150,8 +150,9 @@ fn report(seed: u64, events_max: u64, outcome: &Outcome, kept: Option<&str>, too
     }
     match outcome {
         Outcome::Passed(s) => format!(
-            "ok   seed={seed} rounds={} applies={} refused={} statements={} rows={} during_apply={} ({ms} ms)",
-            s.rounds, s.applies, s.reverted, s.statements, s.rows_written, s.concurrent_writes
+            "ok   seed={seed} rounds={} applies={} refused={} statements={} rows={} during_apply={} crashes={} \
+             ({ms} ms)",
+            s.rounds, s.applies, s.reverted, s.statements, s.rows_written, s.concurrent_writes, s.crashes
         ),
         Outcome::Incorrect(f) => format!(
             "FAIL seed={seed} commit={COMMIT} round={} check: {}\n{}{kept}\nreplay: cargo run -p ruin-sim --{replay_url} run {seed} --events-max {} --verbose",

@@ -156,6 +156,42 @@ fn scripts_fail_on_any_statement() {
     assert!(err.to_string().contains("Duplicate entry"), "{err}");
 }
 
+/// Shortening a column: strict mode refuses a value that doesn't fit (`ERROR 1406`) instead of
+/// truncating it, so the pre-checks find those values before the apply (found by `ruin-sim`:
+/// the plan promised truncation and the apply failed half-way).
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn shortening_a_column_is_prechecked() {
+    let mut db = fresh_db();
+    let before = r#"
+table "t" {
+  column "id" { type = bigint }
+  column "name" { type = text }
+  primary_key { columns = [column.id] }
+}
+"#;
+    ruin_testkit::apply_converged(
+        db.as_mut(),
+        &ruin_hcl::parse_str(before).unwrap(),
+        &PlanOptions::default(),
+    );
+    db.execute_script("INSERT INTO t VALUES (1, 'abc'), (2, 'abcdef'), (3, NULL)").unwrap();
+    let desired = ruin_hcl::parse_str(&before.replace("type = text", "type = varchar(3)")).unwrap();
+    let current = current_state(db.as_mut()).unwrap();
+    let p = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(!p.is_destructive(), "{}", p.logical.explain());
+    assert!(p.logical.explain().contains("may fail: t.name"), "{}", p.logical.explain());
+    let report = ruin_core::prechecks::run(db.as_mut(), &p.logical, &current, 5).unwrap();
+    let text = report.to_string();
+    assert!(text.contains("FAILS  t: name from text to varchar(3): 1 value"), "{text}");
+    assert!(text.contains("'abcdef'"), "{text}");
+
+    db.execute_script("UPDATE t SET name = 'abc' WHERE id = 2").unwrap();
+    let report = ruin_core::prechecks::run(db.as_mut(), &p.logical, &current, 5).unwrap();
+    assert!(!report.has_violations(), "{report}");
+    ruin_core::state::apply(db.as_mut(), &p).unwrap();
+}
+
 /// Exact column types (unsigned, zerofill, tinyint, mediumtext, fractional seconds),
 /// `ON UPDATE`, numeric and quoted defaults, checks with string literals, native ENUM and SET,
 /// and views all survive dump and replan, on the same database and on a fresh one.

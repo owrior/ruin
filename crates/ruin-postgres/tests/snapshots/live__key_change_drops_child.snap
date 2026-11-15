@@ -1,0 +1,23 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_drops_child))"
+---
+#0 - drop table offices
+      ! DATA LOSS: drops table offices and all its rows
+      lock: ACCESS EXCLUSIVE on offices: reads and writes wait, briefly
+      lock: ACCESS EXCLUSIVE on regions: reads and writes wait, briefly; its foreign keys' triggers there go too
+#1 ~ set primary key on regions  (after #0)
+      (id) -> (id, code)
+      lock: ACCESS EXCLUSIVE on regions: reads and writes wait while it builds an index on regions (time grows with the table)
+
+Plan: 0 to add, 1 to change, 1 to destroy.
+
+Locks held until their transaction commits:
+  #0-#1 share a transaction: ACCESS EXCLUSIVE on offices (from #0; reads and writes wait) is held while #1 builds an index on regions
+
+-- #0
+DROP TABLE "offices";
+
+-- #1
+DO $ruin$ BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', 'regions', conname) FROM pg_constraint WHERE conrelid = '"regions"'::regclass AND contype = 'p'); END $ruin$;
+ALTER TABLE "regions" ADD PRIMARY KEY ("id", "code");

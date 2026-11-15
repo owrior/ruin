@@ -1,3 +1,4 @@
+use ruin_core::casts::CastSafety;
 use ruin_core::lifecycle::BackfillSource;
 use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::{Hazard, LogicalOp};
@@ -700,8 +701,45 @@ impl Dialect for MysqlDialect {
         false
     }
 
+    /// Strict mode (MySQL's default) refuses a value too long for a shorter column instead of
+    /// truncating it (`ERROR 1406`), so that change may fail rather than lose data.
+    fn classify_cast(&self, from: &LogicalType, to: &LogicalType) -> CastSafety {
+        let safety = ruin_core::casts::classify_cast(from, to);
+        match (to, &safety) {
+            (
+                LogicalType::Varchar { len: Some(n) } | LogicalType::Char { len: Some(n) },
+                CastSafety::Lossy(_),
+            ) => CastSafety::MayFail(format!(
+                "fails if a value is longer than {n} characters (strict mode refuses to truncate)"
+            )),
+            _ => safety,
+        }
+    }
+
+    /// A value longer than the new length: the test is the same whatever the old type, since
+    /// MySQL compares a number's text length too.
+    fn cast_fails(&self, column: &str, from: &LogicalType, to: &LogicalType) -> Option<String> {
+        match (to, self.classify_cast(from, to)) {
+            (
+                LogicalType::Varchar { len: Some(n) } | LogicalType::Char { len: Some(n) },
+                CastSafety::MayFail(_),
+            ) => Some(format!("CHAR_LENGTH({column}) > {n}")),
+            _ => None,
+        }
+    }
+
     fn hazards(&self, op: &LogicalOp) -> Vec<Hazard> {
         let mut hazards = op.hazards();
+        if let LogicalOp::AlterColumn { table, from, to } = op
+            && let CastSafety::MayFail(why) = self.classify_cast(&from.ty, &to.ty)
+            && matches!(ruin_core::casts::classify_cast(&from.ty, &to.ty), CastSafety::Lossy(_))
+        {
+            hazards.retain(|h| !h.is_destructive());
+            hazards.push(Hazard::MayFail(format!(
+                "{table}.{}: changing {} to {}: {why}",
+                to.name, from.ty, to.ty
+            )));
+        }
         // `ADD COLUMN ... NOT NULL` without a default does not fail on MySQL: existing rows get
         // the type's implicit default, except for dates and times, whose zero value strict mode
         // rejects.

@@ -36,23 +36,31 @@ generating it.
 The model holds the desired schema and every row the database should hold (every table has an
 `id bigint` primary key the simulator assigns). Edits change the model directly, by their own
 rules, never through ruin's planner: renames move rows' values, dropped columns lose them, new
-columns on existing tables take their default, `ON DELETE SET NULL` clears references. The
+columns on existing tables take their default, `ON DELETE` actions clear references or cascade
+(a delete a `RESTRICT`/`NO ACTION` key would refuse isn't made), type changes convert values as
+the engine does (Postgres truncates a shortened varchar, MySQL refuses it, SQLite keeps it). The
 workload writes rows that satisfy the model's constraints (distinct text values, integers within
-checks, references to existing parents).
+checks, references to existing parents, now and then a bigint too big for an int).
 
 ## Rounds and assertions
 
-- **Edit round** (1-4 edits): add/drop/rename tables and columns, widen types, set/drop
+- **Edit round** (1-8 edits): add/drop/rename tables and columns, widen, narrow and convert
+  types (bigint to int, text to a short varchar, integer to text and back), set/drop
   `NOT NULL` (NULLs filled first), defaults, indexes (plain, unique, expression, descending,
-  partial, as the engine supports), checks, foreign keys. Then:
+  partial, as the engine supports), unique constraints, primary keys (`(id)` to `(id, c)` and
+  back), checks, foreign keys with `SET NULL`, `CASCADE`, `RESTRICT` or `NO ACTION`, and
+  changes of a key's action. Then:
   - the schema prints as HCL and parses back to the same schema;
   - the pre-checks report a violation exactly when the model has one (a unique index over
     duplicates, a check existing rows break), naming it; the edit is then not applied. Where
-    they defer to apply time (a constraint on a column the plan adds), the apply must fail and
-    leave the database and its rows as they were;
-  - the plan is destructive exactly when the model loses a table or column;
+    they defer to apply time (a constraint on a column the plan adds, a conversion the engine
+    can't test), the apply must fail and leave the database and its rows as they were;
+  - the plan is destructive exactly when the model loses a table, a column, or values (a
+    truncating varchar on Postgres);
   - the statements executed are the plan's statements (a recording `Database`);
   - re-planning after apply shows no changes;
+  - the live database dumps (as `ruin init --from-db` and `ruin dump` read it) with nothing
+    ignored, and the dump parses, validates and plans no changes against it;
   - every row equals the model's.
 - **Workload round**: inserts, updates and deletes; rows equal the model's after.
 - **During an apply** (servers): application writes valid under both schemas at each commit
@@ -121,8 +129,8 @@ servers themselves aren't deterministic.
    and new-version application writers that must keep working at every stage.
 3. Crash injection: stop after statement k; on transactional engines the database must be the
    before or after state, on MySQL an allowed intermediate one, and the next plan must recover.
-4. More edits: enums and value renames, data blocks, data steps, roles and grants, table
-   splits and merges, column type changes that convert values.
+4. More edits: views over changing columns, enums and value renames, composite foreign keys,
+   data blocks, data steps, roles and grants, table splits and merges.
 5. Shrinking: replay a failing seed's op list with ops removed until it still fails.
 6. Coverage marks: assert the simulator reaches rare paths (SQLite rebuilds with foreign keys
    on, foreign key cycles, rename-then-drop in one plan).

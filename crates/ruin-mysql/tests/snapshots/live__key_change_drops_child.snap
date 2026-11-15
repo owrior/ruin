@@ -1,0 +1,18 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_drops_child))"
+---
+#0 - drop table offices
+      ! DATA LOSS: drops table offices and all its rows
+      lock: metadata lock on offices: reads and writes wait, briefly
+#1 ~ set primary key on regions  (after #0)
+      (id) -> (id, code)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on regions: reads and writes continue while it rewrites regions (time grows with the table)
+
+Plan: 0 to add, 1 to change, 1 to destroy.
+
+-- #0
+DROP TABLE `offices`;
+
+-- #1
+ALTER TABLE `regions` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `code`);

@@ -1,0 +1,20 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (primary_key_column_leaves))"
+---
+#0 ~ set primary key on codes
+      (id, region) -> (id)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on codes: reads and writes continue while it rewrites codes (time grows with the table)
+#1 ~ alter column codes.region  (after #0)
+      type varchar(16) -> text
+      drop not null
+      ! table rewrite: codes.region: changing varchar(16) to text copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on codes: writes wait while it rewrites codes (time grows with the table)
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `codes` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`);
+
+-- #1
+ALTER TABLE `codes` MODIFY COLUMN `region` TEXT;

@@ -1,0 +1,21 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (primary_key_column_leaves))"
+---
+#0 ~ set primary key on codes
+      (id, region) -> (id)
+      lock: ACCESS EXCLUSIVE on codes: reads and writes wait while it builds an index on codes (time grows with the table)
+#1 ~ alter column codes.region  (after #0)
+      type varchar(16) -> text
+      drop not null
+      lock: ACCESS EXCLUSIVE on codes: reads and writes wait, briefly
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+DO $ruin$ BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', 'codes', conname) FROM pg_constraint WHERE conrelid = '"codes"'::regclass AND contype = 'p'); END $ruin$;
+ALTER TABLE "codes" ADD PRIMARY KEY ("id");
+
+-- #1
+ALTER TABLE "codes" ALTER COLUMN "region" TYPE text USING "region"::text;
+ALTER TABLE "codes" ALTER COLUMN "region" DROP NOT NULL;
