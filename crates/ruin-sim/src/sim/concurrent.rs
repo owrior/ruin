@@ -161,6 +161,17 @@ impl Writer<'_> {
         if nullable && self.prng.chance(ratio(1, 5)) {
             return Some(None);
         }
+        // An enum value both schemas admit (renamed and removed values aren't).
+        if let LogicalType::Enum { name } = &ty {
+            let values: Vec<String> = match (self.old.enums.get(name), self.cand.schema.enums.get(name)) {
+                (Some(a), Some(b)) => a.values.iter().filter(|v| b.values.contains(v)).cloned().collect(),
+                _ => Vec::new(),
+            };
+            if values.is_empty() {
+                return nullable.then_some(None);
+            }
+            return Some(Some(self.prng.pick(&values).clone()));
+        }
         if matches!(ty, LogicalType::Int { .. }) {
             let max = bound.unwrap_or(1000);
             if max <= 0 {

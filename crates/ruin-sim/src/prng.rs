@@ -84,6 +84,11 @@ impl Prng {
         &items[self.index(items.len())]
     }
 
+    /// Like [`Prng::pick`], `None` (drawing nothing) when there is nothing to pick.
+    pub fn pick_opt<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+        (!items.is_empty()).then(|| self.pick(items))
+    }
+
     /// An index chosen with probability proportional to `weights[i]`. At least one weight must
     /// be positive.
     pub fn weighted(&mut self, weights: &[u64]) -> usize {
