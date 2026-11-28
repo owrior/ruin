@@ -1073,6 +1073,33 @@ pub fn table_split_rolls_back(db: &mut dyn Database) {
     }
 }
 
+/// A NOT NULL column split off its table: expand relaxes the source's NOT NULL (on SQLite by
+/// rebuilding it) before the copy reads it. Found by ruin-sim (the copy was ordered before the
+/// rebuild, and planning refused a dependency cycle).
+pub fn table_split_not_null(db: &mut dyn Database) {
+    let schema = TABLE_SPLIT.replace(
+        "    type = text\n    replaces {\n      column     = table.users.column.bio",
+        "    type = text\n    null = false\n    replaces {\n      column     = table.users.column.bio",
+    );
+    assert!(schema.contains("null = false"));
+    let (schema, _) = move_sync(db, &schema);
+    enforce_foreign_keys(db);
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_split", s).unwrap().0;
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (1, 'a', 'x'), (2, 'b', 'y')").unwrap();
+    stage(db, Stage::Expand);
+    assert_eq!(db.query_scalar("SELECT count(*) FROM user_profiles").unwrap().as_deref(), Some("2"));
+    // The old version's inserts keep working, and so do the new version's, which leave bio out.
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (3, 'c', 'z')").unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (4, 'd')").unwrap();
+    stage(db, Stage::Migrate);
+    stage(db, Stage::Contract);
+    assert_eq!(
+        db.query_scalar("SELECT bio FROM user_profiles WHERE user_id = 3").unwrap().as_deref(),
+        Some("z")
+    );
+}
+
 /// Privileges on the tables of a split or merge follow them through the stages: a grant on a
 /// split's new table is made once the table exists (expand), and a grant on a merge's `until`
 /// table goes with it at contract, while the plans keep converging.
@@ -2717,6 +2744,13 @@ macro_rules! fixture_tests {
         fn table_moves_keep_grants() {
             let mut db = $db;
             $crate::table_moves_keep_grants(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_split_not_null() {
+            let mut db = $db;
+            $crate::table_split_not_null(&mut *db);
         }
 
         #[test]

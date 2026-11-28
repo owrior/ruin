@@ -13,6 +13,7 @@ use ruin_core::{
 };
 
 mod concurrent;
+mod lifecycle;
 pub mod threads;
 
 use crate::prng::{Prng, ratio};
@@ -58,10 +59,13 @@ enum RoundKind {
     Edit,
     Workload,
     StaleSavedPlan,
+    /// A lifecycle feature started, or moved a stage (see `sim/lifecycle.rs`).
+    Lifecycle,
 }
 
 impl RoundKind {
-    const ALL: [RoundKind; 3] = [RoundKind::Edit, RoundKind::Workload, RoundKind::StaleSavedPlan];
+    const ALL: [RoundKind; 4] =
+        [RoundKind::Edit, RoundKind::Workload, RoundKind::StaleSavedPlan, RoundKind::Lifecycle];
 }
 
 /// Every kind of schema edit. Matched exhaustively in [`Sim::try_edit`], so a new kind can't be
@@ -383,6 +387,8 @@ pub struct Sim<'a> {
     threads: usize,
     connect: Option<threads::Connect>,
     seed: u64,
+    /// The lifecycle feature in progress, if any. Edit rounds wait for it to finish.
+    migration: Option<lifecycle::Migration>,
 }
 
 fn fail(round: u64, check: &'static str, detail: String) -> ! {
@@ -408,6 +414,7 @@ impl<'a> Sim<'a> {
             threads: opts.threads,
             connect,
             seed: opts.seed,
+            migration: None,
         }
     }
 
@@ -419,9 +426,11 @@ impl<'a> Sim<'a> {
         for round in 1..=events_max {
             self.round = round;
             match RoundKind::ALL[self.prng.weighted(&self.swarm.round_weights)] {
+                RoundKind::Edit if self.migrating() => self.lifecycle_round(),
                 RoundKind::Edit => self.edit_round(),
                 RoundKind::Workload => self.workload_round(),
                 RoundKind::StaleSavedPlan => self.stale_plan_round(),
+                RoundKind::Lifecycle => self.lifecycle_round(),
             }
             self.summary.rounds = round;
         }
@@ -1018,7 +1027,7 @@ recovered after a crash after unit {k} of {}",
                 let mut fills = Vec::new();
                 let mut filled = Vec::new();
                 for (id, row) in cand.rows.get_mut(&table).into_iter().flat_map(|r| r.iter_mut()) {
-                    if row.get(&col).is_some_and(Option::is_none) {
+                    if row.get(&col).is_none_or(Option::is_none) {
                         row.insert(col.clone(), Some(fill(*id)));
                         filled.push((table.clone(), col.clone(), *id, fill(*id)));
                     }
@@ -1337,6 +1346,13 @@ recovered after a crash after unit {k} of {}",
                 let action = self.pick_action();
                 let t = cand.schema.tables.get_mut(&table).expect("picked");
                 let i = self.prng.index(t.foreign_keys.len());
+                let pk = pk_columns(t);
+                let not_null =
+                    |c: &String| pk.contains(c) || t.columns.get(c).is_some_and(|col| !col.nullable);
+                // SET NULL can't clear a NOT NULL column (a split's child is keyed by its parent's id).
+                if action == ReferentialAction::SetNull && t.foreign_keys[i].columns.iter().any(not_null) {
+                    return None;
+                }
                 let fk = &mut t.foreign_keys[i];
                 if fk.on_delete == action {
                     return None;
@@ -1667,11 +1683,42 @@ recovered after a crash after unit {k} of {}",
         let mut sql = String::new();
         let mut writes = 0;
         for table in &tables {
+            if self.written_apart(table) {
+                continue;
+            }
             let inserts = self.prng.int_inclusive(self.swarm.rows_per_table_max);
+            // A table keyed by its parent's id (a split's child) takes parents' ids.
+            let id_parent = self.model.schema.tables[table]
+                .foreign_keys
+                .iter()
+                .find(|fk| fk.columns == ["id"])
+                .map(|fk| fk.ref_table.clone());
             for _ in 0..inserts {
-                let id = self.next_id;
-                self.next_id += 1;
-                let row = self.gen_row(table, id);
+                let id = match &id_parent {
+                    Some(p) => {
+                        let free: Vec<i64> = self
+                            .model
+                            .rows
+                            .get(p)
+                            .map(|r| {
+                                r.keys()
+                                    .copied()
+                                    .filter(|i| self.model.rows.get(table).is_none_or(|t| !t.contains_key(i)))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let Some(&id) = self.prng.pick_opt(&free) else { break };
+                        id
+                    }
+                    None => {
+                        self.next_id += 1;
+                        self.next_id - 1
+                    }
+                };
+                let row = match self.writer_for(table) {
+                    Some((_, t, enums)) => self.gen_row_in(&t, &enums, id),
+                    None => self.gen_row(table, id),
+                };
                 let cols: Vec<&String> = row.keys().collect();
                 let vals: Vec<String> = row.iter().map(|(c, v)| self.sql_value(table, c, v)).collect();
                 let _ = writeln!(
@@ -1680,6 +1727,7 @@ recovered after a crash after unit {k} of {}",
                     cols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "),
                     vals.join(", ")
                 );
+                let row = self.stored(table, id, row);
                 self.model.rows.entry(table.clone()).or_default().insert(id, row);
                 writes += 1;
             }
@@ -1694,7 +1742,10 @@ recovered after a crash after unit {k} of {}",
                 if !self.model.rows[table].contains_key(&id) {
                     continue;
                 }
-                let fresh = self.gen_row(table, id);
+                let fresh = match self.writer_for(table) {
+                    Some((_, t, enums)) => self.gen_row_in(&t, &enums, id),
+                    None => self.gen_row(table, id),
+                };
                 let cols: Vec<String> = fresh.keys().filter(|c| *c != "id").cloned().collect();
                 if cols.is_empty() {
                     continue;
@@ -1706,13 +1757,15 @@ recovered after a crash after unit {k} of {}",
                     "UPDATE {table} SET {col} = {} WHERE id = {id};",
                     self.sql_value(table, &col, &v)
                 );
-                self.model
-                    .rows
-                    .get_mut(table)
-                    .expect("has rows")
-                    .get_mut(&id)
-                    .expect("has row")
-                    .insert(col, v);
+                let mut row = self.model.rows[table][&id].clone();
+                let mut written = Row::new();
+                written.insert(col.clone(), v.clone());
+                row.insert(col, v);
+                // Triggers act on what the statement wrote.
+                for (c, v) in self.stored(table, id, written) {
+                    row.insert(c, v);
+                }
+                self.model.rows.get_mut(table).expect("has rows").insert(id, row);
                 writes += 1;
             }
             if self.prng.chance(ratio(1, 3)) {
@@ -1726,6 +1779,7 @@ recovered after a crash after unit {k} of {}",
                 }
             }
         }
+        writes += self.split_writes(&mut sql);
         if sql.is_empty() {
             return;
         }
@@ -1741,6 +1795,13 @@ recovered after a crash after unit {k} of {}",
     /// check, foreign keys pointing at existing parents or NULL.
     fn gen_row(&mut self, table: &str, id: i64) -> Row {
         let t = self.model.schema.tables[table].clone();
+        let enums = self.model.schema.enums.clone();
+        self.gen_row_in(&t, &enums, id)
+    }
+
+    /// [`Sim::gen_row`] for a table as an application version knows it.
+    fn gen_row_in(&mut self, t: &Table, enums: &BTreeMap<String, ruin_core::Enum>, id: i64) -> Row {
+        let table = t.name.as_str();
         let mut row = Row::new();
         row.insert("id".into(), Some(id.to_string()));
         for c in t.columns.values().filter(|c| c.name != "id") {
@@ -1759,10 +1820,10 @@ recovered after a crash after unit {k} of {}",
                 } else {
                     Some(self.prng.pick(&parents).to_string())
                 }
-            } else if c.nullable && self.prng.chance(ratio(1, 5)) {
+            } else if c.nullable && !pk_columns(t).contains(&c.name) && self.prng.chance(ratio(1, 5)) {
                 None
             } else if let LogicalType::Enum { name } = &c.ty {
-                Some(self.prng.pick(&self.model.schema.enums[name].values).clone())
+                Some(self.prng.pick(&enums[name].values).clone())
             } else if matches!(c.ty, LogicalType::Int { .. }) {
                 // Now and then a bigint value an int can't hold.
                 if c.ty == (LogicalType::Int { bits: 64 })
@@ -1926,7 +1987,10 @@ recovered after a crash after unit {k} of {}",
                 format!("{description}\n{}\n{}", p.logical.explain(), ruin_hcl::to_hcl(&self.model.schema)),
             );
         }
-        self.check_adoption(&current, description);
+        // A dump can't express a feature in progress: its sync triggers have no HCL of their own.
+        if !self.migrating() {
+            self.check_adoption(&current, description);
+        }
     }
 
     /// The live database adopts cleanly, as `ruin init --from-db` and `ruin dump` read it: every

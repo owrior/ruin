@@ -2024,6 +2024,7 @@ fn build_sync(
         rewrite: None,
         link: None,
         on_delete: false,
+        incomplete: false,
     })
 }
 

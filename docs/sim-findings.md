@@ -25,6 +25,10 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 9 | [Column leaving the primary key changed too early](#9-column-leaving-the-primary-key-changed-too-early) | Postgres, MySQL | medium | failed apply | fixed |
 | 10 | [Key changed while a dropped table's foreign key still used it](#10-key-changed-while-a-dropped-tables-foreign-key-still-used-it) | MySQL, Postgres | medium | partial apply | fixed |
 | 11 | [Enum rename stopped part-way can't be planned again](#11-enum-rename-stopped-part-way-cant-be-planned-again) | MySQL | medium | plan refused after a failed apply; manual repair | fixed (#18) |
+| 12 | [`replaces` on a column with a default loses the copy](#12-replaces-on-a-column-with-a-default-loses-the-copy) | all | medium | silent data loss at contract; or failed expand | open (#21) |
+| 13 | [`feature finish` kept indexes on the removed column](#13-feature-finish-kept-indexes-on-the-removed-column) | all | medium | finished files don't load | fixed |
+| 14 | [Splitting a NOT NULL column off a table: "dependency cycle"](#14-splitting-a-not-null-column-off-a-table-dependency-cycle) | all | medium | plan refused | fixed |
+| 15 | [A MySQL sync trigger stopped half made read as complete](#15-a-mysql-sync-trigger-stopped-half-made-read-as-complete) | MySQL | high | silent: updates no longer synced | fixed |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -203,10 +207,73 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   lost connection, a deploy timeout); then the error blames the user's schema, not the
   interruption.
 
+### 12. `replaces` on a column with a default loses the copy
+
+- **Found**: SQLite, seeds 17962559220228619881 (round 21) and 14215764265475453171 (round
+  12), at 86ba82b, in the first 200 seeds with lifecycle rounds; confirmed by hand.
+- **Shape**: `column "b" { default = "d" ... replaces { column = column.a } }`, the new column
+  declared like the old one (a rename), on a table with rows.
+- **What happened**: expand adds `b` with its default, which fills every existing row, so the
+  backfill (`WHERE b IS NULL`) copies nothing; contract then drops `a` and its values. With a
+  unique constraint carried to `b`, expand fails instead (every row has the same value). The
+  sync triggers copy only into a NULL side, so a default on either column defeats them too.
+- **Without the simulator**: renaming a column that has a default is common, and nothing fails
+  until someone reads the values after contract.
+- **Status**: open (#21). The simulator avoids `replaces` on columns with a default meanwhile.
+
+### 13. `feature finish` kept indexes on the removed column
+
+- **Found**: SQLite, 27 of 300 seeds with lifecycle rounds, at 86ba82b (e.g. 6874602257336481499,
+  round 67).
+- **Shape**: `replaces` on a column with an index written with `key { column = ... }` or
+  `key { expr = sql("lower(c)") }` blocks, a `where` or an `include`.
+- **What happened**: `ruin feature finish` removes the replaced column and the constraints on
+  it, but found a constraint's columns only in `columns = [...]` and a check's `expr`. Those
+  indexes stayed, naming a column that is gone, and the finished files fail to load ("unknown
+  column").
+- **Fix**: `finish` reads every column a constraint block names: `columns`, `include`, `where`,
+  `expr`, and each `key` block's `column` and `expr`.
+- **Without the simulator**: needs a `replaces` on a column with an expression, descending or
+  partial index; the user would find it once, at `finish`, with a confusing error.
+
+### 14. Splitting a NOT NULL column off a table: "dependency cycle"
+
+- **Found**: SQLite, 35 of 150 seeds with table splits, at 86ba82b; then Postgres 17 and MySQL
+  8.4 in their first runs with splits.
+- **Shape**: `replaces { column = table.users.column.bio }` (a table split) where `users.bio` is
+  NOT NULL.
+- **What happened**: expand relaxes the source's NOT NULL: SQLite rebuilds `users`, Postgres
+  and MySQL alter the column. Rules meant for contract (copy before the source column changes or
+  goes) put the copy before that change, while the new table (whose foreign key references
+  `users`) waits for it and the copy waits for the new table. Planning refused: "dependency cycle
+  ... copy bio from users to user_profiles -> rebuild table users -> create table user_profiles"
+  (or "-> alter column users.bio").
+- **Fix**: the copy precedes only a rebuild that removes a moved column, or an alter that does
+  more than relax NOT NULL. Test: `table_split_not_null` (every engine).
+- **Without the simulator**: the fixtures split nullable columns; any user splitting a NOT NULL
+  column would hit it at the first plan.
+
+### 15. A MySQL sync trigger stopped half made read as complete
+
+- **Found**: MySQL 8.4, seeds 2880501572013375248 (round 138, at 86ba82b) and
+  17295088165908399344 (round 78, at 4eb48d8), with lifecycle rounds and crash injection.
+- **Shape**: an expand (`replaces`) interrupted between the statements creating a sync: MySQL
+  makes one as two or three triggers (`_ins`, `_upd`, `_del`), each its own statement that
+  commits on its own.
+- **What happened**: introspection folded the parts into one sync by name, so a sync with only
+  some of them read back as complete, and planning again ran just the backfill. The missing
+  update trigger meant later updates to the old column never reached the new one: the two
+  copies diverged silently, and contract kept the stale one.
+- **Fix**: the insert trigger, which every sync has, is now created last; introspection marks a
+  sync without it as incomplete, and the diff drops it (`IF EXISTS`, part by part) and creates
+  it again. Test: `half_made_sync_is_made_again` (MySQL live).
+- **Without the simulator**: needs a lost connection or killed deploy in the middle of an
+  expand on MySQL, then nothing fails: only the data drifts.
+
 ## Tally
 
 | Engine | Seeds run | ruin bugs |
 |---|---|---|
-| SQLite | thousands | 2 (1 limitation open, 1 fixed) |
-| Postgres 17 | 380+ | 2 (fixed) |
-| MySQL 8.4 | 460+ | 7 (fixed) |
+| SQLite | thousands | 5 (1 limitation open, 1 open (#21), 3 fixed) |
+| Postgres 17 | 600+ | 3 (fixed) |
+| MySQL 8.4 | 800+ | 9 (fixed) |

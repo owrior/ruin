@@ -65,12 +65,20 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
              WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME LIKE '\\_ruin\\_sync\\_%' ORDER BY TRIGGER_NAME",
         )
         .map_err(my_err)?;
+    let mut inserts = std::collections::BTreeSet::new();
     for (name, table) in triggers {
-        // One sync trigger is two MySQL triggers (insert, update), or three for a cross-table
-        // sync writing a parent row (and delete).
+        // One sync trigger is two MySQL triggers (update, insert), or three for a cross-table
+        // sync writing a parent row (and delete). Each is its own statement, and the insert
+        // trigger is made last: a sync without it was stopped part-way.
         let base = ["_ins", "_upd", "_del"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
         let sync = schema.syncs.entry(base.to_string()).or_insert_with(|| SyncTrigger::named(base, table));
         sync.on_delete |= name.ends_with("_del");
+        if name.ends_with("_ins") {
+            inserts.insert(base.to_string());
+        }
+    }
+    for (base, sync) in schema.syncs.iter_mut() {
+        sync.incomplete = !inserts.contains(base);
     }
     schema.unmanaged = refused;
     Ok(schema)

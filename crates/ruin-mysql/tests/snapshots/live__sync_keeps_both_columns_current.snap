@@ -36,8 +36,8 @@ ALTER TABLE `users` ADD COLUMN `email_address` VARCHAR(255);
 ALTER TABLE `users` ADD CONSTRAINT `users_email_address_key` UNIQUE (`email_address`);
 
 -- #3
-CREATE TRIGGER `_ruin_sync_users_email_address_321cb93e_ins` BEFORE INSERT ON `users` FOR EACH ROW BEGIN IF NEW.`email_address` IS NULL THEN SET NEW.`email_address` = NEW.`email`; END IF; IF NEW.`email` IS NULL THEN SET NEW.`email` = NEW.`email_address`; END IF; END;
 CREATE TRIGGER `_ruin_sync_users_email_address_321cb93e_upd` BEFORE UPDATE ON `users` FOR EACH ROW BEGIN IF (NOT (NEW.`email` <=> OLD.`email`)) AND NEW.`email_address` <=> OLD.`email_address` THEN SET NEW.`email_address` = NEW.`email`; ELSEIF NOT (NEW.`email_address` <=> OLD.`email_address`) AND NEW.`email` <=> OLD.`email` AND NOT (NEW.`email_address` <=> NEW.`email`) THEN SET NEW.`email` = NEW.`email_address`; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_email_address_321cb93e_ins` BEFORE INSERT ON `users` FOR EACH ROW BEGIN IF NEW.`email_address` IS NULL THEN SET NEW.`email_address` = NEW.`email`; END IF; IF NEW.`email` IS NULL THEN SET NEW.`email` = NEW.`email_address`; END IF; END;
 
 -- #4
 -- (repeated until no rows change)

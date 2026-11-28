@@ -1,0 +1,883 @@
+//! Lifecycle features (expand/migrate/contract) in the simulator. A migration starts on one
+//! table or enum, written as a user would write it (`replaces`, `tighten`, `rename_values` in
+//! the HCL the model prints), and moves through its stages one apply at a time, as `ruin feature
+//! advance` / `set` / `--walk` / `finish` would. Between stages, old and new versions of the
+//! application write rows shaped as they know the schema (see `docs/design/simulation.md`).
+
+use super::*;
+use ruin_core::lifecycle::{self, Stage, Stages};
+
+/// The change a lifecycle feature makes.
+#[derive(Debug, Clone)]
+pub(super) enum Change {
+    /// `replaces`: `new` takes over from `old`, backfilled and synced both ways. `declared`: the
+    /// old column stays declared (removed at contract all the same); otherwise it is derived.
+    Replace { table: String, old: String, new: String, declared: bool },
+    /// `tighten`: `column` becomes NOT NULL; NULLs are filled with `fill` (as read back).
+    Tighten { table: String, column: String, fill: String },
+    /// `rename_values`: enum value `from` becomes `to`.
+    RenameValue { name: String, from: String, to: String },
+    /// A table split: `column` moves from `parent` to a new `child` table keyed one to one (its
+    /// `id` a foreign key to the parent's, `ON DELETE CASCADE`), with `replaces` naming the
+    /// parent's column. `forward`: one-way sync (MySQL refuses two-way).
+    Split { parent: String, child: String, column: String, forward: bool },
+}
+
+impl Change {
+    fn describe(&self) -> String {
+        match self {
+            Change::Replace { table, old, new, declared } => {
+                let form = if *declared { "declared" } else { "derived" };
+                format!("{table}.{new} replaces {old} ({form})")
+            }
+            Change::Tighten { table, column, fill } => format!("tighten {table}.{column} (fill {fill})"),
+            Change::RenameValue { name, from, to } => format!("enum {name}: rename value {from} -> {to}"),
+            Change::Split { parent, child, column, forward } => {
+                let sync = if *forward { "forward" } else { "two-way" };
+                format!("split {parent}.{column} into {child} ({sync})")
+            }
+        }
+    }
+
+    /// The table whose rows each app version writes in its own shape.
+    fn shaped_table(&self) -> Option<&str> {
+        match self {
+            Change::Replace { table, .. } | Change::Tighten { table, .. } => Some(table),
+            Change::Split { parent, .. } => Some(parent),
+            Change::RenameValue { .. } => None,
+        }
+    }
+}
+
+pub(super) struct Migration {
+    feature: String,
+    change: Change,
+    /// The schema files, as a user wrote them.
+    src: String,
+    stage: Stage,
+    /// The schema each application version knows: the one deployed before the feature (`off`)
+    /// and the one written for it (`contract`).
+    old_app: Schema,
+    new_app: Schema,
+}
+
+/// Which application version writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Version {
+    Old,
+    New,
+}
+
+impl Migration {
+    /// The versions running at the current stage: the old one until contract, the new one from
+    /// expand.
+    fn versions(&self) -> &'static [Version] {
+        match self.stage {
+            Stage::Off => &[Version::Old],
+            Stage::Expand | Stage::Migrate => &[Version::Old, Version::New],
+            Stage::Contract => &[Version::New],
+        }
+    }
+
+    fn app(&self, v: Version) -> &Schema {
+        match v {
+            Version::Old => &self.old_app,
+            Version::New => &self.new_app,
+        }
+    }
+}
+
+impl Sim<'_> {
+    /// Starts a migration, or moves the one in progress a stage.
+    pub(super) fn lifecycle_round(&mut self) {
+        let Some(m) = &self.migration else {
+            self.start_migration();
+            return;
+        };
+        let stage = m.stage;
+        let feature = m.feature.clone();
+        match stage {
+            Stage::Off => unreachable!("a migration rolled back to off ends"),
+            Stage::Expand => {
+                if self.prng.chance(ratio(1, 6)) {
+                    self.stage_apply(Stage::Off, "set");
+                    self.end_rolled_back();
+                } else if self.prng.chance(ratio(1, 8)) {
+                    self.expect_refused(Stage::Contract);
+                    self.walk(Stage::Contract);
+                } else {
+                    self.stage_apply(Stage::Migrate, "advance");
+                }
+            }
+            Stage::Migrate => {
+                if self.prng.chance(ratio(1, 8)) {
+                    let back = if self.prng.boolean() { Stage::Expand } else { Stage::Off };
+                    self.expect_refused(back);
+                }
+                self.stage_apply(Stage::Contract, "advance");
+            }
+            Stage::Contract => self.finish(&feature),
+        }
+    }
+
+    fn start_migration(&mut self) {
+        let Some(change) = self.pick_change() else { return };
+        let feature = self.fresh("f");
+        let src = self.lifecycle_src(&feature, &change);
+        let at = |stage: Stage| -> Stages { [(feature.clone(), stage)].into() };
+        let loaded = |sim: &Sim, stage| sim.load_at(&src, &at(stage), &change);
+        let old_app = loaded(self, Stage::Off).schema;
+        let new_app = loaded(self, Stage::Contract).schema;
+        self.migration =
+            Some(Migration { feature: feature.clone(), change, src, stage: Stage::Off, old_app, new_app });
+
+        // Declaring the feature, at off, changes nothing.
+        let (_, p) = self.plan_stage(Stage::Off);
+        if !p.is_empty() {
+            let m = self.migration.as_ref().expect("started");
+            fail(
+                self.round,
+                "a lifecycle feature at off plans no changes",
+                format!("{}\n{}\n{}", m.change.describe(), p.logical.explain(), m.src),
+            );
+        }
+        if self.prng.chance(ratio(1, 5)) {
+            self.walk(Stage::Contract);
+        } else {
+            self.stage_apply(Stage::Expand, "advance");
+        }
+    }
+
+    /// A change to start: a column replaced, a column made NOT NULL, or an enum value renamed.
+    fn pick_change(&mut self) -> Option<Change> {
+        let model = self.model.clone();
+        let viewed: BTreeSet<String> = model.views.values().map(|v| v.source.clone()).collect();
+        for _ in 0..4 {
+            let change = match self.prng.index(4) {
+                0 => {
+                    // Not a primary key column, nor one a view reads (views would switch to the
+                    // new column, which the model's views don't express).
+                    let (table, old) = self.pick_column(&model, |t, c| {
+                        // Nor one with a default until #21 (its copy is lost at expand).
+                        !viewed.contains(&t.name)
+                            && !pk_columns(t).contains(&c.name)
+                            && !c.identity
+                            && c.default.is_none()
+                    })?;
+                    Change::Replace { table, old, new: self.fresh("c"), declared: self.prng.boolean() }
+                }
+                1 => {
+                    let Some((table, column)) = self.pick_column(&model, |t, c| {
+                        c.nullable
+                            && !constrained(t, &c.name)
+                            && !t
+                                .indexes
+                                .values()
+                                .any(|i| i.unique && i.referenced_columns().contains(&c.name))
+                    }) else {
+                        continue;
+                    };
+                    let c = &model.schema.tables[&table].columns[&column];
+                    let fill = match &c.ty {
+                        LogicalType::Int { .. } => "7".to_string(),
+                        LogicalType::Enum { name } => model.schema.enums[name].values[0].clone(),
+                        _ => "f".to_string(),
+                    };
+                    Change::Tighten { table, column, fill }
+                }
+                3 => {
+                    // A column nothing else uses (constraints don't follow it to the other table),
+                    // of a table keyed by `id` alone that no view reads.
+                    let Some((parent, column)) = self.pick_column(&model, |t, c| {
+                        !viewed.contains(&t.name)
+                            && pk_columns(t) == ["id"]
+                            && !c.identity
+                            && c.default.is_none()
+                            && !constrained(t, &c.name)
+                            && !t.indexes.values().any(|i| i.referenced_columns().contains(&c.name))
+                    }) else {
+                        continue;
+                    };
+                    let forward = self.db.dialect().name() == "mysql";
+                    Change::Split { parent, child: self.fresh("t"), column, forward }
+                }
+                _ => {
+                    let used: Vec<String> = model
+                        .schema
+                        .enums
+                        .keys()
+                        .filter(|n| !model.enum_columns(n).is_empty())
+                        .cloned()
+                        .collect();
+                    let Some(name) = self.prng.pick_opt(&used).cloned() else { continue };
+                    let from = self.prng.pick(&model.schema.enums[&name].values).clone();
+                    Change::RenameValue { name, from, to: self.fresh("x") }
+                }
+            };
+            return Some(change);
+        }
+        None
+    }
+
+    /// The model's schema as HCL, with the feature written in as a user would.
+    fn lifecycle_src(&mut self, feature: &str, change: &Change) -> String {
+        let mut schema = self.model.schema.clone();
+        let batch = match self.prng.index(3) {
+            0 => format!("\n{{indent}}batch_size = {}", self.prng.range_inclusive(1, 3)),
+            _ => String::new(),
+        };
+        let batch_at = |indent: &str| batch.replace("{indent}", indent);
+        let text = match change {
+            Change::Replace { table, old, new, declared } => {
+                let hcl = ruin_hcl::to_hcl(&schema);
+                let (ts, te) = block_range(&hcl, "", &format!("table \"{table}\"")).expect("table printed");
+                let tbl = &hcl[ts..te];
+                let (cs, ce) = block_range(tbl, "  ", &format!("column \"{old}\"")).expect("column printed");
+                let old_block = &tbl[cs..ce];
+                let body = old_block.strip_suffix("  }\n").expect("block ends");
+                let new_block = format!(
+                    "{}    replaces {{\n      column  = column.{old}\n      feature = {feature}{}\n    }}\n  }}\n",
+                    body.replacen(&format!("column \"{old}\""), &format!("column \"{new}\""), 1),
+                    batch_at("      "),
+                );
+                let blocks = if *declared { format!("{old_block}{new_block}") } else { new_block };
+                let tbl = format!("{}{blocks}{}", &tbl[..cs], &tbl[ce..]);
+                format!("{}{tbl}{}", &hcl[..ts], &hcl[te..])
+            }
+            Change::Tighten { table, column, fill } => {
+                schema
+                    .tables
+                    .get_mut(table)
+                    .expect("picked")
+                    .columns
+                    .get_mut(column)
+                    .expect("picked")
+                    .nullable = false;
+                let hcl = ruin_hcl::to_hcl(&schema);
+                let (ts, te) = block_range(&hcl, "", &format!("table \"{table}\"")).expect("table printed");
+                let tbl = &hcl[ts..te];
+                let (cs, ce) =
+                    block_range(tbl, "  ", &format!("column \"{column}\"")).expect("column printed");
+                let is_int = matches!(schema.tables[table].columns[column].ty, LogicalType::Int { .. });
+                let fill = if is_int { fill.clone() } else { format!("\"{fill}\"") };
+                let block = format!(
+                    "{}    tighten {{\n      feature = {feature}\n      fill    = {fill}{}\n    }}\n  }}\n",
+                    tbl[cs..ce].strip_suffix("  }\n").expect("block ends"),
+                    batch_at("      "),
+                );
+                let tbl = format!("{}{block}{}", &tbl[..cs], &tbl[ce..]);
+                format!("{}{tbl}{}", &hcl[..ts], &hcl[te..])
+            }
+            Change::RenameValue { name, from, to } => {
+                // The files show the final values; defaults naming the old value name the new one.
+                let e = schema.enums.get_mut(name).expect("picked");
+                for v in &mut e.values {
+                    if v == from {
+                        *v = to.clone();
+                    }
+                }
+                let old_default = format!("'{from}'");
+                for t in schema.tables.values_mut() {
+                    for c in t.columns.values_mut() {
+                        if matches!(&c.ty, LogicalType::Enum { name: n } if n == name)
+                            && c.default.as_deref() == Some(&old_default)
+                        {
+                            c.default = Some(format!("'{to}'"));
+                        }
+                    }
+                }
+                let hcl = ruin_hcl::to_hcl(&schema);
+                let (s, e) = block_range(&hcl, "", &format!("enum \"{name}\"")).expect("enum printed");
+                let block = format!(
+                    "{}  rename_values {{\n    feature = {feature}\n    values  = {{ \"{from}\" = \"{to}\" }}{}\n  }}\n}}\n",
+                    hcl[s..e].strip_suffix("}\n").expect("block ends"),
+                    batch_at("    "),
+                );
+                format!("{}{block}{}", &hcl[..s], &hcl[e..])
+            }
+            Change::Split { parent, child, column, forward } => {
+                let hcl = ruin_hcl::to_hcl(&schema);
+                let (ts, te) = block_range(&hcl, "", &format!("table \"{parent}\"")).expect("table printed");
+                let tbl = &hcl[ts..te];
+                let (cs, ce) =
+                    block_range(tbl, "  ", &format!("column \"{column}\"")).expect("column printed");
+                let body = tbl[cs..ce].strip_suffix("  }\n").expect("block ends");
+                let tbl = format!("{}{}", &tbl[..cs], &tbl[ce..]);
+                let sync = if *forward { "\n      sync    = \"forward\"" } else { "" };
+                let fk = self.fresh("fk");
+                let child_block = format!(
+                    "table \"{child}\" {{\n  from {{ feature = {feature} }}\n  column \"id\" {{\n    type = bigint\n  }}\n\
+                     {body}    replaces {{\n      column  = table.{parent}.column.{column}\n      feature = {feature}{sync}{}\n    }}\n  }}\n\n\
+                     \x20 primary_key {{\n    columns = [column.id]\n  }}\n\n\
+                     \x20 foreign_key \"{fk}\" {{\n    columns    = [column.id]\n    references = [table.{parent}.column.id]\n    on_delete  = cascade\n  }}\n}}\n",
+                    batch_at("      "),
+                );
+                format!("{}{tbl}{}\n{child_block}", &hcl[..ts], &hcl[te..])
+            }
+        };
+        format!("feature \"{feature}\" {{\n  lifecycle = true\n}}\n\n{text}")
+    }
+
+    fn load_at(&self, src: &str, stages: &Stages, change: &Change) -> ruin_hcl::Loaded {
+        let overrides = stages.iter().map(|(f, s)| (f.clone(), s.to_string())).collect();
+        let mut loaded = ruin_hcl::parse_str_with(src, &overrides).unwrap_or_else(|e| {
+            fail(self.round, "lifecycle schema files load", format!("{}\n{e}\n{src}", change.describe()))
+        });
+        pk_not_null(&mut loaded.schema);
+        loaded
+    }
+
+    fn stages_at(&self, stage: Stage) -> Stages {
+        let m = self.migration.as_ref().expect("a migration");
+        [(m.feature.clone(), stage)].into()
+    }
+
+    /// Planning at a stage as `ruin apply` does it (see the CLI's `plan_options`).
+    fn plan_stage(&mut self, stage: Stage) -> (Schema, ruin_core::Plan) {
+        let m = self.migration.as_ref().expect("a migration");
+        let loaded = self.load_at(&m.src, &self.stages_at(stage), &m.change);
+        let describe = m.change.describe();
+        let check = "planning a lifecycle stage";
+        let current = current_state(self.db).unwrap_or_else(|e| fail(self.round, check, e.to_string()));
+        let recorded = ruin_core::state::read_feature_stages(self.db)
+            .unwrap_or_else(|e| fail(self.round, check, e.to_string()));
+        let transitions = lifecycle::transitions(&recorded, &loaded.stages, current.tables.is_empty(), false)
+            .unwrap_or_else(|e| fail(self.round, check, format!("{describe} -> {stage}: {e}")));
+        let options = PlanOptions {
+            defer_destructive: false,
+            backfills: lifecycle::due_backfills(&transitions, &loaded.backfills)
+                .into_iter()
+                .cloned()
+                .collect(),
+            verifications: lifecycle::due_verifications(&transitions, &loaded.schema, &loaded.bindings),
+            bindings: loaded.bindings.clone(),
+            feature_stages: loaded.stages.clone(),
+            recorded_stages: recorded,
+            existing_columns: loaded.existing_columns.clone(),
+            flags: Default::default(),
+        };
+        let p = plan(&current, &loaded.schema, self.db.dialect(), &options).unwrap_or_else(|e| {
+            fail(self.round, check, format!("{describe} -> {stage}: planning refused: {e}\n{}", m.src))
+        });
+        (current, p)
+    }
+
+    /// A move the one-step rule refuses (a skip, or a backwards move other than expand -> off).
+    fn expect_refused(&mut self, target: Stage) {
+        let m = self.migration.as_ref().expect("a migration");
+        let recorded = ruin_core::state::read_feature_stages(self.db)
+            .unwrap_or_else(|e| fail(self.round, "read stages", e.to_string()));
+        let target_stages = self.stages_at(target);
+        if lifecycle::transitions(&recorded, &target_stages, false, false).is_ok() {
+            fail(
+                self.round,
+                "stages move one at a time",
+                format!("{}: {} -> {target} was allowed", m.change.describe(), m.stage),
+            );
+        }
+        self.log(format!("r{:<5} lifecycle {}: {} -> {target} refused", self.round, m.feature, m.stage));
+    }
+
+    /// `--walk`: each stage up to `target` applied in turn.
+    fn walk(&mut self, target: Stage) {
+        let m = self.migration.as_ref().expect("a migration");
+        let recorded = ruin_core::state::read_feature_stages(self.db)
+            .unwrap_or_else(|e| fail(self.round, "read stages", e.to_string()));
+        let steps = lifecycle::walk(&recorded, &self.stages_at(target)).unwrap_or_else(|| {
+            fail(self.round, "a walk is planned", format!("{}: {} -> {target}", m.change.describe(), m.stage))
+        });
+        let feature = m.feature.clone();
+        for step in steps {
+            self.stage_apply(step[&feature], "walk");
+        }
+    }
+
+    /// Moves the migration to `target` in one apply (`how`: advance, set, walk), checking it as
+    /// an edit round does, with crash injection; then the rows the stage implies.
+    fn stage_apply(&mut self, target: Stage, how: &str) {
+        let m = self.migration.as_ref().expect("a migration");
+        let from = m.stage;
+        let description = format!("{} [{} {from} -> {target}, {how}]", m.change.describe(), m.feature);
+        let (current, mut p) = self.plan_stage(target);
+
+        // Contract tightens the new structures, a rollback the old ones; NULL rows (written by
+        // the version that didn't know the column) stop it, in the pre-checks and in the plan.
+        let nulls = self.unfilled(target);
+        let report = ruin_core::prechecks::run(self.db, &p.logical, &current, 5)
+            .unwrap_or_else(|e| fail(self.round, "prechecks", e.to_string()));
+        if report.has_violations() == nulls.is_empty() {
+            fail(
+                self.round,
+                "prechecks agree with the model",
+                format!("{description}\nmodel expects NULLs in {nulls:?}; pre-checks report:\n{report}"),
+            );
+        }
+        if !nulls.is_empty() {
+            for (_, column, _) in &nulls {
+                if !mentions(&report.to_string(), column) {
+                    fail(
+                        self.round,
+                        "prechecks name the column",
+                        format!("{column} missing from:\n{report}"),
+                    );
+                }
+            }
+            if apply(self.db, &p).is_ok() {
+                fail(
+                    self.round,
+                    "a stage refuses NULLs in a column it tightens",
+                    format!("{description}\n{nulls:?} hold NULLs; the apply succeeded"),
+                );
+            }
+            self.check_stage(from, &description);
+            self.check_converged(&format!("{description}\nafter NULLs stopped the apply"));
+            self.check_rows("after NULLs stopped the apply");
+        }
+        for (table, column, fill) in nulls.clone() {
+            // The user fills them, and applies again.
+            let value =
+                if matches!(self.model.schema.tables[&table].columns[&column].ty, LogicalType::Int { .. }) {
+                    fill.clone()
+                } else {
+                    format!("'{fill}'")
+                };
+            let sql = format!("UPDATE {table} SET {column} = {value} WHERE {column} IS NULL");
+            self.db.execute_script(&sql).unwrap_or_else(|e| fail(self.round, "fill", format!("{sql}: {e}")));
+            // An application-style write: the triggers act on it.
+            let ids: Vec<i64> = self.model.rows.get(&table).map_or_else(Vec::new, |rows| {
+                rows.iter()
+                    .filter(|(_, r)| r.get(&column).is_none_or(Option::is_none))
+                    .map(|(i, _)| *i)
+                    .collect()
+            });
+            for id in ids {
+                let mut written = Row::new();
+                written.insert(column.clone(), Some(fill.clone()));
+                let stored = self.stored(&table, id, written);
+                let row = self.model.rows.get_mut(&table).and_then(|r| r.get_mut(&id)).expect("listed");
+                row.extend(stored);
+            }
+            self.log(format!(
+                "r{:<5} lifecycle {description} -> refused: NULLs in {table}.{column}; filled",
+                self.round
+            ));
+        }
+        if !nulls.is_empty() {
+            p = self.plan_stage(target).1;
+        }
+
+        let change = &self.migration.as_ref().expect("a migration").change;
+        let moves = matches!(change, Change::Replace { .. } | Change::Split { .. });
+        let checked = moves || matches!(change, Change::Tighten { .. });
+        let drops = moves && (target == Stage::Contract || target == Stage::Off);
+        if checked && p.is_destructive() != drops {
+            fail(
+                self.round,
+                "data loss is flagged exactly when data is lost",
+                format!("{description}\nmodel drops a column: {drops}; plan:\n{}", p.logical.explain()),
+            );
+        }
+
+        let crashed = if self.prng.chance(ratio(self.swarm.crash_percent, 100)) {
+            self.lifecycle_crash(&p, &description)
+        } else {
+            None
+        };
+        let p = if crashed.is_some() { self.plan_stage(target).1 } else { p };
+        let mut rec = Recorder::new(&mut *self.db, None);
+        let result = apply(&mut rec, &p);
+        let executed = std::mem::take(&mut rec.executed);
+        drop(rec);
+        if let Err(e) = result {
+            fail(self.round, "apply", format!("{description}\n{e}\n{}", p.logical.explain()));
+        }
+        let planned: Vec<String> = p
+            .physical
+            .steps
+            .iter()
+            .filter(|s| !matches!(s.kind, StepKind::Data { .. }))
+            .map(|s| s.sql.clone())
+            .collect();
+        if executed != planned {
+            fail(
+                self.round,
+                "the SQL run is the SQL shown",
+                format!("planned {planned:#?}\nexecuted {executed:#?}"),
+            );
+        }
+        self.summary.applies += 1;
+        self.summary.statements += planned.len() as u64;
+
+        self.move_rows(from, target);
+        let m = self.migration.as_mut().expect("a migration");
+        m.stage = target;
+        let loaded = {
+            let m = self.migration.as_ref().expect("a migration");
+            self.load_at(&m.src, &self.stages_at(target), &m.change)
+        };
+        self.model.schema = loaded.schema;
+        self.check_stage(target, &description);
+        let after = match crashed {
+            Some(k) => format!("{description}\nrecovered after a crash after unit {k}"),
+            None => description.clone(),
+        };
+        self.check_converged(&after);
+        self.check_rows(&after);
+        let crash = crashed.map(|k| format!(" (crashed after unit {k}, recovered)")).unwrap_or_default();
+        self.log(format!(
+            "r{:<5} lifecycle {description} -> {} statements{crash}",
+            self.round,
+            planned.len()
+        ));
+        if self.verbose {
+            for s in &planned {
+                eprintln!("        {s}");
+            }
+        }
+    }
+
+    /// Stops the apply after a random commit unit. A plan that is one unit leaves the database
+    /// as it was (and the stage unrecorded); the caller then plans again, which must recover.
+    fn lifecycle_crash(&mut self, p: &ruin_core::Plan, description: &str) -> Option<usize> {
+        let units =
+            crate::recorder::commit_units(&p.physical, self.db.dialect().capabilities().transactional_ddl);
+        if units.is_empty() {
+            return None;
+        }
+        let k = self.prng.index(units.len());
+        let mut rec = Recorder::new(&mut *self.db, None);
+        rec.crash_after = Some(k);
+        match apply(&mut rec, p) {
+            Err(e) if e.to_string().contains(crate::recorder::CRASH) => {}
+            other => fail(
+                self.round,
+                "a crashed apply reports the crash",
+                format!("{description}\ncrash after unit {k} of {}: {other:?}", units.len()),
+            ),
+        }
+        let from = self.migration.as_ref().expect("a migration").stage;
+        self.check_stage(from, &format!("{description}\nafter a crash"));
+        if units.len() == 1 {
+            self.check_converged(&format!("{description}\nafter a crash before the plan's only unit"));
+            self.check_rows("after a crash before the plan's only unit");
+        }
+        self.summary.crashes += 1;
+        Some(k)
+    }
+
+    /// The stage the database recorded for the migration's feature.
+    fn check_stage(&mut self, want: Stage, description: &str) {
+        let m = self.migration.as_ref().expect("a migration");
+        let recorded = ruin_core::state::read_feature_stages(self.db)
+            .unwrap_or_else(|e| fail(self.round, "read stages", e.to_string()));
+        let got = recorded.get(&m.feature).copied().unwrap_or(Stage::Off);
+        if got != want {
+            fail(
+                self.round,
+                "the database records the stage reached",
+                format!("{description}\nrecorded {got}, want {want}"),
+            );
+        }
+    }
+
+    /// Columns the move to `target` makes NOT NULL that hold NULLs, as (table, column, the
+    /// value the user fills them with).
+    fn unfilled(&self, target: Stage) -> Vec<(String, String, String)> {
+        let m = self.migration.as_ref().expect("a migration");
+        let want = self.load_at(&m.src, &self.stages_at(target), &m.change).schema;
+        let mut out = Vec::new();
+        for t in want.tables.values() {
+            let (Some(now), Some(rows)) =
+                (self.model.schema.tables.get(&t.name), self.model.rows.get(&t.name))
+            else {
+                continue;
+            };
+            for c in t.columns.values().filter(|c| !c.nullable && !pk_columns(t).contains(&c.name)) {
+                if now.columns.get(&c.name).is_none_or(|n| !n.nullable) {
+                    continue;
+                }
+                if rows.values().any(|r| r.get(&c.name).is_none_or(Option::is_none)) {
+                    let fill = match (&m.change, &c.ty) {
+                        (Change::Tighten { column, fill, .. }, _) if *column == c.name => fill.clone(),
+                        (_, LogicalType::Int { .. }) => "7".into(),
+                        (_, LogicalType::Enum { name }) => want.enums[name].values[0].clone(),
+                        _ => "f".into(),
+                    };
+                    out.push((t.name.clone(), c.name.clone(), fill));
+                }
+            }
+        }
+        out
+    }
+
+    /// What a stage move does to the rows: backfills, fills, rewrites and dropped columns.
+    fn move_rows(&mut self, from: Stage, to: Stage) {
+        let change = self.migration.as_ref().expect("a migration").change.clone();
+        let entering = |s: Stage| from < s && to >= s;
+        match change {
+            Change::Replace { table, old, new, .. } => {
+                for row in self.model.rows.entry(table).or_default().values_mut() {
+                    if (entering(Stage::Expand) || entering(Stage::Migrate))
+                        && row.get(&new).is_none_or(Option::is_none)
+                    {
+                        let v = row.get(&old).cloned().flatten();
+                        row.insert(new.clone(), v);
+                    }
+                    if to == Stage::Contract {
+                        row.remove(&old);
+                    }
+                    if to == Stage::Off {
+                        row.remove(&new);
+                    }
+                }
+            }
+            Change::Tighten { table, column, fill } => {
+                if entering(Stage::Expand) || entering(Stage::Migrate) {
+                    for row in self.model.rows.entry(table).or_default().values_mut() {
+                        if row.get(&column).is_none_or(Option::is_none) {
+                            row.insert(column.clone(), Some(fill.clone()));
+                        }
+                    }
+                }
+            }
+            Change::Split { parent, child, column, .. } => {
+                if to == Stage::Off {
+                    self.model.rows.remove(&child);
+                    return;
+                }
+                if entering(Stage::Expand) || entering(Stage::Migrate) {
+                    let parents = self.model.rows.get(&parent).cloned().unwrap_or_default();
+                    let kids = self.model.rows.entry(child.clone()).or_default();
+                    for (id, r) in parents {
+                        if let Some(Some(v)) = r.get(&column)
+                            && !kids.contains_key(&id)
+                        {
+                            let mut row = Row::new();
+                            row.insert("id".into(), Some(id.to_string()));
+                            row.insert(column.clone(), Some(v.clone()));
+                            kids.insert(id, row);
+                        }
+                    }
+                }
+                if to == Stage::Contract {
+                    for row in self.model.rows.entry(parent).or_default().values_mut() {
+                        row.remove(&column);
+                    }
+                }
+            }
+            Change::RenameValue { name, from: old, to: new } => {
+                let (a, b) = if to == Stage::Off { (new, old) } else { (old, new) };
+                if to == Stage::Off || entering(Stage::Migrate) || to == Stage::Contract {
+                    for (table, col) in self.model.enum_columns(&name) {
+                        for row in self.model.rows.entry(table).or_default().values_mut() {
+                            if row.get(&col).and_then(|v| v.as_deref()) == Some(a.as_str()) {
+                                row.insert(col.clone(), Some(b.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rolled back to off: the user deletes the feature from the files.
+    fn end_rolled_back(&mut self) {
+        let m = self.migration.take().expect("a migration");
+        self.model.schema = m.old_app;
+        self.model.sync();
+        self.check_converged(&format!("{} rolled back, the feature deleted", m.change.describe()));
+    }
+
+    /// `ruin feature finish`: the files lose the feature and keep the final shape, which plans no
+    /// changes against the database at contract.
+    fn finish(&mut self, feature: &str) {
+        let m = self.migration.as_ref().expect("a migration");
+        let describe = m.change.describe();
+        let check = "a finished feature plans no changes";
+        let at_contract = self.load_at(&m.src, &self.stages_at(Stage::Contract), &m.change);
+        let inputs = ruin_hcl::finish_inputs(&at_contract, feature);
+        let (out, _) = ruin_hcl::finish_feature(&m.src, feature, &inputs)
+            .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nfinish: {e}\n{}", m.src)));
+        if mentions(&out, feature) {
+            fail(self.round, check, format!("{describe}\nthe feature is still named:\n{out}"));
+        }
+        let mut schema = ruin_hcl::parse_str(&out)
+            .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nparse: {e}\n{out}")));
+        pk_not_null(&mut schema);
+        let current = current_state(self.db).unwrap_or_else(|e| fail(self.round, check, e.to_string()));
+        let p = plan(&current, &schema, self.db.dialect(), &PlanOptions::default())
+            .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nplan: {e}\n{out}")));
+        if !p.is_empty() {
+            fail(
+                self.round,
+                check,
+                format!("{describe}\n{}\nbefore:\n{}\nafter:\n{out}", p.logical.explain(), m.src),
+            );
+        }
+        self.log(format!("r{:<5} lifecycle {describe} [{feature}] finished", self.round));
+        self.migration = None;
+        self.model.schema = schema;
+        self.model.sync();
+        self.check_converged(&format!("{describe}\nfinished"));
+    }
+
+    /// The table definition and enums the writer of `table` uses, and which version it is (for
+    /// a table the migration shapes differently per version); `None` writes as the model.
+    pub(super) fn writer_for(
+        &mut self,
+        table: &str,
+    ) -> Option<(Version, Table, BTreeMap<String, ruin_core::Enum>)> {
+        let m = self.migration.as_ref()?;
+        let versions = m.versions();
+        let v = *self.prng.pick(versions);
+        let shaped = m.change.shaped_table() == Some(table);
+        let renames = matches!(m.change, Change::RenameValue { .. });
+        if !shaped && !renames {
+            return None;
+        }
+        let app = m.app(v);
+        let t = if shaped { app.tables[table].clone() } else { self.model.schema.tables[table].clone() };
+        Some((v, t, app.enums.clone()))
+    }
+
+    /// Tables the workload leaves to [`Sim::split_writes`]: a split's new table.
+    pub(super) fn written_apart(&self, table: &str) -> bool {
+        matches!(&self.migration, Some(Migration { change: Change::Split { child, .. }, .. }) if child == table)
+    }
+
+    /// What an application write to row `id` of `table` sets, as the database then holds it:
+    /// `written` plus what the triggers copy into the row (the replaced column; an old enum value
+    /// translated). Triggers writing other tables (a split's child rows) update the model here.
+    pub(super) fn stored(&mut self, table: &str, id: i64, mut row: Row) -> Row {
+        let Some(m) = &self.migration else { return row };
+        let syncing = m.stage != Stage::Contract;
+        match m.change.clone() {
+            Change::Replace { table: t, old, new, .. } if t == table && syncing => {
+                if let Some(v) = row.get(&old).cloned() {
+                    row.insert(new, v);
+                } else if let Some(v) = row.get(&new).cloned() {
+                    row.insert(old, v);
+                }
+            }
+            Change::RenameValue { name, from, to } if m.stage >= Stage::Migrate => {
+                for (t, col) in self.model.enum_columns(&name) {
+                    if t == table && row.get(&col).and_then(|v| v.as_deref()) == Some(from.as_str()) {
+                        row.insert(col, Some(to.clone()));
+                    }
+                }
+            }
+            Change::Split { parent, child, column, .. } if parent == table && syncing => {
+                // Into the child: update its row, or insert one if there is a value.
+                if let Some(v) = row.get(&column).cloned() {
+                    let kids = self.model.rows.entry(child).or_default();
+                    match kids.get_mut(&id) {
+                        Some(k) => {
+                            k.insert(column, v);
+                        }
+                        None if v.is_some() => {
+                            let mut k = Row::new();
+                            k.insert("id".into(), Some(id.to_string()));
+                            k.insert(column, v);
+                            kids.insert(id, k);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        row
+    }
+
+    /// The new version writing a split's child rows directly: inserting one for a parent that
+    /// has none, updating one, deleting one. Before contract the trigger copies the value back
+    /// to the parent (deleting clears it); with forward sync the new version writes the parent's
+    /// copy itself, and the trigger fills the child. Returns the writes made.
+    pub(super) fn split_writes(&mut self, sql: &mut String) -> u64 {
+        let Some(m) = &self.migration else { return 0 };
+        let Change::Split { parent, child, column, forward } = m.change.clone() else { return 0 };
+        if m.stage == Stage::Off || !self.prng.chance(ratio(2, 3)) {
+            return 0;
+        }
+        let syncing = m.stage != Stage::Contract;
+        let t = m.new_app.tables[&child].clone();
+        let enums = m.new_app.enums.clone();
+        let parents: Vec<i64> =
+            self.model.rows.get(&parent).map(|r| r.keys().copied().collect()).unwrap_or_default();
+        let mut writes = 0;
+        for _ in 0..self.prng.int_inclusive(3) {
+            let Some(&id) = self.prng.pick_opt(&parents) else { break };
+            if !self.model.rows.get(&parent).is_some_and(|r| r.contains_key(&id)) {
+                continue;
+            }
+            let exists = self.model.rows.get(&child).is_some_and(|r| r.contains_key(&id));
+            let v = self.gen_row_in(&t, &enums, id).remove(&column).flatten();
+            let lit = |v: &Option<String>| match v {
+                None => "NULL".to_string(),
+                Some(s) if matches!(t.columns[&column].ty, LogicalType::Int { .. }) => s.clone(),
+                Some(s) => format!("'{}'", s.replace('\'', "''")),
+            };
+            if exists && self.prng.chance(ratio(1, 4)) {
+                if syncing && forward {
+                    continue; // not seen by the old version: not modelled
+                }
+                let _ = writeln!(sql, "DELETE FROM {child} WHERE id = {id};");
+                self.model.rows.get_mut(&child).expect("has rows").remove(&id);
+                if syncing && let Some(r) = self.model.rows.get_mut(&parent).and_then(|r| r.get_mut(&id)) {
+                    r.insert(column.clone(), None);
+                }
+            } else if syncing && forward {
+                let _ = writeln!(sql, "UPDATE {parent} SET {column} = {} WHERE id = {id};", lit(&v));
+                let mut written = Row::new();
+                written.insert(column.clone(), v.clone());
+                self.model
+                    .rows
+                    .get_mut(&parent)
+                    .expect("has rows")
+                    .get_mut(&id)
+                    .expect("has row")
+                    .insert(column.clone(), v.clone());
+                self.stored(&parent, id, written);
+            } else {
+                if exists {
+                    let _ = writeln!(sql, "UPDATE {child} SET {column} = {} WHERE id = {id};", lit(&v));
+                } else {
+                    let _ = writeln!(sql, "INSERT INTO {child} (id, {column}) VALUES ({id}, {});", lit(&v));
+                }
+                let mut k = Row::new();
+                k.insert("id".into(), Some(id.to_string()));
+                k.insert(column.clone(), v.clone());
+                self.model.rows.entry(child.clone()).or_default().insert(id, k);
+                if syncing && let Some(r) = self.model.rows.get_mut(&parent).and_then(|r| r.get_mut(&id)) {
+                    r.insert(column.clone(), v);
+                }
+            }
+            writes += 1;
+        }
+        writes
+    }
+
+    pub(super) fn migrating(&self) -> bool {
+        self.migration.is_some()
+    }
+}
+
+/// The byte range of the block `<indent><header> {` ... `<indent>}\n` in HCL `to_hcl` printed.
+fn block_range(text: &str, indent: &str, header: &str) -> Option<(usize, usize)> {
+    let open = format!("{indent}{header} {{\n");
+    let start = if text.starts_with(&open) { 0 } else { text.find(&format!("\n{open}"))? + 1 };
+    let close = format!("\n{indent}}}\n");
+    let end = start + text[start..].find(&close)? + close.len();
+    Some((start, end))
+}
+
+/// Primary key columns as the model holds them: NOT NULL (HCL leaves it implied).
+fn pk_not_null(schema: &mut Schema) {
+    for t in schema.tables.values_mut() {
+        for c in pk_columns(t) {
+            if let Some(col) = t.columns.get_mut(&c) {
+                col.nullable = false;
+            }
+        }
+    }
+}
