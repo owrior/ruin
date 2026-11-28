@@ -553,3 +553,41 @@ fn drop_block(text: &str, header: &str) -> String {
     let end = text[start..].find("\n  }\n").map(|e| start + e + "\n  }\n".len()).unwrap_or(text.len());
     format!("{}{}", &text[..start], &text[end..])
 }
+
+/// An expand stopped between the statements making a sync trigger (each MySQL trigger is its own
+/// statement, committed on its own) leaves part of it. Introspection reads it as half made and
+/// planning again replaces it; before, it read as complete and the update trigger stayed
+/// missing, so updates to the old column no longer reached the new one. Found by ruin-sim.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn half_made_sync_is_made_again() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::{RECIPE_RENAME, apply_stage, plan_stage};
+    let mut db = fresh_db();
+    let db = &mut *db;
+    apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    let (plan, _) = plan_stage(db, RECIPE_RENAME, "email_rename", Stage::Expand).unwrap();
+    let first = plan.physical.steps.iter().position(|s| s.sql.starts_with("CREATE TRIGGER")).unwrap();
+    let part = PhysicalPlan {
+        dialect: plan.physical.dialect.clone(),
+        steps: plan.physical.steps[..=first].to_vec(),
+    };
+    db.execute(&part).unwrap();
+    let current = current_state(db).unwrap();
+    assert_eq!(current.syncs.len(), 1);
+    assert!(current.syncs.values().all(|s| s.incomplete), "{:?}", current.syncs);
+
+    let (again, _) = apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Expand).unwrap();
+    assert!(
+        again.logical.ops().any(|op| matches!(op, LogicalOp::DropSync { .. })),
+        "{}",
+        again.logical.explain()
+    );
+    db.execute_script("UPDATE users SET email = 'b' WHERE id = 1").unwrap();
+    assert_eq!(
+        db.query_scalar("SELECT email_address FROM users WHERE id = 1").unwrap().as_deref(),
+        Some("b")
+    );
+}

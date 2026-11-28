@@ -29,8 +29,8 @@ Linked steps:
 Plan: 1 to add, 1 to change, 0 to destroy.
 
 -- #0
-CREATE TRIGGER `_ruin_sync_accounts_status_1d69a57b_ins` BEFORE INSERT ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
 CREATE TRIGGER `_ruin_sync_accounts_status_1d69a57b_upd` BEFORE UPDATE ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
+CREATE TRIGGER `_ruin_sync_accounts_status_1d69a57b_ins` BEFORE INSERT ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
 
 -- #1
 -- (repeated until no rows change)

@@ -35,8 +35,14 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
     }
 
     for sync in desired.syncs.values() {
-        if !current.syncs.contains_key(&sync.name) {
-            ops.push(LogicalOp::CreateSync { sync: sync.clone() });
+        match current.syncs.get(&sync.name) {
+            None => ops.push(LogicalOp::CreateSync { sync: sync.clone() }),
+            // Half made (an apply stopped between its statements): dropped and made again.
+            Some(have) if have.incomplete => {
+                ops.push(LogicalOp::DropSync { sync: have.clone() });
+                ops.push(LogicalOp::CreateSync { sync: sync.clone() });
+            }
+            Some(_) => {}
         }
     }
     for sync in current.syncs.values() {

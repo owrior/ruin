@@ -162,6 +162,10 @@ pub struct SyncTrigger {
     /// cross-table syncs have), so dropping it drops that too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_delete: bool,
+    /// Introspection found only some of its parts: an apply stopped while creating them, on an
+    /// engine where each is its own statement (MySQL). Planning replaces it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// Columns moving between two tables keyed one to one (a table split or merge, see
@@ -227,6 +231,7 @@ impl SyncTrigger {
             rewrite: None,
             link: None,
             on_delete: false,
+            incomplete: false,
         }
     }
 

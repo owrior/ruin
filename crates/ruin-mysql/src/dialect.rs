@@ -1112,9 +1112,10 @@ impl MysqlDialect {
                 })
                 .collect();
             let body = format!("BEGIN {} END IF; END", branches.join(" "));
-            return Ok(["_ins", "_upd"]
+            // The insert trigger last: introspection reads a sync without it as half made.
+            return Ok(["_upd", "_ins"]
                 .iter()
-                .zip(["INSERT", "UPDATE"])
+                .zip(["UPDATE", "INSERT"])
                 .map(|(suffix, event)| {
                     format!(
                         "CREATE TRIGGER {} BEFORE {event} ON {} FOR EACH ROW {body}",
@@ -1168,11 +1169,7 @@ impl MysqlDialect {
                  THEN SET {target} = {rev_value};"
             ));
         }
-        let mut sql = vec![format!(
-            "CREATE TRIGGER {} BEFORE INSERT ON {t} FOR EACH ROW BEGIN {} END",
-            name("_ins"),
-            insert.join(" ")
-        )];
+        let mut sql = Vec::new();
         if !update.is_empty() {
             sql.push(format!(
                 "CREATE TRIGGER {} BEFORE UPDATE ON {t} FOR EACH ROW BEGIN {} END IF; END",
@@ -1180,6 +1177,12 @@ impl MysqlDialect {
                 update.join(" ")
             ));
         }
+        // The insert trigger last: introspection reads a sync without it as half made.
+        sql.push(format!(
+            "CREATE TRIGGER {} BEFORE INSERT ON {t} FOR EACH ROW BEGIN {} END",
+            name("_ins"),
+            insert.join(" ")
+        ));
         Ok(sql)
     }
 }
@@ -1241,14 +1244,13 @@ impl MysqlDialect {
         }
         let unchanged: Vec<String> =
             link.columns.iter().map(|(f, _)| format!("NEW.{0} <=> OLD.{0}", q(f))).collect();
-        let mut sql = vec![
-            format!("CREATE TRIGGER {} AFTER INSERT ON {t} FOR EACH ROW BEGIN {write} END", name("_ins")),
-            format!(
-                "CREATE TRIGGER {} AFTER UPDATE ON {t} FOR EACH ROW BEGIN IF NOT ({}) THEN {write} END IF; END",
-                name("_upd"),
-                unchanged.join(" AND ")
-            ),
-        ];
+        let mut sql = vec![format!(
+            "CREATE TRIGGER {} AFTER UPDATE ON {t} FOR EACH ROW BEGIN IF NOT ({}) THEN {write} END IF; END",
+            name("_upd"),
+            unchanged.join(" AND ")
+        )];
+        let insert =
+            format!("CREATE TRIGGER {} AFTER INSERT ON {t} FOR EACH ROW BEGIN {write} END", name("_ins"));
         if !link.to_child {
             let clear: Vec<String> =
                 link.columns.iter().map(|(_, c)| format!("{to}.{} = NULL", q(c))).collect();
@@ -1262,6 +1264,8 @@ impl MysqlDialect {
                 set.join(" OR ")
             ));
         }
+        // The insert trigger last: introspection reads a sync without it as half made.
+        sql.push(insert);
         sql
     }
 }

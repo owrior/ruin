@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
-assertion_line: 98
 expression: "$crate :: run_fixture(& mut * db, stringify! (table_split))"
 ---
 #0 + create table user_profiles
@@ -21,5 +20,5 @@ CREATE TABLE `user_profiles` (
 );
 
 -- #1
-CREATE TRIGGER `_ruin_sync_users_bio_55cfb84c_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN UPDATE `user_profiles` SET `user_profiles`.`bio` = NEW.`bio` WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> NEW.`bio`); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`) VALUES (NEW.`id`, NEW.`bio`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END;
 CREATE TRIGGER `_ruin_sync_users_bio_55cfb84c_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN IF NOT (NEW.`bio` <=> OLD.`bio`) THEN UPDATE `user_profiles` SET `user_profiles`.`bio` = NEW.`bio` WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> NEW.`bio`); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`) VALUES (NEW.`id`, NEW.`bio`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_bio_55cfb84c_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN UPDATE `user_profiles` SET `user_profiles`.`bio` = NEW.`bio` WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> NEW.`bio`); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`) VALUES (NEW.`id`, NEW.`bio`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END;

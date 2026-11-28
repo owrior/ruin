@@ -28,6 +28,7 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 12 | [`replaces` on a column with a default loses the copy](#12-replaces-on-a-column-with-a-default-loses-the-copy) | all | medium | silent data loss at contract; or failed expand | open (#21) |
 | 13 | [`feature finish` kept indexes on the removed column](#13-feature-finish-kept-indexes-on-the-removed-column) | all | medium | finished files don't load | fixed |
 | 14 | [Splitting a NOT NULL column off a table: "dependency cycle"](#14-splitting-a-not-null-column-off-a-table-dependency-cycle) | all | medium | plan refused | fixed |
+| 15 | [A MySQL sync trigger stopped half made read as complete](#15-a-mysql-sync-trigger-stopped-half-made-read-as-complete) | MySQL | high | silent: updates no longer synced | fixed |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -251,6 +252,23 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   more than relax NOT NULL. Test: `table_split_not_null` (every engine).
 - **Without the simulator**: the fixtures split nullable columns; any user splitting a NOT NULL
   column would hit it at the first plan.
+
+### 15. A MySQL sync trigger stopped half made read as complete
+
+- **Found**: MySQL 8.4, seeds 2880501572013375248 (round 138, at 86ba82b) and
+  17295088165908399344 (round 78, at 4eb48d8), with lifecycle rounds and crash injection.
+- **Shape**: an expand (`replaces`) interrupted between the statements creating a sync: MySQL
+  makes one as two or three triggers (`_ins`, `_upd`, `_del`), each its own statement that
+  commits on its own.
+- **What happened**: introspection folded the parts into one sync by name, so a sync with only
+  some of them read back as complete, and planning again ran just the backfill. The missing
+  update trigger meant later updates to the old column never reached the new one: the two
+  copies diverged silently, and contract kept the stale one.
+- **Fix**: the insert trigger, which every sync has, is now created last; introspection marks a
+  sync without it as incomplete, and the diff drops it (`IF EXISTS`, part by part) and creates
+  it again. Test: `half_made_sync_is_made_again` (MySQL live).
+- **Without the simulator**: needs a lost connection or killed deploy in the middle of an
+  expand on MySQL, then nothing fails: only the data drifts.
 
 ## Tally
 
