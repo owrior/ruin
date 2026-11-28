@@ -49,7 +49,15 @@ checks, references to existing parents, now and then a bigint too big for an int
   `NOT NULL` (NULLs filled first), defaults, indexes (plain, unique, expression, descending,
   partial, as the engine supports), unique constraints, primary keys (`(id)` to `(id, c)` and
   back), checks, foreign keys with `SET NULL`, `CASCADE`, `RESTRICT` or `NO ACTION`, and
-  changes of a key's action. Then:
+  changes of a key's action; views (`SELECT id, <columns> FROM <table or view> [WHERE c IS
+  NOT NULL]`) added, dropped and changed, over columns the other edits rename, retype and
+  drop (a renamed column is renamed in every view over it, a dropped one leaves them, a
+  dropped source takes its views); enum columns (a new enum or one another column uses, with
+  or without a default), enum values added (anywhere in the list), removed (rows still
+  holding one must be reported by the pre-checks) and renamed one-shot with `renamed_values`
+  (rows and defaults move to the new name; the hint is dropped after the apply, as a user
+  would). An enum no column uses is dropped, since SQLite and MySQL have nothing to keep it
+  by. Then:
   - the schema prints as HCL and parses back to the same schema;
   - the pre-checks report a violation exactly when the model has one (a unique index over
     duplicates, a check existing rows break), naming it; the edit is then not applied. Where
@@ -61,7 +69,7 @@ checks, references to existing parents, now and then a bigint too big for an int
   - re-planning after apply shows no changes;
   - the live database dumps (as `ruin init --from-db` and `ruin dump` read it) with nothing
     ignored, and the dump parses, validates and plans no changes against it;
-  - every row equals the model's.
+  - every row equals the model's, and every view shows the rows the model says it should.
 - **Workload round**: inserts, updates and deletes; rows equal the model's after.
 - **During an apply** (servers): application writes valid under both schemas at each commit
   point of the plan; all succeed, and rows equal the model's after.
@@ -80,6 +88,22 @@ checks, references to existing parents, now and then a bigint too big for an int
   database, dropped unless the seed fails (then kept, and named in the report).
   `scripts/sim-server.sh postgres 17 -- loop --runs 100` starts the server in Docker and runs
   the simulator against it.
+
+## Scheduled runs
+
+`.github/workflows/sim-scheduled.yml` runs `ruin-sim loop --minutes N --report <file>` daily on
+SQLite, Postgres 17 and MySQL 8.4 (service containers), N minutes each (the `SIM_MINUTES`
+repository variable, default 5; or by hand, with inputs). `scripts/sim-file-issues.py` groups
+the failures by engine and check (crashes by their message, with generated names and numbers
+taken out), replays the first seed of each group once to say whether it reproduces alone, and
+opens one issue per group, labelled `sim-failure` (at most 5 a run), or comments on the open
+issue with the same signature (kept in a hidden marker in the body). Closing an issue means
+fixed: if it comes back, a new one is opened. The job fails when any seed failed, and the logs
+are kept as an artifact for 30 days.
+
+Cost: on a private repository the free plan has 2,000 Linux minutes a month; the defaults use
+about 20 a day. On a public repository Actions minutes are free, so the schedule and budget can
+grow (GitHub disables schedules on a public repository after 60 days without activity).
 
 ## Found so far
 
@@ -134,8 +158,8 @@ servers themselves aren't deterministic.
    (SQLite; Postgres without concurrent index builds) must leave the database and rows as they
    were; whatever the state, planning again must apply cleanly and reach the round's schema and
    rows. First runs: 120+ server seeds, hundreds of MySQL partial applies, all recovered.
-4. More edits: views over changing columns, enums and value renames, composite foreign keys,
-   data blocks, data steps, roles and grants, table splits and merges.
+4. More edits: views over changing columns, enums and value renames (**done**); next composite
+   foreign keys, data blocks, data steps, roles and grants, table splits and merges.
 5. Shrinking: replay a failing seed's op list with ops removed until it still fails.
 6. Coverage marks: assert the simulator reaches rare paths (SQLite rebuilds with foreign keys
    on, foreign key cycles, rename-then-drop in one plan).

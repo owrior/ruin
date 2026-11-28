@@ -90,10 +90,17 @@ enum EditKind {
     NarrowColumn,
     ConvertColumn,
     ChangeForeignKeyAction,
+    AddView,
+    DropView,
+    ChangeView,
+    AddEnumColumn,
+    AddEnumValue,
+    RemoveEnumValue,
+    RenameEnumValue,
 }
 
 impl EditKind {
-    const ALL: [EditKind; 22] = [
+    const ALL: [EditKind; 29] = [
         EditKind::AddTable,
         EditKind::DropTable,
         EditKind::RenameTable,
@@ -116,6 +123,13 @@ impl EditKind {
         EditKind::NarrowColumn,
         EditKind::ConvertColumn,
         EditKind::ChangeForeignKeyAction,
+        EditKind::AddView,
+        EditKind::DropView,
+        EditKind::ChangeView,
+        EditKind::AddEnumColumn,
+        EditKind::AddEnumValue,
+        EditKind::RemoveEnumValue,
+        EditKind::RenameEnumValue,
     ];
 }
 
@@ -190,6 +204,150 @@ type Row = BTreeMap<String, Option<String>>;
 struct Model {
     schema: Schema,
     rows: BTreeMap<String, BTreeMap<i64, Row>>,
+    /// The views, as the simulator builds them; `schema.views` holds their SQL (see
+    /// [`Model::sync`]).
+    views: BTreeMap<String, ViewSpec>,
+}
+
+/// A view: `SELECT id, <columns> FROM <source> [WHERE <filter> IS NOT NULL]`, over a table or
+/// another view. A view's columns keep their source's names, so a column renamed in a table is
+/// renamed in every view over it, and in views over those.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewSpec {
+    source: String,
+    columns: Vec<String>,
+    filter: Option<String>,
+}
+
+impl ViewSpec {
+    fn sql(&self) -> String {
+        let mut cols = vec!["id".to_string()];
+        cols.extend(self.columns.iter().cloned());
+        let filter = self.filter.as_ref().map(|c| format!(" WHERE {c} IS NOT NULL")).unwrap_or_default();
+        format!("SELECT {} FROM {}{filter}", cols.join(", "), self.source)
+    }
+}
+
+impl Model {
+    /// The columns (besides `id`) a table or view offers a view over it.
+    fn relation_columns(&self, name: &str) -> Option<Vec<String>> {
+        if let Some(t) = self.schema.tables.get(name) {
+            return Some(t.columns.keys().filter(|c| *c != "id").cloned().collect());
+        }
+        self.views.get(name).map(|v| v.columns.clone())
+    }
+
+    /// A column renamed in `source` (a table or view): renamed in every view reading it, and in
+    /// views over those.
+    fn rename_column_in_views(&mut self, source: &str, old: &str, new: &str) {
+        let readers: Vec<String> =
+            self.views.iter().filter(|(_, v)| v.source == source).map(|(n, _)| n.clone()).collect();
+        for name in readers {
+            let v = self.views.get_mut(&name).expect("listed");
+            let mut exposed = false;
+            for c in &mut v.columns {
+                if c == old {
+                    *c = new.to_string();
+                    exposed = true;
+                }
+            }
+            if v.filter.as_deref() == Some(old) {
+                v.filter = Some(new.to_string());
+            }
+            if exposed {
+                self.rename_column_in_views(&name, old, new);
+            }
+        }
+    }
+
+    /// Brings derived objects in line after an edit: views lose columns their source no longer
+    /// has, and go (with views over them) when their source does; enums no column uses go, since
+    /// engines without enum types have nothing to keep them by. Then `schema.views` is rebuilt.
+    fn sync(&mut self) {
+        loop {
+            let mut changed = false;
+            let names: Vec<String> = self.views.keys().cloned().collect();
+            for name in names {
+                let source = self.views[&name].source.clone();
+                let Some(available) = self.relation_columns(&source) else {
+                    self.views.remove(&name);
+                    changed = true;
+                    continue;
+                };
+                let v = self.views.get_mut(&name).expect("listed");
+                let before = v.clone();
+                v.columns.retain(|c| available.contains(c));
+                if v.filter.as_ref().is_some_and(|f| !available.contains(f)) {
+                    v.filter = None;
+                }
+                changed |= *v != before;
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.schema.views = self
+            .views
+            .iter()
+            .map(|(n, v)| {
+                (n.clone(), ruin_core::View { name: n.clone(), sql: v.sql(), depends_on: Vec::new() })
+            })
+            .collect();
+        let used: BTreeSet<String> = self
+            .schema
+            .tables
+            .values()
+            .flat_map(|t| t.columns.values())
+            .filter_map(|c| match &c.ty {
+                LogicalType::Enum { name } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        self.schema.enums.retain(|n, _| used.contains(n));
+    }
+
+    /// The rows a view shows, by id.
+    fn view_rows(&self, name: &str) -> BTreeMap<i64, Row> {
+        let v = &self.views[name];
+        let source = if self.schema.tables.contains_key(&v.source) {
+            self.rows.get(&v.source).cloned().unwrap_or_default()
+        } else {
+            self.view_rows(&v.source)
+        };
+        source
+            .into_iter()
+            .filter(|(_, r)| v.filter.as_ref().is_none_or(|f| r.get(f).is_some_and(Option::is_some)))
+            .map(|(id, r)| {
+                let mut out = Row::new();
+                out.insert("id".into(), r.get("id").cloned().flatten());
+                for c in &v.columns {
+                    out.insert(c.clone(), r.get(c).cloned().flatten());
+                }
+                (id, out)
+            })
+            .collect()
+    }
+
+    /// Columns of type `enum`, as (table, column).
+    fn enum_columns(&self, name: &str) -> Vec<(String, String)> {
+        self.schema
+            .tables
+            .values()
+            .flat_map(|t| {
+                t.columns
+                    .values()
+                    .filter(|c| matches!(&c.ty, LogicalType::Enum { name: n } if n == name))
+                    .map(|c| (t.name.clone(), c.name.clone()))
+            })
+            .collect()
+    }
+
+    /// After a successful apply the user deletes one-shot `renamed_values` hints.
+    fn forget_renames(&mut self) {
+        for e in self.schema.enums.values_mut() {
+            e.renamed_values.clear();
+        }
+    }
 }
 
 /// What an edit means beyond the new schema.
@@ -296,6 +454,7 @@ impl<'a> Sim<'a> {
             for _attempt in 0..8 {
                 let kind = EditKind::ALL[self.prng.weighted(&self.edit_weights_now(&cand))];
                 if let Some(effect) = self.try_edit(kind, &mut cand) {
+                    cand.sync();
                     let last = effect.violates_column.is_some();
                     effects.push(effect);
                     if last {
@@ -430,7 +589,11 @@ expected {expected:?} to fail; applied: {r:?}"
             );
         }
 
-        if self.prng.chance(ratio(self.swarm.crash_percent, 100)) {
+        // A one-shot enum rename stopped part-way on MySQL can't be planned again yet
+        // (docs/sim-findings.md #11): no crash in such a round until it can.
+        let open_finding = !self.db.dialect().capabilities().transactional_ddl
+            && cand.schema.enums.values().any(|e| !e.renamed_values.is_empty());
+        if self.prng.chance(ratio(self.swarm.crash_percent, 100)) && !open_finding {
             self.crash_round(&p, cand, &description);
             return;
         }
@@ -519,6 +682,7 @@ expected {expected:?} to fail; applied: {r:?}"
         self.summary.concurrent_writes += writes;
 
         self.model = cand;
+        self.model.forget_renames();
         self.check_converged(&description);
         let after = if writes == 0 {
             description.clone()
@@ -601,6 +765,7 @@ crashed after unit {k} of {}
         self.summary.applies += 1;
         self.summary.crashes += 1;
         self.model = cand;
+        self.model.forget_renames();
         let after = format!(
             "{description}
 recovered after a crash after unit {k} of {}",
@@ -679,6 +844,11 @@ recovered after a crash after unit {k} of {}",
                 }
                 let rows = cand.rows.remove(&old).unwrap_or_default();
                 cand.rows.insert(new.clone(), rows);
+                for v in cand.views.values_mut() {
+                    if v.source == old {
+                        v.source = new.clone();
+                    }
+                }
                 Some(Effect { description: format!("rename table {old} -> {new}"), ..Default::default() })
             }
             EditKind::AddColumn => {
@@ -751,14 +921,21 @@ recovered after a crash after unit {k} of {}",
                         row.insert(new.clone(), v);
                     }
                 }
+                cand.rename_column_in_views(&table, &old, &new);
                 Some(Effect {
                     description: format!("rename column {table}.{old} -> {new}"),
                     ..Default::default()
                 })
             }
             EditKind::WidenColumn => {
-                let (table, col) = self.pick_column(cand, |_, c| {
+                // Not a column narrowed this round: the model truncated its values, but the plan
+                // only sees the net change, which may not narrow at all.
+                let model = self.model.schema.clone();
+                let narrowed =
+                    |t: &Table, c: &Column| live_column(&model, t, c).is_some_and(|m| m.ty != c.ty);
+                let (table, col) = self.pick_column(cand, |t, c| {
                     matches!(c.ty, LogicalType::Int { bits: 32 } | LogicalType::Varchar { len: Some(_) })
+                        && !narrowed(t, c)
                 })?;
                 // Not to TEXT where an index uses the column and the engine can't index TEXT whole.
                 let t = &cand.schema.tables[&table];
@@ -817,6 +994,7 @@ recovered after a crash after unit {k} of {}",
                 let (table, col) = self.pick_column(cand, |t, c| {
                     c.nullable
                         && !in_fk_or_unique(t, c)
+                        && !matches!(c.ty, LogicalType::Enum { .. })
                         && live.contains(&(t.name.clone(), c.name.clone()))
                         && same_type(t, c)
                 })?;
@@ -879,6 +1057,10 @@ recovered after a crash after unit {k} of {}",
                 let (table, col) = self.pick_column(cand, |t, c| {
                     !t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name))
                 })?;
+                let enum_values = match &cand.schema.tables[&table].columns[&col].ty {
+                    LogicalType::Enum { name } => Some(cand.schema.enums[name].values.clone()),
+                    _ => None,
+                };
                 let c = cand
                     .schema
                     .tables
@@ -889,6 +1071,8 @@ recovered after a crash after unit {k} of {}",
                     .expect("picked");
                 let new = if c.nullable && c.default.is_some() && self.prng.boolean() {
                     None
+                } else if let Some(values) = &enum_values {
+                    Some(format!("'{}'", self.prng.pick(values)))
                 } else {
                     Some(default_for(&c.ty, self.prng.int_inclusive(9)))
                 };
@@ -1170,6 +1354,143 @@ recovered after a crash after unit {k} of {}",
                 fk.on_delete = action;
                 Some(Effect { description: d, ..Default::default() })
             }
+            EditKind::AddView => {
+                let mut sources: Vec<String> = cand.schema.tables.keys().cloned().collect();
+                sources.extend(cand.views.keys().cloned());
+                let source = self.prng.pick(&sources).clone();
+                let name = self.fresh("v");
+                let spec = self.gen_view(cand, source);
+                let d = format!("add view {name} ({})", spec.sql());
+                cand.views.insert(name, spec);
+                Some(Effect { description: d, ..Default::default() })
+            }
+            EditKind::DropView => {
+                let names: Vec<String> = cand.views.keys().cloned().collect();
+                let name = self.prng.pick_opt(&names)?.clone();
+                cand.views.remove(&name);
+                Some(Effect { description: format!("drop view {name}"), ..Default::default() })
+            }
+            EditKind::ChangeView => {
+                let names: Vec<String> = cand.views.keys().cloned().collect();
+                let name = self.prng.pick_opt(&names)?.clone();
+                let spec = self.gen_view(cand, cand.views[&name].source.clone());
+                if spec == cand.views[&name] {
+                    return None;
+                }
+                let d = format!("change view {name} ({})", spec.sql());
+                cand.views.insert(name, spec);
+                Some(Effect { description: d, ..Default::default() })
+            }
+            EditKind::AddEnumColumn => {
+                let table = self.pick_table(cand)?;
+                // A new enum, or now and then one another column already uses.
+                let existing: Vec<String> = cand.schema.enums.keys().cloned().collect();
+                let name = match self.prng.pick_opt(&existing) {
+                    Some(e) if self.prng.chance(ratio(1, 3)) => e.clone(),
+                    _ => {
+                        let name = self.fresh("e");
+                        let values = (0..self.prng.range_inclusive(1, 4)).map(|_| self.fresh("x")).collect();
+                        cand.schema.enums.insert(name.clone(), ruin_core::Enum::new(name.clone(), values));
+                        name
+                    }
+                };
+                let values = cand.schema.enums[&name].values.clone();
+                let mut col = Column::new(self.fresh("c"), LogicalType::Enum { name: name.clone() });
+                if self.prng.chance(ratio(1, 2)) {
+                    col.default = Some(format!("'{}'", self.prng.pick(&values)));
+                    col.nullable = !self.prng.chance(ratio(1, 2));
+                }
+                let d = format!("add column {table}.{} {}", col.name, describe_column(&col));
+                // Existing rows take the default (filled in at the end of the round).
+                cand.schema.tables.get_mut(&table).expect("picked").columns.insert(col.name.clone(), col);
+                Some(Effect { description: d, ..Default::default() })
+            }
+            EditKind::AddEnumValue => {
+                let names: Vec<String> = cand.schema.enums.keys().cloned().collect();
+                let name = self.prng.pick_opt(&names)?.clone();
+                let value = self.fresh("x");
+                let e = cand.schema.enums.get_mut(&name).expect("picked");
+                let at = self.prng.index(e.values.len() + 1);
+                e.values.insert(at, value.clone());
+                Some(Effect {
+                    description: format!("enum {name} add value {value} at {at}"),
+                    ..Default::default()
+                })
+            }
+            EditKind::RemoveEnumValue => {
+                // Not a column's default (the schema would be invalid), nor a value a rename this
+                // round moves rows to, and never the last value.
+                let mut options = Vec::new();
+                for e in cand.schema.enums.values().filter(|e| e.values.len() > 1) {
+                    let columns = cand.enum_columns(&e.name);
+                    for v in &e.values {
+                        let lit = format!("'{v}'");
+                        let default = columns.iter().any(|(t, c)| {
+                            cand.schema.tables[t].columns[c].default.as_deref() == Some(lit.as_str())
+                        });
+                        let target = e.renamed_values.iter().any(|r| r.to == *v);
+                        if !default && !target {
+                            options.push((e.name.clone(), v.clone()));
+                        }
+                    }
+                }
+                let (name, value) = self.prng.pick_opt(&options)?.clone();
+                // Rows still holding it: the pre-checks must name a column holding it. Such an
+                // edit is the round's last, so the column keeps its name.
+                let holding = cand.enum_columns(&name).into_iter().find(|(t, c)| {
+                    cand.rows
+                        .get(t)
+                        .is_some_and(|rows| rows.values().any(|r| r.get(c) == Some(&Some(value.clone()))))
+                });
+                cand.schema.enums.get_mut(&name).expect("picked").values.retain(|v| *v != value);
+                Some(Effect {
+                    description: format!("enum {name} remove value {value}"),
+                    violates_column: holding,
+                    ..Default::default()
+                })
+            }
+            EditKind::RenameEnumValue => {
+                // A one-shot `renamed_values` of a value the database has, once per enum a round.
+                let mut options = Vec::new();
+                for e in cand.schema.enums.values().filter(|e| e.renamed_values.is_empty()) {
+                    let Some(live) = self.model.schema.enums.get(&e.name) else { continue };
+                    for v in e.values.iter().filter(|v| live.values.contains(v)) {
+                        options.push((e.name.clone(), v.clone()));
+                    }
+                }
+                let (name, from) = self.prng.pick_opt(&options)?.clone();
+                let to = self.fresh("x");
+                let e = cand.schema.enums.get_mut(&name).expect("picked");
+                for v in &mut e.values {
+                    if *v == from {
+                        *v = to.clone();
+                    }
+                }
+                e.renamed_values.push(ruin_core::ValueRename {
+                    from: from.clone(),
+                    to: to.clone(),
+                    feature: None,
+                    batch_size: None,
+                });
+                // Rows holding it come to hold the new name, and so do defaults.
+                let (old_lit, new_lit) = (format!("'{from}'"), format!("'{to}'"));
+                for (t, c) in cand.enum_columns(&name) {
+                    let col =
+                        cand.schema.tables.get_mut(&t).expect("listed").columns.get_mut(&c).expect("listed");
+                    if col.default.as_deref() == Some(old_lit.as_str()) {
+                        col.default = Some(new_lit.clone());
+                    }
+                    for row in cand.rows.get_mut(&t).into_iter().flat_map(|r| r.values_mut()) {
+                        if row.get(&c) == Some(&Some(from.clone())) {
+                            row.insert(c.clone(), Some(to.clone()));
+                        }
+                    }
+                }
+                Some(Effect {
+                    description: format!("enum {name} rename value {from} -> {to}"),
+                    ..Default::default()
+                })
+            }
             EditKind::DropForeignKey => {
                 let table = self.pick_table_where(cand, |t| !t.foreign_keys.is_empty())?;
                 let t = cand.schema.tables.get_mut(&table).expect("picked");
@@ -1250,6 +1571,17 @@ recovered after a crash after unit {k} of {}",
         );
         cand.schema.tables.get_mut(&table).expect("picked").indexes.insert(name.clone(), index);
         Some(Effect { description: d, violates: violated.then_some(name), ..Default::default() })
+    }
+
+    /// A view over `source`: some of its columns, sometimes only rows where one is set.
+    fn gen_view(&mut self, cand: &Model, source: String) -> ViewSpec {
+        let mut available = cand.relation_columns(&source).unwrap_or_default();
+        self.prng.shuffle(&mut available);
+        let filter = (!available.is_empty() && self.prng.chance(ratio(1, 3)))
+            .then(|| self.prng.pick(&available).clone());
+        let n = self.prng.int_inclusive(available.len().min(3) as u64) as usize;
+        available.truncate(n);
+        ViewSpec { source, columns: available, filter }
     }
 
     /// A user column (never `id`). With `for_existing`, a `NOT NULL` column always has a default,
@@ -1433,6 +1765,8 @@ recovered after a crash after unit {k} of {}",
                 }
             } else if c.nullable && self.prng.chance(ratio(1, 5)) {
                 None
+            } else if let LogicalType::Enum { name } = &c.ty {
+                Some(self.prng.pick(&self.model.schema.enums[name].values).clone())
             } else if matches!(c.ty, LogicalType::Int { .. }) {
                 // Now and then a bigint value an int can't hold.
                 if c.ty == (LogicalType::Int { bits: 64 })
@@ -1555,7 +1889,29 @@ recovered after a crash after unit {k} of {}",
         let hcl = ruin_hcl::to_hcl(schema);
         let parsed = ruin_hcl::parse_str(&hcl)
             .unwrap_or_else(|e| fail(self.round, "HCL round trip", format!("{e}\n{hcl}")));
-        let p = plan(schema, &parsed, self.db.dialect(), &PlanOptions::default())
+        // As the database would hold it: engines without enum types keep a generated check.
+        let mut held = schema.clone();
+        let dialect = self.db.dialect();
+        if !dialect.capabilities().native_enums {
+            for t in held.tables.values_mut() {
+                let enums: Vec<(String, Vec<String>)> = t
+                    .columns
+                    .values()
+                    .filter_map(|c| match &c.ty {
+                        LogicalType::Enum { name } => {
+                            Some((c.name.clone(), schema.enums[name].values.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for (col, values) in enums {
+                    let name = ruin_core::planner::enum_check_name(&t.name, &col);
+                    let expr = ruin_core::planner::enum_check_expr(dialect, &col, &values);
+                    t.checks.insert(name.clone(), Check { name, expr });
+                }
+            }
+        }
+        let p = plan(&held, &parsed, self.db.dialect(), &PlanOptions::default())
             .unwrap_or_else(|e| fail(self.round, "HCL round trip", format!("{e}\n{hcl}")));
         if !p.is_empty() {
             fail(self.round, "HCL round trip", format!("{hcl}\n{}", p.logical.explain()));
@@ -1630,6 +1986,29 @@ recovered after a crash after unit {k} of {}",
                 fail(self.round, "rows match the model", format!("{after}: table {table}: {diff}"));
             }
         }
+        let views: Vec<String> = self.model.views.keys().cloned().collect();
+        for name in &views {
+            let v = &self.model.views[name];
+            let mut cols = vec!["id".to_string()];
+            cols.extend(v.columns.iter().cloned());
+            let sql = format!("SELECT {} FROM {name} ORDER BY id", cols.join(", "));
+            let want: Vec<Vec<Option<String>>> = self
+                .model
+                .view_rows(name)
+                .values()
+                .map(|r| cols.iter().map(|c| r.get(c).cloned().flatten()).collect())
+                .collect();
+            let got = self.db_rows(&sql);
+            if got != want {
+                let refs: Vec<&String> = cols.iter().collect();
+                let diff = first_difference(&refs, &want, &got);
+                fail(
+                    self.round,
+                    "views show the model's rows",
+                    format!("{after}: view {name} ({}): {diff}", self.model.views[name].sql()),
+                );
+            }
+        }
     }
 
     fn db_rows(&mut self, sql: &str) -> Vec<Vec<Option<String>>> {
@@ -1657,6 +2036,12 @@ fn fill_new_columns(old: &Schema, cand: &mut Model) {
             }
         }
     }
+}
+
+/// The column of `live` that `c` (of `t`, in a candidate schema) is, following renames.
+fn live_column<'s>(live: &'s Schema, t: &Table, c: &Column) -> Option<&'s Column> {
+    let lt = live.tables.values().find(|o| o.name == t.name || t.renamed_from.contains(&o.name))?;
+    lt.columns.values().find(|o| o.name == c.name || c.renamed_from.contains(&o.name))
 }
 
 /// Tables and columns of `old` that `new` no longer has (following renames), as names.

@@ -558,8 +558,11 @@ migrated v1 -> v2 with `ruin apply`; feedback 2026-11-09). Ahead of step 2, in t
 
 In parallel: simulation testing (`ruin-sim`, design in
 [`design/simulation.md`](design/simulation.md)), seeded randomized runs asserting ruin's
-invariants on SQLite, Postgres and MySQL; next for it are concurrent application writes
-during apply, lifecycle stages and crash injection.
+invariants on SQLite, Postgres and MySQL. Done: application writes during apply (at commit
+points, and truly concurrent with `--threads`), crash injection, dump round trips, views and
+enums (value adds, removals and one-shot renames). Next: lifecycle stages, more edit kinds,
+writes between backfill batches, shrinking and coverage marks. A scheduled workflow runs it
+daily on all three engines and files an issue for each distinct failure.
 
 The api-market retrospective's backlog (from a multi-engineer team using ruin on a simulated
 live system) is done; see the "Done" sections above.
@@ -573,6 +576,9 @@ ruin's part is ordering and verification (data steps, above).
 - Constraint pre-checks skip constraints on columns the plan adds ("checked when applied"),
   though a new column's values are known (its default): a unique index over it, or a foreign key
   from it, fails at apply (rolled back) instead of before. Found by `ruin-sim`.
+- MySQL: a one-shot enum rename (`renamed_values`) interrupted after its check is widened can't
+  be planned again (the database "already has both values"); narrow the check by hand. #18.
+  Found by `ruin-sim`.
 
 - Postgres planning refuses what ruin does not model yet, unless an `ignore` rule covers it,
   naming the object and property:
