@@ -576,9 +576,6 @@ ruin's part is ordering and verification (data steps, above).
 - Constraint pre-checks skip constraints on columns the plan adds ("checked when applied"),
   though a new column's values are known (its default): a unique index over it, or a foreign key
   from it, fails at apply (rolled back) instead of before. Found by `ruin-sim`.
-- MySQL: a one-shot enum rename (`renamed_values`) interrupted after its check is widened can't
-  be planned again (the database "already has both values"); narrow the check by hand. #18.
-  Found by `ruin-sim`.
 
 - Postgres planning refuses what ruin does not model yet, unless an `ignore` rule covers it,
   naming the object and property:

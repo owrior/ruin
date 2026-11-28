@@ -65,6 +65,22 @@ pub struct Schema {
     /// in which case `roles` and `grants` are empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles_unreadable: Option<String>,
+    /// Current state: one-shot enum value renames an apply started and did not finish (engines
+    /// whose DDL commits statement by statement), as `_ruin_meta` records them. Planning the
+    /// same rename again finishes it, though the database admits both values by then (see
+    /// [`crate::enum_renames`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_renames_started: Vec<StartedValueRename>,
+}
+
+/// A one-shot rename of an enum column's value, recorded before the apply that runs it and
+/// cleared once that apply has finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartedValueRename {
+    pub table: String,
+    pub column: String,
+    pub from: String,
+    pub to: String,
 }
 
 /// A database role (Postgres) or account (MySQL, `'name'@'%'`). Roles belong to the server, not

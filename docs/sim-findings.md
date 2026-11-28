@@ -24,7 +24,7 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 8 | [Shortening a column: "truncated" on MySQL, which refuses](#8-shortening-a-column-truncated-on-mysql-which-refuses) | MySQL | low | partial apply; wrong warning | fixed |
 | 9 | [Column leaving the primary key changed too early](#9-column-leaving-the-primary-key-changed-too-early) | Postgres, MySQL | medium | failed apply | fixed |
 | 10 | [Key changed while a dropped table's foreign key still used it](#10-key-changed-while-a-dropped-tables-foreign-key-still-used-it) | MySQL, Postgres | medium | partial apply | fixed |
-| 11 | [Enum rename stopped part-way can't be planned again](#11-enum-rename-stopped-part-way-cant-be-planned-again) | MySQL | medium | plan refused after a failed apply; manual repair | open (#18) |
+| 11 | [Enum rename stopped part-way can't be planned again](#11-enum-rename-stopped-part-way-cant-be-planned-again) | MySQL | medium | plan refused after a failed apply; manual repair | fixed (#18) |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -193,12 +193,12 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   using a rename to merge two values. The enum-value-renames design says the next apply
   finishes an interrupted rename; it can't, and the user has to narrow the check by hand or
   remove the hint and add a data step.
-- **Why it isn't fixed here**: with the check as the only state, a widened check from an
-  interrupted rename looks exactly like a schema that declares both values, so the merge
-  guard can't tell them apart. A fix needs ruin to record the rename in progress (e.g. in
-  `_ruin_meta`, written before the widen and cleared after the narrow), or to relax the guard
-  on engines without enum types. The simulator doesn't crash rounds with a one-shot rename on
-  MySQL until then.
+- **Fix**: the check alone can't tell an interrupted rename from a schema declaring both
+  values, so `apply` now records the plan's one-shot renames in `_ruin_meta` before its first
+  statement (on engines whose DDL commits as it goes) and clears them when the statements have
+  run. Planning lets a rename through the merge guard when exactly that rename is recorded. A
+  partial rewrite (some rows still on the old value) is covered too, which refusing only when
+  rows hold both values would not have been: MySQL commits each rewrite batch.
 - **Without the simulator**: needs a failed or interrupted apply in the middle of a rename (a
   lost connection, a deploy timeout); then the error blames the user's schema, not the
   interruption.
@@ -209,4 +209,4 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 |---|---|---|
 | SQLite | thousands | 2 (1 limitation open, 1 fixed) |
 | Postgres 17 | 380+ | 2 (fixed) |
-| MySQL 8.4 | 460+ | 7 (6 fixed, 1 open) |
+| MySQL 8.4 | 460+ | 7 (fixed) |

@@ -123,7 +123,13 @@ pub fn rewrites(
                 for r in &want.renamed_values {
                     let (wants_from, wants_to) = (want.values.contains(&r.from), want.values.contains(&r.to));
                     let pair = if has(&r.from) && renames_to(want, r) {
-                        if r.feature.is_none() && now.as_ref().is_some_and(|n| n.contains(&r.to)) {
+                        // Both admitted: a merge, unless an apply of this very rename stopped
+                        // part-way (its widened check stays where DDL commits as it goes).
+                        let started = current.value_renames_started.iter().any(|s| {
+                            s.table == table.name && s.column == col.name && s.from == r.from && s.to == r.to
+                        });
+                        if r.feature.is_none() && !started && now.as_ref().is_some_and(|n| n.contains(&r.to))
+                        {
                             return Err(both_present(&want.name, r));
                         }
                         Some((r.from.clone(), r.to.clone()))
@@ -488,5 +494,21 @@ mod tests {
         let mut ops = LogicalPlan::default();
         let err = rewrites(&current, &hint, &d, &Stages::new(), &Stages::new(), &mut ops).unwrap_err();
         assert!(err.to_string().contains("already has both values"), "{err}");
+
+        // Unless an apply of that very rename stopped part-way: then planning finishes it.
+        let mut stopped = current.clone();
+        stopped.value_renames_started.push(crate::schema::StartedValueRename {
+            table: "accounts".into(),
+            column: "status".into(),
+            from: "active".into(),
+            to: "enabled".into(),
+        });
+        let mut ops = LogicalPlan::default();
+        let done = rewrites(&stopped, &hint, &d, &Stages::new(), &Stages::new(), &mut ops).unwrap();
+        assert_eq!(pairs(done), forward);
+        // A different rename recorded doesn't excuse this one.
+        stopped.value_renames_started[0].to = "other".into();
+        let mut ops = LogicalPlan::default();
+        assert!(rewrites(&stopped, &hint, &d, &Stages::new(), &Stages::new(), &mut ops).is_err());
     }
 }

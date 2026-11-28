@@ -72,6 +72,11 @@ block (the values already carry the final names).
   `UPDATE ... SET col = 'enabled' WHERE col = 'active' LIMIT n`, repeated until no row changes),
   then the check is narrowed to the new values. The table is checked throughout; MySQL DDL is
   not transactional, so an interruption leaves the widened check, and the next apply finishes.
+  For that, `apply` records the plan's one-shot renames in `_ruin_meta` (`value_renames`, as
+  table, column, old and new value) before the first statement and clears them once the plan's
+  statements have run: a database admitting both values is otherwise refused as a merge (below),
+  and the record is what tells an interrupted rename from one. Only on engines whose DDL commits
+  statement by statement; elsewhere an interrupted plan rolls back whole.
 - **SQLite:** checks change by rebuilding the table, and a rebuild copies rows as they are. The
   rows are rewritten first with the old check suspended (`PRAGMA ignore_check_constraints` on
   around the batched UPDATE, inside the plan's single transaction), then the rebuild copies them
