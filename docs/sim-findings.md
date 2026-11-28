@@ -274,6 +274,6 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 
 | Engine | Seeds run | ruin bugs |
 |---|---|---|
-| SQLite | thousands | 2 (1 limitation open, 1 fixed) |
-| Postgres 17 | 380+ | 2 (fixed) |
-| MySQL 8.4 | 460+ | 7 (fixed) |
+| SQLite | thousands | 5 (1 limitation open, 1 open (#21), 3 fixed) |
+| Postgres 17 | 600+ | 3 (fixed) |
+| MySQL 8.4 | 800+ | 9 (fixed) |
