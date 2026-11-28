@@ -25,6 +25,7 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 9 | [Column leaving the primary key changed too early](#9-column-leaving-the-primary-key-changed-too-early) | Postgres, MySQL | medium | failed apply | fixed |
 | 10 | [Key changed while a dropped table's foreign key still used it](#10-key-changed-while-a-dropped-tables-foreign-key-still-used-it) | MySQL, Postgres | medium | partial apply | fixed |
 | 11 | [Enum rename stopped part-way can't be planned again](#11-enum-rename-stopped-part-way-cant-be-planned-again) | MySQL | medium | plan refused after a failed apply; manual repair | fixed (#18) |
+| 13 | [`feature finish` kept indexes on the removed column](#13-feature-finish-kept-indexes-on-the-removed-column) | all | medium | finished files don't load | fixed |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -202,6 +203,21 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 - **Without the simulator**: needs a failed or interrupted apply in the middle of a rename (a
   lost connection, a deploy timeout); then the error blames the user's schema, not the
   interruption.
+
+### 13. `feature finish` kept indexes on the removed column
+
+- **Found**: SQLite, 27 of 300 seeds with lifecycle rounds, at 86ba82b (e.g. 6874602257336481499,
+  round 67).
+- **Shape**: `replaces` on a column with an index written with `key { column = ... }` or
+  `key { expr = sql("lower(c)") }` blocks, a `where` or an `include`.
+- **What happened**: `ruin feature finish` removes the replaced column and the constraints on
+  it, but found a constraint's columns only in `columns = [...]` and a check's `expr`. Those
+  indexes stayed, naming a column that is gone, and the finished files fail to load ("unknown
+  column").
+- **Fix**: `finish` reads every column a constraint block names: `columns`, `include`, `where`,
+  `expr`, and each `key` block's `column` and `expr`.
+- **Without the simulator**: needs a `replaces` on a column with an expression, descending or
+  partial index; the user would find it once, at `finish`, with a confusing error.
 
 ## Tally
 

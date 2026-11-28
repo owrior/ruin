@@ -382,25 +382,44 @@ fn heredoc(sql: &str) -> Result<hcl_edit::expr::Expression> {
     Ok(body.get_attribute("sql").expect("parsed above").value.clone())
 }
 
-/// Columns a constraint block refers to: `columns = [column.a, "b"]`, or the identifiers in a
-/// check's `expr = sql("...")`.
+/// Columns a constraint block refers to: `columns = [column.a, "b"]` and `include = [...]`, the
+/// identifiers in a check's `expr = sql("...")` or an index's `where = sql("...")`, and an
+/// index's `key { column = ... }` and `key { expr = sql("...") }` blocks.
 fn constraint_columns(body: &Body) -> Vec<String> {
     let mut cols = Vec::new();
-    if let Some(attr) = body.get_attribute("columns")
-        && let hcl::Expression::Array(items) = hcl::Expression::from(attr.value.clone())
-    {
-        cols.extend(items.iter().filter_map(|item| match item {
-            hcl::Expression::String(s) => Some(s.clone()),
-            _ => single_ref(item, "column"),
-        }));
+    for list in ["columns", "include"] {
+        if let Some(attr) = body.get_attribute(list)
+            && let hcl::Expression::Array(items) = hcl::Expression::from(attr.value.clone())
+        {
+            cols.extend(items.iter().filter_map(|item| match item {
+                hcl::Expression::String(s) => Some(s.clone()),
+                _ => single_ref(item, "column"),
+            }));
+        }
     }
-    if let Some(attr) = body.get_attribute("expr") {
-        let text = attr.value.to_string();
-        let sql = match (text.find('"'), text.rfind('"')) {
-            (Some(start), Some(end)) if end > start => text[start + 1..end].replace("\\\"", "\""),
-            _ => text,
-        };
-        cols.extend(ruin_core::views::referenced_columns(&sql));
+    if let Some(attr) = body.get_attribute("column") {
+        let expr = hcl::Expression::from(attr.value.clone());
+        cols.extend(match &expr {
+            hcl::Expression::String(s) => Some(s.clone()),
+            _ => single_ref(&expr, "column"),
+        });
+    }
+    for sql_attr in ["expr", "where"] {
+        if let Some(attr) = body.get_attribute(sql_attr) {
+            let sql = match hcl::Expression::from(attr.value.clone()) {
+                hcl::Expression::FuncCall(call) => match call.args.first() {
+                    Some(hcl::Expression::String(s)) => s.clone(),
+                    Some(hcl::Expression::TemplateExpr(t)) => t.to_string(),
+                    _ => attr.value.to_string(),
+                },
+                hcl::Expression::String(s) => s,
+                _ => attr.value.to_string(),
+            };
+            cols.extend(ruin_core::views::referenced_columns(&sql));
+        }
+    }
+    for key in body.blocks().filter(|b| b.ident.as_str() == "key") {
+        cols.extend(constraint_columns(&key.body));
     }
     cols
 }
@@ -730,5 +749,54 @@ table "t" {
         let (out, report) = finish_feature(src, "r", &FinishInputs::default()).unwrap();
         assert_eq!(report.removed, ["table t, column old name", "table t, index by old"]);
         crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+    }
+
+    #[test]
+    fn finishing_removes_indexes_whose_keys_or_predicate_use_the_old_column() {
+        let src = r#"feature "r" { lifecycle = true }
+
+table "t" {
+  column "id" { type = int }
+  column "b" {
+    type = text
+    replaces {
+      column  = column.a
+      feature = r
+    }
+  }
+  index "by_key" {
+    key {
+      column = column.a
+      desc   = true
+    }
+  }
+  index "by_expr" {
+    key { expr = sql("lower(a)") }
+  }
+  index "partial" {
+    columns = [column.id]
+    where   = sql("a IS NOT NULL")
+  }
+  index "covering" {
+    columns = [column.id]
+    include = [column.a]
+  }
+  index "kept" {
+    key { expr = sql("lower(b)") }
+  }
+}
+"#;
+        let (out, report) = finish_feature(src, "r", &FinishInputs::default()).unwrap();
+        assert_eq!(
+            report.removed,
+            [
+                "table t, index by_key",
+                "table t, index by_expr",
+                "table t, index partial",
+                "table t, index covering",
+            ]
+        );
+        let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+        assert!(schema.tables["t"].indexes.contains_key("kept"), "{out}");
     }
 }
