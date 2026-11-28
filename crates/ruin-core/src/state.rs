@@ -30,6 +30,8 @@ pub const META_DDL: &str =
     "CREATE TABLE IF NOT EXISTS _ruin_meta (key VARCHAR(255) PRIMARY KEY, value TEXT NOT NULL)";
 
 const EXPRESSIONS_KEY: &str = "expressions";
+/// One-shot enum value renames an apply has started (see [`apply`]).
+const VALUE_RENAMES_KEY: &str = "value_renames";
 pub(crate) const FEATURES_KEY: &str = "features";
 
 /// Expressions as written in HCL: column defaults keyed by `table.column`, checks keyed by
@@ -216,6 +218,35 @@ pub fn read_feature_stages(db: &mut dyn Database) -> Result<Stages> {
     }
 }
 
+fn read_value_renames(db: &mut dyn Database) -> Result<Vec<crate::schema::StartedValueRename>> {
+    match db.read_meta(VALUE_RENAMES_KEY)? {
+        None => Ok(Vec::new()),
+        Some(json) => serde_json::from_str(&json)
+            .map_err(|e| Error::Database(format!("corrupt {META_TABLE}.{VALUE_RENAMES_KEY}: {e}"))),
+    }
+}
+
+/// The one-shot enum value renames `plan` runs.
+fn value_renames(plan: &Plan) -> Vec<crate::schema::StartedValueRename> {
+    use crate::logical::LogicalOp;
+    plan.logical
+        .nodes
+        .iter()
+        .flat_map(|node| match &node.op {
+            LogicalOp::RewriteValues { table, column, values, feature: None, .. } => values
+                .iter()
+                .map(|(from, to)| crate::schema::StartedValueRename {
+                    table: table.clone(),
+                    column: column.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 /// The live schema as ruin compares it: introspected, then reconciled with recorded expressions.
 pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     let mut schema = db.introspect()?;
@@ -226,6 +257,7 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     reconcile(&mut schema, &meta);
     schema.step_records = crate::steps::read_records(db)?;
     schema.feature_records = crate::features::read(db)?;
+    schema.value_renames_started = read_value_renames(db)?;
     crate::roles::read(db, &mut schema)?;
     Ok(schema)
 }
@@ -384,7 +416,20 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
         let stages = serde_json::to_string(&read_feature_stages(db)?).expect("stages serialize");
         crate::features::write(db, &early, &stages)?;
     }
+    // Where DDL commits statement by statement, a one-shot enum rename stopped part-way leaves
+    // the check admitting both values, which planning would otherwise refuse as a merge: the
+    // renames are recorded first, so the next plan can finish them, and cleared once done.
+    let renames =
+        if db.dialect().capabilities().transactional_ddl { Vec::new() } else { value_renames(plan) };
+    let started = !renames.is_empty() || !read_value_renames(db)?.is_empty();
+    if !renames.is_empty() {
+        let json = serde_json::to_string(&renames).expect("renames serialize");
+        db.write_meta(VALUE_RENAMES_KEY, &json)?;
+    }
     let mut report = db.execute(&schema_steps)?;
+    if started {
+        db.write_meta(VALUE_RENAMES_KEY, "[]")?;
+    }
     let introspected = db.introspect()?;
     let meta = record(&plan.expression_sources, &introspected);
     let json = serde_json::to_string(&meta).expect("meta serializes");
