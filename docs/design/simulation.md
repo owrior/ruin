@@ -127,9 +127,12 @@ checks, references to existing parents, now and then a bigint too big for an int
 
 ## Scheduled runs
 
-`.github/workflows/sim-scheduled.yml` runs `ruin-sim loop --minutes N --report <file>` daily on
+`.github/workflows/sim-scheduled.yml` runs `ruin-sim loop --minutes N --report <file>` on
 SQLite, Postgres 17 and MySQL 8.4 (service containers), N minutes each (the `SIM_MINUTES`
-repository variable, default 5; or by hand, with inputs). `scripts/sim-file-issues.py` groups
+repository variable, default 5, or the run's inputs). For now it runs only by hand (Actions →
+"Simulation (scheduled)" → Run workflow): a daily schedule used ~600 of the private
+repository's 2,000 free minutes a month. Its `schedule` goes back on once the repository is
+public. `scripts/sim-file-issues.py` groups
 the failures by engine and check (crashes by their message, with generated names and numbers
 taken out), replays the first seed of each group once to say whether it reproduces alone, and
 opens one issue per group, labelled `sim-failure` (at most 5 a run), or comments on the open
@@ -137,8 +140,8 @@ issue with the same signature (kept in a hidden marker in the body). Closing an 
 fixed: if it comes back, a new one is opened. The job fails when any seed failed, and the logs
 are kept as an artifact for 30 days.
 
-Cost: on a private repository the free plan has 2,000 Linux minutes a month; the defaults use
-about 20 a day. On a public repository Actions minutes are free, so the schedule and budget can
+Cost: on a private repository the free plan has 2,000 Linux minutes a month; a run with the
+defaults uses about 20. On a public repository Actions minutes are free, so the schedule and budget can
 grow (GitHub disables schedules on a public repository after 60 days without activity).
 
 ## Found so far

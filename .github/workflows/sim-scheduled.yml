@@ -4,15 +4,15 @@ name: Simulation (scheduled)
 # files an issue (label `sim-failure`) for each distinct failure; a failure already open gets a
 # comment instead. See docs/design/simulation.md ("Scheduled runs").
 #
-# Budget: one ubuntu job, about 4 minutes of build (cached) plus SIM_MINUTES per engine. With
-# the defaults (daily, 5 minutes) that is about 20 minutes a day, ~600 of the 2,000 free
-# minutes a month a private repository gets. Set the repository variable SIM_MINUTES to change
-# it without editing this file; on a public repository minutes are free, so run it longer
-# and more often.
+# Budget: one ubuntu job, about 4 minutes of build (cached) plus SIM_MINUTES per engine: about
+# 20 minutes a run with the defaults. Daily, that is ~600 of the 2,000 free minutes a month a
+# private repository gets, so the schedule is off until the repository is public (Actions
+# minutes are then free): run it by hand meanwhile. To turn it back on:
+#
+#   schedule:
+#     - cron: "17 3 * * *"
 
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       minutes:
