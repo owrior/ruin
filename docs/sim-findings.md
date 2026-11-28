@@ -26,6 +26,7 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 10 | [Key changed while a dropped table's foreign key still used it](#10-key-changed-while-a-dropped-tables-foreign-key-still-used-it) | MySQL, Postgres | medium | partial apply | fixed |
 | 11 | [Enum rename stopped part-way can't be planned again](#11-enum-rename-stopped-part-way-cant-be-planned-again) | MySQL | medium | plan refused after a failed apply; manual repair | fixed (#18) |
 | 13 | [`feature finish` kept indexes on the removed column](#13-feature-finish-kept-indexes-on-the-removed-column) | all | medium | finished files don't load | fixed |
+| 14 | [Splitting a NOT NULL column off a table: "dependency cycle"](#14-splitting-a-not-null-column-off-a-table-dependency-cycle) | all | medium | plan refused | fixed |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -218,6 +219,23 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   `expr`, and each `key` block's `column` and `expr`.
 - **Without the simulator**: needs a `replaces` on a column with an expression, descending or
   partial index; the user would find it once, at `finish`, with a confusing error.
+
+### 14. Splitting a NOT NULL column off a table: "dependency cycle"
+
+- **Found**: SQLite, 35 of 150 seeds with table splits, at 86ba82b; then Postgres 17 and MySQL
+  8.4 in their first runs with splits.
+- **Shape**: `replaces { column = table.users.column.bio }` (a table split) where `users.bio` is
+  NOT NULL.
+- **What happened**: expand relaxes the source's NOT NULL: SQLite rebuilds `users`, Postgres
+  and MySQL alter the column. Rules meant for contract (copy before the source column changes or
+  goes) put the copy before that change, while the new table (whose foreign key references
+  `users`) waits for it and the copy waits for the new table. Planning refused: "dependency cycle
+  ... copy bio from users to user_profiles -> rebuild table users -> create table user_profiles"
+  (or "-> alter column users.bio").
+- **Fix**: the copy precedes only a rebuild that removes a moved column, or an alter that does
+  more than relax NOT NULL. Test: `table_split_not_null` (every engine).
+- **Without the simulator**: the fixtures split nullable columns; any user splitting a NOT NULL
+  column would hit it at the first plan.
 
 ## Tally
 

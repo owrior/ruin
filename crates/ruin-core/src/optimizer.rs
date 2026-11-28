@@ -1184,8 +1184,24 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
             {
                 return true;
             }
-            DropColumn { table, .. } | AlterColumn { table, .. } if *table == link.from => return true,
-            DropTable { table } | RebuildTable { to: table, .. } if table.name == link.from => return true,
+            DropColumn { table, .. } if *table == link.from => return true,
+            // Not one that only relaxes NOT NULL (expand does that to a moved column): the copy
+            // reads the values either way, and the new table it fills may wait for the change.
+            AlterColumn { table, from, to }
+                if *table == link.from
+                    && (from.ty != to.ty || !to.nullable || from.default != to.default) =>
+            {
+                return true;
+            }
+            DropTable { table } if table.name == link.from => return true,
+            // Only a rebuild that removes a moved column: one at expand that relaxes the
+            // source's NOT NULL (SQLite) keeps it, and the copy reads the rebuilt table.
+            RebuildTable { to: table, .. }
+                if table.name == link.from
+                    && link.columns.iter().any(|(c, _)| !table.columns.contains_key(c)) =>
+            {
+                return true;
+            }
             _ => {}
         }
     }
