@@ -107,7 +107,10 @@ impl Writer<'_> {
         let old_only: Vec<_> = old.columns.values().filter(|c| !new.columns.contains_key(&c.name)).collect();
         let new_only: Vec<_> = new.columns.values().filter(|c| !old.columns.contains_key(&c.name)).collect();
         let omitted = |name: &str| old_only.iter().chain(&new_only).any(|c| c.name == name);
-        old_only.iter().all(|c| fills(c))
+        // A table keyed by its parent's id (a split's child) takes its parents' ids, not fresh ones.
+        let keyed_by_parent = [old, new].iter().any(|t| t.foreign_keys.iter().any(|fk| fk.columns == ["id"]));
+        !keyed_by_parent
+            && old_only.iter().all(|c| fills(c))
             && new_only.iter().all(|c| fills(c) && c.renamed_from.is_empty())
             && ![old, new].iter().any(|t| {
                 t.indexes.values().any(|i| i.unique && i.referenced_columns().iter().any(|r| omitted(r)))

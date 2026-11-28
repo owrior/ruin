@@ -76,6 +76,42 @@ checks, references to existing parents, now and then a bigint too big for an int
 - **Crashed apply** (`crash_percent` of edit rounds): see Next, item 3.
 - **Saved plan round**: a saved plan is accepted by an unchanged database and refused
   ("stale") once a table appears behind it.
+- **Lifecycle round** (`sim/lifecycle.rs`): starts a lifecycle feature, or moves the one in
+  progress a stage. The feature is written as a user would, into the HCL the model prints:
+  `replaces` (a column renamed, its old column declared or derived, any constraints on it
+  carried), `replaces` naming another table (a split: the column moves to a new table keyed by
+  the parent's `id`, `ON DELETE CASCADE`; forward sync on MySQL, which refuses two-way), `tighten`
+  (NOT NULL with a `fill`) or `rename_values` (an enum value), with a
+  `batch_size` now and then; `ruin_hcl::parse_str_with` resolves each stage, and planning
+  follows the CLI (the one-step rule against the recorded stage, the backfills and NOT NULL
+  verifications the move triggers). Moves are what `ruin feature advance` and `set` do (off
+  -> expand -> migrate -> contract, and the expand -> off rollback), `--walk` (expand or off
+  to contract, each stage applied in turn), and `ruin feature finish` at contract. Then:
+  - declaring the feature at off plans nothing;
+  - skips and backward moves other than expand -> off are refused;
+  - the plan is destructive exactly when a column goes (`replaces` at contract or on
+    rollback); the executed statements are the plan's; the stage reached is recorded, and a
+    crashed apply leaves the previous one, then planning again recovers;
+  - a column the move makes NOT NULL that still holds NULLs (at contract, one `tighten` makes
+    NOT NULL that the old version wrote NULL into during migrate; on rollback, a split's old
+    column for rows the new version inserted without it) is reported by the pre-checks, naming
+    it, and the apply fails and changes nothing; the user fills the NULLs (the triggers acting
+    on that write too) and applies again;
+  - re-planning shows no changes and the rows equal the model's, which moves them as the
+    stage says: copied into the new column at expand and again at migrate, NULLs filled,
+    values renamed on entering migrate and contract (back on rollback), dropped columns'
+    values gone;
+  - the finished files (`finish_feature`) no longer name the feature and plan no changes.
+
+  While a feature is in progress, edit rounds wait for it, and workload rounds write each row
+  of the table it changes as one application version: the old version (the schema at off,
+  until contract) or the new one (the schema at contract, from expand). The model applies the
+  triggers to what they write: the replaced column copied both ways, an old enum value written
+  from migrate on stored as the new one, a split's child row updated (or inserted, when there is
+  a value) from a parent write. The new version also writes a split's child rows directly
+  (insert, update, delete), copied back to the parent (cleared on delete), or with forward sync
+  writes the parent's copy itself. Dumps aren't checked meanwhile: sync triggers have no
+  HCL of their own, so a dump taken mid-feature plans dropping them.
 
 ## Running
 
@@ -150,8 +186,11 @@ servers themselves aren't deterministic.
      database's. Deadlocks and lock timeouts are retried, and any other rejection of a valid write
      fails the run. A failure may need a few reruns of its seed. Next at this level: asserting the
      lock claims (writes the plan says can proceed don't block).
-2. Lifecycle features: expand/migrate/contract moves (advance, set, walk, finish) with old-
-   and new-version application writers that must keep working at every stage.
+2. Lifecycle features (**done** for `replaces`, table splits, `tighten` and `rename_values`;
+   see Lifecycle round above). Next: merges (a column moving back into the parent, the child
+   going at contract), splits into an existing table, `replaces` with
+   `using`, sync modes other than bidirectional, application writes at the commit points of a
+   stage's plan (with triggers in the model), and columns with defaults once #21 is fixed.
 3. Crash injection (**done**): swarm option `crash_percent` (0 for a quarter of runs) stops an
    apply after a random commit unit, as if ruin or its connection died (a crash inside a unit
    rolls it back, so stopping between units covers every outcome). A plan that is one unit

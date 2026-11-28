@@ -25,6 +25,7 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 9 | [Column leaving the primary key changed too early](#9-column-leaving-the-primary-key-changed-too-early) | Postgres, MySQL | medium | failed apply | fixed |
 | 10 | [Key changed while a dropped table's foreign key still used it](#10-key-changed-while-a-dropped-tables-foreign-key-still-used-it) | MySQL, Postgres | medium | partial apply | fixed |
 | 11 | [Enum rename stopped part-way can't be planned again](#11-enum-rename-stopped-part-way-cant-be-planned-again) | MySQL | medium | plan refused after a failed apply; manual repair | fixed (#18) |
+| 12 | [`replaces` on a column with a default loses the copy](#12-replaces-on-a-column-with-a-default-loses-the-copy) | all | medium | silent data loss at contract; or failed expand | open (#21) |
 | 13 | [`feature finish` kept indexes on the removed column](#13-feature-finish-kept-indexes-on-the-removed-column) | all | medium | finished files don't load | fixed |
 | 14 | [Splitting a NOT NULL column off a table: "dependency cycle"](#14-splitting-a-not-null-column-off-a-table-dependency-cycle) | all | medium | plan refused | fixed |
 
@@ -204,6 +205,20 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 - **Without the simulator**: needs a failed or interrupted apply in the middle of a rename (a
   lost connection, a deploy timeout); then the error blames the user's schema, not the
   interruption.
+
+### 12. `replaces` on a column with a default loses the copy
+
+- **Found**: SQLite, seeds 17962559220228619881 (round 21) and 14215764265475453171 (round
+  12), at 86ba82b, in the first 200 seeds with lifecycle rounds; confirmed by hand.
+- **Shape**: `column "b" { default = "d" ... replaces { column = column.a } }`, the new column
+  declared like the old one (a rename), on a table with rows.
+- **What happened**: expand adds `b` with its default, which fills every existing row, so the
+  backfill (`WHERE b IS NULL`) copies nothing; contract then drops `a` and its values. With a
+  unique constraint carried to `b`, expand fails instead (every row has the same value). The
+  sync triggers copy only into a NULL side, so a default on either column defeats them too.
+- **Without the simulator**: renaming a column that has a default is common, and nothing fails
+  until someone reads the values after contract.
+- **Status**: open (#21). The simulator avoids `replaces` on columns with a default meanwhile.
 
 ### 13. `feature finish` kept indexes on the removed column
 

@@ -560,7 +560,9 @@ In parallel: simulation testing (`ruin-sim`, design in
 [`design/simulation.md`](design/simulation.md)), seeded randomized runs asserting ruin's
 invariants on SQLite, Postgres and MySQL. Done: application writes during apply (at commit
 points, and truly concurrent with `--threads`), crash injection, dump round trips, views and
-enums (value adds, removals and one-shot renames). Next: lifecycle stages, more edit kinds,
+enums (value adds, removals and one-shot renames), lifecycle stages (`replaces`, table
+splits, `tighten`, `rename_values` through advance, rollback, walk and finish, with old- and
+new-version writers between stages). Next: table merges, more edit kinds,
 writes between backfill batches, shrinking and coverage marks. A scheduled workflow runs it
 daily on all three engines and files an issue for each distinct failure.
 
