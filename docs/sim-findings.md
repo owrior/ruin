@@ -24,6 +24,7 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 8 | [Shortening a column: "truncated" on MySQL, which refuses](#8-shortening-a-column-truncated-on-mysql-which-refuses) | MySQL | low | partial apply; wrong warning | fixed |
 | 9 | [Column leaving the primary key changed too early](#9-column-leaving-the-primary-key-changed-too-early) | Postgres, MySQL | medium | failed apply | fixed |
 | 10 | [Key changed while a dropped table's foreign key still used it](#10-key-changed-while-a-dropped-tables-foreign-key-still-used-it) | MySQL, Postgres | medium | partial apply | fixed |
+| 11 | [Enum rename stopped part-way can't be planned again](#11-enum-rename-stopped-part-way-cant-be-planned-again) | MySQL | medium | plan refused after a failed apply; manual repair | open (#18) |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -179,10 +180,33 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 - **Without the simulator**: plausible in a consolidation (retire a child table, rekey the
   parent), and the error points at the parent, not at the table being dropped.
 
+### 11. Enum rename stopped part-way can't be planned again
+
+- **Found**: MySQL 8.4, seeds 5964775373659837841 (round 68), 15968101748116775535 (round 44)
+  and 2831818266970631799 (round 95), at fc7f750, in the first 130 seeds with enum edits and
+  crash injection.
+- **Shape**: a one-shot `renamed_values = { x177 = "x210" }` on MySQL, interrupted after the
+  check is widened (`x210` admitted alongside `x177`) or after the rows are rewritten, before
+  the check is narrowed. MySQL commits each DDL statement, so the widened check stays.
+- **What happened**: planning again with the same schema files is refused: "renamed_values
+  renames "x177" to "x210", but the database already has both values", the guard against
+  using a rename to merge two values. The enum-value-renames design says the next apply
+  finishes an interrupted rename; it can't, and the user has to narrow the check by hand or
+  remove the hint and add a data step.
+- **Why it isn't fixed here**: with the check as the only state, a widened check from an
+  interrupted rename looks exactly like a schema that declares both values, so the merge
+  guard can't tell them apart. A fix needs ruin to record the rename in progress (e.g. in
+  `_ruin_meta`, written before the widen and cleared after the narrow), or to relax the guard
+  on engines without enum types. The simulator doesn't crash rounds with a one-shot rename on
+  MySQL until then.
+- **Without the simulator**: needs a failed or interrupted apply in the middle of a rename (a
+  lost connection, a deploy timeout); then the error blames the user's schema, not the
+  interruption.
+
 ## Tally
 
 | Engine | Seeds run | ruin bugs |
 |---|---|---|
 | SQLite | thousands | 2 (1 limitation open, 1 fixed) |
-| Postgres 17 | 160+ | 2 (fixed) |
-| MySQL 8.4 | 330+ | 6 (fixed) |
+| Postgres 17 | 380+ | 2 (fixed) |
+| MySQL 8.4 | 460+ | 7 (6 fixed, 1 open) |
