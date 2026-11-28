@@ -27,18 +27,26 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked
 
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: test
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # insta fails on snapshot mismatches when CI=true (set by GitHub Actions).
       - run: cargo test --workspace --locked
+
+  # macOS minutes cost 10x on private repositories: only check the CLI builds (compiles and
+  # links), on main. Restore macos-latest to the test job once Actions minutes are free.
+  macos-build:
+    name: build (macos)
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p ruin-cli --locked
 
   postgres:
     name: postgres ${{ matrix.pg }}
