@@ -43,9 +43,9 @@ enum Command {
     Smoke,
     /// Random seeds, in parallel, with a progress line; failures go to a log file.
     Loop {
-        /// Seeds to run.
-        #[arg(long, default_value_t = 1000)]
-        runs: u64,
+        /// Seeds to run (default 1000, or no limit with `--minutes`).
+        #[arg(long)]
+        runs: Option<u64>,
         #[arg(long, default_value_t = 300)]
         events_max: u64,
         /// Seeds run at once (default: one per CPU).
@@ -60,6 +60,14 @@ enum Command {
         /// Rerun the seeds in a failure log (`seed=...` lines) instead of random ones.
         #[arg(long)]
         seeds_from: Option<PathBuf>,
+        /// Stop starting seeds after this many minutes (seeds running then finish), whether or
+        /// not `--runs` were reached: for a fixed time budget, as in scheduled CI.
+        #[arg(long)]
+        minutes: Option<f64>,
+        /// Also write each failure as one JSON object a line (seed, commit, check, round,
+        /// replay command, report), for tools that file issues.
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
 }
 
@@ -109,7 +117,7 @@ fn main() {
             }
             worst
         }
-        Command::Loop { runs, events_max, jobs, failures, stop_on_failure, seeds_from } => {
+        Command::Loop { runs, events_max, jobs, failures, stop_on_failure, seeds_from, minutes, report } => {
             let seeds = match seeds_from {
                 Some(path) => match std::fs::read_to_string(&path) {
                     Ok(text) => Some(logged_seeds(&text)),
@@ -120,7 +128,10 @@ fn main() {
                 },
                 None => None,
             };
-            run_loop(&target, seeds, runs, events_max, jobs, &failures, stop_on_failure)
+            let budget = minutes.map(|m| Duration::from_secs_f64(m.max(0.0) * 60.0));
+            let runs = runs.unwrap_or(if budget.is_some() { u64::MAX } else { 1000 });
+            let opts = LoopOptions { runs, events_max, jobs, log: failures, stop_on_failure, budget, report };
+            run_loop(&target, seeds, &opts)
         }
     };
     std::process::exit(code);
@@ -174,15 +185,57 @@ struct Progress {
     stop: AtomicBool,
 }
 
-fn run_loop(
-    target: &Target,
-    given: Option<Vec<u64>>,
+struct LoopOptions {
     runs: u64,
     events_max: u64,
     jobs: Option<usize>,
-    log: &PathBuf,
+    log: PathBuf,
     stop_on_failure: bool,
-) -> i32 {
+    budget: Option<Duration>,
+    report: Option<PathBuf>,
+}
+
+/// A failure as one JSON line, for `--report`.
+fn json_failure(target: &Target, seed: u64, events_max: u64, outcome: &Outcome, text: &str) -> String {
+    let (kind, check, round) = match outcome {
+        Outcome::Incorrect(f) => ("incorrect", f.check.to_string(), f.round),
+        Outcome::Crashed(msg) => ("crash", msg.lines().next().unwrap_or("").to_string(), 0),
+        Outcome::Passed(_) => ("passed", String::new(), 0),
+    };
+    let replay = text.lines().find_map(|l| l.strip_prefix("replay: ")).unwrap_or("");
+    format!(
+        "{{\"seed\":\"{seed}\",\"commit\":{},\"target\":{},\"events_max\":{events_max},\"kind\":\"{kind}\",\
+         \"check\":{},\"round\":{round},\"threads\":{},\"replay\":{},\"report\":{}}}",
+        json_str(COMMIT),
+        json_str(&target.describe()),
+        json_str(&check),
+        THREADS.load(Ordering::Relaxed),
+        json_str(replay),
+        json_str(text)
+    )
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32 {
+    let LoopOptions { runs, events_max, jobs, ref log, stop_on_failure, budget, report: ref report_path } =
+        *opts;
     let threads = THREADS.load(Ordering::Relaxed);
     let jobs =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1);
@@ -191,11 +244,16 @@ fn run_loop(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let seeds: Arc<Vec<u64>> = Arc::new(given.unwrap_or_else(|| {
-        let mut p = Prng::from_seed(base);
-        (0..runs).map(|_| p.next_u64()).collect()
-    }));
-    let runs = seeds.len() as u64;
+    // The i-th seed, drawn when it is needed: a time budget may want far more than `--runs`
+    // would be sensible to hold.
+    let seeds: Arc<Option<Vec<u64>>> = Arc::new(given);
+    let runs = seeds.as_ref().as_ref().map_or(runs, |s| s.len() as u64);
+    let seed_at = move |seeds: &Option<Vec<u64>>, i: u64| -> Option<u64> {
+        match seeds {
+            Some(given) => given.get(i as usize).copied(),
+            None => (i < runs).then(|| Prng::from_seed(base.wrapping_add(i)).next_u64()),
+        }
+    };
     let next = Arc::new(AtomicU64::new(0));
     let progress = Arc::new(Progress {
         done: AtomicU64::new(0),
@@ -205,12 +263,16 @@ fn run_loop(
         crashes: AtomicU64::new(0),
         stop: AtomicBool::new(false),
     });
-    let failures: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    // (seed, report, JSON line).
+    let failures: Arc<Mutex<Vec<(u64, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let tty = std::io::stderr().is_terminal();
     let started = Instant::now();
+    let deadline = budget.map(|b| started + b);
     eprintln!(
-        "ruin-sim loop: {runs} seeds x {events_max} rounds on {}, {jobs} jobs, commit {COMMIT}; failures -> {}",
+        "ruin-sim loop: {} seeds x {events_max} rounds on {}, {jobs} jobs, commit {COMMIT}{}; failures -> {}",
+        if runs == u64::MAX { "random".to_string() } else { runs.to_string() },
         target.describe(),
+        budget.map(|b| format!(", for at most {:.1} min", b.as_secs_f64() / 60.0)).unwrap_or_default(),
         log.display()
     );
 
@@ -221,11 +283,12 @@ fn run_loop(
             let target = target.clone();
             std::thread::spawn(move || {
                 loop {
-                    if progress.stop.load(Ordering::Relaxed) {
+                    if progress.stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d)
+                    {
                         break;
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&seed) = seeds.get(i as usize) else { break };
+                    let Some(seed) = seed_at(&seeds, i) else { break };
                     let t = Instant::now();
                     let (outcome, kept) =
                         run_seed(&target, &Options { seed, events_max, verbose: false, threads }, |_| {});
@@ -235,10 +298,9 @@ fn run_loop(
                         progress.crashes.fetch_add(s.crashes, Ordering::Relaxed);
                     } else {
                         progress.failed.fetch_add(1, Ordering::Relaxed);
-                        failures
-                            .lock()
-                            .unwrap()
-                            .push((seed, report(seed, events_max, &outcome, kept.as_deref(), t.elapsed())));
+                        let text = report(seed, events_max, &outcome, kept.as_deref(), t.elapsed());
+                        let json = json_failure(&target, seed, events_max, &outcome, &text);
+                        failures.lock().unwrap().push((seed, text, json));
                         if stop_on_failure {
                             progress.stop.store(true, Ordering::Relaxed);
                         }
@@ -250,12 +312,17 @@ fn run_loop(
         .collect();
 
     let mut log_file = std::fs::OpenOptions::new().create(true).append(true).open(log).ok();
+    let mut report_file =
+        report_path.as_ref().and_then(|r| std::fs::OpenOptions::new().create(true).append(true).open(r).ok());
     let mut last_plain = Instant::now();
     loop {
         let finished = workers.iter().all(|w| w.is_finished());
         // Failures print above the progress line and go to the log as they come in.
-        let new: Vec<(u64, String)> = std::mem::take(&mut *failures.lock().unwrap());
-        for (seed, text) in &new {
+        let new: Vec<(u64, String, String)> = std::mem::take(&mut *failures.lock().unwrap());
+        for (seed, text, json) in &new {
+            if let Some(f) = report_file.as_mut() {
+                let _ = writeln!(f, "{json}");
+            }
             if tty {
                 eprint!("\r\x1b[2K");
             }
@@ -271,7 +338,7 @@ fn run_loop(
                 );
             }
         }
-        let line = progress_line(&progress, runs, started.elapsed());
+        let line = progress_line(&progress, runs, budget, started.elapsed());
         if tty {
             eprint!("\r\x1b[2K{line}");
             let _ = std::io::stderr().flush();
@@ -302,13 +369,26 @@ fn run_loop(
     if failed > 0 { 1 } else { 0 }
 }
 
-/// `[#####.....] 1234/3000 seeds  2 failed  57.1 seeds/s  eta 0:31`
-fn progress_line(p: &Progress, runs: u64, elapsed: Duration) -> String {
+/// `[#####.....] 1234/3000 seeds  2 failed  57.1 seeds/s  eta 0:31`; with a time budget and
+/// no seed limit, the bar and eta follow the clock.
+fn progress_line(p: &Progress, runs: u64, budget: Option<Duration>, elapsed: Duration) -> String {
     let done = p.done.load(Ordering::Relaxed);
     let failed = p.failed.load(Ordering::Relaxed);
     const WIDTH: u64 = 30;
-    let filled = (done * WIDTH).checked_div(runs).unwrap_or(WIDTH);
     let rate = done as f64 / elapsed.as_secs_f64().max(0.001);
+    if let (Some(b), u64::MAX) = (budget, runs) {
+        let (total, spent) = (b.as_secs().max(1), elapsed.as_secs().min(b.as_secs()));
+        let filled = (spent * WIDTH / total).min(WIDTH);
+        let left = total - spent;
+        return format!(
+            "[{}{}] {done} seeds  {failed} failed  {rate:.1} seeds/s  {}:{:02} left",
+            "#".repeat(filled as usize),
+            ".".repeat((WIDTH - filled) as usize),
+            left / 60,
+            left % 60
+        );
+    }
+    let filled = (done * WIDTH).checked_div(runs).unwrap_or(WIDTH).min(WIDTH);
     let eta = if rate > 0.0 { ((runs - done) as f64 / rate) as u64 } else { 0 };
     format!(
         "[{}{}] {done}/{runs} seeds  {failed} failed  {rate:.1} seeds/s  eta {}:{:02}",

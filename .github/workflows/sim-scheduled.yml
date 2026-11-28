@@ -1,0 +1,111 @@
+name: Simulation (scheduled)
+
+# Runs ruin-sim with random seeds on SQLite, Postgres and MySQL for a fixed time budget, and
+# files an issue (label `sim-failure`) for each distinct failure; a failure already open gets a
+# comment instead. See docs/design/simulation.md ("Scheduled runs").
+#
+# Budget: one ubuntu job, about 4 minutes of build (cached) plus SIM_MINUTES per engine. With
+# the defaults (daily, 5 minutes) that is about 20 minutes a day, ~600 of the 2,000 free
+# minutes a month a private repository gets. Set the repository variable SIM_MINUTES to change
+# it without editing this file; on a public repository minutes are free, so run it longer
+# and more often.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes per engine
+        default: "5"
+      events_max:
+        description: Rounds per seed
+        default: "300"
+      file_issues:
+        description: File issues for failures
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: sim-scheduled
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MINUTES: ${{ inputs.minutes || vars.SIM_MINUTES || '5' }}
+  EVENTS_MAX: ${{ inputs.events_max || '300' }}
+  FILE_ISSUES: ${{ github.event_name == 'schedule' || inputs.file_issues }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  sim:
+    name: ruin-sim (sqlite, postgres 17, mysql 8.4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
+          --health-retries 60
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ruin
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pruin" --health-interval 2s
+          --health-timeout 5s --health-retries 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p ruin-sim --locked
+
+      # Each engine runs for the budget; a failing loop doesn't stop the next engine.
+      - name: sqlite
+        run: |
+          target/release/ruin-sim loop --minutes "$MINUTES" --events-max "$EVENTS_MAX" \
+            --failures sim-sqlite.log --report sim-sqlite.jsonl || echo "failed=1" >> "$GITHUB_ENV"
+      - name: postgres 17
+        env:
+          RUIN_SIM_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+        run: |
+          target/release/ruin-sim loop --minutes "$MINUTES" --events-max "$EVENTS_MAX" \
+            --failures sim-postgres.log --report sim-postgres.jsonl || echo "failed=1" >> "$GITHUB_ENV"
+      - name: mysql 8.4
+        env:
+          RUIN_SIM_URL: mysql://root:ruin@127.0.0.1:3306/mysql?danger_accept_invalid_certs=true
+        run: |
+          target/release/ruin-sim loop --minutes "$MINUTES" --events-max "$EVENTS_MAX" \
+            --failures sim-mysql.log --report sim-mysql.jsonl || echo "failed=1" >> "$GITHUB_ENV"
+
+      - name: keep failure logs
+        if: env.failed == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-failures
+          path: sim-*.*
+          retention-days: 30
+
+      - name: file issues
+        if: env.failed == '1' && env.FILE_ISSUES == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/sim-file-issues.py --engine sqlite --report sim-sqlite.jsonl --run-url "$RUN_URL"
+          RUIN_SIM_URL='postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable' \
+            scripts/sim-file-issues.py --engine "postgres 17" --report sim-postgres.jsonl --run-url "$RUN_URL"
+          RUIN_SIM_URL='mysql://root:ruin@127.0.0.1:3306/mysql?danger_accept_invalid_certs=true' \
+            scripts/sim-file-issues.py --engine "mysql 8.4" --report sim-mysql.jsonl --run-url "$RUN_URL"
+
+      - name: fail if any seed failed
+        if: env.failed == '1'
+        run: exit 1

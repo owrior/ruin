@@ -558,8 +558,11 @@ migrated v1 -> v2 with `ruin apply`; feedback 2026-11-09). Ahead of step 2, in t
 
 In parallel: simulation testing (`ruin-sim`, design in
 [`design/simulation.md`](design/simulation.md)), seeded randomized runs asserting ruin's
-invariants on SQLite, Postgres and MySQL; next for it are concurrent application writes
-during apply, lifecycle stages and crash injection.
+invariants on SQLite, Postgres and MySQL. Done: application writes during apply (at commit
+points, and truly concurrent with `--threads`), crash injection, dump round trips, views and
+enums (value adds, removals and one-shot renames). Next: lifecycle stages, more edit kinds,
+writes between backfill batches, shrinking and coverage marks. A scheduled workflow runs it
+daily on all three engines and files an issue for each distinct failure.
 
 The api-market retrospective's backlog (from a multi-engineer team using ruin on a simulated
 live system) is done; see the "Done" sections above.
