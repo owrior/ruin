@@ -1,9 +1,15 @@
 name: CI
 
+# Actions minutes are limited on a private repository (2,000 a month on the free plan): pull
+# requests run the core jobs (lint, tests, one Postgres and one MySQL, the simulator), and the full
+# version matrix, feature combinations, MSRV and the macOS build run on main. Changes to docs
+# alone don't run CI. Run everything on pull requests again once the repository is public.
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**.md"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -54,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ["14", "15", "16", "17", "18"]
+        pg: ${{ fromJSON(github.event_name == 'push' && '["14", "15", "16", "17", "18"]' || '["17"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -68,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mysql: ["8.0", "8.4"]
+        mysql: ${{ fromJSON(github.event_name == 'push' && '["8.0", "8.4"]' || '["8.4"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -89,6 +95,7 @@ jobs:
 
   features:
     name: feature combinations
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -101,6 +108,7 @@ jobs:
 
   msrv:
     name: msrv (1.89)
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

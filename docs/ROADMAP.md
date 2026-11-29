@@ -563,8 +563,9 @@ points, and truly concurrent with `--threads`), crash injection, dump round trip
 enums (value adds, removals and one-shot renames), lifecycle stages (`replaces`, table
 splits, `tighten`, `rename_values` through advance, rollback, walk and finish, with old- and
 new-version writers between stages). Next: table merges, more edit kinds,
-writes between backfill batches, shrinking and coverage marks. A scheduled workflow runs it
-daily on all three engines and files an issue for each distinct failure.
+writes between backfill batches, shrinking and coverage marks. A workflow runs it on all
+three engines and files an issue for each distinct failure (by hand while the repository is
+private, to save Actions minutes; daily once it is public).
 
 The api-market retrospective's backlog (from a multi-engineer team using ruin on a simulated
 live system) is done; see the "Done" sections above.
