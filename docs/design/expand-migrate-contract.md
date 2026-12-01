@@ -208,6 +208,10 @@ Enforcing early on Postgres is a possible later refinement.
 
 ## Views switch automatically
 
+> A redesign is proposed in [view switching](view-switching.md) (#36): views in final shape,
+> derived earlier shapes for `using` and cross-table moves, a `before` override, `SELECT *`
+> expansion and `CREATE OR REPLACE VIEW`. This section describes current behaviour.
+
 A view may be written against either column of a column-copy pair (`backfill = column.email`,
 with `email` marked `until`). ruin rewrites it to read whichever column exists at each stage,
 and keeps the view's output names, so its readers are unaffected:
@@ -402,7 +406,9 @@ Done: `replaces` naming a column of another table, see [table split and merge](t
 ### E5: versioned view schemas (optional, Postgres only)
 
 pgroll-style: each app version connects with a `search_path` pointing at a view schema that
-shows its own shape, so apps don't need to know about both columns.
+shows its own shape, so apps don't need to know about both columns. [View
+switching](view-switching.md#e5-versioned-view-schemas) proposes moving its first step,
+table-level `replaces` in rename mode, up.
 
 ## Open questions
 
