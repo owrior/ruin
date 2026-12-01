@@ -1049,7 +1049,8 @@ pub fn table_merge_lifecycle(db: &mut dyn Database) -> String {
 }
 
 /// Rolling a split back from expand to off drops the new table; with two-way sync the old
-/// columns hold what the new app version wrote.
+/// columns hold what the new app version wrote. With forward sync (MySQL) the rollback would lose
+/// those writes, so it is refused.
 pub fn table_split_rolls_back(db: &mut dyn Database) {
     let (schema, both) = move_sync(db, TABLE_SPLIT);
     let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_split", s).unwrap().0;
@@ -1058,6 +1059,11 @@ pub fn table_split_rolls_back(db: &mut dyn Database) {
     stage(db, Stage::Expand);
     db.execute_script("INSERT INTO users (id, email) VALUES (2, 'b')").unwrap();
     db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (2, 'b')").unwrap();
+    if !both {
+        let err = plan_stage(db, &schema, "profile_split", Stage::Off).unwrap_err().to_string();
+        assert!(err.contains("would lose writes: users.bio -> user_profiles.bio"), "{err}");
+        return;
+    }
     let back = stage(db, Stage::Off);
     assert!(
         back.logical
@@ -1352,8 +1358,11 @@ pub fn rollbacks_follow_the_sync_mode(db: &mut dyn Database) {
     stage(db, Stage::Expand).unwrap();
     stage(db, Stage::Migrate).unwrap();
     stage(db, Stage::Off).unwrap();
-    let emails = db.query_scalar("SELECT min(email) || ',' || max(email) FROM users").unwrap();
-    assert_eq!(emails.as_deref(), Some("b@example.com,c@example.com"), "the new version's writes survive");
+    let email = |db: &mut dyn Database, id: i32| {
+        db.query_scalar(&format!("SELECT email FROM users WHERE id = {id}")).unwrap()
+    };
+    assert_eq!(email(db, 1).as_deref(), Some("c@example.com"), "the new version's update survives");
+    assert_eq!(email(db, 2).as_deref(), Some("b@example.com"), "the new version's insert survives");
     assert_eq!(db.query_scalar("SELECT count(*) FROM user_emails").unwrap().as_deref(), Some("2"));
 
     let forward = RECIPE_RENAME
