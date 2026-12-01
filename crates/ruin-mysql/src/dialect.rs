@@ -365,10 +365,10 @@ impl SqlWriter for MysqlDialect {
 
     /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n` (the subqueries read the other
     /// table, which MySQL allows).
-    fn copy_into_parent(
+    fn copy_into_existing(
         &self,
         link: &ruin_core::TableLink,
-        any_value: &str,
+        pending: &str,
         matching: &str,
         batch_size: u32,
     ) -> String {
@@ -377,14 +377,17 @@ impl SqlWriter for MysqlDialect {
         let sets: Vec<String> = link
             .columns
             .iter()
-            .map(|(f, t)| format!("{} = (SELECT _s.{} FROM {from} AS _s WHERE {matching})", q(t), q(f)))
+            .map(|(f, t)| {
+                format!(
+                    "{to}.{0} = coalesce({to}.{0}, (SELECT _s.{1} FROM {from} AS _s WHERE {matching}))",
+                    q(t),
+                    q(f)
+                )
+            })
             .collect();
-        let empty: Vec<String> = link.columns.iter().map(|(_, t)| format!("{to}.{} IS NULL", q(t))).collect();
         format!(
-            "UPDATE {to} SET {} WHERE {} AND EXISTS (SELECT 1 FROM {from} AS _s WHERE {matching} AND {any_value}) \
-             LIMIT {batch_size}",
+            "UPDATE {to} SET {} WHERE EXISTS (SELECT 1 FROM {from} AS _s WHERE {matching} AND {pending}) LIMIT {batch_size}",
             sets.join(", "),
-            empty.join(" AND "),
         )
     }
 
@@ -1147,7 +1150,26 @@ impl MysqlDialect {
         let value = on_new(source)?;
         let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
 
-        let mut insert = vec![format!("IF {new} IS NULL THEN SET {new} = {value}; END IF;")];
+        // On insert, one rule per pair (#27): a value in the new column came from the new version
+        // (it has no default until contract), so it is mirrored to the old one; otherwise the old
+        // value is copied; if both are unset, the new column's declared default (`sync.default`) applies
+        // to both.
+        let rev = sync.reverse.as_ref().map(|rev| -> Result<String> {
+            Ok(format!("SET NEW.{} = {};", q(&rev.column), on_new(&rev.value)?))
+        });
+        let rev = rev.transpose()?;
+        let mut insert = vec![match &rev {
+            Some(mirror) => format!("IF {new} IS NOT NULL THEN {mirror} ELSE"),
+            None => format!("IF {new} IS NULL THEN"),
+        }];
+        insert.push(format!("SET {new} = {value};"));
+        if let Some(default) = &sync.default {
+            insert.push(format!(
+                "IF {new} IS NULL THEN SET {new} = {default}; {}END IF;",
+                rev.as_ref().map(|m| format!("{m} ")).unwrap_or_default()
+            ));
+        }
+        insert.push("END IF;".into());
         let changed: Vec<String> =
             sync.source_columns().iter().map(|c| format!("NOT (NEW.{0} <=> OLD.{0})", q(c))).collect();
         let mut update = Vec::new();
@@ -1161,7 +1183,6 @@ impl MysqlDialect {
             let target = format!("NEW.{}", q(&rev.column));
             let old_target = format!("OLD.{}", q(&rev.column));
             let rev_value = on_new(&rev.value)?;
-            insert.push(format!("IF {target} IS NULL THEN SET {target} = {rev_value}; END IF;"));
             // Only an independent change: the backfill's own writes match the source.
             let keyword = if update.is_empty() { "IF" } else { "ELSEIF" };
             update.push(format!(
@@ -1249,8 +1270,32 @@ impl MysqlDialect {
             name("_upd"),
             unchanged.join(" AND ")
         )];
-        let insert =
-            format!("CREATE TRIGGER {} AFTER INSERT ON {t} FOR EACH ROW BEGIN {write} END", name("_ins"));
+        // An insert follows the per-pair rules (#27): the new copy's value (written by the new
+        // version) is kept, else the old copy's is taken, else the new column's declared default.
+        // One way only here, so this table's row is never written.
+        let inserted: Vec<(String, String)> = link
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, (f, c))| {
+                let mut parts = vec![format!("{to}.{}", q(c)), format!("NEW.{}", q(f))];
+                parts.extend(link.default_of(i).map(str::to_string));
+                (format!("{to}.{}", q(c)), format!("coalesce({})", parts.join(", ")))
+            })
+            .collect();
+        let mut write_inserted = format!(
+            "UPDATE {to} SET {} WHERE {} AND NOT ({});",
+            inserted.iter().map(|(c, v)| format!("{c} = {v}")).collect::<Vec<_>>().join(", "),
+            row("NEW"),
+            inserted.iter().map(|(c, v)| format!("{c} <=> {v}")).collect::<Vec<_>>().join(" AND ")
+        );
+        if let Some(missing) = write.find(" IF ROW_COUNT() = 0") {
+            write_inserted.push_str(&write[missing..]);
+        }
+        let insert = format!(
+            "CREATE TRIGGER {} AFTER INSERT ON {t} FOR EACH ROW BEGIN {write_inserted} END",
+            name("_ins")
+        );
         if !link.to_child {
             let clear: Vec<String> =
                 link.columns.iter().map(|(_, c)| format!("{to}.{} = NULL", q(c))).collect();

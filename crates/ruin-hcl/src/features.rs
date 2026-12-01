@@ -126,6 +126,10 @@ pub(crate) struct Presence {
     /// `NOT NULL` is relaxed: a column added with `from` before contract (rows are not filled
     /// yet), or one being removed with `until` from expand on (the new app no longer writes it).
     pub relax_not_null: bool,
+    /// The column is filled by copying (a backfill, or a column moving from another table) and
+    /// the feature is before contract: it is added without its default, so a row not copied yet
+    /// is NULL in it, and the copy triggers can tell the new version's writes apart (#27).
+    pub defer_default: bool,
     /// Absent because of a lifecycle stage (not an on/off flag). References to such elements are
     /// dropped along with them rather than reported as errors.
     pub absent_by_lifecycle: bool,
@@ -621,6 +625,7 @@ impl Features {
             if let Some(BackfillSource::Column(old)) = &backfill {
                 p.copy_of = Some(old.clone());
             }
+            p.defer_default = current < Stage::Contract && (backfill.is_some() || p.moves_from.is_some());
             // Backfills run on entering expand and migrate; at contract the source may be gone.
             p.backfill = backfill.filter(|_| current < Stage::Contract);
             p.batch_size = batch_size;

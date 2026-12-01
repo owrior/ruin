@@ -142,17 +142,26 @@ pub enum BackfillSource {
     Sql(String),
 }
 
+/// Version of what copy triggers do, hashed into their names so that a database holding
+/// triggers made under older rules gets them replaced. 2: per-pair insert rules and no default on
+/// the new column before contract (see `docs/design/expand-migrate-contract.md`, #27).
+pub const SYNC_RULES: u32 = 2;
+
 /// Name for a sync trigger: `_ruin_sync_<table>_<column>_<hash of the definition>`, within
-/// Postgres' 63-byte identifier limit (leaving room for SQLite's per-event suffixes).
+/// Postgres' 63-byte identifier limit (leaving room for SQLite's per-event suffixes). `default`
+/// is the new column's declared default.
 pub fn sync_name(
     table: &str,
     column: &str,
     source: &BackfillSource,
     reverse: Option<&(String, BackfillSource)>,
+    default: Option<&str>,
 ) -> String {
     use sha2::{Digest, Sha256};
-    let definition =
-        serde_json::json!({ "table": table, "column": column, "source": source, "reverse": reverse });
+    let definition = serde_json::json!({
+        "table": table, "column": column, "source": source, "reverse": reverse, "default": default,
+        "rules": SYNC_RULES,
+    });
     let hash: String = Sha256::digest(definition.to_string().as_bytes())
         .iter()
         .take(4)
@@ -191,7 +200,8 @@ pub fn sync_stem(table: &str, column: &str) -> String {
 /// the link.
 pub fn link_sync_name(table: &str, column: &str, link: &crate::schema::TableLink) -> String {
     use sha2::{Digest, Sha256};
-    let definition = serde_json::json!({ "table": table, "column": column, "link": link });
+    let definition =
+        serde_json::json!({ "table": table, "column": column, "link": link, "rules": SYNC_RULES });
     let hash: String = Sha256::digest(definition.to_string().as_bytes())
         .iter()
         .take(4)
@@ -250,6 +260,10 @@ pub struct Backfill {
     /// origin). See `table_moves`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub across: Option<crate::schema::TableLink>,
+    /// Sync triggers keep the copy current from expand on, so there is no catch-up at migrate
+    /// (which could only overwrite a NULL the new version wrote on purpose).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
 }
 
 /// A column that must have no NULL rows before its feature's contract tightens it.
@@ -354,16 +368,17 @@ pub fn walk(recorded: &Stages, target: &Stages) -> Option<Vec<Stages>> {
 }
 
 /// Backfills to run for these transitions: on entering `expand` (fill existing rows as soon as
-/// the column exists) and on entering `migrate` (catch up rows old app instances wrote since).
-/// Each runs at most once per plan.
+/// the column exists) and, without sync triggers, on entering `migrate` (catch up rows old app
+/// instances wrote since; a synced copy has none to catch up). Each runs at most once per plan.
 pub fn due_backfills<'a>(transitions: &[Transition<'_>], backfills: &'a [Backfill]) -> Vec<&'a Backfill> {
     let crosses = |t: &Transition<'_>, stage: Stage| t.from < stage && t.to >= stage;
     backfills
         .iter()
         .filter(|b| {
-            transitions
-                .iter()
-                .any(|t| t.feature == b.feature && (crosses(t, Stage::Expand) || crosses(t, Stage::Migrate)))
+            transitions.iter().any(|t| {
+                t.feature == b.feature
+                    && (crosses(t, Stage::Expand) || (crosses(t, Stage::Migrate) && !b.synced))
+            })
         })
         .collect()
 }
@@ -647,7 +662,7 @@ mod tests {
     #[test]
     fn sync_names_cut_on_character_boundaries() {
         let table = format!("{}é", "a".repeat(39));
-        let name = sync_name(&table, "mail", &BackfillSource::Column("email".into()), None);
+        let name = sync_name(&table, "mail", &BackfillSource::Column("email".into()), None, None);
         assert!(name.len() <= 63, "{name}");
         assert!(name.starts_with(&format!("_ruin_sync_{}_", "a".repeat(39))), "{name}");
     }
@@ -668,14 +683,20 @@ mod tests {
             source: BackfillSource::Column("old".into()),
             batch_size: None,
             across: None,
+            synced: false,
         };
-        let backfills = [fill];
+        let backfills = [fill.clone()];
         let start = [Transition { feature: "f", from: Stage::Off, to: Stage::Expand }];
         assert_eq!(due_backfills(&start, &backfills).len(), 1);
         let catch_up = [Transition { feature: "f", from: Stage::Expand, to: Stage::Migrate }];
         assert_eq!(due_backfills(&catch_up, &backfills).len(), 1);
         let later = [Transition { feature: "f", from: Stage::Migrate, to: Stage::Contract }];
         assert!(due_backfills(&later, &backfills).is_empty());
+        // A synced copy is filled at expand only, also when skipping straight to migrate.
+        let synced = [Backfill { synced: true, ..fill }];
+        assert!(due_backfills(&catch_up, &synced).is_empty());
+        let skip = [Transition { feature: "f", from: Stage::Off, to: Stage::Migrate }];
+        assert_eq!(due_backfills(&skip, &synced).len(), 1);
     }
 
     #[test]

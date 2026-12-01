@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
-assertion_line: 102
 expression: "$crate :: table_split_lifecycle(& mut * db)"
 ---
 === expand
@@ -9,14 +8,14 @@ expression: "$crate :: table_split_lifecycle(& mut * db)"
       bio text
       avatar text
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
-#1 + create sync trigger _ruin_sync_user_profiles_bio_80c592d5 on user_profiles  (after #0)  [profile_split]
+#1 + create sync trigger _ruin_sync_user_profiles_bio_dabb8914 on user_profiles  (after #0)  [profile_split]
       writes to user_profiles.{bio, avatar} are written to the same users row
       deleting a user_profiles row clears them in users
-#2 + create sync trigger _ruin_sync_users_bio_4b47bc9b on users  (after #0)  [profile_split]
+#2 + create sync trigger _ruin_sync_users_bio_569a4482 on users  (after #0)  [profile_split]
       writes to users.{bio, avatar} are written to the same user_profiles row (inserted if missing and there is a value)
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
 #3 ~ copy bio, avatar from users to user_profiles  (after #0, #1, #2)  [profile_split]
-      inserts the missing user_profiles rows of users rows with a value to move, 2 rows at a time
+      inserts the missing user_profiles rows of users rows with a value to move, then fills each moved column that is null in the existing ones, 2 rows at a time
       by user_profiles.user_id = users.id
 
 Linked steps:
@@ -35,7 +34,7 @@ CREATE TABLE "user_profiles" (
 );
 
 -- #1
-CREATE OR REPLACE FUNCTION "_ruin_sync_user_profiles_bio_80c592d5"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_user_profiles_bio_dabb8914"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
 BEGIN
   IF TG_OP = 'DELETE' THEN
     UPDATE "users" SET "bio" = NULL, "avatar" = NULL WHERE "id" = OLD."user_id" AND ("users"."bio" IS NOT NULL OR "users"."avatar" IS NOT NULL);
@@ -44,36 +43,52 @@ BEGIN
   IF TG_OP = 'UPDATE' AND NEW."bio" IS NOT DISTINCT FROM OLD."bio" AND NEW."avatar" IS NOT DISTINCT FROM OLD."avatar" THEN
     RETURN NULL;
   END IF;
-  UPDATE "users" SET "bio" = NEW."bio", "avatar" = NEW."avatar" WHERE "id" = NEW."user_id" AND ("users"."bio" IS DISTINCT FROM NEW."bio" OR "users"."avatar" IS DISTINCT FROM NEW."avatar");
+  IF TG_OP = 'INSERT' THEN
+    UPDATE "users" SET "bio" = coalesce(NEW."bio", "users"."bio"), "avatar" = coalesce(NEW."avatar", "users"."avatar") WHERE "id" = NEW."user_id" AND ("users"."bio" IS DISTINCT FROM coalesce(NEW."bio", "users"."bio") OR "users"."avatar" IS DISTINCT FROM coalesce(NEW."avatar", "users"."avatar"));
+    UPDATE "user_profiles" SET "bio" = _o."bio", "avatar" = _o."avatar" FROM "users" AS _o WHERE "user_profiles"."user_id" = NEW."user_id" AND _o."id" = "user_profiles"."user_id" AND ("user_profiles"."bio" IS DISTINCT FROM _o."bio" OR "user_profiles"."avatar" IS DISTINCT FROM _o."avatar");
+  ELSE
+    UPDATE "users" SET "bio" = NEW."bio", "avatar" = NEW."avatar" WHERE "id" = NEW."user_id" AND ("users"."bio" IS DISTINCT FROM NEW."bio" OR "users"."avatar" IS DISTINCT FROM NEW."avatar");
+  END IF;
   RETURN NULL;
 END
 $ruin$;
-CREATE TRIGGER "_ruin_sync_user_profiles_bio_80c592d5" AFTER INSERT OR UPDATE OR DELETE ON "user_profiles" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_user_profiles_bio_80c592d5"();
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_dabb8914" AFTER INSERT OR UPDATE OR DELETE ON "user_profiles" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_user_profiles_bio_dabb8914"();
 
 -- #2
-CREATE OR REPLACE FUNCTION "_ruin_sync_users_bio_4b47bc9b"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_users_bio_569a4482"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
 BEGIN
   IF TG_OP = 'UPDATE' AND NEW."bio" IS NOT DISTINCT FROM OLD."bio" AND NEW."avatar" IS NOT DISTINCT FROM OLD."avatar" THEN
     RETURN NULL;
   END IF;
-  UPDATE "user_profiles" SET "bio" = NEW."bio", "avatar" = NEW."avatar" WHERE "user_id" = NEW."id" AND ("user_profiles"."bio" IS DISTINCT FROM NEW."bio" OR "user_profiles"."avatar" IS DISTINCT FROM NEW."avatar");
-  IF NOT FOUND AND (NEW."bio" IS NOT NULL OR NEW."avatar" IS NOT NULL) THEN
-    INSERT INTO "user_profiles" ("user_id", "bio", "avatar") VALUES (NEW."id", NEW."bio", NEW."avatar") ON CONFLICT DO NOTHING;
+  IF TG_OP = 'INSERT' THEN
+    UPDATE "user_profiles" SET "bio" = coalesce("user_profiles"."bio", NEW."bio"), "avatar" = coalesce("user_profiles"."avatar", NEW."avatar") WHERE "user_id" = NEW."id" AND ("user_profiles"."bio" IS DISTINCT FROM coalesce("user_profiles"."bio", NEW."bio") OR "user_profiles"."avatar" IS DISTINCT FROM coalesce("user_profiles"."avatar", NEW."avatar"));
+    IF NOT FOUND AND (NEW."bio" IS NOT NULL OR NEW."avatar" IS NOT NULL) THEN
+      INSERT INTO "user_profiles" ("user_id", "bio", "avatar") VALUES (NEW."id", NEW."bio", NEW."avatar") ON CONFLICT DO NOTHING;
+    END IF;
+    UPDATE "users" SET "bio" = _o."bio", "avatar" = _o."avatar" FROM "user_profiles" AS _o WHERE "users"."id" = NEW."id" AND _o."user_id" = "users"."id" AND ("users"."bio" IS DISTINCT FROM _o."bio" OR "users"."avatar" IS DISTINCT FROM _o."avatar");
+  ELSE
+    UPDATE "user_profiles" SET "bio" = NEW."bio", "avatar" = NEW."avatar" WHERE "user_id" = NEW."id" AND ("user_profiles"."bio" IS DISTINCT FROM NEW."bio" OR "user_profiles"."avatar" IS DISTINCT FROM NEW."avatar");
+    IF NOT FOUND AND (NEW."bio" IS NOT NULL OR NEW."avatar" IS NOT NULL) THEN
+      INSERT INTO "user_profiles" ("user_id", "bio", "avatar") VALUES (NEW."id", NEW."bio", NEW."avatar") ON CONFLICT DO NOTHING;
+    END IF;
   END IF;
   RETURN NULL;
 END
 $ruin$;
-CREATE TRIGGER "_ruin_sync_users_bio_4b47bc9b" AFTER INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_bio_4b47bc9b"();
+CREATE TRIGGER "_ruin_sync_users_bio_569a4482" AFTER INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_bio_569a4482"();
 
 -- #3
 -- (repeated until no rows change)
 -- (runs outside transaction)
 INSERT INTO "user_profiles" ("user_id", "bio", "avatar") SELECT _s."id", _s."bio", _s."avatar" FROM "users" AS _s WHERE (_s."bio" IS NOT NULL OR _s."avatar" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" AS _t WHERE _s."id" = _t."user_id") LIMIT 2;
+-- (repeated until no rows change)
+-- (runs outside transaction)
+UPDATE "user_profiles" SET "bio" = coalesce("user_profiles"."bio", (SELECT _s."bio" FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id")), "avatar" = coalesce("user_profiles"."avatar", (SELECT _s."avatar" FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id")) WHERE "user_profiles"."user_id" IN (SELECT "user_profiles"."user_id" FROM "user_profiles" WHERE EXISTS (SELECT 1 FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id" AND (("user_profiles"."bio" IS NULL AND _s."bio" IS NOT NULL) OR ("user_profiles"."avatar" IS NULL AND _s."avatar" IS NOT NULL))) LIMIT 2);
 
 === contract
-#0 - drop sync trigger _ruin_sync_user_profiles_bio_80c592d5 on user_profiles  [profile_split]
+#0 - drop sync trigger _ruin_sync_user_profiles_bio_dabb8914 on user_profiles  [profile_split]
       lock: ACCESS EXCLUSIVE on user_profiles: reads and writes wait, briefly
-#1 - drop sync trigger _ruin_sync_users_bio_4b47bc9b on users  [profile_split]
+#1 - drop sync trigger _ruin_sync_users_bio_569a4482 on users  [profile_split]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #2 - drop column users.bio  (after #0, #1)  [profile_split]
       ! DATA LOSS: drops column users.bio
@@ -89,12 +104,12 @@ Linked steps:
 Plan: 0 to add, 0 to change, 4 to destroy.
 
 -- #0
-DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_80c592d5" ON "user_profiles";
-DROP FUNCTION IF EXISTS "_ruin_sync_user_profiles_bio_80c592d5"();
+DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_dabb8914" ON "user_profiles";
+DROP FUNCTION IF EXISTS "_ruin_sync_user_profiles_bio_dabb8914"();
 
 -- #1
-DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_4b47bc9b" ON "users";
-DROP FUNCTION IF EXISTS "_ruin_sync_users_bio_4b47bc9b"();
+DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_569a4482" ON "users";
+DROP FUNCTION IF EXISTS "_ruin_sync_users_bio_569a4482"();
 
 -- #2
 ALTER TABLE "users" DROP COLUMN "bio";

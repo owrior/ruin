@@ -1727,7 +1727,7 @@ recovered after a crash after unit {k} of {}",
                     cols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "),
                     vals.join(", ")
                 );
-                let row = self.stored(table, id, row);
+                let row = self.stored(table, id, row, true);
                 self.model.rows.entry(table.clone()).or_default().insert(id, row);
                 writes += 1;
             }
@@ -1762,7 +1762,7 @@ recovered after a crash after unit {k} of {}",
                 written.insert(col.clone(), v.clone());
                 row.insert(col, v);
                 // Triggers act on what the statement wrote.
-                for (c, v) in self.stored(table, id, written) {
+                for (c, v) in self.stored(table, id, written, false) {
                     row.insert(c, v);
                 }
                 self.model.rows.get_mut(table).expect("has rows").insert(id, row);

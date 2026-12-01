@@ -206,6 +206,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         constraint_names: BTreeMap::new(),
         carried: Vec::new(),
         declared_columns: BTreeSet::new(),
+        declared_defaults: BTreeMap::new(),
         moves: scan_moves(&bodies, &features)?,
     };
     let mut data_sets = Vec::new();
@@ -246,6 +247,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         parser.grant(block, file)?;
     }
     parser.resolve_moves()?;
+    parser.warn_differing_defaults();
     parser.carry_constraints();
     parser.inherit_lifecycle();
     parser.switch_views()?;
@@ -358,6 +360,9 @@ struct Parser<'a> {
     carried: Vec<CarriedConstraint>,
     /// Every column block, as `(table, column)`, whatever its flags or stage.
     declared_columns: BTreeSet<(String, String)>,
+    /// The declared default of every column not switched off by a flag, at any stage (a column
+    /// added by copying has none in the schema until contract).
+    declared_defaults: BTreeMap<(String, String), Option<String>>,
     /// Every `replaces` naming a column of another table, at any stage, found before the tables
     /// are read: their old columns go at contract (whether declared or derived).
     moves: Vec<MoveDecl>,
@@ -620,7 +625,7 @@ impl Parser<'_> {
 
         let mut table =
             Table { renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?, ..Table::new(&name) };
-        let mut pending_syncs: Vec<(String, BackfillSource, SyncMode, Option<String>)> = Vec::new();
+        let mut pending_syncs: Vec<PendingSync> = Vec::new();
 
         // Columns a sibling `replaces`: they are removed at that feature's contract.
         let declared: BTreeSet<String> = block
@@ -751,6 +756,10 @@ impl Parser<'_> {
                     }
                 }
             };
+            if kind == "column" && (presence.present || presence.absent_by_lifecycle) {
+                let default = parse_column(child, &ctx)?.default;
+                self.declared_defaults.insert((name.clone(), child_name.clone()), default);
+            }
             if !self.admit(&presence, key, &child.body) {
                 continue;
             }
@@ -765,13 +774,18 @@ impl Parser<'_> {
                     if presence.relax_not_null && !col.identity {
                         col.nullable = true;
                     }
+                    // Filled by copying: no default until contract, so the copy and its triggers
+                    // see which rows are not copied yet (#21, #27).
+                    let declared_default =
+                        if presence.defer_default { col.default.take() } else { col.default.clone() };
                     if let (Some(mode), Some(source)) = (presence.sync, &presence.backfill) {
-                        pending_syncs.push((
-                            col.name.clone(),
-                            source.clone(),
+                        pending_syncs.push(PendingSync {
+                            column: col.name.clone(),
+                            source: source.clone(),
                             mode,
-                            presence.reverse.clone(),
-                        ));
+                            reverse: presence.reverse.clone(),
+                            default: declared_default,
+                        });
                     }
                     if let (Some(source), Some(feature)) = (&presence.backfill, &presence.from_feature) {
                         self.backfills.push(Backfill {
@@ -781,6 +795,7 @@ impl Parser<'_> {
                             source: source.clone(),
                             batch_size: presence.batch_size,
                             across: None,
+                            synced: presence.sync.is_some(),
                         });
                     }
                     if table.columns.insert(col.name.clone(), col).is_some() {
@@ -790,8 +805,8 @@ impl Parser<'_> {
                 other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
             }
         }
-        for (column, source, mode, reverse) in pending_syncs {
-            let sync = build_sync(&table, column, source, mode, reverse, &ctx)?;
+        for pending in pending_syncs {
+            let sync = build_sync(&table, pending, &ctx)?;
             self.schema.syncs.insert(sync.name.clone(), sync);
         }
         self.schema.tables.insert(name, table);
@@ -931,8 +946,25 @@ impl Parser<'_> {
                 })
                 .map(|m| (m.from_column.clone(), m.to_column.clone()))
                 .collect();
-            let link = ruin_core::table_moves::link(&self.schema, &first.feature, &from, &to, both.clone())
-                .map_err(|e| invalid(format!("{}: {e}", first.ctx)))?;
+            let mut link =
+                ruin_core::table_moves::link(&self.schema, &first.feature, &from, &to, both.clone())
+                    .map_err(|e| invalid(format!("{}: {e}", first.ctx)))?;
+            // The new copies' declared defaults (they have none in the schema until contract), for
+            // inserts leaving both copies unset: only where the old column has no default, as a
+            // NULL in one with a default was written on purpose.
+            let old_default =
+                |c: &str| self.schema.tables[&from].columns.get(c).is_some_and(|c| c.default.is_some());
+            let defaults: Vec<Option<String>> = both
+                .iter()
+                .map(|(f, _)| {
+                    let declared =
+                        group.iter().find(|m| m.from_column == *f).and_then(|m| m.column.default.clone());
+                    declared.filter(|_| !old_default(f))
+                })
+                .collect();
+            if defaults.iter().any(Option::is_some) {
+                link.defaults = defaults;
+            }
             if both.is_empty() {
                 continue;
             }
@@ -952,10 +984,58 @@ impl Parser<'_> {
                 source: BackfillSource::Column(both[0].0.clone()),
                 batch_size: first.batch_size,
                 across: Some(link),
+                synced: first.sync.is_some(),
             });
         }
         self.warn_moved_constraints(&moves);
         Ok(())
+    }
+
+    /// A copy pair whose old column has a default the new one does not share: an insert omitting
+    /// either column looks the same to the copy triggers ("the old version omitted the old
+    /// column"), so the new version's inserts omitting the new column get the old default copied
+    /// rather than the new one (#27). Plain copies and moved columns; with `using` the values
+    /// differ by design. Only before contract, while the triggers exist.
+    fn warn_differing_defaults(&mut self) {
+        // (feature, old (table, column), new (table, column))
+        type TableColumn = (String, String);
+        let mut pairs: Vec<(String, TableColumn, TableColumn)> = self
+            .column_copies
+            .iter()
+            .map(|(f, t, new, old)| (f.clone(), (t.clone(), old.clone()), (t.clone(), new.clone())))
+            .collect();
+        for m in &self.moves {
+            pairs.push((
+                m.feature.clone(),
+                (m.from.clone(), m.from_column.clone()),
+                (m.to.clone(), m.to_column.clone()),
+            ));
+        }
+        for (feature, old, new) in pairs {
+            if self.features.stage(&feature).unwrap_or(Stage::Off) >= Stage::Contract {
+                continue;
+            }
+            // An undeclared old column is derived from the new one, default included.
+            let (Some(Some(old_default)), Some(new_default)) =
+                (self.declared_defaults.get(&old), self.declared_defaults.get(&new))
+            else {
+                continue;
+            };
+            if new_default.as_deref() == Some(old_default.as_str()) {
+                continue;
+            }
+            let new_says = match new_default {
+                Some(d) => format!("{}.{} declares {d}", new.0, new.1),
+                None => format!("{}.{} declares none", new.0, new.1),
+            };
+            let warning = format!(
+                "table {}: column {} has default {old_default} and {new_says}: while {feature} copies {0}.{1} to                  {}.{}, an insert by the new version that omits {3} gets {old_default} copied from {1} (a trigger                  cannot tell it from an old-version insert omitting {1}); give both the same default, or have the                  new version write {3}",
+                old.0, old.1, new.0, new.1
+            );
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
     }
 
     /// Constraints do not follow a column to another table: those on (or referencing) a moving
@@ -1962,16 +2042,20 @@ fn retarget_foreign_key(
     }
 }
 
-/// The dual-write trigger for a synced column. Column copies sync both ways; a `sql()` backfill
-/// syncs back only with `reverse`, into the one column it reads.
-fn build_sync(
-    table: &Table,
+/// A synced column of a table being read: its trigger is built once every column is known.
+struct PendingSync {
     column: String,
     source: BackfillSource,
     mode: SyncMode,
     reverse: Option<String>,
-    ctx: &str,
-) -> Result<ruin_core::SyncTrigger> {
+    /// The column's declared default (it has none in the schema until contract).
+    default: Option<String>,
+}
+
+/// The dual-write trigger for a synced column. Column copies sync both ways; a `sql()` backfill
+/// syncs back only with `reverse`, into the one column it reads.
+fn build_sync(table: &Table, pending: PendingSync, ctx: &str) -> Result<ruin_core::SyncTrigger> {
+    let PendingSync { column, source, mode, reverse, default } = pending;
     let cctx = format!("{ctx}, column {column}");
     // Trigger bodies see the row as NEW, not under the table's name: `p.price` -> `price`.
     let own = |s: String| ruin_core::views::unqualify_table(&s, &table.name).unwrap_or(s);
@@ -2012,13 +2096,24 @@ fn build_sync(
     {
         return Err(invalid(format!("{cctx}: sync source column `{target}` does not exist at this stage")));
     }
-    let name = ruin_core::lifecycle::sync_name(&table.name, &column, &source, reverse.as_ref());
+    // The default an insert leaving both columns unset gets: only where the columns the value
+    // comes from have none, as a NULL in a column with a default was written on purpose.
+    let source_has_default = match &source {
+        BackfillSource::Column(c) => table.columns.get(c).is_some_and(|c| c.default.is_some()),
+        BackfillSource::Sql(e) => ruin_core::views::referenced_columns(e)
+            .iter()
+            .any(|c| *c != column && table.columns.get(c).is_some_and(|c| c.default.is_some())),
+    };
+    let default = default.filter(|_| !source_has_default);
+    let name =
+        ruin_core::lifecycle::sync_name(&table.name, &column, &source, reverse.as_ref(), default.as_deref());
     Ok(ruin_core::SyncTrigger {
         name,
         table: table.name.clone(),
         column,
         source: Some(source),
         reverse: reverse.map(|(column, value)| ruin_core::SyncReverse { column, value }),
+        default,
         key: table.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default(),
         columns: table.columns.keys().cloned().collect(),
         rewrite: None,
@@ -3074,6 +3169,7 @@ table "users" {
                 source: BackfillSource::Column("email".into()),
                 batch_size: None,
                 across: None,
+                synced: false,
             }]
         );
         let constraint =
@@ -4127,5 +4223,56 @@ table "user_profiles" {
         let view = format!("{SPLIT}\nview \"bios\" {{\n  sql = \"SELECT id, bio FROM users\"\n}}\n");
         let e = parse_str_with(&view, &flags(&[("profile_split", "contract")])).unwrap_err().to_string();
         assert!(e.contains("moves to user_profiles.bio") && e.contains("Declare the view twice"), "{e}");
+    }
+
+    /// A column filled by copying has no default until contract (#21, #27); the sync knows the
+    /// declared one. Differing defaults on a copy pair are warned about.
+    #[test]
+    fn copied_columns_get_their_default_at_contract() {
+        let src = |old_default: &str| {
+            format!(
+                r#"
+feature "f" {{ lifecycle = true }}
+table "t" {{
+  column "id" {{ type = int }}
+  column "a" {{
+    type = text
+    {old_default}
+  }}
+  column "b" {{
+    type    = text
+    default = "d"
+    replaces {{
+      column  = column.a
+      feature = f
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+            )
+        };
+        let same = src("default = \"d\"");
+        for stage in ["expand", "migrate"] {
+            let loaded = parse_str_with(&same, &flags(&[("f", stage)])).unwrap();
+            let t = &loaded.schema.tables["t"];
+            assert_eq!(t.columns["b"].default, None, "{stage}");
+            assert_eq!(t.columns["a"].default.as_deref(), Some("'d'"), "{stage}: the old column keeps it");
+            // a has a default, so a NULL in it was written on purpose: no default for both-unset.
+            let sync = loaded.schema.syncs.values().next().unwrap();
+            assert_eq!(sync.default, None);
+            assert!(loaded.backfills.iter().all(|b| b.synced));
+            assert!(loaded.warnings.iter().all(|w| !w.contains("has default")), "{:?}", loaded.warnings);
+        }
+        let contract = parse_str_with(&same, &flags(&[("f", "contract")])).unwrap();
+        assert_eq!(contract.schema.tables["t"].columns["b"].default.as_deref(), Some("'d'"));
+
+        let differ = parse_str_with(&src("default = \"x\""), &flags(&[("f", "expand")])).unwrap();
+        let warning = differ.warnings.iter().find(|w| w.contains("has default")).expect("warned");
+        assert!(warning.contains("column a has default 'x' and t.b declares 'd'"), "{warning}");
+        // No default on the old column: an insert leaving both unset gets the new one's.
+        let none = parse_str_with(&src(""), &flags(&[("f", "expand")])).unwrap();
+        assert!(none.warnings.iter().all(|w| !w.contains("has default")), "{:?}", none.warnings);
+        assert_eq!(none.schema.syncs.values().next().unwrap().default.as_deref(), Some("'d'"));
     }
 }

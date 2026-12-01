@@ -26,7 +26,7 @@ expression: "$crate :: replaces_carries_constraints(& mut * db)"
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
       lock: SHARE ROW EXCLUSIVE on allowed: writes wait, briefly
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
-#6 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1)  [er]
+#6 + create sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #1)  [er]
       writes to email fill email_address
       writes to email_address fill email
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
@@ -61,7 +61,7 @@ Plan: 6 to add, 2 to change, 0 to destroy.
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue; waits for transactions already using the table
 #5 - drop unique users_email_key on users  (after #1, #3, #0)  [er]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#6 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [er]
+#6 - drop sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #0)  [er]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #7 ~ alter column users.email_address  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       set not null

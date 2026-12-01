@@ -1100,6 +1100,251 @@ pub fn table_split_not_null(db: &mut dyn Database) {
     );
 }
 
+/// `replaces` on a column with a default (#21, #27): the new column is added without its
+/// default until contract, so the copy fills every existing row (and a carried unique constraint
+/// does not see every row get the same default); insert triggers apply one rule per pair.
+pub const REPLACES_WITH_DEFAULT: &str = r#"
+feature "f" { lifecycle = true }
+
+table "t" {
+  column "id" { type = int }
+  column "b" {
+    type    = varchar(20)
+    default = "d"
+    replaces {
+      column  = column.a
+      feature = f
+    }
+  }
+
+  primary_key { columns = [column.id] }
+  unique "t_a_key" { columns = [column.a] }
+}
+"#;
+
+pub fn replaces_with_default_keeps_values(db: &mut dyn Database) {
+    let stage = |db: &mut dyn Database, s| apply_stage(db, REPLACES_WITH_DEFAULT, "f", s).unwrap().0;
+    let b = |db: &mut dyn Database, id: u32| {
+        db.query_scalar(&format!("SELECT b FROM t WHERE id = {id}")).unwrap()
+    };
+    let a = |db: &mut dyn Database, id: u32| {
+        db.query_scalar(&format!("SELECT a FROM t WHERE id = {id}")).unwrap()
+    };
+
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO t (id, a) VALUES (1, 'one'), (2, 'two')").unwrap();
+    let expand = stage(db, Stage::Expand);
+    let added = expand.logical.ops().find_map(|op| match op {
+        LogicalOp::AddColumn { column, .. } if column.name == "b" => Some(column.default.clone()),
+        LogicalOp::RebuildTable { to, .. } => Some(to.columns["b"].default.clone()),
+        _ => None,
+    });
+    assert_eq!(added, Some(None), "added without its default:\n{}", expand.logical.explain());
+    assert_eq!(b(db, 1).as_deref(), Some("one"), "the expand copy filled the row");
+    assert_eq!(b(db, 2).as_deref(), Some("two"));
+
+    // The new version writes only b: mirrored to a, over a's default. (First: SQLite's triggers
+    // run after the insert, which checks a's unique constraint with the default in it.)
+    db.execute_script("INSERT INTO t (id, b) VALUES (5, 'five')").unwrap();
+    assert_eq!(a(db, 5).as_deref(), Some("five"));
+    // The old version writes only a (or leaves it to its default): copied to b.
+    db.execute_script("INSERT INTO t (id, a) VALUES (3, 'three')").unwrap();
+    db.execute_script("INSERT INTO t (id) VALUES (4)").unwrap();
+    assert_eq!(b(db, 3).as_deref(), Some("three"));
+    assert_eq!(b(db, 4).as_deref(), Some("d"), "a's default, copied");
+    // Updates carry over either way.
+    db.execute_script("UPDATE t SET a = 'one2' WHERE id = 1").unwrap();
+    db.execute_script("UPDATE t SET b = 'two2' WHERE id = 2").unwrap();
+    assert_eq!(b(db, 1).as_deref(), Some("one2"));
+    assert_eq!(a(db, 2).as_deref(), Some("two2"));
+
+    stage(db, Stage::Migrate);
+    stage(db, Stage::Contract);
+    let values = (1..=5).map(|id| b(db, id).unwrap_or_default()).collect::<Vec<_>>();
+    assert_eq!(values, ["one2", "two2", "three", "d", "five"]);
+    // The default is there from contract on.
+    assert_eq!(current_state(db).unwrap().tables["t"].columns["b"].default.as_deref(), Some("'d'"));
+}
+
+/// The old column has no default, the new one does: an insert leaving both unset gets the
+/// default in both (rule 3 of #27), in either sync mode (forward: the new column only).
+pub fn insert_without_either_column_gets_the_default(db: &mut dyn Database) {
+    let schema = |sync: &str| {
+        format!(
+            r#"
+feature "f" {{ lifecycle = true }}
+
+table "t" {{
+  column "id" {{ type = int }}
+  column "a" {{ type = text }}
+  column "b" {{
+    type    = text
+    default = "d"
+    replaces {{
+      column  = column.a
+      feature = f
+      sync    = "{sync}"
+    }}
+  }}
+
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+        )
+    };
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
+    for (sync, id) in [("bidirectional", 1), ("forward", 2)] {
+        let schema = schema(sync);
+        if id == 1 {
+            apply_stage(db, &schema, "f", Stage::Off).unwrap();
+            apply_stage(db, &schema, "f", Stage::Expand).unwrap();
+        } else {
+            // A changed definition replaces the triggers.
+            apply_stage(db, &schema, "f", Stage::Expand).unwrap();
+        }
+        db.execute_script(&format!("INSERT INTO t (id) VALUES ({id})")).unwrap();
+        assert_eq!(value(db, &format!("SELECT b FROM t WHERE id = {id}")).as_deref(), Some("d"), "{sync}");
+        let old = value(db, &format!("SELECT a FROM t WHERE id = {id}"));
+        assert_eq!(old.as_deref(), if sync == "forward" { None } else { Some("d") }, "{sync}");
+        // A value on either side is copied as is.
+        db.execute_script(&format!("INSERT INTO t (id, a) VALUES ({}, 'x')", id + 10)).unwrap();
+        assert_eq!(value(db, &format!("SELECT b FROM t WHERE id = {}", id + 10)).as_deref(), Some("x"));
+    }
+}
+
+/// With sync, the copy is current from expand on, so migrate runs no catch-up, which could only
+/// overwrite a NULL the new version wrote on purpose (#27). Without sync it still runs.
+pub fn synced_copies_skip_the_catch_up(db: &mut dyn Database) {
+    let schema = LIFECYCLE_RENAME
+        .replace("backfill = column.email", "backfill = column.email\n      sync     = \"forward\"");
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "email_rename", s).unwrap().0;
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@example.com')").unwrap();
+    stage(db, Stage::Expand);
+    db.execute_script("UPDATE users SET email_address = NULL WHERE id = 1").unwrap();
+    let migrate = stage(db, Stage::Migrate);
+    assert!(
+        !migrate.logical.ops().any(|op| matches!(op, LogicalOp::Backfill { .. })),
+        "{}",
+        migrate.logical.explain()
+    );
+    assert_eq!(db.query_scalar("SELECT email_address FROM users WHERE id = 1").unwrap(), None);
+}
+
+/// A table split into a table that already exists and has rows (#24): the moved column is added
+/// to it without its default, and existing rows are filled by key, not only the rows it lacks.
+pub const TABLE_SPLIT_INTO_EXISTING: &str = r#"
+feature "profile_split" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  column "email" { type = text }
+  column "bio" { type = text }
+
+  primary_key { columns = [column.id] }
+}
+
+table "user_profiles" {
+  column "user_id" { type = int }
+  column "avatar" { type = text }
+  column "bio" {
+    type    = text
+    default = "none"
+    replaces {
+      column  = table.users.column.bio
+      feature = profile_split
+      sync    = "SYNC"
+    }
+  }
+
+  primary_key { columns = [column.user_id] }
+  foreign_key "user_profiles_user_id_fkey" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+
+pub fn table_split_into_existing_table(db: &mut dyn Database) {
+    enforce_foreign_keys(db);
+    let (schema, both) = move_sync(db, TABLE_SPLIT_INTO_EXISTING);
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_split", s).unwrap().0;
+    let profile = |db: &mut dyn Database, id: u32| {
+        db.query_scalar(&format!("SELECT coalesce(bio, '-') FROM user_profiles WHERE user_id = {id}"))
+            .unwrap()
+    };
+
+    stage(db, Stage::Off);
+    db.execute_script(
+        "INSERT INTO users (id, email, bio) VALUES (1, 'a', 'bio1'), (2, 'b', 'bio2'), (3, 'c', NULL)",
+    )
+    .unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, avatar) VALUES (1, 'av1'), (3, 'av3')").unwrap();
+
+    stage(db, Stage::Expand);
+    assert_eq!(profile(db, 1).as_deref(), Some("bio1"), "an existing row is filled");
+    assert_eq!(
+        db.query_scalar("SELECT avatar FROM user_profiles WHERE user_id = 1").unwrap().as_deref(),
+        Some("av1")
+    );
+    assert_eq!(profile(db, 2).as_deref(), Some("bio2"), "a missing row is inserted");
+    assert_eq!(profile(db, 3).as_deref(), Some("-"), "nothing to copy: no default invented");
+
+    // The old version inserts users with and without bio: a profile row only for a value.
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (4, 'd', 'bio4'), (6, 'f', NULL)").unwrap();
+    assert_eq!(profile(db, 4).as_deref(), Some("bio4"));
+    assert_eq!(profile(db, 6), None);
+    // The new version inserts a user, then its profile without bio: both rows exist and neither
+    // has a value (users.bio has no default, so its NULL is not deliberate), so with two-way sync
+    // both get the new column's default.
+    db.execute_script("INSERT INTO users (id, email) VALUES (5, 'e')").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, avatar) VALUES (5, 'av5')").unwrap();
+    let expected = if both { "none" } else { "-" };
+    assert_eq!(profile(db, 5).as_deref(), Some(expected));
+    if both {
+        assert_eq!(db.query_scalar("SELECT bio FROM users WHERE id = 5").unwrap().as_deref(), Some("none"));
+    }
+
+    stage(db, Stage::Migrate);
+    stage(db, Stage::Contract);
+    let after = current_state(db).unwrap();
+    assert!(!after.tables["users"].columns.contains_key("bio"));
+    assert_eq!(after.tables["user_profiles"].columns["bio"].default.as_deref(), Some("'none'"));
+    let bios = (1..=5).map(|id| profile(db, id).unwrap_or_default()).collect::<Vec<_>>();
+    assert_eq!(bios, ["bio1", "bio2", "-", "bio4", expected]);
+}
+
+/// Inserting a row on the old side of a move keeps what the new version already wrote on the
+/// other side, instead of overwriting it with NULL (#27): a merge with forward sync, where the
+/// new version writes the parent's copy and the old version then inserts the child row.
+pub fn table_moves_keep_new_values_on_insert(db: &mut dyn Database) {
+    enforce_foreign_keys(db);
+    let schema = TABLE_MERGE.replace("\"SYNC\"", "\"forward\"");
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_merge", s).unwrap().0;
+    let bio = |db: &mut dyn Database, id: u32| {
+        db.query_scalar(&format!("SELECT bio FROM users WHERE id = {id}")).unwrap()
+    };
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id) VALUES (1)").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (1, 'a')").unwrap();
+    stage(db, Stage::Expand);
+    assert_eq!(bio(db, 1).as_deref(), Some("a"));
+
+    // The new version writes users.bio; the old one then inserts the profile row without it.
+    db.execute_script("INSERT INTO users (id, bio) VALUES (2, 'b')").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id) VALUES (2)").unwrap();
+    assert_eq!(bio(db, 2).as_deref(), Some("b"), "kept");
+    // With nothing on the new side, the old side's value is copied.
+    db.execute_script("INSERT INTO users (id) VALUES (3)").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (3, 'c')").unwrap();
+    assert_eq!(bio(db, 3).as_deref(), Some("c"));
+
+    stage(db, Stage::Migrate);
+    stage(db, Stage::Contract);
+    assert_eq!(bio(db, 2).as_deref(), Some("b"));
+}
+
 /// Privileges on the tables of a split or merge follow them through the stages: a grant on a
 /// split's new table is made once the table exists (expand), and a grant on a merge's `until`
 /// table goes with it at contract, while the plans keep converging.
@@ -2744,6 +2989,41 @@ macro_rules! fixture_tests {
         fn table_moves_keep_grants() {
             let mut db = $db;
             $crate::table_moves_keep_grants(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn replaces_with_default_keeps_values() {
+            let mut db = $db;
+            $crate::replaces_with_default_keeps_values(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn insert_without_either_column_gets_the_default() {
+            let mut db = $db;
+            $crate::insert_without_either_column_gets_the_default(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn synced_copies_skip_the_catch_up() {
+            let mut db = $db;
+            $crate::synced_copies_skip_the_catch_up(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_split_into_existing_table() {
+            let mut db = $db;
+            $crate::table_split_into_existing_table(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_moves_keep_new_values_on_insert() {
+            let mut db = $db;
+            $crate::table_moves_keep_new_values_on_insert(&mut *db);
         }
 
         #[test]
