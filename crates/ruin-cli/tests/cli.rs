@@ -1080,6 +1080,33 @@ fn init_adopts_a_database_one_file_per_table() {
     assert_eq!(plan.status.code(), Some(0), "{}", String::from_utf8_lossy(&plan.stdout));
 }
 
+/// Generated columns are adopted as such (stored and virtual, including SQLite's short `AS (...)`
+/// form), plan clean, and survive an apply that changes one of them.
+#[test]
+fn init_adopts_generated_columns() {
+    let dir = legacy(
+        "generated",
+        "CREATE TABLE lines (id INTEGER PRIMARY KEY, price INT, qty INT, \
+           total INT GENERATED ALWAYS AS (price * qty) STORED, \
+           half INT AS (price / 2));
+         INSERT INTO lines (id, price, qty) VALUES (1, 10, 3);",
+    );
+    ok(&dir, &["init", "--from-db", "sqlite://legacy.db", "--split", "none"]);
+    let schema = read(dir.join("schema/schema.hcl"));
+    assert!(schema.contains("generated = sql(\"price * qty\")\n  }"), "{schema}");
+    assert!(schema.contains("generated = sql(\"price / 2\")\n    virtual = true"), "{schema}");
+    assert!(!schema.contains("ignore"), "{schema}");
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
+
+    std::fs::write(dir.join("schema/schema.hcl"), schema.replace("price * qty", "price * qty + 1")).unwrap();
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("-> generated (price * qty + 1) stored"), "{out}");
+    let db = rusqlite::Connection::open(dir.join("legacy.db")).unwrap();
+    let total: i64 = db.query_row("SELECT total FROM lines", [], |r| r.get(0)).unwrap();
+    assert_eq!(total, 31);
+    assert_eq!(ruin(&dir, &["plan", "--detailed-exitcode"]).status.code(), Some(0));
+}
+
 #[test]
 fn init_split_none_writes_one_file() {
     let dir = legacy("split-none", LEGACY);

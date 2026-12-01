@@ -623,7 +623,7 @@ fn past_rewrites(
 }
 
 fn new_not_null(column: &Column) -> bool {
-    !column.nullable && column.default.is_none() && !column.identity
+    !column.nullable && column.default.is_none() && !column.identity && !column.is_generated()
 }
 
 /// Whether the table already has the constraint (so its rows satisfy it).

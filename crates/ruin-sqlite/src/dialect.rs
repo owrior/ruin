@@ -59,9 +59,14 @@ pub const MIN_VERSION: Version = Version::new(3, 25, 0);
 enum Feature {
     /// `ALTER TABLE ... DROP COLUMN`.
     DropColumn,
+    /// `GENERATED ALWAYS AS (...)` columns.
+    GeneratedColumns,
 }
 
-const FEATURES: FeatureTable<Feature> = FeatureTable(&[(Feature::DropColumn, Version::new(3, 35, 0))]);
+const FEATURES: FeatureTable<Feature> = FeatureTable(&[
+    (Feature::DropColumn, Version::new(3, 35, 0)),
+    (Feature::GeneratedColumns, Version::new(3, 31, 0)),
+]);
 
 #[derive(Debug, Clone, Copy)]
 pub struct SqliteDialect {
@@ -305,6 +310,22 @@ impl Dialect for SqliteDialect {
         }
     }
 
+    fn validate_schema(&self, schema: &Schema) -> Result<()> {
+        if !self.supports(Feature::GeneratedColumns)
+            && let Some((t, c)) = schema
+                .tables
+                .values()
+                .flat_map(|t| t.columns.values().map(move |c| (t, c)))
+                .find(|(_, c)| c.is_generated())
+        {
+            return Err(Error::Schema(format!(
+                "{}.{}: generated columns need SQLite 3.31 or later (this is {})",
+                t.name, c.name, self.version
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_native_type(&self, native: &str) -> LogicalType {
         let (base, args) = split_type_name(native);
         match lookup_alias(ALIASES, &base) {
@@ -386,6 +407,9 @@ impl Dialect for SqliteDialect {
             | LogicalOp::GrantPrivileges { .. }
             | LogicalOp::RevokePrivileges { .. } => true,
             // https://www.sqlite.org/lang_altertable.html#altertabaddcol
+            // A virtual generated column can be added in place; a stored one can't ("cannot add a
+            // STORED column").
+            LogicalOp::AddColumn { column, .. } if column.is_generated() => !column.is_stored_generated(),
             LogicalOp::AddColumn { column, .. } => {
                 !column.identity
                     && (column.nullable || column.default.is_some())
@@ -519,8 +543,13 @@ impl Dialect for SqliteDialect {
         let tmp = format!("{REBUILD_PREFIX}{}", to.name);
         let brief = |sql: String| Statement::from(sql).lock(write_lock(&to.name, Duration::Brief));
         let mut sql = vec![brief(self.create_table(to, &tmp)?)];
-        let shared: Vec<String> =
-            to.columns.keys().filter(|c| from.columns.contains_key(*c)).cloned().collect();
+        // Generated columns are computed as the rows go in (an insert can't give them).
+        let shared: Vec<String> = to
+            .columns
+            .values()
+            .filter(|c| !c.is_generated() && from.columns.get(&c.name).is_some_and(|f| !f.is_generated()))
+            .map(|c| c.name.clone())
+            .collect();
         if !shared.is_empty() {
             // Rows keep their rowids: an FTS5 external-content index, or the application, may
             // hold them. Where the new table's key is the rowid itself, the key carries it.
@@ -821,12 +850,16 @@ fn column_is_droppable(current: &Schema, table: &str, column: &str) -> bool {
     let in_pk = t.primary_key.as_ref().is_some_and(|pk| named(&pk.columns));
     let in_index = t.indexes.values().any(|i| named(&i.referenced_columns()));
     let in_fk = t.foreign_keys.iter().any(|fk| named(&fk.columns));
+    // "error in table t after drop column: no such column", from a generated column reading it.
+    let read_by_generated = t.columns.values().filter_map(|c| c.generated.as_ref()).any(|g| {
+        ruin_core::views::referenced_columns(&g.expr).iter().any(|c| c.eq_ignore_ascii_case(column))
+    });
     let referenced = current
         .tables
         .values()
         .flat_map(|other| &other.foreign_keys)
         .any(|fk| fk.ref_table == table && named(&fk.ref_columns));
-    !(in_pk || in_index || in_fk || referenced)
+    !(in_pk || in_index || in_fk || referenced || read_by_generated)
 }
 
 fn is_time_keyword(expr: &str) -> bool {

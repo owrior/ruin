@@ -4,9 +4,9 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (self_foreign_key_swap
 ---
 #0 ~ rename column nodes.parent_id -> old_parent_id
       lock: ALGORITHM=INPLACE on nodes: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
-#1 - drop foreign key nodes_parent_fk on nodes(old_parent_id) -> nodes  (after #0)
+#1 - drop foreign key nodes_parent_fk on nodes(old_parent_id) -> nodes
       lock: ALGORITHM=INPLACE on nodes: reads and writes wait, briefly
-#2 - drop index nodes_label on nodes  (after #0, #1)
+#2 - drop index nodes_label on nodes  (after #1)
       lock: ALGORITHM=INPLACE on nodes: reads and writes wait, briefly
 #3 + add column nodes.owner_id  (after #0)
       owner_id bigint

@@ -140,10 +140,17 @@ fn diff_enums(current: &Schema, desired: &Schema, ops: &mut Vec<LogicalOp>) {
 
 fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<LogicalOp>) {
     let table = &want.name;
+    let replaced = replaced_columns(have, want, dialect);
 
     for col in want.columns.values() {
         match have.columns.get(&col.name) {
             None => ops.push(LogicalOp::AddColumn { table: table.clone(), column: col.clone() }),
+            // A generated column (or one turning generated or plain) is dropped and added again:
+            // see docs/design/generated-columns.md.
+            Some(old) if replaced.contains(&col.name) => {
+                ops.push(LogicalOp::DropColumn { table: table.clone(), column: old.clone() });
+                ops.push(LogicalOp::AddColumn { table: table.clone(), column: col.clone() });
+            }
             Some(old) if !columns_equivalent(old, col, dialect) => {
                 // A type the engine stores the same way is no type change (an enum column read
                 // back as the text it is stored as, say): keep it, so the change shows and is
@@ -179,7 +186,9 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
                 index: index.clone(),
                 concurrently: false,
             }),
-            Some(old) if !indexes_equivalent(old, index, dialect) => {
+            Some(old)
+                if !indexes_equivalent(old, index, dialect) || uses(&replaced, &old.referenced_columns()) =>
+            {
                 ops.push(LogicalOp::DropIndex {
                     table: table.clone(),
                     index: old.clone(),
@@ -211,7 +220,7 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
                 unique: unique.clone(),
                 concurrently: false,
             }),
-            Some(old) if old.columns != unique.columns => {
+            Some(old) if old.columns != unique.columns || uses(&replaced, &old.columns) => {
                 ops.push(LogicalOp::DropUnique { table: table.clone(), unique: old.clone() });
                 ops.push(LogicalOp::AddUnique {
                     table: table.clone(),
@@ -235,6 +244,19 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
                 check: check.clone(),
                 validate_separately: false,
             }),
+            Some(old)
+                if uses(
+                    &replaced,
+                    &crate::views::referenced_columns(&old.expr).into_iter().collect::<Vec<_>>(),
+                ) =>
+            {
+                ops.push(LogicalOp::DropCheck { table: table.clone(), check: old.clone() });
+                ops.push(LogicalOp::AddCheck {
+                    table: table.clone(),
+                    check: check.clone(),
+                    validate_separately: false,
+                });
+            }
             Some(old) if dialect.normalize_check(&old.expr) != dialect.normalize_check(&check.expr) => {
                 if replaceable_in_place(have, want, old, check, dialect) {
                     ops.push(LogicalOp::ReplaceCheck {
@@ -262,15 +284,66 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
         }
     }
 
-    diff_foreign_keys(have, want, dialect, ops);
+    diff_foreign_keys(have, want, &replaced, dialect, ops);
+}
+
+/// Columns in both tables that are dropped and added again rather than altered: a generated
+/// column whose definition changes in any way, a column turning generated or plain, and a kept
+/// generated column reading a column whose type changes (Postgres refuses to retype a column a
+/// generated column uses).
+fn replaced_columns(have: &Table, want: &Table, dialect: &dyn Dialect) -> Vec<String> {
+    let mut replaced: Vec<String> = want
+        .columns
+        .values()
+        .filter(|c| {
+            have.columns.get(&c.name).is_some_and(|old| {
+                (old.is_generated() || c.is_generated()) && !columns_equivalent(old, c, dialect)
+            })
+        })
+        .map(|c| c.name.clone())
+        .collect();
+    let retyped: Vec<&String> = want
+        .columns
+        .values()
+        .filter(|c| have.columns.get(&c.name).is_some_and(|old| !dialect.types_equivalent(&old.ty, &c.ty)))
+        .map(|c| &c.name)
+        .collect();
+    for col in want.columns.values() {
+        let Some(g) = &col.generated else { continue };
+        if replaced.contains(&col.name) || !have.columns.contains_key(&col.name) {
+            continue;
+        }
+        let reads = crate::views::referenced_columns(g.expr.as_str());
+        if retyped.iter().any(|r| reads.iter().any(|c| c.eq_ignore_ascii_case(r))) {
+            replaced.push(col.name.clone());
+        }
+    }
+    replaced
+}
+
+/// Whether any of `columns` is one of `replaced`.
+fn uses(replaced: &[String], columns: &[String]) -> bool {
+    columns.iter().any(|c| replaced.iter().any(|r| r.eq_ignore_ascii_case(c)))
 }
 
 /// Foreign keys match by name. A key the database reports without one (SQLite, declared without
 /// `CONSTRAINT <name>`) matches by shape instead, so adopting such a database doesn't churn. A key
 /// whose name alone changed is renamed in place where the engine can, else dropped and added.
-fn diff_foreign_keys(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<LogicalOp>) {
+fn diff_foreign_keys(
+    have: &Table,
+    want: &Table,
+    replaced: &[String],
+    dialect: &dyn Dialect,
+    ops: &mut Vec<LogicalOp>,
+) {
     let table = &want.name;
-    let mut unmatched: Vec<&ForeignKey> = have.foreign_keys.iter().collect();
+    // A key on a column dropped and added again goes with it, and comes back after.
+    let (carried, kept): (Vec<&ForeignKey>, Vec<&ForeignKey>) =
+        have.foreign_keys.iter().partition(|fk| uses(replaced, &fk.columns));
+    for fk in carried {
+        ops.push(LogicalOp::DropForeignKey { table: table.clone(), fk: fk.clone() });
+    }
+    let mut unmatched: Vec<&ForeignKey> = kept;
     let mut wanted = Vec::new();
     for fk in &want.foreign_keys {
         let by_name = unmatched.iter().position(|f| f.name.is_some() && f.name == fk.name);
@@ -371,8 +444,129 @@ fn want_named(want: &Table, fk: &ForeignKey) -> bool {
 
 fn columns_equivalent(a: &Column, b: &Column, dialect: &dyn Dialect) -> bool {
     let default = |c: &Column| c.default.as_deref().map(|d| dialect.normalize_default(d));
+    let generated = |c: &Column| c.generated.as_ref().map(|g| (dialect.normalize_check(&g.expr), g.stored));
     dialect.types_equivalent(&a.ty, &b.ty)
         && a.nullable == b.nullable
         && a.identity == b.identity
         && default(a) == default(b)
+        && generated(a) == generated(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialect::Capabilities;
+    use crate::schema::{Generated, Index};
+    use crate::sql::SqlWriter;
+    use crate::version::Version;
+    use crate::{PlanOptions, plan};
+
+    /// Standard SQL, everything in place.
+    struct Plain;
+
+    impl SqlWriter for Plain {
+        fn render_type(&self, ty: &LogicalType) -> String {
+            ty.to_string()
+        }
+    }
+
+    impl Dialect for Plain {
+        fn name(&self) -> &'static str {
+            "plain"
+        }
+        fn version(&self) -> Version {
+            Version::new(1, 0, 0)
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                transactional_ddl: true,
+                concurrent_index: false,
+                native_enums: false,
+                rename_rewrites_checks: true,
+                rename_constraint: true,
+                validate_constraints_separately: false,
+                roles: false,
+                grants_follow_objects: true,
+                locks_up_front: false,
+            }
+        }
+        fn parse_native_type(&self, native: &str) -> LogicalType {
+            LogicalType::Native(native.into())
+        }
+        fn supports_in_place(&self, _: &LogicalOp, _: &Schema) -> bool {
+            true
+        }
+    }
+
+    fn lines(price: LogicalType, total: &str) -> Schema {
+        let mut t = Table::new("lines");
+        t.columns.insert("price".into(), Column::new("price", price));
+        t.columns.insert("qty".into(), Column::new("qty", LogicalType::Int { bits: 32 }));
+        t.columns.insert(
+            "total".into(),
+            Column {
+                generated: Some(Generated { expr: total.into(), stored: true }),
+                ..Column::new("total", LogicalType::Int { bits: 64 })
+            },
+        );
+        t.indexes.insert("lines_total".into(), Index::on_columns("lines_total", vec!["total".into()], false));
+        let mut s = Schema::default();
+        s.tables.insert("lines".into(), t);
+        s
+    }
+
+    fn headlines(current: &Schema, desired: &Schema) -> Vec<String> {
+        let p = plan(current, desired, &Plain, &PlanOptions::default()).unwrap();
+        assert!(!p.is_destructive(), "{}", p.logical.explain());
+        p.logical.nodes.iter().map(|n| n.op.headline()).collect()
+    }
+
+    #[test]
+    fn an_expression_change_replaces_the_column_and_what_uses_it() {
+        let int = LogicalType::Int { bits: 32 };
+        let ops = headlines(&lines(int.clone(), "price * qty"), &lines(int.clone(), "price * qty + 1"));
+        assert_eq!(
+            ops,
+            [
+                "drop index lines_total on lines",
+                "drop column lines.total",
+                "add column lines.total",
+                "create index lines_total on lines (total)",
+            ]
+        );
+        // Spelling the same expression differently changes nothing.
+        assert!(headlines(&lines(int.clone(), "(price * qty)"), &lines(int, "price*qty")).is_empty());
+    }
+
+    #[test]
+    fn a_plain_column_turning_generated_is_deferred_by_non_destructive_plans() {
+        let int = LogicalType::Int { bits: 32 };
+        let mut current = lines(int.clone(), "price * qty");
+        let t = current.tables.get_mut("lines").unwrap();
+        t.columns.get_mut("total").unwrap().generated = None;
+        let desired = lines(int, "price * qty");
+        let p = plan(&current, &desired, &Plain, &PlanOptions::default()).unwrap();
+        assert!(p.is_destructive(), "{}", p.logical.explain());
+        let p = plan(&current, &desired, &Plain, &PlanOptions::non_destructive()).unwrap();
+        assert!(p.is_empty(), "{}", p.logical.explain());
+        assert_eq!(p.deferred.len(), 1, "{:?}", p.deferred);
+    }
+
+    #[test]
+    fn a_column_it_reads_changing_type_replaces_it_around_the_change() {
+        let ops = headlines(
+            &lines(LogicalType::Int { bits: 32 }, "price * qty"),
+            &lines(LogicalType::Int { bits: 64 }, "price * qty"),
+        );
+        assert_eq!(
+            ops,
+            [
+                "drop index lines_total on lines",
+                "drop column lines.total",
+                "alter column lines.price",
+                "add column lines.total",
+                "create index lines_total on lines (total)",
+            ]
+        );
+    }
 }

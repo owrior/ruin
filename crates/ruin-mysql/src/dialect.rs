@@ -270,6 +270,10 @@ impl SqlWriter for MysqlDialect {
     /// tab. A MySQL `ON UPDATE` clause is kept as part of the default (see `introspect`).
     fn column_def(&self, col: &Column) -> String {
         let mut def = format!("{} {}", self.quote_ident(&col.name), self.render_type(&col.ty));
+        if let Some(generated) = &col.generated {
+            def.push(' ');
+            def.push_str(&self.generated_clause(generated));
+        }
         if !col.nullable {
             def.push_str(" NOT NULL");
         }
@@ -567,6 +571,7 @@ impl Dialect for MysqlDialect {
             )));
         }
         self.validate_moves(schema)?;
+        validate_generated_foreign_keys(schema)?;
         for table in schema.tables.values() {
             // MySQL refuses a check on a column a foreign key's referential action writes
             // (ERROR 3823), and only when the statement runs: by then earlier DDL has committed.
@@ -737,6 +742,7 @@ impl Dialect for MysqlDialect {
         if let LogicalOp::AddColumn { table, column } = op
             && !column.nullable
             && column.default.is_none()
+            && !column.is_generated()
         {
             hazards.retain(|h| !matches!(h, Hazard::MayFail(_)));
             let fill = match &column.ty {
@@ -806,6 +812,9 @@ impl Dialect for MysqlDialect {
                 vec![Lock::table(table, "ALGORITHM=INPLACE, LOCK=SHARED", Blocks::Writes, Rewrite)]
             }
             LogicalOp::AddColumn { table, column } if default_is_expression(column) => vec![copy(table)],
+            // A stored generated column is computed into every row by copying the table; a
+            // virtual one is metadata.
+            LogicalOp::AddColumn { table, column } if column.is_stored_generated() => vec![copy(table)],
             LogicalOp::AddColumn { table, .. } => {
                 let lock = metadata(table, INSTANT);
                 vec![if instant_changes { lock.with_note(INSTANT_LIMIT) } else { lock }]
@@ -1045,6 +1054,70 @@ fn online(table: &str, duration: Duration) -> Lock {
 /// Whether `col`'s default is written as an expression, in parentheses: anything but a literal
 /// (which TEXT/BLOB/JSON columns can't take bare), `NOW()`, `CURRENT_TIMESTAMP` or `NULL`.
 /// MySQL adds a column with such a default only by copying the table.
+/// MySQL's limits on foreign keys around generated columns, refused when the statement runs
+/// (ERROR 1215, 3104, 3733) and by then earlier DDL has committed:
+/// - a key on a column a stored generated column reads can't `CASCADE`, `SET NULL` or
+///   `SET DEFAULT`, on delete or on update;
+/// - a key on a stored generated column can't `SET NULL`/`SET DEFAULT`, nor `CASCADE` on update;
+/// - a key can't be on, or reference, a virtual generated column.
+fn validate_generated_foreign_keys(schema: &Schema) -> Result<()> {
+    use ReferentialAction::{Cascade, SetDefault, SetNull};
+    let column = |table: &str, name: &str| -> Option<&Column> {
+        schema.tables.get(table).and_then(|t| t.columns.values().find(|c| c.name.eq_ignore_ascii_case(name)))
+    };
+    let is_virtual = |c: Option<&Column>| c.is_some_and(|c| c.is_generated() && !c.is_stored_generated());
+    for table in schema.tables.values() {
+        let stored_reading = |col: &str| {
+            table.columns.values().filter(|c| c.is_stored_generated()).find(|g| {
+                let expr = &g.generated.as_ref().expect("generated").expr;
+                ruin_core::views::referenced_columns(expr).iter().any(|r| r.eq_ignore_ascii_case(col))
+            })
+        };
+        for fk in &table.foreign_keys {
+            let name = fk.display_name(&table.name);
+            let refuse =
+                |why: String| Err(Error::Schema(format!("table {}: foreign key {name}: {why}", table.name)));
+            let actions = [(fk.on_delete, "on_delete"), (fk.on_update, "on_update")];
+            for col in &fk.columns {
+                if is_virtual(column(&table.name, col)) {
+                    return refuse(format!(
+                        "{col} is a virtual generated column, which MySQL can't use in a foreign key"
+                    ));
+                }
+                if let Some(g) = stored_reading(col)
+                    && let Some((a, side)) =
+                        actions.iter().find(|(a, _)| matches!(a, Cascade | SetNull | SetDefault))
+                {
+                    return refuse(format!(
+                        "{side} = {} on {col}, which stored generated column {} reads; MySQL refuses that: use \
+                         no_action or restrict, or make {} virtual",
+                        a.as_sql().to_lowercase().replace(' ', "_"),
+                        g.name,
+                        g.name
+                    ));
+                }
+                if column(&table.name, col).is_some_and(Column::is_stored_generated)
+                    && let Some((a, side)) = actions.iter().find(|(a, side)| {
+                        matches!(a, SetNull | SetDefault) || (*side == "on_update" && *a == Cascade)
+                    })
+                {
+                    return refuse(format!(
+                        "{side} = {} on generated column {col}; MySQL refuses that action on a generated column",
+                        a.as_sql().to_lowercase().replace(' ', "_")
+                    ));
+                }
+            }
+            if let Some(col) = fk.ref_columns.iter().find(|c| is_virtual(column(&fk.ref_table, c))) {
+                return refuse(format!(
+                    "references {}.{col}, a virtual generated column, which MySQL can't use in a foreign key",
+                    fk.ref_table
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn default_is_expression(col: &Column) -> bool {
     let Some(d) = &col.default else { return false };
     let value = split_on_update(d).map_or(d.as_str(), |(value, _)| value);
@@ -1324,7 +1397,65 @@ mod tests {
             default: default.map(Into::into),
             identity: false,
             renamed_from: Vec::new(),
+            generated: None,
         }
+    }
+
+    /// ERROR 1215/3104/3733 come only when the statement runs: refused when planning. The first
+    /// found by `ruin-sim`.
+    #[test]
+    fn foreign_keys_around_generated_columns_are_refused() {
+        use ruin_core::schema::{ForeignKey, Generated, Table};
+        let generated = |expr: &str, stored| Column {
+            name: "g".into(),
+            generated: Some(Generated { expr: expr.into(), stored }),
+            ..column(LogicalType::Int { bits: 32 }, None)
+        };
+        let fk = |col: &str, on_delete| ForeignKey {
+            name: Some("fk".into()),
+            columns: vec![col.into()],
+            ref_table: "p".into(),
+            ref_columns: vec!["id".into()],
+            on_delete,
+            on_update: ReferentialAction::NoAction,
+        };
+        let schema = |g: Column, fk: ForeignKey| {
+            let mut p = Table::new("p");
+            p.columns.insert(
+                "id".into(),
+                Column { name: "id".into(), ..column(LogicalType::Int { bits: 32 }, None) },
+            );
+            p.primary_key = Some(ruin_core::PrimaryKey { columns: vec!["id".into()] });
+            let mut t = Table::new("t");
+            t.columns.insert(
+                "a".into(),
+                Column { name: "a".into(), ..column(LogicalType::Int { bits: 32 }, None) },
+            );
+            t.columns.insert("g".into(), g);
+            t.foreign_keys.push(fk);
+            let mut s = Schema::default();
+            s.tables.insert("p".into(), p);
+            s.tables.insert("t".into(), t);
+            s
+        };
+        let d = MysqlDialect::default();
+        let err = |s: Schema| d.validate_schema(&s).unwrap_err().to_string();
+        let e = err(schema(generated("a + 1", true), fk("a", ReferentialAction::Cascade)));
+        assert!(e.contains("on_delete = cascade on a, which stored generated column g reads"), "{e}");
+        let e = err(schema(generated("a + 1", true), fk("g", ReferentialAction::SetNull)));
+        assert!(e.contains("on_delete = set_null on generated column g"), "{e}");
+        let e = err(schema(generated("a + 1", false), fk("g", ReferentialAction::NoAction)));
+        assert!(e.contains("g is a virtual generated column"), "{e}");
+        // What MySQL accepts.
+        let ok = d.validate_schema(&schema(generated("a + 1", true), fk("a", ReferentialAction::Restrict)));
+        assert!(ok.is_ok(), "{ok:?}");
+        assert!(
+            d.validate_schema(&schema(generated("a + 1", false), fk("a", ReferentialAction::SetNull)))
+                .is_ok()
+        );
+        assert!(
+            d.validate_schema(&schema(generated("a + 1", true), fk("g", ReferentialAction::Cascade))).is_ok()
+        );
     }
 
     /// ERROR 1071 comes only when the index is built: refused when planning. Found by `ruin-sim`.

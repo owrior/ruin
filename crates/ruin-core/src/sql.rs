@@ -37,8 +37,18 @@ pub trait SqlWriter {
         format!("DEFAULT {expr}")
     }
 
+    /// `GENERATED ALWAYS AS (expr) STORED|VIRTUAL`: the kind is always written (Postgres 18
+    /// makes `VIRTUAL` the default, older versions and other engines differ).
+    fn generated_clause(&self, generated: &crate::schema::Generated) -> String {
+        format!("GENERATED ALWAYS AS ({}) {}", generated.expr, generated.keyword())
+    }
+
     fn column_def(&self, col: &Column) -> String {
         let mut def = format!("{} {}", self.quote_ident(&col.name), self.render_type(&col.ty));
+        if let Some(generated) = &col.generated {
+            def.push(' ');
+            def.push_str(&self.generated_clause(generated));
+        }
         if col.identity {
             def.push(' ');
             def.push_str(self.identity_clause());

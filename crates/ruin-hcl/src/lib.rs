@@ -55,8 +55,8 @@ use ruin_core::lifecycle::{
     Backfill, BackfillSource, Binding, Element, Pair, PairSync, Requires, Stage, Stages,
 };
 use ruin_core::schema::{
-    Check, Column, Enum, ForeignKey, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder, PrimaryKey,
-    ReferentialAction, Role, Schema, Table, Unique, ValueRename, View,
+    Check, Column, Enum, ForeignKey, Generated, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder,
+    PrimaryKey, ReferentialAction, Role, Schema, Table, Unique, ValueRename, View,
 };
 use ruin_core::types::{Family, LogicalType, NEUTRAL_ALIASES, lookup_alias, split_type_name};
 
@@ -856,6 +856,13 @@ impl Parser<'_> {
                         Some(col) => col,
                         None => parse_column(child, &ctx)?,
                     };
+                    if col.is_generated() && presence.backfill.is_some() {
+                        return Err(invalid(format!(
+                            "{ctx}, column {}: a generated column computes its values, so it cannot `replaces` \
+                             another (which copies values into it); change its expression instead",
+                            col.name
+                        )));
+                    }
                     if presence.relax_not_null && !col.identity {
                         col.nullable = true;
                     }
@@ -2364,7 +2371,18 @@ fn parse_column(block: &Block, table_ctx: &str) -> Result<Column> {
     check_attrs(
         &block.body,
         &ctx,
-        &["type", "null", "default", "identity", "enabled", "renamed_from", "from", "until"],
+        &[
+            "type",
+            "null",
+            "default",
+            "identity",
+            "generated",
+            "virtual",
+            "enabled",
+            "renamed_from",
+            "from",
+            "until",
+        ],
     )?;
 
     let ty = match attr(&block.body, "type") {
@@ -2376,11 +2394,25 @@ fn parse_column(block: &Block, table_ctx: &str) -> Result<Column> {
         Some(expr) => Some(parse_default(expr).map_err(|e| invalid(format!("{ctx}: {e}")))?),
     };
 
+    let generated = match attr(&block.body, "generated") {
+        None | Some(Expression::Null) => None,
+        Some(expr) => Some(Generated {
+            expr: sql_text(expr, "generated", &ctx)?,
+            stored: !bool_attr(&block.body, "virtual", false, &ctx)?,
+        }),
+    };
+    if generated.is_none() && attr(&block.body, "virtual").is_some() {
+        return Err(invalid(format!(
+            "{ctx}: `virtual` is for generated columns; add `generated = sql(\"...\")`"
+        )));
+    }
+
     Ok(Column {
         nullable: bool_attr(&block.body, "null", true, &ctx)?,
         default,
         identity: bool_attr(&block.body, "identity", false, &ctx)?,
         renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?,
+        generated,
         ..Column::new(name, ty)
     })
 }
@@ -2931,6 +2963,12 @@ pub fn to_hcl(schema: &Schema) -> String {
             if col.identity {
                 out.push_str("    identity = true\n");
             }
+            if let Some(g) = &col.generated {
+                writeln!(out, "    generated = sql({})", quote(&g.expr)).unwrap();
+                if !g.stored {
+                    out.push_str("    virtual = true\n");
+                }
+            }
             out.push_str("  }\n");
         }
         if let Some(pk) = &table.primary_key {
@@ -3317,6 +3355,39 @@ table "users" {{
         assert_eq!(loaded.pairs[0].sync, PairSync::None);
         let loaded = parse_str_with(&src("sync = \"forward\""), &FeatureOverrides::new()).unwrap();
         assert_eq!(loaded.pairs[0].sync, PairSync::Forward);
+    }
+
+    #[test]
+    fn generated_columns_parse_and_write_back() {
+        let src = r#"
+table "lines" {
+  column "price" { type = int }
+  column "total" {
+    type      = int
+    generated = sql("price * 2")
+  }
+  column "half" {
+    type      = int
+    null      = false
+    generated = "price / 2"
+    virtual   = true
+  }
+}
+"#;
+        let schema = parse_str(src).unwrap();
+        let t = &schema.tables["lines"];
+        assert_eq!(t.columns["total"].generated, Some(Generated { expr: "price * 2".into(), stored: true }));
+        assert_eq!(t.columns["half"].generated, Some(Generated { expr: "price / 2".into(), stored: false }));
+        assert!(!t.columns["half"].nullable);
+        let written = to_hcl(&schema);
+        assert!(written.contains("generated = sql(\"price * 2\")\n  }"), "{written}");
+        assert!(written.contains("generated = sql(\"price / 2\")\n    virtual = true\n"), "{written}");
+        assert_eq!(parse_str(&written).unwrap(), schema);
+
+        let err = parse_str("table \"t\" {\n  column \"a\" {\n    type = int\n    virtual = true\n  }\n}\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`virtual` is for generated columns"), "{err}");
     }
 
     const BLOG: &str = r#"

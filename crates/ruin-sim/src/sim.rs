@@ -101,10 +101,11 @@ enum EditKind {
     AddEnumValue,
     RemoveEnumValue,
     RenameEnumValue,
+    AddGeneratedColumn,
 }
 
 impl EditKind {
-    const ALL: [EditKind; 29] = [
+    const ALL: [EditKind; 30] = [
         EditKind::AddTable,
         EditKind::DropTable,
         EditKind::RenameTable,
@@ -134,6 +135,7 @@ impl EditKind {
         EditKind::AddEnumValue,
         EditKind::RemoveEnumValue,
         EditKind::RenameEnumValue,
+        EditKind::AddGeneratedColumn,
     ];
 }
 
@@ -313,8 +315,9 @@ impl Model {
     /// The rows a view shows, by id.
     fn view_rows(&self, name: &str) -> BTreeMap<i64, Row> {
         let v = &self.views[name];
-        let source = if self.schema.tables.contains_key(&v.source) {
-            self.rows.get(&v.source).cloned().unwrap_or_default()
+        let source = if let Some(t) = self.schema.tables.get(&v.source) {
+            let rows = self.rows.get(&v.source).cloned().unwrap_or_default();
+            rows.into_iter().map(|(id, r)| (id, fill_generated(t, &r))).collect()
         } else {
             self.view_rows(&v.source)
         };
@@ -868,23 +871,31 @@ recovered after a crash after unit {k} of {}",
                 Some(Effect { description: d, ..Default::default() })
             }
             EditKind::DropColumn => {
-                let (table, col) = self.pick_column(cand, |_, _| true)?;
+                let (table, col) = self.pick_column_with(cand, true, true, |_, _| true)?;
+                // Generated columns reading it go with it.
+                let mut gone = generated_reading(&cand.schema.tables[&table], &col);
+                gone.push(col.clone());
                 let t = cand.schema.tables.get_mut(&table).expect("picked");
-                t.columns.shift_remove(&col);
-                t.indexes.retain(|_, i| !i.referenced_columns().contains(&col));
-                t.checks.retain(|_, c| !ruin_core::views::referenced_columns(&c.expr).contains(&col));
-                t.foreign_keys.retain(|fk| !fk.columns.contains(&col));
-                t.uniques.retain(|_, u| !u.columns.contains(&col));
-                if let Some(pk) = &mut t.primary_key {
-                    pk.columns.retain(|c| *c != col);
+                for col in &gone {
+                    t.columns.shift_remove(col);
+                    t.indexes.retain(|_, i| !i.referenced_columns().contains(col));
+                    t.checks.retain(|_, c| !ruin_core::views::referenced_columns(&c.expr).contains(col));
+                    t.foreign_keys.retain(|fk| !fk.columns.contains(col));
+                    t.uniques.retain(|_, u| !u.columns.contains(col));
+                    if let Some(pk) = &mut t.primary_key {
+                        pk.columns.retain(|c| c != col);
+                    }
+                    for row in cand.rows.get_mut(&table).into_iter().flat_map(|r| r.values_mut()) {
+                        row.remove(col);
+                    }
                 }
-                for row in cand.rows.get_mut(&table).into_iter().flat_map(|r| r.values_mut()) {
-                    row.remove(&col);
-                }
-                Some(Effect { description: format!("drop column {table}.{col}"), ..Default::default() })
+                Some(Effect {
+                    description: format!("drop column {table}.{}", gone.join(", ")),
+                    ..Default::default()
+                })
             }
             EditKind::RenameColumn => {
-                let (table, old) = self.pick_column(cand, |_, _| true)?;
+                let (table, old) = self.pick_column_with(cand, true, true, |_, _| true)?;
                 let new = self.fresh("c");
                 let t = cand.schema.tables.get_mut(&table).expect("picked");
                 let mut columns = std::mem::take(&mut t.columns);
@@ -908,6 +919,11 @@ recovered after a crash after unit {k} of {}",
                 for check in t.checks.values_mut() {
                     if let Some(e) = ruin_core::views::rename_column_in_expr(&check.expr, &old, &new) {
                         check.expr = e;
+                    }
+                }
+                for g in t.columns.values_mut().filter_map(|c| c.generated.as_mut()) {
+                    if let Some(e) = ruin_core::views::rename_column_in_expr(&g.expr, &old, &new) {
+                        g.expr = e;
                     }
                 }
                 let named = t
@@ -938,7 +954,9 @@ recovered after a crash after unit {k} of {}",
                 let model = self.model.schema.clone();
                 let narrowed =
                     |t: &Table, c: &Column| live_column(&model, t, c).is_some_and(|m| m.ty != c.ty);
-                let (table, col) = self.pick_column(cand, |t, c| {
+                // A column a generated column reads too: the generated column is replaced around
+                // the change.
+                let (table, col) = self.pick_column_with(cand, false, true, |t, c| {
                     matches!(c.ty, LogicalType::Int { bits: 32 } | LogicalType::Varchar { len: Some(_) })
                         && !narrowed(t, c)
                 })?;
@@ -1393,6 +1411,34 @@ recovered after a crash after unit {k} of {}",
                 cand.views.insert(name, spec);
                 Some(Effect { description: d, ..Default::default() })
             }
+            EditKind::AddGeneratedColumn => {
+                // `<int column> + <n>`, as bigint: stored, or virtual where the engine has them.
+                // Not over a foreign key column: MySQL refuses most referential actions on the
+                // columns a stored generated column reads (ruin refuses them when planning).
+                let ints = |t: &Table| -> Vec<String> {
+                    t.columns
+                        .values()
+                        .filter(|c| matches!(c.ty, LogicalType::Int { .. }) && !c.is_generated())
+                        .filter(|c| !t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name)))
+                        .map(|c| c.name.clone())
+                        .collect()
+                };
+                let table = self.pick_table_where(cand, |t| !ints(t).is_empty())?;
+                let source = self.prng.pick(&ints(&cand.schema.tables[&table])).clone();
+                let dialect = self.db.dialect();
+                let has_virtual =
+                    dialect.name() != "postgres" || dialect.version() >= ruin_core::Version::new(18, 0, 0);
+                let stored = !has_virtual || self.prng.boolean();
+                let name = self.fresh("g");
+                let expr = format!("{source} + {}", self.prng.int_inclusive(100));
+                let col = Column {
+                    generated: Some(ruin_core::Generated { expr, stored }),
+                    ..Column::new(name.clone(), LogicalType::Int { bits: 64 })
+                };
+                let d = format!("add column {table}.{name} {}", describe_column(&col));
+                cand.schema.tables.get_mut(&table).expect("picked").columns.insert(name, col);
+                Some(Effect { description: d, ..Default::default() })
+            }
             EditKind::AddEnumColumn => {
                 let table = self.pick_table(cand)?;
                 // A new enum, or now and then one another column already uses.
@@ -1652,10 +1698,22 @@ recovered after a crash after unit {k} of {}",
         (!names.is_empty()).then(|| self.prng.pick(&names).clone())
     }
 
-    /// A user column (not `id`) satisfying `keep`, as (table, column).
+    /// A user column (not `id`) satisfying `keep`, as (table, column). Not a generated column,
+    /// nor one a generated column reads: only [`Sim::pick_column_with`] edits those.
     fn pick_column(
         &mut self,
         cand: &Model,
+        keep: impl Fn(&Table, &Column) -> bool,
+    ) -> Option<(String, String)> {
+        self.pick_column_with(cand, false, false, keep)
+    }
+
+    /// [`Sim::pick_column`], with generated columns and the columns they read where asked.
+    fn pick_column_with(
+        &mut self,
+        cand: &Model,
+        generated: bool,
+        sources: bool,
         keep: impl Fn(&Table, &Column) -> bool,
     ) -> Option<(String, String)> {
         let all: Vec<(String, String)> = cand
@@ -1666,6 +1724,8 @@ recovered after a crash after unit {k} of {}",
                 t.columns
                     .values()
                     .filter(|c| c.name != "id" && keep(t, c))
+                    .filter(|c| generated || !c.is_generated())
+                    .filter(|c| sources || generated_reading(t, &c.name).is_empty())
                     .map(|c| (t.name.clone(), c.name.clone()))
             })
             .collect();
@@ -1804,7 +1864,8 @@ recovered after a crash after unit {k} of {}",
         let table = t.name.as_str();
         let mut row = Row::new();
         row.insert("id".into(), Some(id.to_string()));
-        for c in t.columns.values().filter(|c| c.name != "id") {
+        // Generated columns are computed (see `fill_generated`), never written.
+        for c in t.columns.values().filter(|c| c.name != "id" && !c.is_generated()) {
             let fk = t.foreign_keys.iter().find(|fk| fk.columns.contains(&c.name));
             let bound = t.checks.values().filter_map(|ck| upper_bound(&ck.expr, &c.name)).min();
             let v = if let Some(fk) = fk {
@@ -2037,7 +2098,10 @@ recovered after a crash after unit {k} of {}",
                 .get(table)
                 .map(|rows| {
                     rows.values()
-                        .map(|r| cols.iter().map(|c| r.get(*c).cloned().flatten()).collect())
+                        .map(|r| {
+                            let r = fill_generated(t, r);
+                            cols.iter().map(|c| r.get(*c).cloned().flatten()).collect()
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -2077,6 +2141,39 @@ recovered after a crash after unit {k} of {}",
     }
 }
 
+/// The generated columns of `t` whose expression reads `column`.
+fn generated_reading(t: &Table, column: &str) -> Vec<String> {
+    t.columns
+        .values()
+        .filter(|c| {
+            c.generated
+                .as_ref()
+                .is_some_and(|g| ruin_core::views::referenced_columns(&g.expr).iter().any(|r| r == column))
+        })
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// `row` with each generated column of `t` computed, as the database computes it. The simulator
+/// only makes `<column> + <n>` (see `EditKind::AddGeneratedColumn`); a rename rewrites the
+/// expression in the same shape.
+fn fill_generated(t: &Table, row: &Row) -> Row {
+    let mut out = row.clone();
+    for c in t.columns.values() {
+        let Some(g) = &c.generated else { continue };
+        let (source, n) =
+            g.expr.split_once(" + ").expect("the simulator's generated columns are `<column> + <n>`");
+        let n: i128 = n.trim().parse().expect("a number");
+        let value = row
+            .get(source.trim().trim_matches('"'))
+            .cloned()
+            .flatten()
+            .map(|v| (v.parse::<i128>().expect("an integer source") + n).to_string());
+        out.insert(c.name.clone(), value);
+    }
+    out
+}
+
 /// Columns new to a table that already exists: existing rows hold the column's final default
 /// (or NULL), as the engine fills them, whatever edits in the round came before.
 fn fill_new_columns(old: &Schema, cand: &mut Model) {
@@ -2087,7 +2184,7 @@ fn fill_new_columns(old: &Schema, cand: &mut Model) {
         };
         for c in t.columns.values() {
             let existed = o.columns.values().any(|oc| oc.name == c.name || c.renamed_from.contains(&oc.name));
-            if existed {
+            if existed || c.is_generated() {
                 continue;
             }
             let value = c.default.as_deref().map(literal_value);
@@ -2115,7 +2212,8 @@ fn loses_data(old: &Schema, new: &Schema, dialect: &str) -> Vec<String> {
             lost.push(format!("table {}", t.name));
             continue;
         };
-        for c in t.columns.values() {
+        // A generated column's values are computed: dropping it loses nothing.
+        for c in t.columns.values().filter(|c| !c.is_generated()) {
             let Some(nc) =
                 n.columns.values().find(|nc| nc.name == c.name || nc.renamed_from.contains(&c.name))
             else {
@@ -2212,6 +2310,7 @@ fn pk_columns(t: &Table) -> Vec<String> {
 /// A second primary key column: NOT NULL, an integer or a varchar short enough to index whole.
 fn pk_ok(t: &Table, c: &Column, prefix: bool) -> bool {
     c.name != "id"
+        && !c.is_generated()
         && !c.nullable
         && !t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name))
         && match c.ty {
@@ -2283,6 +2382,9 @@ fn describe_column(c: &Column) -> String {
     }
     if let Some(d) = &c.default {
         s.push_str(&format!(" default {d}"));
+    }
+    if let Some(g) = &c.generated {
+        s.push_str(&format!(" {}", g.describe()));
     }
     s
 }

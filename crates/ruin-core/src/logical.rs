@@ -454,6 +454,11 @@ impl LogicalOp {
         match self {
             LogicalOp::CreateView { view } => Some((true, format!("view {}", view.name))),
             LogicalOp::DropView { view } => Some((false, format!("view {}", view.name))),
+            // Only generated columns are dropped and added again in one plan.
+            LogicalOp::AddColumn { table, column } => Some((true, format!("column {table}.{}", column.name))),
+            LogicalOp::DropColumn { table, column } => {
+                Some((false, format!("column {table}.{}", column.name)))
+            }
             LogicalOp::CreateVirtualTable { vt } => Some((true, format!("virtual table {}", vt.name))),
             LogicalOp::DropVirtualTable { vt } => Some((false, format!("virtual table {}", vt.name))),
             LogicalOp::AddCheck { table, check, .. } => Some((true, format!("check {table}.{}", check.name))),
@@ -582,7 +587,10 @@ impl LogicalOp {
     pub fn data_loss_subjects(&self) -> Vec<(String, Option<String>)> {
         match self {
             LogicalOp::DropTable { table } => vec![(table.name.clone(), None)],
-            LogicalOp::DropColumn { table, column } => vec![(table.clone(), Some(column.name.clone()))],
+            // A generated column's values are computed from the rest of the row: nothing is lost.
+            LogicalOp::DropColumn { table, column } if !column.is_generated() => {
+                vec![(table.clone(), Some(column.name.clone()))]
+            }
             LogicalOp::AlterColumn { table, from, to } => {
                 match crate::casts::classify_cast(&from.ty, &to.ty) {
                     crate::casts::CastSafety::Lossy(_) => vec![(table.clone(), Some(to.name.clone()))],
@@ -592,7 +600,7 @@ impl LogicalOp {
             LogicalOp::RebuildTable { from, to } => from
                 .columns
                 .values()
-                .filter(|c| !to.columns.contains_key(&c.name))
+                .filter(|c| loses_values(c, to))
                 .map(|c| (to.name.clone(), Some(c.name.clone())))
                 .collect(),
             _ => Vec::new(),
@@ -605,8 +613,25 @@ impl LogicalOp {
             LogicalOp::DropTable { table } => {
                 vec![Hazard::DataLoss(format!("drops table {} and all its rows", table.name))]
             }
-            LogicalOp::DropColumn { table, column } => {
+            LogicalOp::DropColumn { table, column } if !column.is_generated() => {
                 vec![Hazard::DataLoss(format!("drops column {table}.{}", column.name))]
+            }
+            LogicalOp::AddColumn { table, column } if column.is_generated() => {
+                let mut hazards = Vec::new();
+                if let Some(g) = column.generated.as_ref().filter(|g| g.stored) {
+                    hazards.push(Hazard::TableRewrite(format!(
+                        "{table}.{}: a stored generated column computes {} for every existing row, rewriting \
+                         the table",
+                        column.name, g.expr
+                    )));
+                }
+                if !column.nullable {
+                    hazards.push(Hazard::MayFail(format!(
+                        "{table}.{} is NOT NULL: fails if its expression is NULL for an existing row",
+                        column.name
+                    )));
+                }
+                hazards
             }
             // An external-content index is rebuilt from its table; anything else holds its own rows.
             LogicalOp::DropVirtualTable { vt } if vt.content_table().is_none() => {
@@ -736,12 +761,22 @@ impl LogicalOp {
             LogicalOp::RebuildTable { from, to } => {
                 let mut hazards =
                     vec![Hazard::TableRewrite(format!("{} is recreated and its rows copied", to.name))];
-                for col in from.columns.values().filter(|c| !to.columns.contains_key(&c.name)) {
+                for col in from.columns.values().filter(|c| loses_values(c, to)) {
                     hazards.push(Hazard::DataLoss(format!("drops column {}.{}", to.name, col.name)));
                 }
                 for col in to.columns.values() {
                     match from.columns.get(&col.name) {
-                        None if !col.nullable && col.default.is_none() => {
+                        None | Some(Column { generated: Some(_), .. })
+                            if col.is_generated()
+                                && !col.nullable
+                                && Some(col) != from.columns.get(&col.name) =>
+                        {
+                            hazards.push(Hazard::MayFail(format!(
+                                "{}.{} is NOT NULL: fails if its expression is NULL for an existing row",
+                                to.name, col.name
+                            )));
+                        }
+                        None if !col.nullable && col.default.is_none() && !col.is_generated() => {
                             hazards.push(Hazard::MayFail(format!(
                                 "{}.{} is NOT NULL without a default; fails if the table has rows",
                                 to.name, col.name
@@ -1280,8 +1315,17 @@ fn enum_name(c: &Column) -> Option<&str> {
     }
 }
 
+/// Whether a rebuild into `to` loses the values `col` stores: it is dropped, or becomes a
+/// generated column (a generated column's own values are computed, and lose nothing).
+fn loses_values(col: &Column, to: &Table) -> bool {
+    !col.is_generated() && to.columns.get(&col.name).is_none_or(Column::is_generated)
+}
+
 fn column_line(c: &Column) -> String {
     let mut s = format!("{} {}", c.name, c.ty);
+    if let Some(g) = &c.generated {
+        write!(s, " {}", g.describe()).unwrap();
+    }
     if !c.nullable {
         s.push_str(" not null");
     }
@@ -1311,6 +1355,12 @@ fn column_changes(from: &Column, to: &Column) -> Vec<String> {
     }
     if from.identity != to.identity {
         out.push(format!("identity {} -> {}", from.identity, to.identity));
+    }
+    if from.generated != to.generated {
+        let show = |g: &Option<crate::schema::Generated>| {
+            g.as_ref().map_or("not generated".into(), |g| g.describe())
+        };
+        out.push(format!("{} -> {}", show(&from.generated), show(&to.generated)));
     }
     out
 }

@@ -20,8 +20,9 @@ they are picked up with related work rather than forgotten.
 
 ## Done: hardening
 
-- Generated columns are detected and refused with a clear error, instead of being misread
-  (Postgres) or silently dropped by a rebuild (SQLite).
+- Generated columns were detected and refused with a clear error, instead of being misread
+  (Postgres) or silently dropped by a rebuild (SQLite). Now modelled (see "Done: generated
+  columns").
 - Postgres TLS following libpq's `sslmode` (`disable` through `verify-full`, plus
   `sslrootcert`), via rustls. The live suite runs over TLS.
 - Unique constraints, as distinct from unique indexes.
@@ -558,6 +559,40 @@ Deferred:
   (engine, default collation) and user triggers are not read at all.
 - MySQL `AUTO_INCREMENT` on a column that only a secondary index keys: `CREATE TABLE` fails,
   because indexes are created after the table.
+
+## Done: generated columns
+
+Design: [`design/generated-columns.md`](design/generated-columns.md). Issue #35, from the design
+review of 2026-12-01: generated columns used to be refused (hardening, above).
+
+- `column` blocks take `generated = sql("...")` and `virtual = true` (stored by default, the kind
+  every engine has). Postgres `GENERATED ALWAYS AS (...) STORED` from 12 and `VIRTUAL` from 18
+  (refused before, naming the version); MySQL and SQLite `VIRTUAL` and `STORED` (SQLite 3.31+).
+  ruin always writes the kind. `validate` refuses a default, `identity`, primary key membership,
+  an expression reading an unknown column, `data` rows giving one, and a `replaces` into one;
+  on MySQL, the foreign keys it refuses around generated columns (referential actions on a
+  stored generated column's base columns, keys on virtual columns; found by `ruin-sim`).
+- Introspection reads them on every engine (Postgres `attgenerated` and `pg_attrdef`, MySQL
+  `GENERATION_EXPRESSION`, SQLite `table_xinfo` plus the stored `CREATE TABLE`, including the
+  short `AS (...)` form). The `_ruin_meta` expressions record gains `generated` (as written vs.
+  as stored), and both sides compare through the check normalization.
+- Any change to a generated column (expression, stored/virtual, type, nullability), and a column
+  turning generated or plain, is a drop and re-add (`± replace`); indexes, unique constraints,
+  checks and foreign keys on it are carried across, and views reading it recreated. Dropping one
+  is not DATA LOSS (and isn't deferred by `--apply-non-destructive`); a plain column turning
+  generated is. A stored column added to a table carries a `table rewrite` hazard (Postgres
+  rewrites, MySQL copies, SQLite rebuilds); a virtual one is metadata only.
+- Ordering: added after (dropped before) the columns its expression reads change; a type change of
+  a column it reads replaces it around the change (Postgres refuses otherwise); MySQL, which
+  refuses to rename a column a generated column reads, gets it dropped before the rename and
+  added back after. SQLite rebuilds copy only plain columns.
+- `ruin dump` / `init --from-db` write them and plan clean (`ignore` entries for them are gone).
+- Tested on SQLite, Postgres 17/18 and MySQL 8.4 (a fixture on every engine, with virtual
+  columns on SQLite and MySQL; a hand-made database adopted and re-applied, virtual on
+  Postgres 18), through the CLI (`init --from-db`, apply), and by `ruin-sim`'s
+  `AddGeneratedColumn` edit.
+- *Possible refinements:* in-place expression changes (Postgres 17 `SET EXPRESSION`, MySQL
+  `MODIFY` on virtual columns); turning a column generated without losing its values.
 
 ## Next (backlog, in order)
 

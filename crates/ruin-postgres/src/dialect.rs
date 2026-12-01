@@ -65,6 +65,10 @@ enum Feature {
     GrantLocksTable,
     /// `SET NOT NULL` skips its scan when a validated `CHECK (c IS NOT NULL)` proves it.
     NotNullFromCheck,
+    /// `GENERATED ALWAYS AS (...) STORED` columns.
+    GeneratedColumns,
+    /// `GENERATED ALWAYS AS (...) VIRTUAL` columns.
+    VirtualGeneratedColumns,
 }
 
 const FEATURES: FeatureTable<Feature> = FeatureTable(&[
@@ -73,6 +77,8 @@ const FEATURES: FeatureTable<Feature> = FeatureTable(&[
     (Feature::NotNullFromCheck, Version::new(12, 0, 0)),
     (Feature::InputIsValid, Version::new(16, 0, 0)),
     (Feature::GrantLocksTable, Version::new(18, 0, 0)),
+    (Feature::GeneratedColumns, Version::new(12, 0, 0)),
+    (Feature::VirtualGeneratedColumns, Version::new(18, 0, 0)),
 ]);
 
 #[derive(Debug, Clone, Copy)]
@@ -638,6 +644,29 @@ impl Dialect for PostgresDialect {
 
     /// Everything but prefix lengths; `INCLUDE` from 11, `NULLS NOT DISTINCT` from 15. Only
     /// b-trees enforce uniqueness.
+    /// Generated columns need 12, virtual ones 18.
+    fn validate_schema(&self, schema: &Schema) -> Result<()> {
+        for table in schema.tables.values() {
+            for col in table.columns.values() {
+                let Some(g) = &col.generated else { continue };
+                let (feature, what, since) = if g.stored {
+                    (Feature::GeneratedColumns, "generated columns", 12)
+                } else {
+                    (Feature::VirtualGeneratedColumns, "virtual generated columns", 18)
+                };
+                if !self.supports(feature) {
+                    let hint =
+                        if g.stored { "" } else { " (a stored one works from 12: drop `virtual = true`)" };
+                    return Err(Error::Schema(format!(
+                        "{}.{}: {what} need Postgres {since} or later (this is {}){hint}",
+                        table.name, col.name, self.version
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn index_support(&self) -> ruin_core::indexes::IndexSupport {
         use ruin_core::IndexMethod::*;
         ruin_core::indexes::IndexSupport {
@@ -1318,8 +1347,11 @@ impl PostgresDialect {
     /// `ADD COLUMN` is a catalog change unless every row needs a value computed for it: an
     /// identity, a volatile default, or (before 11) any default.
     fn add_column_lock(&self, table: &str, column: &Column) -> Lock {
-        if column.identity {
+        if column.identity || column.is_stored_generated() {
             return exclusive(table, Duration::Rewrite);
+        }
+        if column.is_generated() {
+            return exclusive(table, Duration::Brief);
         }
         let Some(default) = &column.default else { return exclusive(table, Duration::Brief) };
         if !self.supports(Feature::FastColumnDefault) {
@@ -1449,7 +1481,31 @@ mod tests {
             default: default.map(Into::into),
             identity: false,
             renamed_from: Vec::new(),
+            generated: None,
         }
+    }
+
+    #[test]
+    fn virtual_generated_columns_need_18() {
+        let mut t = ruin_core::Table::new("t");
+        let generated = |stored| Column {
+            generated: Some(ruin_core::Generated { expr: "a + 1".into(), stored }),
+            ..column(LogicalType::Int { bits: 32 }, None)
+        };
+        t.columns.insert("c".into(), generated(false));
+        let mut schema = Schema::default();
+        schema.tables.insert("t".into(), t);
+        let v17 = PostgresDialect::new(Version::new(17, 2, 0)).unwrap();
+        let err = v17.validate_schema(&schema).unwrap_err().to_string();
+        assert!(
+            err.contains("t.c: virtual generated columns need Postgres 18 or later (this is 17.2.0)"),
+            "{err}"
+        );
+        assert!(PostgresDialect::new(Version::new(18, 0, 0)).unwrap().validate_schema(&schema).is_ok());
+        schema.tables.get_mut("t").unwrap().columns.insert("c".into(), generated(true));
+        assert!(v17.validate_schema(&schema).is_ok());
+        let v11 = PostgresDialect::new(Version::new(11, 0, 0)).unwrap();
+        assert!(v11.validate_schema(&schema).unwrap_err().to_string().contains("need Postgres 12"));
     }
 
     fn durations(d: &PostgresDialect, op: &LogicalOp) -> Vec<(String, Duration)> {

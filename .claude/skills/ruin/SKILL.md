@@ -167,6 +167,11 @@ table "users" {
     type    = timestamp             # timestamptz for time zones
     default = sql("CURRENT_TIMESTAMP")
   }
+  column "email_lower" {
+    type      = varchar(255)
+    generated = sql("lower(email)")   # computed by the engine (see "Generated columns")
+    # virtual = true                # computed on read; stored (on write) by default
+  }
 
   primary_key { columns = [column.id] }
 
@@ -280,6 +285,36 @@ Notes per engine:
   indexed, unique or referenced, or index a `prefix` of the column (not for keys).
 - MySQL commits DDL statement by statement, so a failed apply leaves earlier steps done.
 - Enums are native on Postgres, and a generated `CHECK` elsewhere.
+
+### Generated columns
+
+```hcl
+column "total" {
+  type      = decimal(12, 2)
+  generated = sql("price * qty")    # or a plain string
+}
+column "name_lower" {
+  type      = varchar(255)
+  generated = sql("lower(name)")
+  virtual   = true                  # not on Postgres before 18
+}
+```
+
+- Stored by default (every engine has it); `virtual = true` for computed-on-read. ruin always
+  writes `STORED`/`VIRTUAL` (Postgres 18 would otherwise default to virtual).
+- No `default`, `identity` or primary key on a generated column; its expression reads only its
+  own row's columns; `data` rows can't give it a value, and a `replaces` can't target it.
+- MySQL: a foreign key on a column a **stored** generated column reads can only be
+  `no_action`/`restrict`; foreign keys can't use virtual columns. ruin refuses these when planning.
+- Any change (expression, stored/virtual, type, `null`) drops and re-adds the column, carrying
+  its indexes, unique constraints, checks and foreign keys (`± replace`); views reading it are
+  recreated. Dropping one is not DATA LOSS; turning a plain column generated is (its values go).
+- Adding a **stored** column to a table with rows computes every row: a `table rewrite` hazard
+  (Postgres rewrites under `ACCESS EXCLUSIVE`, MySQL copies, SQLite rebuilds). A virtual one is
+  metadata only. Prefer virtual on a large busy table where the engine has it.
+- Engines rewrite the expression when storing it (`(price * qty)`, `` `price` * `qty` ``); ruin
+  records what you wrote in `_ruin_meta`, so that never shows as a change. `dump` writes the
+  engine's spelling, which also plans clean.
 
 ### Virtual tables (SQLite: FTS5, R-tree)
 
@@ -643,6 +678,8 @@ source of truth, stop writing migrations in the old tool (leave its table, or dr
 The lower-level pieces: `ruin dump > schema/schema.hcl` writes the live schema as HCL;
 `ruin dump --check` plans that dump against the database (exit 0 clean, 2 with the residual
 plan). Both list on stderr what the dump left unmanaged.
+
+Generated columns are adopted as such (`generated = sql(...)`, `virtual = true`).
 
 Objects ruin does not model yet (partial, expression or non-btree indexes, partitioned tables,
 per-column collations, deferrable or `MATCH FULL` keys, triggers on views, Postgres materialized

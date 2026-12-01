@@ -45,6 +45,7 @@ pub const FIXTURES: &[&str] = &[
     "enums_add_values",
     "expression_default",
     "foreign_key_cycle",
+    "generated_columns",
     "identity_on_existing_rows",
     "index_expression_rename",
     "index_on_dependent_table",
@@ -234,33 +235,113 @@ pub fn stale_plan_is_rejected(db: &mut dyn Database) {
     assert!(err.to_string().contains("plan is stale"), "{err}");
 }
 
-const GEN_TABLE: &str = r#"
-table "gen" {
-  column "a" {
-    type = int
-  }
-}
-"#;
+/// Generated columns made outside ruin are read as such: `ruin dump` writes them (stored, and
+/// virtual where the engine has them), the dump plans clean against the database it came from,
+/// and once ruin has applied the files the `_ruin_meta` record maps the engine's rendering back
+/// to the source, so the files plan clean too. See docs/design/generated-columns.md.
+pub fn generated_columns_round_trip(db: &mut dyn Database) {
+    let virtual_ok = match db.dialect().name() {
+        "postgres" => db.dialect().version() >= ruin_core::Version::new(18, 0, 0),
+        _ => true,
+    };
+    let virtual_col = if virtual_ok { ",\n  v INTEGER GENERATED ALWAYS AS (a + 1) VIRTUAL" } else { "" };
+    db.execute_script(&format!(
+        "CREATE TABLE gen (\n  id INTEGER PRIMARY KEY,\n  a INTEGER,\n  s VARCHAR(20),\n  \
+         b INTEGER GENERATED ALWAYS AS (a * 2) STORED,\n  \
+         l VARCHAR(30) GENERATED ALWAYS AS (lower(s)) STORED NOT NULL{virtual_col}\n)"
+    ))
+    .unwrap();
+    db.execute_script("INSERT INTO gen (id, a, s) VALUES (1, 4, 'MiXed')").unwrap();
 
-/// Generated columns are not modelled: planning against a table that has one fails clearly,
-/// naming it, instead of misreading it (Postgres reports the expression as a default; SQLite hides
-/// the column), until an `ignore` rule leaves it unmanaged. `ruin dump` writes that rule.
-pub fn generated_columns_are_refused(db: &mut dyn Database) {
-    db.execute_script("CREATE TABLE gen (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)").unwrap();
+    let dump = ruin_core::state::dump_state(db).unwrap();
+    assert!(dump.unmanaged.is_empty() && dump.ignore.is_empty(), "{:?}", dump.unmanaged);
+    let b = &dump.tables["gen"].columns["b"];
+    assert!(b.is_stored_generated() && b.default.is_none(), "{b:?}");
+    assert!(!dump.tables["gen"].columns["l"].nullable);
+    if virtual_ok {
+        let v = &dump.tables["gen"].columns["v"];
+        assert!(v.is_generated() && !v.is_stored_generated(), "{v:?}");
+    }
+    let dumped = ruin_hcl::to_hcl(&dump);
+    assert!(dumped.contains("generated = sql("), "{dumped}");
+    assert_eq!(dumped.contains("virtual = true"), virtual_ok, "{dumped}");
     let current = current_state(db).unwrap();
-    let err =
-        plan(&current, &load_str(GEN_TABLE), db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
-    assert!(err.contains("column gen.b is a generated column"), "{err}");
-    assert!(err.contains(r#"columns = ["gen.b"]"#), "the error suggests an ignore block: {err}");
-
-    let ignored = load_str(&format!("{GEN_TABLE}\nignore {{\n  columns = [\"gen.b\"]\n}}\n"));
-    let p = plan(&current, &ignored, db.dialect(), &PlanOptions::default()).unwrap();
-    assert!(p.is_empty(), "{}", p.logical.explain());
-
-    let dumped = ruin_hcl::to_hcl(&ruin_core::state::dump_state(db).unwrap());
-    assert!(dumped.contains("\"gen.b\",") && dumped.contains("# is a generated column"), "{dumped}");
     let p = plan(&current, &load_str(&dumped), db.dialect(), &PlanOptions::default()).unwrap();
     assert!(p.is_empty(), "{dumped}\n{}", p.logical.explain());
+
+    // Written as one would write them: plans clean once applied (the record maps the engine's
+    // rendering back), and the values are computed.
+    let virtual_hcl = if virtual_ok {
+        "\n  column \"v\" {\n    type = int\n    generated = sql(\"a + 1\")\n    virtual = true\n  }"
+    } else {
+        ""
+    };
+    let written = format!(
+        r#"
+table "gen" {{
+  column "id" {{ type = int }}
+  column "a" {{ type = int }}
+  column "s" {{ type = varchar(20) }}
+  column "b" {{
+    type = int
+    generated = sql("a * 3")
+  }}
+  column "l" {{
+    type = varchar(30)
+    null = false
+    generated = sql("lower(s)")
+  }}{virtual_hcl}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+    );
+    let desired = load_str(&written);
+    let p = apply_converged(db, &desired, &PlanOptions::default());
+    assert!(!p.is_destructive(), "replacing a generated column loses nothing: {}", p.logical.explain());
+    assert!(!p.is_empty(), "b's expression changed");
+    assert_eq!(db.query_scalar("SELECT b FROM gen WHERE id = 1").unwrap().as_deref(), Some("12"));
+    assert_eq!(db.query_scalar("SELECT l FROM gen WHERE id = 1").unwrap().as_deref(), Some("mixed"));
+}
+
+/// Invalid generated columns are refused before planning, naming the column.
+pub fn generated_columns_are_validated(db: &mut dyn Database) {
+    let current = current_state(db).unwrap();
+    let refused = |hcl: &str, want: &str| {
+        let err =
+            plan(&current, &load_str(hcl), db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
+        assert!(err.contains(want), "{err}");
+    };
+    refused(
+        r#"table "t" {
+  column "a" { type = int }
+  column "b" {
+    type = int
+    default = 1
+    generated = sql("a + 1")
+  }
+}"#,
+        "t.b: a generated column has no default",
+    );
+    refused(
+        r#"table "t" {
+  column "a" { type = int }
+  column "b" {
+    type = int
+    generated = sql("c + 1")
+  }
+}"#,
+        "t.b: generated reads c, which is not a column of t",
+    );
+    refused(
+        r#"table "t" {
+  column "a" {
+    type = int
+    generated = sql("1")
+  }
+  primary_key { columns = [column.a] }
+}"#,
+        "t.a: a generated column cannot be part of the primary key",
+    );
 }
 
 /// A table the `ignore` block names is never dropped, created or changed, and the schema
@@ -3897,6 +3978,7 @@ macro_rules! fixture_tests {
             enums_add_values,
             expression_default,
             foreign_key_cycle,
+            generated_columns,
             identity_on_existing_rows,
             index_expression_rename,
             index_on_dependent_table,
@@ -3942,9 +4024,16 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
-        fn generated_columns_are_refused() {
+        fn generated_columns_round_trip() {
             let mut db = $db;
-            $crate::generated_columns_are_refused(&mut *db);
+            $crate::generated_columns_round_trip(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn generated_columns_are_validated() {
+            let mut db = $db;
+            $crate::generated_columns_are_validated(&mut *db);
         }
 
         #[test]

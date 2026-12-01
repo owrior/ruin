@@ -901,6 +901,21 @@ fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dial
             }
             Some(want) => {
                 for col in have.columns.values() {
+                    // A generated column loses nothing: it is dropped (or replaced) as planned. A
+                    // plain column turning generated loses its values, and is kept as it is.
+                    let wanted_generated = want.columns.get(&col.name).is_some_and(Column::is_generated);
+                    if col.is_generated() {
+                        continue;
+                    }
+                    if wanted_generated {
+                        want.columns.insert(col.name.clone(), col.clone());
+                        deferred.push(Deferred::DropColumn {
+                            table: name.clone(),
+                            column: col.name.clone(),
+                            warning: Some("kept as a plain column; it becomes generated once applied with --allow-destructive".into()),
+                        });
+                        continue;
+                    }
                     if let Some(wanted) = want.columns.get_mut(&col.name) {
                         // A type change that truncates or rounds values in place keeps the old
                         // type (and the default written for it). Rebuilds copy values unchanged.

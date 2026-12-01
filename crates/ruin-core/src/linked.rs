@@ -525,6 +525,44 @@ fn replacement(
             let verb = if old == new { "recreate" } else { "replace" };
             (format!("{verb} index {} on {table}", new.name), why.into(), Vec::new())
         }
+        (LogicalOp::DropColumn { table, column: old }, LogicalOp::AddColumn { column: new, .. }) => {
+            let reads = |c: &str| {
+                new.generated.as_ref().is_some_and(|g| {
+                    crate::views::referenced_columns(&g.expr).iter().any(|r| r.eq_ignore_ascii_case(c))
+                })
+            };
+            let cause = between(&|op| match op {
+                LogicalOp::AlterColumn { table: t, to, .. } => t == table && reads(&to.name),
+                LogicalOp::RenameColumn { table: t, from, to } => t == table && (reads(from) || reads(to)),
+                _ => false,
+            });
+            let renames = cause.iter().any(|&i| matches!(ops[i], LogicalOp::RenameColumn { .. }));
+            let why = match (old.is_generated(), new.is_generated()) {
+                (true, true) if renames => format!(
+                    "{engine} refuses to rename a column a generated column reads: the generated column is dropped \
+                     before the rename and added again after"
+                ),
+                (true, true) if !cause.is_empty() => {
+                    "a column a generated column reads changes type: the generated \
+                     column is dropped first and added again after (Postgres refuses otherwise)"
+                        .to_string()
+                }
+                (true, true) => {
+                    "a generated column changes by being dropped and added again; its values are \
+                     computed, so nothing is lost"
+                        .to_string()
+                }
+                (false, true) => {
+                    "the column turns generated: it is dropped, with its values, and added again as generated"
+                        .into()
+                }
+                _ => {
+                    "the column stops being generated: it is dropped and added again as a plain column, empty"
+                        .into()
+                }
+            };
+            (format!("replace column {table}.{}", new.name), why, cause)
+        }
         (LogicalOp::DropUnique { table, unique: old }, LogicalOp::AddUnique { unique: new, .. }) => {
             let why = if old == new {
                 "dropped and added again unchanged, around other changes to its table"

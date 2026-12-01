@@ -1,0 +1,162 @@
+# Generated columns
+
+Status: done (2026-12-01). Issue #35, from the design review of 2026-12-01.
+
+## The problem
+
+Generated (computed) columns were detected and refused: planning stopped at a table with one
+until an `ignore` rule left the column unmanaged. Before that refusal they were misread (Postgres
+reported the expression as a default) or silently dropped (a SQLite rebuild never saw them).
+They are worth modelling:
+
+- they are the natural answer to a derived column, where ruin offers no cross-table sync today;
+- on engines with virtual columns, a virtual column is a cheap compatibility shim for a rename
+  (the old name computed from the new one).
+
+## Engines
+
+| Engine     | Stored                                   | Virtual                                  |
+|------------|------------------------------------------|------------------------------------------|
+| Postgres   | `GENERATED ALWAYS AS (expr) STORED`, 12+ | `GENERATED ALWAYS AS (expr) VIRTUAL`, 18+ |
+| MySQL      | `AS (expr) STORED`                       | `AS (expr) VIRTUAL` (the engine default) |
+| SQLite     | `GENERATED ALWAYS AS (expr) STORED`, 3.31+ | `... VIRTUAL` (the engine default)     |
+
+Postgres 18 makes `VIRTUAL` the default when neither keyword is written. ruin always writes the
+keyword, so the same file means the same thing on every engine and version.
+
+## Syntax
+
+```hcl
+table "order_lines" {
+  column "price" { type = decimal(12, 2) }
+  column "qty"   { type = int }
+
+  column "total" {
+    type      = decimal(12, 2)
+    generated = sql("price * qty")
+  }
+
+  column "email_lower" {
+    type      = varchar(255)
+    generated = sql("lower(email)")
+    virtual   = true
+  }
+}
+```
+
+- `generated` is the expression, `sql("...")` or a plain string (as `check`'s `expr`).
+- Stored is the default: it is the one kind every engine has (Postgres before 18 has no
+  virtual columns). `virtual = true` asks for a virtual column; `virtual` without `generated` is
+  an error.
+- `null = false` is allowed: the engine refuses rows whose expression is NULL.
+
+Refused by `validate`, before planning:
+
+- `default` or `identity` on a generated column (engines refuse both);
+- a generated column in the primary key (Postgres and SQLite refuse it; MySQL only for virtual
+  columns, so the portable rule is "never");
+- an expression naming a column the table does not have (as far as it parses);
+- a `data` block row giving a value for a generated column (engines refuse inserts into one);
+- a lifecycle `replaces` into a generated column (its backfill and sync trigger would write
+  it; change the expression instead, which is safe since nothing is lost);
+- `virtual = true` on Postgres before 18 (by the dialect, naming the version);
+- on MySQL, which refuses these only when the statement runs (ERROR 1215, 3104, 3733), after
+  earlier DDL has committed: a foreign key on a column a stored generated column reads with
+  `cascade`, `set_null` or `set_default` (on delete or on update); a foreign key on a stored
+  generated column with `set_null`/`set_default`, or `on_update = cascade`; and a foreign key on,
+  or referencing, a virtual generated column. Found by ruin-sim.
+
+## Model
+
+```rust
+pub struct Column {
+    // ...
+    pub generated: Option<Generated>,
+}
+
+pub struct Generated {
+    pub expr: String,
+    pub stored: bool,
+}
+```
+
+`default` is always `None` on a generated column (introspection reads Postgres' expression out
+of `pg_attrdef` into `generated`, not `default`).
+
+## Expression normalization
+
+Engines rewrite generation expressions like check expressions: Postgres returns
+`(price * (qty)::numeric)`, MySQL `` (`price` * `qty`) `` with charset introducers, SQLite keeps
+the text but ruin reads it through sqlparser. The `_ruin_meta` `expressions` record that holds
+checks gains a `generated` map, keyed `table.column`, with the source as written and the
+rendering read back after the apply. When the live schema is read, a rendering that still
+matches its record is replaced by its source, so desired and current compare source to source;
+a column changed outside ruin no longer matches and shows as drift. On top of that, both sides
+are compared through `Dialect::normalize_check`, so a database adopted without a record
+(`ruin init --from-db`, `ruin dump`) plans clean against its own dump.
+
+## Planning
+
+- **Add**: `ADD COLUMN ... GENERATED ALWAYS AS (expr) STORED|VIRTUAL`.
+  - A **stored** column added to an existing table computes the expression for every row: a
+    `table rewrite` hazard says so ("computes price * qty for every existing row"). Postgres
+    rewrites under `ACCESS EXCLUSIVE`, MySQL copies the table, and SQLite cannot add a stored
+    column in place at all, so it rebuilds the table (whose own hazard says so).
+  - A **virtual** column is metadata only: MySQL adds it instantly, SQLite in place, Postgres 18
+    without a rewrite.
+  - `null = false`: `may fail` if the expression is NULL for an existing row.
+- **Drop**: `DROP COLUMN`. Not DATA LOSS: the values are computed from the rest of the row, so
+  nothing is lost that re-adding the column would not bring back. `--apply-non-destructive`
+  does not defer it.
+- **Change**: any change to a generated column (its expression after normalization, stored vs.
+  virtual, type, nullability), and a column turning generated or plain, is a **drop and re-add**
+  (`± replace column`). Postgres 17's `SET EXPRESSION` and MySQL's `MODIFY` could change some of
+  these in place, but drop-and-add is one rule on every engine, loses nothing for a generated
+  column, and engines restrict in-place changes differently. What uses the column is carried
+  across: indexes, unique constraints, checks and foreign keys on it are dropped first and
+  created again after (the engine drops them with the column), and views reading it are
+  recreated (as for any dropped column). A plain column turning generated loses its stored
+  values, which is DATA LOSS as any column drop: `--apply-non-destructive` keeps it plain and
+  lists it as deferred.
+- **Ordering**: a generated column is added after the columns its expression reads are added or
+  changed, and dropped before they are dropped or changed. A column whose type changes while a
+  generated column reads it gets the generated column replaced around the change (Postgres
+  refuses `ALTER COLUMN TYPE` on a column a generated column uses).
+- **Renames**: `RENAME COLUMN` rewrites generation expressions on every engine that allows the
+  rename; ruin mirrors that on the current schema (as for checks and index expressions), so a
+  rename does not churn the generated column. MySQL refuses to rename a column a generated column
+  reads, so there the generated column is dropped before the rename and added back after (like
+  checks there).
+- **SQLite rebuilds** create the new table with the generated columns and copy only the plain
+  columns: stored columns are recomputed as the rows go in.
+
+## Adoption
+
+`ruin dump` and `ruin init --from-db` write `generated = sql("...")` (and `virtual = true`) with
+the engine's rendering, which plans clean against the database it came from (`dump --check`).
+The `ignore` entries `dump` used to write for generated columns are gone; other column quirks
+(domains, collations, MySQL invisible columns) are still refused as before.
+
+## Testing
+
+- Fixture `generated_columns` on every engine: a stored NOT NULL column added to a table with
+  rows (computed for existing rows), an expression change (drop and re-add, carrying its index),
+  a column turning generated, a dropped generated column, and a rename of a column a dropped
+  generated column read. Virtual columns in `to.sqlite.hcl` and `to.mysql.hcl`.
+- Adoption on every engine (`generated_columns_round_trip`): a table with stored and virtual
+  columns (virtual on Postgres 18 only) made by hand dumps to files that plan clean; files
+  written by hand then change an expression, apply, and plan clean through the `_ruin_meta`
+  record. `generated_columns_are_validated` covers the refusals; a CLI test adopts a SQLite
+  database with `init --from-db` (including SQLite's short `AS (...)` form) and applies a change.
+- Unit tests: the diff (replace, carried index, retype of a column it reads, a respelled
+  expression is no change), the record, HCL parsing and writing, Postgres version checks.
+- ruin-sim: an `AddGeneratedColumn` edit (`<int column> + n`, stored or, where the engine has
+  them, virtual). The model computes its values when comparing rows; drops, renames and widenings
+  of the column it reads happen around it.
+
+## Not yet
+
+- In-place expression changes (Postgres 17 `ALTER COLUMN ... SET EXPRESSION`, MySQL `MODIFY`
+  for virtual columns) as an optimization of the drop and re-add.
+- Turning a column generated without losing what it stored (a lifecycle "materialise" step).
+- Cross-table derivations: a generated column reads its own row only.

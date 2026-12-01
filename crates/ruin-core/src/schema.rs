@@ -562,6 +562,31 @@ pub struct Column {
     /// Previous names, newest last (desired-state only, like `Table::renamed_from`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renamed_from: Vec<String>,
+    /// A generated (computed) column: its expression, and whether it is stored. `default` and
+    /// `identity` are then unset. See docs/design/generated-columns.md.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated: Option<Generated>,
+}
+
+/// How a generated column is computed. `expr` is SQL text over the row's other columns, compared
+/// after normalization and `_ruin_meta` reconciliation, as check expressions are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Generated {
+    pub expr: String,
+    /// Computed on write and stored (`STORED`), rather than computed on read (`VIRTUAL`).
+    pub stored: bool,
+}
+
+impl Generated {
+    /// `STORED` or `VIRTUAL`.
+    pub fn keyword(&self) -> &'static str {
+        if self.stored { "STORED" } else { "VIRTUAL" }
+    }
+
+    /// For plan output: `generated (price * qty) stored`.
+    pub fn describe(&self) -> String {
+        format!("generated ({}) {}", self.expr, self.keyword().to_ascii_lowercase())
+    }
 }
 
 impl Column {
@@ -574,7 +599,18 @@ impl Column {
             default: None,
             identity: false,
             renamed_from: Vec::new(),
+            generated: None,
         }
+    }
+
+    /// Whether the column's value is computed by the engine.
+    pub fn is_generated(&self) -> bool {
+        self.generated.is_some()
+    }
+
+    /// Whether the column is computed and stored: adding it computes every existing row.
+    pub fn is_stored_generated(&self) -> bool {
+        self.generated.as_ref().is_some_and(|g| g.stored)
     }
 }
 

@@ -1,0 +1,83 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
+---
+#0 - drop index order_lines_doubled_idx on order_lines
+      lock: ALGORITHM=INPLACE on order_lines: reads and writes wait, briefly
+#1 - drop column order_lines.legacy_total  (after #0)
+      lock: ALGORITHM=INSTANT on order_lines: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+#2 ~ rename column order_lines.qty -> quantity  (after #1)
+      lock: ALGORITHM=INPLACE on order_lines: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
+#3 + add column order_lines.total  (after #2)
+      total int generated (price * quantity) stored not null
+      ! table rewrite: order_lines.total: a stored generated column computes price * quantity for every existing row, rewriting the table
+      ! may fail: order_lines.total is NOT NULL: fails if its expression is NULL for an existing row
+      lock: ALGORITHM=COPY, LOCK=SHARED on order_lines: writes wait while it rewrites order_lines (time grows with the table)
+#4 + add column order_lines.label_length  (after #2)
+      label_length int generated (char_length(label)) virtual
+      lock: ALGORITHM=INSTANT on order_lines: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+#5 - drop column order_lines.note  (after #2, #0)
+      ! DATA LOSS: drops column order_lines.note
+      lock: ALGORITHM=INSTANT on order_lines: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+#6 + add column order_lines.note  (after #2, #5)
+      note varchar(50) generated (lower(label)) stored
+      ! table rewrite: order_lines.note: a stored generated column computes lower(label) for every existing row, rewriting the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on order_lines: writes wait while it rewrites order_lines (time grows with the table)
+#7 - drop column order_lines.doubled  (after #2, #0)
+      lock: ALGORITHM=INSTANT on order_lines: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+#8 + add column order_lines.doubled  (after #2, #7)
+      doubled int generated (price * 3) stored
+      ! table rewrite: order_lines.doubled: a stored generated column computes price * 3 for every existing row, rewriting the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on order_lines: writes wait while it rewrites order_lines (time grows with the table)
+#9 + create index order_lines_doubled_idx on order_lines (doubled)  (after #2, #6, #8, #3, #4, #0)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on order_lines: reads and writes continue while it builds an index on order_lines (time grows with the table)
+
+Linked steps:
+  recreate index order_lines_doubled_idx on order_lines (#0, #9)
+      dropped and created again unchanged, around other changes to its table
+  replace column order_lines.note (#5, #6)
+      the column turns generated: it is dropped, with its values, and added again as generated
+  replace column order_lines.doubled (#7, #8)
+      a generated column changes by being dropped and added again; its values are computed, so nothing is lost
+
+Plan: 2 to add, 1 to change, 3 to replace, 1 to destroy.
+
+-- #0
+-- lock: ALGORITHM=INPLACE on order_lines: reads and writes wait, briefly
+DROP INDEX `order_lines_doubled_idx` ON `order_lines`;
+
+-- #1
+-- lock: ALGORITHM=INSTANT on order_lines: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+ALTER TABLE `order_lines` DROP COLUMN `legacy_total`;
+
+-- #2
+-- lock: ALGORITHM=INPLACE on order_lines: reads and writes wait, briefly; INSTANT unless a foreign key uses the column
+ALTER TABLE `order_lines` RENAME COLUMN `qty` TO `quantity`;
+
+-- #3
+-- lock: ALGORITHM=COPY, LOCK=SHARED on order_lines: writes wait while it rewrites order_lines (time grows with the table)
+ALTER TABLE `order_lines` ADD COLUMN `total` INT GENERATED ALWAYS AS (price * quantity) STORED NOT NULL;
+
+-- #4
+-- lock: ALGORITHM=INSTANT on order_lines: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+ALTER TABLE `order_lines` ADD COLUMN `label_length` INT GENERATED ALWAYS AS (char_length(label)) VIRTUAL;
+
+-- #5
+-- lock: ALGORITHM=INSTANT on order_lines: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+ALTER TABLE `order_lines` DROP COLUMN `note`;
+
+-- #6
+-- lock: ALGORITHM=COPY, LOCK=SHARED on order_lines: writes wait while it rewrites order_lines (time grows with the table)
+ALTER TABLE `order_lines` ADD COLUMN `note` VARCHAR(50) GENERATED ALWAYS AS (lower(label)) STORED;
+
+-- #7
+-- lock: ALGORITHM=INSTANT on order_lines: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+ALTER TABLE `order_lines` DROP COLUMN `doubled`;
+
+-- #8
+-- lock: ALGORITHM=COPY, LOCK=SHARED on order_lines: writes wait while it rewrites order_lines (time grows with the table)
+ALTER TABLE `order_lines` ADD COLUMN `doubled` INT GENERATED ALWAYS AS (price * 3) STORED;
+
+-- #9
+-- lock: ALGORITHM=INPLACE, LOCK=NONE on order_lines: reads and writes continue while it builds an index on order_lines (time grows with the table)
+CREATE INDEX `order_lines_doubled_idx` ON `order_lines` (`doubled`);

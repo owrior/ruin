@@ -1,7 +1,7 @@
 //! Reads the connection's `current_schema()` from `pg_catalog`.
 //!
 //! What ruin does not model is recorded in [`Schema::unmanaged`], naming the object and the
-//! property, rather than silently dropped or misread: generated columns, domain-typed columns,
+//! property, rather than silently dropped or misread: domain-typed columns,
 //! partitioned, inherited and unlogged tables, indexes using an access method from an extension
 //! (`bloom`, `rum`, ...), unique constraints with `INCLUDE` or `NULLS NOT DISTINCT` (unique
 //! indexes can have both), deferrable constraints, `MATCH FULL` foreign keys, foreign keys to
@@ -27,8 +27,8 @@ use std::collections::BTreeMap;
 use indexmap::IndexMap;
 use postgres::Client;
 use ruin_core::schema::{
-    Check, Column, Enum, ForeignKey, Index, IndexKey, IndexMethod, NullsOrder, PrimaryKey, ReferentialAction,
-    Schema, Table, Unique, View,
+    Check, Column, Enum, ForeignKey, Generated, Index, IndexKey, IndexMethod, NullsOrder, PrimaryKey,
+    ReferentialAction, Schema, Table, Unique, View,
 };
 use ruin_core::sql::strip_wrapping_parens;
 use ruin_core::{Dialect, Error, LogicalType, ObjectKind, Result, Unmanaged, Version};
@@ -55,7 +55,8 @@ WHERE n.nspname = current_schema()
                   WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
 ORDER BY c.relname";
 
-/// `{generated}` is `a.attgenerated <> ''` on 12+ (where generated columns exist), else `false`.
+/// `{generated}` is `a.attgenerated` on 12+ (where generated columns exist: `s` stored, `v`
+/// virtual on 18+), else `''`. A generated column's expression is in `pg_attrdef`, like a default.
 /// `serial` is true for a `nextval()` default on the sequence the column owns.
 const COLUMNS: &str = r"
 SELECT a.attname::text,
@@ -289,7 +290,7 @@ fn catalog_sql(sql: &str, version: Version) -> String {
     let since = |major, new: &'static str, old: &'static str| {
         if version >= Version::new(major, 0, 0) { new } else { old }
     };
-    sql.replace("{generated}", since(12, "a.attgenerated <> ''", "false"))
+    sql.replace("{generated}", since(12, "a.attgenerated::text", "''::text"))
         .replace("{key_atts}", since(11, "ix.indnkeyatts", "ix.indnatts"))
         .replace("{nulls_not_distinct}", since(15, "coalesce(ix.indnullsnotdistinct, false)", "false"))
         .replace("{set_cols}", since(15, "c.confdelsetcols IS NOT NULL", "false"))
@@ -382,10 +383,7 @@ fn introspect_table(
         let column = |what: String| {
             unmodelled(ObjectKind::Column, Some(name), &col, what).with_columns(vec![col.clone()])
         };
-        if row.get::<_, bool>(5) {
-            refused.push(column("is a generated column".into()));
-            continue;
-        }
+        let generated: String = row.get(5);
         if let Some(domain) = row.get::<_, Option<String>>(6) {
             refused.push(column(format!("has the domain type {domain}")));
             continue;
@@ -393,12 +391,24 @@ fn introspect_table(
         let ty: String = row.get(1);
         let not_null: bool = row.get(2);
         let serial: bool = row.get(7);
+        let expr: Option<String> = row.get(3);
+        let generated = match (generated.as_str(), expr.as_deref()) {
+            ("", _) => None,
+            (kind, Some(expr)) => {
+                Some(Generated { expr: strip_wrapping_parens(expr).to_string(), stored: kind == "s" })
+            }
+            (_, None) => {
+                refused.push(column("is a generated column whose expression ruin could not read".into()));
+                continue;
+            }
+        };
         columns.insert(
             col.clone(),
             Column {
                 nullable: !not_null,
-                default: if serial { None } else { row.get(3) },
+                default: if serial || generated.is_some() { None } else { expr },
                 identity: row.get::<_, bool>(4) || serial,
+                generated,
                 ..Column::new(col, dialect.parse_native_type(&ty))
             },
         );

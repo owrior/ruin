@@ -6,7 +6,7 @@
 //!
 //! What ruin does not model is recorded in [`Schema::unmanaged`], naming the object, rather than
 //! misread: `MODIFY COLUMN` restates a whole column, so anything left out here would be silently
-//! dropped by the next alter. Planning refuses them unless an `ignore` rule covers them. That covers generated and invisible columns, column comments and
+//! dropped by the next alter. Planning refuses them unless an `ignore` rule covers them. That covers invisible columns, column comments and
 //! collations, and fulltext, spatial, prefix, descending and invisible indexes. Column types the
 //! neutral types cannot express exactly stay `native(...)`, and `ON UPDATE` is kept as part of
 //! the default.
@@ -17,8 +17,8 @@ use indexmap::IndexMap;
 use mysql::Conn;
 use mysql::prelude::Queryable;
 use ruin_core::schema::{
-    Check, Column, ForeignKey, Index, IndexKey, IndexMethod, PrimaryKey, ReferentialAction, Schema,
-    SyncTrigger, Table, Unique, View,
+    Check, Column, ForeignKey, Generated, Index, IndexKey, IndexMethod, PrimaryKey, ReferentialAction,
+    Schema, SyncTrigger, Table, Unique, View,
 };
 use ruin_core::sql::strip_wrapping_parens;
 use ruin_core::{Dialect, Error, ObjectKind, Result, Unmanaged};
@@ -91,21 +91,48 @@ fn introspect_table(
     table_collation: Option<&str>,
     refused: &mut Vec<Unmanaged>,
 ) -> Result<Table> {
-    type ColumnRow = (String, String, String, Option<String>, String, String, Option<String>, String);
-    let rows: Vec<ColumnRow> = conn
+    let rows: Vec<mysql::Row> = conn
         .exec(
             "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, DATA_TYPE, COLLATION_NAME, \
-                    COLUMN_COMMENT \
+                    COLUMN_COMMENT, GENERATION_EXPRESSION \
              FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
              ORDER BY ORDINAL_POSITION",
             (name,),
         )
         .map_err(my_err)?;
     let mut columns = IndexMap::new();
-    for (col, ty, nullable, default, extra, data_type, collation, comment) in rows {
+    for row in rows {
+        let get = |i: usize| -> Option<String> {
+            row.get_opt::<Option<String>, _>(i).and_then(|r| r.ok()).flatten()
+        };
+        let (col, ty, nullable, default, extra, data_type, collation, comment, generation) = (
+            get(0).unwrap_or_default(),
+            get(1).unwrap_or_default(),
+            get(2).unwrap_or_default(),
+            get(3),
+            get(4).unwrap_or_default(),
+            get(5).unwrap_or_default(),
+            get(6),
+            get(7).unwrap_or_default(),
+            get(8).filter(|g| !g.is_empty()),
+        );
         let extra_lower = extra.to_ascii_lowercase();
-        let quirk = if extra_lower.contains("generated") && !extra_lower.contains("default_generated") {
-            Some("is a generated column".to_string())
+        // `VIRTUAL GENERATED` or `STORED GENERATED` (`DEFAULT_GENERATED` marks an expression
+        // default).
+        let generated =
+            if extra_lower.contains("virtual generated") || extra_lower.contains("stored generated") {
+                generation.as_deref().map(|expr| Generated {
+                    expr: clean_check_clause(expr),
+                    stored: extra_lower.contains("stored generated"),
+                })
+            } else {
+                None
+            };
+        let quirk = if generated.is_none()
+            && extra_lower.contains("generated")
+            && !extra_lower.contains("default_generated")
+        {
+            Some("is a generated column whose expression ruin could not read".to_string())
         } else if extra_lower.contains("invisible") {
             Some("is an invisible column".to_string())
         } else if !comment.is_empty() {
@@ -120,6 +147,17 @@ fn introspect_table(
         };
         if let Some(what) = quirk {
             refused.push(unsupported(ObjectKind::Column, name, &col, what).with_columns(vec![col.clone()]));
+            continue;
+        }
+        if generated.is_some() {
+            columns.insert(
+                col.clone(),
+                Column {
+                    nullable: nullable == "YES",
+                    generated,
+                    ..Column::new(col, dialect.parse_native_type(&ty))
+                },
+            );
             continue;
         }
         // String literals are reported unquoted; expression defaults are marked DEFAULT_GENERATED.
