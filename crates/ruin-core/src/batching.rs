@@ -174,6 +174,15 @@ pub fn run(
                 let found = conn.rows(&select_keys(table, columns, after.as_deref(), *limit))?;
                 let Some(end) = found.last() else { break };
                 let last = literal(dialect, key, end, label)?;
+                // The engine compares keys differently from how they read back (a collation, a
+                // rounded float): walking on would repeat this batch forever.
+                if after.as_deref() == Some(last.as_str()) {
+                    return Err(Error::Database(format!(
+                        "{label}: the walk by key did not advance past {last} (step #{}); \
+                         the batches before it are committed",
+                        step.node
+                    )));
+                }
                 let n = conn.exec(&change_upto(&step.sql, range, after.as_deref(), &last))?;
                 changed += n;
                 batches += 1;
