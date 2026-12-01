@@ -65,6 +65,11 @@ pub enum LogicalOp {
         table: String,
         from: Option<PrimaryKey>,
         to: Option<PrimaryKey>,
+        /// Build the new key's index without blocking writes, then make it the key (Postgres
+        /// `CREATE UNIQUE INDEX CONCURRENTLY` + `ADD PRIMARY KEY USING INDEX`). Set by the
+        /// optimizer, as for `CreateIndex`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        concurrently: bool,
     },
     CreateIndex {
         table: String,
@@ -102,6 +107,9 @@ pub enum LogicalOp {
     AddUnique {
         table: String,
         unique: Unique,
+        /// As for `SetPrimaryKey` (`ADD CONSTRAINT ... UNIQUE USING INDEX`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        concurrently: bool,
     },
     DropUnique {
         table: String,
@@ -431,7 +439,9 @@ impl LogicalOp {
             LogicalOp::CreateVirtualTable { vt } => Some((true, format!("virtual table {}", vt.name))),
             LogicalOp::DropVirtualTable { vt } => Some((false, format!("virtual table {}", vt.name))),
             LogicalOp::AddCheck { table, check, .. } => Some((true, format!("check {table}.{}", check.name))),
-            LogicalOp::AddUnique { table, unique } => Some((true, format!("unique {table}.{}", unique.name))),
+            LogicalOp::AddUnique { table, unique, .. } => {
+                Some((true, format!("unique {table}.{}", unique.name)))
+            }
             LogicalOp::DropUnique { table, unique } => {
                 Some((false, format!("unique {table}.{}", unique.name)))
             }
@@ -634,7 +644,7 @@ impl LogicalOp {
                 })],
                 Action::Verify => Vec::new(),
             },
-            LogicalOp::AddUnique { table, unique } => vec![Hazard::MayFail(format!(
+            LogicalOp::AddUnique { table, unique, .. } => vec![Hazard::MayFail(format!(
                 "{table}: fails if existing rows have duplicate ({})",
                 unique.columns.join(", ")
             ))],
@@ -1049,9 +1059,10 @@ impl LogicalOp {
                 let verb = if *widening { "widen" } else { "replace" };
                 (format!("{verb} check {} on {table}", to.name), lines)
             }
-            LogicalOp::AddUnique { table, unique } => {
-                (format!("add unique {} on {table} ({})", unique.name, unique.columns.join(", ")), Vec::new())
-            }
+            LogicalOp::AddUnique { table, unique, concurrently } => (
+                format!("add unique {} on {table} ({})", unique.name, unique.columns.join(", ")),
+                if *concurrently { vec![INDEX_BUILT_CONCURRENTLY.into()] } else { Vec::new() },
+            ),
             LogicalOp::DropUnique { table, unique } => {
                 (format!("drop unique {} on {table}", unique.name), Vec::new())
             }
@@ -1070,8 +1081,12 @@ impl LogicalOp {
             LogicalOp::AlterColumn { table, from, to } => {
                 (format!("alter column {table}.{}", to.name), column_changes(from, to))
             }
-            LogicalOp::SetPrimaryKey { table, from, to } => {
-                (format!("set primary key on {table}"), vec![format!("{} -> {}", pk_text(from), pk_text(to))])
+            LogicalOp::SetPrimaryKey { table, from, to, concurrently } => {
+                let mut lines = vec![format!("{} -> {}", pk_text(from), pk_text(to))];
+                if *concurrently {
+                    lines.push(INDEX_BUILT_CONCURRENTLY.into());
+                }
+                (format!("set primary key on {table}"), lines)
             }
             LogicalOp::CreateIndex { table, index, concurrently } => (
                 format!(
@@ -1177,6 +1192,10 @@ impl LogicalOp {
 /// Plan detail for constraints added `NOT VALID` and validated afterwards.
 const VALIDATED_SEPARATELY: &str =
     "existing rows validated afterwards, without blocking writes (outside the plan's transaction)";
+
+/// Plan detail for unique constraints and primary keys made from an index built concurrently.
+const INDEX_BUILT_CONCURRENTLY: &str =
+    "its index built concurrently first, without blocking writes (outside the plan's transaction)";
 
 fn login_line(login: bool) -> String {
     if login { "login (no password: set one outside ruin)".into() } else { "no login".into() }

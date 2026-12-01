@@ -13,8 +13,10 @@ expression: "$crate :: replaces_carries_constraints(& mut * db)"
       concurrently, without blocking writes
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
 #3 + add unique users_email_address_key on users (email_address)  (after #0, #1)  [er]
+      its index built concurrently first, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows have duplicate (email_address)
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it builds an index on users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #4 + add check email_address_has_at on users  (after #0, #1)  [er]
       email_address LIKE '%@%'
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
@@ -39,6 +41,8 @@ Linked steps:
       the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
   create index users_team_email_address_idx on users (team, email_address) (#2)
       built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
+  add unique users_email_address_key on users (email_address) (#3)
+      its unique index is built CONCURRENTLY, outside a transaction (an INVALID one left by a failed build is dropped first), then becomes the constraint with ADD CONSTRAINT ... USING INDEX, a catalog change
   add check email_address_has_at on users (#4)
       added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
   add foreign key users_email_address_fk on users(email_address) -> allowed(addr) (#5)
@@ -66,7 +70,8 @@ Plan: 6 to add, 2 to change, 0 to destroy.
 #7 ~ alter column users.email_address  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
 #8 - drop column users.email  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       ! DATA LOSS: drops column users.email
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
@@ -81,6 +86,8 @@ Linked steps:
       the old structures go and the new ones are tightened, now that no app version uses the old ones
   replace foreign key invites_user_fk on invites (#1, #9)
       its definition changed: a foreign key can't be altered, so it is dropped and added again
+  alter column users.email_address (#7)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
   add foreign key invites_user_fk on invites(user_email) -> users(email_address) (#9)
       added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 

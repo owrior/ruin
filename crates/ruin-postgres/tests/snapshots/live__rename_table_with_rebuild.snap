@@ -13,18 +13,18 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (rename_table_with_reb
 #4 ~ alter column organizations.name  (after #2, #3, #1)
       set not null
       ! may fail: organizations.name: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on organizations: reads and writes wait while it scans organizations (time grows with the table)
+      lock: ACCESS EXCLUSIVE on organizations: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on organizations: reads and writes continue while it scans organizations (time grows with the table)
 #5 + create view org_names  (after #2, #3, #4, #1)
       SELECT org_key, name FROM organizations
 
 Linked steps:
   replace view org_names (#1, #5)
       its query changed: dropped and created again
+  alter column organizations.name (#4)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
 
 Plan: 0 to add, 4 to change, 1 to replace, 0 to destroy.
-
-Locks held until their transaction commits:
-  #0-#5 share a transaction: ACCESS EXCLUSIVE on members (from #0; reads and writes wait), ACCESS EXCLUSIVE on org_names (from #1; reads and writes wait) and ACCESS EXCLUSIVE on orgs (from #2; reads and writes wait) are held while #4 scans organizations
 
 -- #0
 ALTER TABLE "members" RENAME COLUMN "org_id" TO "organization_id";
@@ -39,7 +39,15 @@ ALTER TABLE "orgs" RENAME TO "organizations";
 ALTER TABLE "organizations" RENAME COLUMN "id" TO "org_key";
 
 -- #4
+ALTER TABLE "organizations" DROP CONSTRAINT IF EXISTS "organizations_name__ruin_not_null";
+ALTER TABLE "organizations" ADD CONSTRAINT "organizations_name__ruin_not_null" CHECK ("name" IS NOT NULL) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "organizations" VALIDATE CONSTRAINT "organizations_name__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "organizations" DROP CONSTRAINT "organizations_name__ruin_not_null"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"organizations"'::regclass AND conname = 'organizations_name__ruin_not_null';
 ALTER TABLE "organizations" ALTER COLUMN "name" SET NOT NULL;
+ALTER TABLE "organizations" DROP CONSTRAINT "organizations_name__ruin_not_null";
 
 -- #5
 CREATE VIEW "org_names" AS SELECT org_key, name FROM organizations;

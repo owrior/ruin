@@ -4,17 +4,27 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (primary_key_column_le
 ---
 #0 ~ set primary key on codes
       (id, region) -> (id)
-      lock: ACCESS EXCLUSIVE on codes: reads and writes wait while it builds an index on codes (time grows with the table)
+      its index built concurrently first, without blocking writes (outside the plan's transaction)
+      lock: SHARE UPDATE EXCLUSIVE on codes: reads and writes continue while it builds an index on codes (time grows with the table); first waits for transactions already using the table, then reads it twice
+      lock: ACCESS EXCLUSIVE on codes: reads and writes wait, briefly
 #1 ~ alter column codes.region  (after #0)
       type varchar(16) -> text
       drop not null
       lock: ACCESS EXCLUSIVE on codes: reads and writes wait, briefly
 
+Linked steps:
+  set primary key on codes (#0)
+      the new key's unique index is built CONCURRENTLY under a temporary name, outside a transaction, then in one transaction the old key is dropped and it becomes the key with ADD CONSTRAINT ... PRIMARY KEY USING INDEX, a catalog change
+
 Plan: 0 to add, 2 to change, 0 to destroy.
 
 -- #0
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "codes__ruin_pkey";
+-- (runs outside transaction)
+CREATE UNIQUE INDEX CONCURRENTLY "codes__ruin_pkey" ON "codes" ("id");
 DO $ruin$ BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', 'codes', conname) FROM pg_constraint WHERE conrelid = '"codes"'::regclass AND contype = 'p'); END $ruin$;
-ALTER TABLE "codes" ADD PRIMARY KEY ("id");
+ALTER TABLE "codes" ADD CONSTRAINT "codes_pkey" PRIMARY KEY USING INDEX "codes__ruin_pkey";
 
 -- #1
 ALTER TABLE "codes" ALTER COLUMN "region" TYPE text USING "region"::text;

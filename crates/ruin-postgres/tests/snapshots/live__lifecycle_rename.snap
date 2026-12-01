@@ -25,8 +25,10 @@ CREATE TABLE "users" (
       email_address varchar(255)
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #2 + add unique users_email_address_key on users (email_address)  (after #0, #1)  [email_rename]
+      its index built concurrently first, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows have duplicate (email_address)
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it builds an index on users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #3 ~ backfill users.email_address  (after #1)  [email_rename]
       from email, where email_address is null, 1000 rows at a time
       lock: ROW EXCLUSIVE on users: writes to those rows wait while it changes rows of users; one batch at a time, each committed on its own
@@ -34,6 +36,8 @@ CREATE TABLE "users" (
 Linked steps:
   lifecycle email_rename: off -> expand (#0, #1, #2, #3)
       the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+  add unique users_email_address_key on users (email_address) (#2)
+      its unique index is built CONCURRENTLY, outside a transaction (an INVALID one left by a failed build is dropped first), then becomes the constraint with ADD CONSTRAINT ... USING INDEX, a catalog change
 
 Plan: 2 to add, 2 to change, 0 to destroy.
 
@@ -44,7 +48,11 @@ ALTER TABLE "users" ALTER COLUMN "email" DROP NOT NULL;
 ALTER TABLE "users" ADD COLUMN "email_address" varchar(255);
 
 -- #2
-ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE ("email_address");
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "users_email_address_key";
+-- (runs outside transaction)
+CREATE UNIQUE INDEX CONCURRENTLY "users_email_address_key" ON "users" ("email_address");
+ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE USING INDEX "users_email_address_key";
 
 -- #3
 -- (repeated until no rows change)
@@ -72,7 +80,8 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
 #2 ~ alter column users.email_address  (after #1, #0)  [email_rename]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
 #3 - drop column users.email  (after #1, #0)  [email_rename]
       ! DATA LOSS: drops column users.email
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
@@ -80,6 +89,8 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
 Linked steps:
   lifecycle email_rename: migrate -> contract (#0, #1, #2, #3)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
+  alter column users.email_address (#2)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
 
 Plan: 0 to add, 1 to change, 2 to destroy.
 
@@ -91,7 +102,15 @@ SELECT count(*) FROM "users" WHERE "email_address" IS NULL;
 ALTER TABLE "users" DROP CONSTRAINT "users_email_key";
 
 -- #2
+ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_email_address__ruin_not_null";
+ALTER TABLE "users" ADD CONSTRAINT "users_email_address__ruin_not_null" CHECK ("email_address" IS NOT NULL) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_email_address__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_email_address__ruin_not_null';
 ALTER TABLE "users" ALTER COLUMN "email_address" SET NOT NULL;
+ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null";
 
 -- #3
 ALTER TABLE "users" DROP COLUMN "email";

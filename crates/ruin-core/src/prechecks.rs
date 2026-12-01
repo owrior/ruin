@@ -482,7 +482,7 @@ fn candidates(op: &LogicalOp, dialect: &dyn Dialect) -> Vec<(String, Candidate)>
         shape: None,
     };
     let (table, found): (&str, Vec<Candidate>) = match op {
-        LogicalOp::AddUnique { table, unique: u } => (table, vec![unique("unique", &u.name, &u.columns)]),
+        LogicalOp::AddUnique { table, unique: u, .. } => (table, vec![unique("unique", &u.name, &u.columns)]),
         LogicalOp::CreateIndex { table, index, .. } if index.unique => (table, vec![unique_index(index)]),
         LogicalOp::SetPrimaryKey { table, to: Some(pk), .. } => (table, vec![primary_key(&pk.columns)]),
         LogicalOp::AddForeignKey { table, fk, .. } => (table, vec![Candidate::ForeignKey(fk.clone())]),
@@ -1012,6 +1012,7 @@ mod tests {
             LogicalOp::AddUnique {
                 table: "users".into(),
                 unique: Unique { name: "users_email_key".into(), columns: vec!["email".into()] },
+                concurrently: false,
             },
             LogicalOp::AddCheck {
                 table: "users".into(),
@@ -1098,6 +1099,7 @@ mod tests {
             LogicalOp::AddUnique {
                 table: "fresh".into(),
                 unique: Unique { name: "u2".into(), columns: vec!["b".into()] },
+                concurrently: false,
             },
             LogicalOp::ReplaceCheck {
                 table: "users".into(),

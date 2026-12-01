@@ -906,3 +906,95 @@ table "t" {
     ruin_testkit::apply_converged(&mut *db, &parsed(&nnd), &PlanOptions::default());
     assert!(db.execute_script("INSERT INTO t (id, code) VALUES (9, NULL), (10, NULL)").is_err());
 }
+
+/// `t (id, n)` with `n` nullable or not, and optionally a unique constraint on `n`.
+fn lock_safety_schema(n_null: bool, unique: bool) -> Schema {
+    let null = if n_null { "" } else { "\n    null = false" };
+    let unique = if unique { "\n  unique \"t_n_key\" {\n    columns = [column.n]\n  }" } else { "" };
+    ruin_hcl::parse_str(&format!(
+        "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{\n    type = text{null}\n  }}{unique}\n  \
+         primary_key {{ columns = [column.id] }}\n}}\n"
+    ))
+    .unwrap()
+}
+
+/// NOT NULL goes in through a check validated without blocking writes: NULLs make the apply
+/// fail with nothing left behind; filled, it applies and leaves no check. A check left by an
+/// apply stopped after its validation is dropped by the next.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn not_null_through_a_validated_check() {
+    use ruin_core::{PlanOptions, plan};
+    let mut db = fresh_db();
+    ruin_testkit::apply_converged(&mut *db, &lock_safety_schema(true, false), &PlanOptions::default());
+    db.execute_script("INSERT INTO t VALUES (1, 'a'), (2, NULL)").unwrap();
+    let desired = lock_safety_schema(false, false);
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let not_valid_scan = db.dialect().version() >= ruin_core::Version::new(12, 0, 0);
+    assert_eq!(p.physical.to_sql().contains("t_n__ruin_not_null"), not_valid_scan);
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    let leftovers = "SELECT count(*) FROM pg_constraint WHERE conname LIKE '%ruin_not_null'";
+    if not_valid_scan {
+        assert!(err.contains("t.n holds NULLs"), "{err}");
+    }
+    assert_eq!(db.query_scalar(leftovers).unwrap().as_deref(), Some("0"));
+
+    db.execute_script("UPDATE t SET n = 'b' WHERE id = 2").unwrap();
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+    assert_eq!(db.query_scalar(leftovers).unwrap().as_deref(), Some("0"));
+
+    // Stopped after the validation: the validated check shows, and goes.
+    ruin_testkit::apply_converged(&mut *db, &lock_safety_schema(true, false), &PlanOptions::default());
+    db.execute_script("ALTER TABLE t ADD CONSTRAINT t_n__ruin_not_null CHECK (n IS NOT NULL)").unwrap();
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+    assert_eq!(db.query_scalar(leftovers).unwrap().as_deref(), Some("0"));
+}
+
+/// Unique constraints and primary keys on existing tables are made from an index built
+/// concurrently; duplicates fail the build and leave nothing the next apply trips over, and an
+/// index left by an apply stopped after its build is dropped first.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn unique_and_primary_key_from_concurrent_indexes() {
+    use ruin_core::{PlanOptions, plan};
+    let mut db = fresh_db();
+    let schema = |pk: &str, unique: bool| {
+        let unique = if unique { "\n  unique \"t_n_key\" {\n    columns = [column.n]\n  }" } else { "" };
+        ruin_hcl::parse_str(&format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{\n    type = text\n    null = false\n  \
+             }}{unique}\n  primary_key {{ columns = [{pk}] }}\n}}\n"
+        ))
+        .unwrap()
+    };
+    ruin_testkit::apply_converged(&mut *db, &schema("column.id", false), &PlanOptions::default());
+    db.execute_script("INSERT INTO t VALUES (1, 'a'), (2, 'a')").unwrap();
+
+    // Duplicates (pre-checks skipped): the build fails, the apply with it.
+    let desired = schema("column.id", true);
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(p.physical.to_sql().contains("UNIQUE USING INDEX"), "{}", p.physical.to_sql());
+    assert!(ruin_core::state::apply(&mut *db, &p).is_err());
+    db.execute_script("UPDATE t SET n = 'b' WHERE id = 2").unwrap();
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+    let constraint = "SELECT contype FROM pg_constraint WHERE conname = 't_n_key'";
+    assert_eq!(db.query_scalar(constraint).unwrap().as_deref(), Some("u"));
+
+    // The key moves to (id, n), keeping Postgres' name for it.
+    let p = ruin_testkit::apply_converged(
+        &mut *db,
+        &schema("column.id, column.n", true),
+        &PlanOptions::default(),
+    );
+    assert!(p.physical.to_sql().contains("PRIMARY KEY USING INDEX"), "{}", p.physical.to_sql());
+    let key = "SELECT conname FROM pg_constraint WHERE contype = 'p' AND conrelid = 't'::regclass";
+    assert_eq!(db.query_scalar(key).unwrap().as_deref(), Some("t_pkey"));
+
+    // Stopped after the builds: the indexes show, and go before they are built again.
+    ruin_testkit::apply_converged(&mut *db, &schema("column.id", false), &PlanOptions::default());
+    db.execute_script("CREATE UNIQUE INDEX t__ruin_pkey ON t (id, n); CREATE UNIQUE INDEX t_n_key ON t (n)")
+        .unwrap();
+    ruin_testkit::apply_converged(&mut *db, &schema("column.id, column.n", true), &PlanOptions::default());
+    assert_eq!(db.query_scalar(constraint).unwrap().as_deref(), Some("u"));
+}

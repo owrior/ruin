@@ -15,10 +15,13 @@ Plan: 0 to add, 1 to change, 0 to destroy.
 #1 ~ alter column posts.status  (after #0)  [status_required]
       set not null
       ! may fail: posts.status: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it scans posts (time grows with the table)
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
 
 Linked steps:
   lifecycle status_required: migrate -> contract (#0, #1)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
+  alter column posts.status (#1)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
 
 Plan: 0 to add, 1 to change, 0 to destroy.

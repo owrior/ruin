@@ -63,11 +63,14 @@ enum Feature {
     /// `GRANT`/`REVOKE` on a table lock it (`ACCESS SHARE`, observed in `pg_locks`); before 18
     /// they only update the catalog.
     GrantLocksTable,
+    /// `SET NOT NULL` skips its scan when a validated `CHECK (c IS NOT NULL)` proves it.
+    NotNullFromCheck,
 }
 
 const FEATURES: FeatureTable<Feature> = FeatureTable(&[
     (Feature::FastColumnDefault, Version::new(11, 0, 0)),
     (Feature::ExecuteFunction, Version::new(11, 0, 0)),
+    (Feature::NotNullFromCheck, Version::new(12, 0, 0)),
     (Feature::InputIsValid, Version::new(16, 0, 0)),
     (Feature::GrantLocksTable, Version::new(18, 0, 0)),
 ]);
@@ -323,6 +326,51 @@ impl PostgresDialect {
         ]
     }
 
+    /// Builds the unique index a unique constraint or primary key is then made from (`ADD
+    /// CONSTRAINT ... USING INDEX`), concurrently, so writes continue while it reads the table:
+    /// as a concurrent `CreateIndex`, an INVALID index of the same name left by a failed build
+    /// (duplicates) is dropped first.
+    fn build_unique_index(&self, table: &str, name: &str, columns: &[String]) -> Vec<Statement> {
+        let index = ruin_core::schema::Index::on_columns(name, columns.to_vec(), true);
+        let create = LogicalOp::CreateIndex { table: table.into(), index, concurrently: true };
+        self.lower_op(&create).expect("a concurrent build lowers")
+    }
+
+    /// Whether making a column NOT NULL goes through a validated check (see
+    /// [`PostgresDialect::set_not_null_via_check`]): from 12, when nothing else about the column
+    /// changes but its default (`tighten`, a `replaces` contract). A type change keeps the plain
+    /// `SET NOT NULL` in its transaction: views over the column are dropped and recreated around
+    /// it, and the validation, outside the transaction, would leave them missing meanwhile.
+    fn not_null_via_check(&self, from: &Column, to: &Column) -> bool {
+        from.nullable
+            && !to.nullable
+            && self.supports(Feature::NotNullFromCheck)
+            && *from == Column { nullable: true, default: from.default.clone(), ..to.clone() }
+    }
+
+    /// `SET NOT NULL` without scanning under `ACCESS EXCLUSIVE`: a `CHECK (c IS NOT NULL)` is
+    /// added `NOT VALID` and validated without blocking writes (as
+    /// [`PostgresDialect::add_validated_separately`] adds any check), then `SET NOT NULL` finds
+    /// it and skips its scan (12+), and the check is dropped. NULLs make the validation drop the
+    /// check and the apply fail. The check's name is ruin's own (`<table>_<column>__ruin_not_null`):
+    /// one left by an apply stopped after the validation shows as a check to drop, and the next
+    /// apply drops it before anything else.
+    fn set_not_null_via_check(&self, table: &str, col: &str) -> Vec<Statement> {
+        let name = fit_identifier(&format!("{table}_{col}"), NOT_NULL_CHECK_SUFFIX);
+        let check = Check { name: name.clone(), expr: format!("{} IS NOT NULL", self.quote_ident(col)) };
+        let failure = format!(
+            "{table}.{col} holds NULLs, so it was not made NOT NULL. Fill them (or keep the column nullable) and \
+             apply again"
+        );
+        let mut out = self.add_validated_separately(table, &name, &self.check_clause(&check), None, failure);
+        out.push(
+            Statement::from(self.set_column_nullable(table, col, false))
+                .lock(exclusive(table, Duration::Brief).with_note("no scan: the validated check proves it")),
+        );
+        out.push(Statement::from(self.drop_check(table, &check)).lock(exclusive(table, Duration::Brief)));
+        out
+    }
+
     /// Every change to one column, ordered so each statement can succeed:
     ///
     /// - Removing identity also drops the default: a `serial` column reads as identity, and its
@@ -363,13 +411,16 @@ impl PostgresDialect {
             out.push(brief(self.set_column_default(table, col, to.default.as_deref())));
         }
         if from.nullable != to.nullable {
-            // Setting NOT NULL scans the table for NULLs (Postgres 12+ skips the scan when a
-            // validated check proves it; ruin doesn't add one).
-            let duration = if to.nullable { Duration::Brief } else { Duration::Scan };
-            out.push(
-                Statement::from(self.set_column_nullable(table, col, to.nullable))
-                    .lock(exclusive(table, duration)),
-            );
+            if self.not_null_via_check(from, to) {
+                out.extend(self.set_not_null_via_check(table, col));
+            } else {
+                // Setting NOT NULL scans the table for NULLs under its lock.
+                let duration = if to.nullable { Duration::Brief } else { Duration::Scan };
+                out.push(
+                    Statement::from(self.set_column_nullable(table, col, to.nullable))
+                        .lock(exclusive(table, duration)),
+                );
+            }
         }
         if !from.identity && to.identity {
             out.push(brief(format!("{} ADD {}", self.alter_column(table, col), self.identity_clause())));
@@ -571,8 +622,18 @@ impl Dialect for PostgresDialect {
             // The primary key keeps the name it was created with (renamed tables, adopted
             // databases, names Postgres truncated), so look it up rather than assume
             // `<table>_pkey`.
-            LogicalOp::SetPrimaryKey { table, from, to } => {
+            LogicalOp::SetPrimaryKey { table, from, to, concurrently } => {
                 let mut out = Vec::new();
+                // The new key's index is built first, beside the old key, under a name of ruin's
+                // own; `USING INDEX` renames it to the key's.
+                let built = match to {
+                    Some(pk) if *concurrently => {
+                        let index = fit_identifier(table, PKEY_INDEX_SUFFIX);
+                        out.extend(self.build_unique_index(table, &index, &pk.columns));
+                        Some(index)
+                    }
+                    _ => None,
+                };
                 if from.is_some() {
                     let body = format!(
                         "BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', {}, conname) \
@@ -586,13 +647,41 @@ impl Dialect for PostgresDialect {
                             .lock(exclusive(table, Duration::Brief)),
                     );
                 }
-                if let Some(pk) = to {
-                    let add =
-                        LogicalOp::SetPrimaryKey { table: table.clone(), from: None, to: Some(pk.clone()) };
-                    out.push(
-                        Statement::from(self.add_primary_key(table, &pk.columns)).locks(self.locks(&add)),
-                    );
+                match (to, built) {
+                    (Some(_), Some(index)) => out.push(
+                        Statement::from(format!(
+                            "ALTER TABLE {} ADD CONSTRAINT {} PRIMARY KEY USING INDEX {}",
+                            self.quote_ident(table),
+                            self.quote_ident(&fit_identifier(table, "_pkey")),
+                            self.quote_ident(&index)
+                        ))
+                        .lock(exclusive(table, Duration::Brief)),
+                    ),
+                    (Some(pk), None) => {
+                        let add = LogicalOp::SetPrimaryKey {
+                            table: table.clone(),
+                            from: None,
+                            to: Some(pk.clone()),
+                            concurrently: false,
+                        };
+                        out.push(
+                            Statement::from(self.add_primary_key(table, &pk.columns)).locks(self.locks(&add)),
+                        );
+                    }
+                    (None, _) => {}
                 }
+                Ok(out)
+            }
+            LogicalOp::AddUnique { table, unique, concurrently: true } => {
+                let mut out = self.build_unique_index(table, &unique.name, &unique.columns);
+                let name = self.quote_ident(&unique.name);
+                out.push(
+                    Statement::from(format!(
+                        "ALTER TABLE {} ADD CONSTRAINT {name} UNIQUE USING INDEX {name}",
+                        self.quote_ident(table)
+                    ))
+                    .lock(exclusive(table, Duration::Brief)),
+                );
                 Ok(out)
             }
             // ADD VALUE cannot be used by later statements in the same transaction (and before 12
@@ -941,18 +1030,38 @@ impl Dialect for PostgresDialect {
                  is dropped first"
                     .into(),
             ),
+            LogicalOp::AddUnique { concurrently: true, .. } => Some(
+                "its unique index is built CONCURRENTLY, outside a transaction (an INVALID one left by a failed \
+                 build is dropped first), then becomes the constraint with ADD CONSTRAINT ... USING INDEX, a \
+                 catalog change"
+                    .into(),
+            ),
+            LogicalOp::SetPrimaryKey { concurrently: true, from, .. } => Some(format!(
+                "the new key's unique index is built CONCURRENTLY under a temporary name, outside a transaction, \
+                 then {}becomes the key with ADD CONSTRAINT ... PRIMARY KEY USING INDEX, a catalog change",
+                if from.is_some() { "in one transaction the old key is dropped and it " } else { "" }
+            )),
             LogicalOp::RecreateEnum { .. } => Some(
                 "Postgres can't remove or reorder enum values: the type is renamed, the new one created, each column \
                  converted through text (defaults dropped and restored around it), then the old type dropped"
                     .into(),
             ),
-            LogicalOp::AlterColumn { from, to, .. }
-                if from.default.is_some() && !self.types_equivalent(&from.ty, &to.ty) =>
-            {
-                Some(
-                    "a default typed for the old type blocks the type change: it is dropped first and set again after"
-                        .into(),
-                )
+            LogicalOp::AlterColumn { from, to, .. } => {
+                let mut why = Vec::new();
+                if from.default.is_some() && !self.types_equivalent(&from.ty, &to.ty) {
+                    why.push(
+                        "a default typed for the old type blocks the type change: it is dropped first and set again \
+                         after",
+                    );
+                }
+                if self.not_null_via_check(from, to) {
+                    why.push(
+                        "NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without \
+                         blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the \
+                         check is dropped",
+                    );
+                }
+                (!why.is_empty()).then(|| why.join("; "))
             }
             _ => None,
         }
@@ -981,6 +1090,11 @@ impl Dialect for PostgresDialect {
 }
 
 const SHARE_ROW_EXCLUSIVE: &str = "SHARE ROW EXCLUSIVE";
+/// Ends the name of the check that makes a column NOT NULL without a scan (see
+/// `PostgresDialect::set_not_null_via_check`).
+const NOT_NULL_CHECK_SUFFIX: &str = "__ruin_not_null";
+/// Ends the name of the index a new primary key is built as before it becomes the key.
+const PKEY_INDEX_SUFFIX: &str = "__ruin_pkey";
 const SHARE_UPDATE_EXCLUSIVE: &str = "SHARE UPDATE EXCLUSIVE";
 
 /// `ACCESS EXCLUSIVE` on `table`: reads and writes wait.
@@ -1230,12 +1344,30 @@ mod tests {
         assert_eq!(durations(&d, &longer), [("ACCESS EXCLUSIVE".to_string(), Duration::Brief)]);
         let shorter = alter(column(varchar(20), None), column(varchar(5), None));
         assert_eq!(durations(&d, &shorter), [("ACCESS EXCLUSIVE".to_string(), Duration::Rewrite)]);
-        // SET NOT NULL scans.
+        // SET NOT NULL alone scans under ACCESS EXCLUSIVE; from 12 it goes through a check
+        // validated under SHARE UPDATE EXCLUSIVE instead, and SET NOT NULL is brief.
         let tighten = alter(
             column(LogicalType::Text, None),
             Column { nullable: false, ..column(LogicalType::Text, None) },
         );
-        assert_eq!(durations(&d, &tighten), [("ACCESS EXCLUSIVE".to_string(), Duration::Scan)]);
+        let ae = |d| ("ACCESS EXCLUSIVE".to_string(), d);
+        assert_eq!(
+            durations(&PostgresDialect::new(Version::new(11, 0, 0)).unwrap(), &tighten),
+            [ae(Duration::Scan)]
+        );
+        assert_eq!(
+            durations(&d, &tighten),
+            [
+                ae(Duration::Brief),
+                ae(Duration::Brief),
+                ("SHARE UPDATE EXCLUSIVE".to_string(), Duration::Scan),
+                ae(Duration::Brief),
+                ae(Duration::Brief),
+            ]
+        );
+        // With a type change it stays in the plan's transaction.
+        let retype = alter(column(varchar(5), None), Column { nullable: false, ..column(varchar(20), None) });
+        assert_eq!(durations(&d, &retype), [ae(Duration::Brief), ae(Duration::Scan)]);
     }
 
     #[test]

@@ -8,16 +8,23 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_drops_chil
       lock: ACCESS EXCLUSIVE on regions: reads and writes wait, briefly; its foreign keys' triggers there go too
 #1 ~ set primary key on regions  (after #0)
       (id) -> (id, code)
-      lock: ACCESS EXCLUSIVE on regions: reads and writes wait while it builds an index on regions (time grows with the table)
+      its index built concurrently first, without blocking writes (outside the plan's transaction)
+      lock: SHARE UPDATE EXCLUSIVE on regions: reads and writes continue while it builds an index on regions (time grows with the table); first waits for transactions already using the table, then reads it twice
+      lock: ACCESS EXCLUSIVE on regions: reads and writes wait, briefly
+
+Linked steps:
+  set primary key on regions (#1)
+      the new key's unique index is built CONCURRENTLY under a temporary name, outside a transaction, then in one transaction the old key is dropped and it becomes the key with ADD CONSTRAINT ... PRIMARY KEY USING INDEX, a catalog change
 
 Plan: 0 to add, 1 to change, 1 to destroy.
-
-Locks held until their transaction commits:
-  #0-#1 share a transaction: ACCESS EXCLUSIVE on offices (from #0; reads and writes wait) is held while #1 builds an index on regions
 
 -- #0
 DROP TABLE "offices";
 
 -- #1
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "regions__ruin_pkey";
+-- (runs outside transaction)
+CREATE UNIQUE INDEX CONCURRENTLY "regions__ruin_pkey" ON "regions" ("id", "code");
 DO $ruin$ BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', 'regions', conname) FROM pg_constraint WHERE conrelid = '"regions"'::regclass AND contype = 'p'); END $ruin$;
-ALTER TABLE "regions" ADD PRIMARY KEY ("id", "code");
+ALTER TABLE "regions" ADD CONSTRAINT "regions_pkey" PRIMARY KEY USING INDEX "regions__ruin_pkey";

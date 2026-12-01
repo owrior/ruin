@@ -7,7 +7,9 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_forei
       lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly; the key's triggers there go too
 #1 ~ set primary key on t  (after #0)
       (a) -> (a, b)
-      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it builds an index on t (time grows with the table)
+      its index built concurrently first, without blocking writes (outside the plan's transaction)
+      lock: SHARE UPDATE EXCLUSIVE on t: reads and writes continue while it builds an index on t (time grows with the table); first waits for transactions already using the table, then reads it twice
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 #2 ~ alter column tags.id
       type int -> bigint
       ! table rewrite: tags.id: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
@@ -19,8 +21,10 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_forei
       lock: ACCESS EXCLUSIVE on user_tags: reads and writes wait while it rewrites user_tags (time grows with the table)
       lock: ACCESS EXCLUSIVE on tags: reads and writes wait while it scans user_tags (time grows with the table); the foreign key is checked again
 #4 + add unique t_a_key on t (a)
+      its index built concurrently first, without blocking writes (outside the plan's transaction)
       ! may fail: t: fails if existing rows have duplicate (a)
-      lock: ACCESS EXCLUSIVE on t: reads and writes wait while it builds an index on t (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on t: reads and writes continue while it builds an index on t (time grows with the table); first waits for transactions already using the table, then reads it twice
+      lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
 #5 + add foreign key r_t_fk on r(a) -> t(a)  (after #1, #4)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on r: reads and writes wait, briefly
@@ -30,20 +34,28 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (key_change_with_forei
 Linked steps:
   recreate foreign key r_t_fk on r (#0, #1, #4, #5)
       a key a foreign key relies on can't change while the foreign key exists: it is dropped first and added again after
+  set primary key on t (#1)
+      the new key's unique index is built CONCURRENTLY under a temporary name, outside a transaction, then in one transaction the old key is dropped and it becomes the key with ADD CONSTRAINT ... PRIMARY KEY USING INDEX, a catalog change
+  add unique t_a_key on t (a) (#4)
+      its unique index is built CONCURRENTLY, outside a transaction (an INVALID one left by a failed build is dropped first), then becomes the constraint with ADD CONSTRAINT ... USING INDEX, a catalog change
   add foreign key r_t_fk on r(a) -> t(a) (#5)
       added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 1 to add, 3 to change, 1 to replace, 0 to destroy.
 
 Locks held until their transaction commits:
-  #0-#5 share a transaction: ACCESS EXCLUSIVE on r (from #0; reads and writes wait), ACCESS EXCLUSIVE on t (from #0; reads and writes wait), ACCESS EXCLUSIVE on tags (from #2; reads and writes wait) and ACCESS EXCLUSIVE on user_tags (from #2; reads and writes wait) are held while #1 builds an index on t, #2 rewrites tags, #3 rewrites user_tags and #4 builds an index on t
+  #1-#3 share a transaction: ACCESS EXCLUSIVE on t (from #1; reads and writes wait) is held while #2 rewrites tags and #3 rewrites user_tags
 
 -- #0
 ALTER TABLE "r" DROP CONSTRAINT "r_t_fk";
 
 -- #1
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "t__ruin_pkey";
+-- (runs outside transaction)
+CREATE UNIQUE INDEX CONCURRENTLY "t__ruin_pkey" ON "t" ("a", "b");
 DO $ruin$ BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', 't', conname) FROM pg_constraint WHERE conrelid = '"t"'::regclass AND contype = 'p'); END $ruin$;
-ALTER TABLE "t" ADD PRIMARY KEY ("a", "b");
+ALTER TABLE "t" ADD CONSTRAINT "t_pkey" PRIMARY KEY USING INDEX "t__ruin_pkey";
 
 -- #2
 ALTER TABLE "tags" ALTER COLUMN "id" TYPE bigint USING "id"::bigint;
@@ -52,7 +64,11 @@ ALTER TABLE "tags" ALTER COLUMN "id" TYPE bigint USING "id"::bigint;
 ALTER TABLE "user_tags" ALTER COLUMN "tag_id" TYPE bigint USING "tag_id"::bigint;
 
 -- #4
-ALTER TABLE "t" ADD CONSTRAINT "t_a_key" UNIQUE ("a");
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "t_a_key";
+-- (runs outside transaction)
+CREATE UNIQUE INDEX CONCURRENTLY "t_a_key" ON "t" ("a");
+ALTER TABLE "t" ADD CONSTRAINT "t_a_key" UNIQUE USING INDEX "t_a_key";
 
 -- #5
 ALTER TABLE "r" DROP CONSTRAINT IF EXISTS "r_t_fk";

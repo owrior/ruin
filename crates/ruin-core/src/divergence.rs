@@ -286,7 +286,7 @@ pub fn divergence(plan: &Plan) -> Divergence {
             LogicalOp::RenameForeignKey { table, fk, .. } => {
                 tally.change(Kind::Constraint, in_table(table, &fk.display_name(table)))
             }
-            LogicalOp::AddUnique { table, unique } => {
+            LogicalOp::AddUnique { table, unique, .. } => {
                 tally.create(Kind::Constraint, in_table(table, &unique.name))
             }
             LogicalOp::DropUnique { table, unique } => {

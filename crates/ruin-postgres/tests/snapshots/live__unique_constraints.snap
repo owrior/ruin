@@ -3,17 +3,27 @@ source: crates/ruin-postgres/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (unique_constraints))"
 ---
 #0 + add unique users_email_key on users (email)
+      its index built concurrently first, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows have duplicate (email)
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it builds an index on users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #1 + create table invites  (after #0)
       id int not null
       inviter_email varchar(255)
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
 
+Linked steps:
+  add unique users_email_key on users (email) (#0)
+      its unique index is built CONCURRENTLY, outside a transaction (an INVALID one left by a failed build is dropped first), then becomes the constraint with ADD CONSTRAINT ... USING INDEX, a catalog change
+
 Plan: 2 to add, 0 to change, 0 to destroy.
 
 -- #0
-ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE ("email");
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "users_email_key";
+-- (runs outside transaction)
+CREATE UNIQUE INDEX CONCURRENTLY "users_email_key" ON "users" ("email");
+ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE USING INDEX "users_email_key";
 
 -- #1
 CREATE TABLE "invites" (
