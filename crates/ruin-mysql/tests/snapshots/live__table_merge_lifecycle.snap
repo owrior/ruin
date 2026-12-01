@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
+assertion_line: 102
 expression: "$crate :: table_merge_lifecycle(& mut * db)"
 ---
 === expand
@@ -31,9 +32,10 @@ CREATE TRIGGER `_ruin_sync_user_profiles_bio_479db7b7_del` AFTER DELETE ON `user
 CREATE TRIGGER `_ruin_sync_user_profiles_bio_479db7b7_ins` AFTER INSERT ON `user_profiles` FOR EACH ROW BEGIN UPDATE `users` SET `users`.`bio` = NEW.`bio` WHERE `users`.`id` = NEW.`user_id` AND NOT (`users`.`bio` <=> NEW.`bio`); END;
 
 -- #2
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
 -- (runs outside transaction)
-UPDATE `users` SET `bio` = (SELECT _s.`bio` FROM `user_profiles` AS _s WHERE _s.`user_id` = `users`.`id`) WHERE `users`.`bio` IS NULL AND EXISTS (SELECT 1 FROM `user_profiles` AS _s WHERE _s.`user_id` = `users`.`id` AND (_s.`bio` IS NOT NULL)) LIMIT 1000;
+SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
+UPDATE `users` SET `bio` = (SELECT _s.`bio` FROM `user_profiles` AS _s WHERE _s.`user_id` = `users`.`id`) WHERE `users`.`bio` IS NULL AND EXISTS (SELECT 1 FROM `user_profiles` AS _s WHERE _s.`user_id` = `users`.`id` AND (_s.`bio` IS NOT NULL)) AND `users`.`id` > :after AND `users`.`id` <= :last;
 
 === contract
 #0 - drop sync trigger _ruin_sync_user_profiles_bio_479db7b7 on user_profiles  [profile_merge]

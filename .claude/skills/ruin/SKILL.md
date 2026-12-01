@@ -678,6 +678,13 @@ column "account_id" {
 }
 ```
 
+Backfills, copies across a table move and enum value rewrites walk their table by primary key
+(SQLite: rowid if none; Postgres/MySQL without a key: a repeated `UPDATE ... LIMIT`-style
+statement), `batch_size` rows at a time, each batch committed on its own (SQLite: inside the plan's
+transaction). `ruin apply --batch-pause 200ms` (or `batch_pause = "200ms"` under `[env.prod]` in
+ruin.toml) sleeps between batches to spare replicas; long-running batches print progress to
+stderr.
+
 `tighten { fill }` runs as a batched backfill at expand and again as the catch-up at migrate;
 rows it leaves NULL (the subquery found nothing) stay NULL, and contract refuses until they're
 fixed. No separate data step is needed for the fill. A standalone `until` column (no

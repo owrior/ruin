@@ -18,10 +18,11 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
 Plan: 1 to add, 2 to change, 0 to destroy.
 
 -- #0
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
 -- (runs outside transaction)
 -- lock: row locks on accounts: writes to those rows wait while it changes rows of accounts; one batch at a time, each committed on its own
-UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 1000;
+SELECT `id` FROM `accounts` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
+UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' AND `id` > :after AND `id` <= :last;
 
 -- #1
 -- lock: ALGORITHM=INSTANT on accounts: reads and writes wait, briefly

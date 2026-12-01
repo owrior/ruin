@@ -197,6 +197,11 @@ impl SqlWriter for SqliteDialect {
         Some("rowid")
     }
 
+    /// No statistics to read: counted (SQLite counts a table quickly, from its smallest index).
+    fn estimate_rows(&self, table: &str) -> Option<String> {
+        Some(format!("SELECT count(*) FROM {}", self.quote_ident(table)))
+    }
+
     /// Expression defaults must be parenthesised; literals and the time keywords must not be.
     fn default_clause(&self, expr: &str) -> String {
         if is_constant_default(expr) || is_time_keyword(expr) {

@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
+assertion_line: 102
 expression: "$crate :: enum_rename_lifecycle(& mut * db)"
 ---
 === expand
@@ -33,9 +34,10 @@ CREATE TRIGGER `_ruin_sync_accounts_status_1d69a57b_upd` BEFORE UPDATE ON `accou
 CREATE TRIGGER `_ruin_sync_accounts_status_1d69a57b_ins` BEFORE INSERT ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
 
 -- #1
--- (repeated until no rows change)
+-- (in batches of 2 rows in key order: each batch's last key, then the change up to it)
 -- (runs outside transaction)
-UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 2;
+SELECT `id` FROM `accounts` WHERE `id` > :after ORDER BY `id` LIMIT 2;
+UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' AND `id` > :after AND `id` <= :last;
 
 === contract
 #0 ~ rewrite values of accounts.status  [status_rename]
@@ -57,9 +59,10 @@ Linked steps:
 Plan: 0 to add, 2 to change, 1 to replace, 1 to destroy.
 
 -- #0
--- (repeated until no rows change)
+-- (in batches of 2 rows in key order: each batch's last key, then the change up to it)
 -- (runs outside transaction)
-UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 2;
+SELECT `id` FROM `accounts` WHERE `id` > :after ORDER BY `id` LIMIT 2;
+UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' AND `id` > :after AND `id` <= :last;
 
 -- #1
 DROP TRIGGER IF EXISTS `_ruin_sync_accounts_status_1d69a57b_ins`;

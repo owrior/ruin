@@ -228,9 +228,67 @@ struct ApplyFlags {
     /// before applying (each is a scan of its table; the engine still checks them).
     #[arg(long)]
     skip_prechecks: bool,
+    /// Pause between batches of backfills, copies, enum value rewrites and data steps
+    /// (`250ms`, `2s`), to leave room for replicas and other writers. Overrides the
+    /// environment's `batch_pause` in ruin.toml.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    batch_pause: Option<std::time::Duration>,
     /// Show the plan and stop (set by `feature set/advance --plan-only`).
     #[arg(skip)]
     plan_only: bool,
+}
+
+/// `250ms`, `2s`, `1m`.
+fn parse_duration(s: &str) -> std::result::Result<std::time::Duration, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: u64 = n.parse().map_err(|_| format!("`{s}`: expected a number and a unit, like 250ms or 2s"))?;
+    match unit.trim() {
+        "ms" => Ok(std::time::Duration::from_millis(n)),
+        "s" => Ok(std::time::Duration::from_secs(n)),
+        "m" => Ok(std::time::Duration::from_secs(n * 60)),
+        _ => Err(format!("`{s}`: expected a unit of ms, s or m, like 250ms or 2s")),
+    }
+}
+
+/// Prints how far long-running batched changes have got, to stderr: once one has run for a few
+/// seconds, every few seconds and when it finishes. Short ones stay quiet (apply's summary
+/// reports their rows).
+fn progress_sink() -> Box<dyn FnMut(&ruin_core::batching::Progress<'_>)> {
+    use std::time::{Duration, Instant};
+    const EVERY: Duration = Duration::from_secs(3);
+    let mut current: Option<(String, Instant, Instant, bool)> = None;
+    Box::new(move |p| {
+        let now = Instant::now();
+        let fresh = current.as_ref().is_none_or(|(label, ..)| label != p.label) || p.batches == 1;
+        if fresh {
+            current = Some((p.label.to_string(), now, now, false));
+        }
+        let (_, started, last, printed) = current.as_mut().expect("set above");
+        let due = now.duration_since(*last) >= EVERY && now.duration_since(*started) >= EVERY;
+        if !(due || (p.done && *printed)) {
+            return;
+        }
+        *last = now;
+        *printed = true;
+        let mut line = format!("  {}: ", p.label);
+        match (p.scanned, p.total) {
+            (Some(scanned), Some(total)) => {
+                let pct = (scanned as f64 / total.max(scanned) as f64 * 100.0).round();
+                line.push_str(&format!("{scanned} of ~{total} rows walked ({pct}%), {} changed", p.changed));
+            }
+            (Some(scanned), None) => line.push_str(&format!("{scanned} rows walked, {} changed", p.changed)),
+            _ => line.push_str(&format!("{} rows changed", p.changed)),
+        }
+        line.push_str(&format!(
+            ", {} batch(es), {}s{}",
+            p.batches,
+            now.duration_since(*started).as_secs(),
+            if p.done { ", done" } else { "" }
+        ));
+        eprintln!("{line}");
+    })
 }
 
 #[derive(Subcommand)]
@@ -313,6 +371,10 @@ struct EnvConfig {
     /// local file can't, so a stray local file never makes a shared database disposable.
     #[serde(default)]
     allow_local_disposable: bool,
+    /// Pause between batches (`250ms`, `2s`) when applying to this environment; `--batch-pause`
+    /// overrides it.
+    #[serde(default)]
+    batch_pause: Option<String>,
     /// This environment's section of `ruin.local.toml`, if any.
     #[serde(skip)]
     local: Option<LocalEnv>,
@@ -471,6 +533,21 @@ impl Cli {
 
     /// Whether the environment in use is disposable, as `[env.dev] is disposable (ruin.toml)`.
     /// Never with `--url` alone: the environment's settings describe its own database.
+    /// The pause between batches: `--batch-pause`, else the environment's `batch_pause`.
+    fn batch_pause(&self, flags: &ApplyFlags) -> Result<std::time::Duration> {
+        if let Some(pause) = flags.batch_pause {
+            return Ok(pause);
+        }
+        if !self.uses_env() {
+            return Ok(std::time::Duration::ZERO);
+        }
+        match self.env_config()?.and_then(|e| e.batch_pause) {
+            Some(raw) => parse_duration(&raw)
+                .map_err(|e| anyhow::anyhow!("[env.{}] batch_pause: {e}", self.env_name())),
+            None => Ok(std::time::Duration::ZERO),
+        }
+    }
+
     fn disposable(&self) -> Result<Option<String>> {
         if !self.uses_env() {
             return Ok(None);
@@ -1828,6 +1905,8 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         Some(path) => registry::is_missing(&url)? && planned_from_nothing(path)?,
     };
     let mut db = if creates { connect_or_create(&url)? } else { connect(&url)? };
+    ruin_core::batching::set_pause(cli.batch_pause(flags)?);
+    ruin_core::batching::set_progress(Some(progress_sink()));
     let mut current = state::current_state(db.as_mut())?;
     let disposable = cli.disposable()?;
     if let Some(path) = plan_file {
@@ -3032,6 +3111,16 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_pause_durations() {
+        use std::time::Duration;
+        assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
+        assert_eq!(parse_duration("2s"), Ok(Duration::from_secs(2)));
+        assert_eq!(parse_duration("1m"), Ok(Duration::from_secs(60)));
+        assert!(parse_duration("2").unwrap_err().contains("unit"));
+        assert!(parse_duration("fast").is_err());
+    }
     use ruin_core::{Hazard, LogicalOp};
 
     #[test]

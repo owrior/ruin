@@ -38,22 +38,61 @@ pub(crate) fn pg_err(e: postgres::Error) -> Error {
     }
 }
 
-fn run_step(client: &mut impl GenericClient, step: &Step, report: &mut ExecReport) -> Result<()> {
+/// A batched step's connection: the client, or the plan's transaction.
+struct Batches<'a, C> {
+    client: &'a mut C,
+    node: ruin_core::NodeId,
+}
+
+fn batch_fail(node: ruin_core::NodeId, sql: &str) -> impl Fn(postgres::Error) -> Error + use<> {
+    let sql = sql.to_string();
+    move |e| {
+        let Error::Database(msg) = pg_err(e) else { unreachable!() };
+        Error::Database(format!("{msg}\n  while running step #{node}: {sql}"))
+    }
+}
+
+impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
+    fn rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let fail = batch_fail(self.node, sql);
+        // The simple protocol returns every value as text, whatever its type.
+        Ok(self
+            .client
+            .simple_query(sql)
+            .map_err(fail)?
+            .into_iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(row) => {
+                    Some((0..row.len()).map(|i| row.get(i).map(str::to_string)).collect())
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn exec(&mut self, sql: &str) -> Result<u64> {
+        let fail = batch_fail(self.node, sql);
+        // Outside a transaction each execution commits on its own.
+        self.client.execute(sql, &[]).map_err(fail)
+    }
+}
+
+fn run_step(
+    client: &mut impl GenericClient,
+    dialect: &dyn Dialect,
+    step: &Step,
+    report: &mut ExecReport,
+) -> Result<()> {
     let fail = |e: postgres::Error| {
         let Error::Database(msg) = pg_err(e) else { unreachable!() };
         Error::Database(format!("{msg}\n  while running step #{}: {}", step.node, step.sql))
     };
     match &step.kind {
         StepKind::Exec => client.batch_execute(&step.sql).map_err(fail),
-        StepKind::Batched => loop {
-            // Outside a transaction each execution commits on its own.
-            let changed = client.execute(step.sql.as_str(), &[]).map_err(fail)?;
-            if changed == 0 {
-                return Ok(());
-            }
-            report.batches += 1;
-            report.rows += changed;
-        },
+        StepKind::Batched | StepKind::Keyset { .. } => {
+            let pause = !step.transactional;
+            ruin_core::batching::run(dialect, &mut Batches { client, node: step.node }, step, report, pause)
+        }
         StepKind::Check { expect, message } => {
             let got = client
                 .simple_query(&step.sql)
@@ -123,13 +162,13 @@ impl Database for PostgresDatabase {
         let mut steps = plan.steps.iter().peekable();
         while let Some(step) = steps.next() {
             if !step.transactional {
-                run_step(&mut self.client, step, &mut report)?;
+                run_step(&mut self.client, &self.dialect, step, &mut report)?;
                 continue;
             }
             let mut tx = self.client.transaction().map_err(pg_err)?;
-            run_step(&mut tx, step, &mut report)?;
+            run_step(&mut tx, &self.dialect, step, &mut report)?;
             while let Some(next) = steps.next_if(|s| s.transactional) {
-                run_step(&mut tx, next, &mut report)?;
+                run_step(&mut tx, &self.dialect, next, &mut report)?;
             }
             tx.commit().map_err(pg_err)?;
         }

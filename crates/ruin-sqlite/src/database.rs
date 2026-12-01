@@ -29,6 +29,34 @@ fn value_text(value: Value) -> Option<String> {
     }
 }
 
+/// A batched step's connection: the plan's transaction.
+struct Batches<'a> {
+    conn: &'a Connection,
+    node: ruin_core::NodeId,
+}
+
+impl Batches<'_> {
+    fn fail(&self, sql: &str) -> impl Fn(rusqlite::Error) -> Error + use<> {
+        let (node, sql) = (self.node, sql.to_string());
+        move |e| Error::Database(format!("{e}\n  while running step #{node}: {sql}"))
+    }
+}
+
+impl ruin_core::batching::BatchConn for Batches<'_> {
+    fn rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let mut stmt = self.conn.prepare(sql).map_err(self.fail(sql))?;
+        let n = stmt.column_count();
+        let rows = stmt
+            .query_map([], |r| (0..n).map(|i| r.get::<_, Value>(i).map(value_text)).collect())
+            .map_err(self.fail(sql))?;
+        rows.collect::<std::result::Result<_, _>>().map_err(self.fail(sql))
+    }
+
+    fn exec(&mut self, sql: &str) -> Result<u64> {
+        Ok(self.conn.execute(sql, []).map_err(self.fail(sql))? as u64)
+    }
+}
+
 impl SqliteDatabase {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_connection(Connection::open(path).map_err(db_err)?)
@@ -134,14 +162,15 @@ impl Database for SqliteDatabase {
                 };
                 match &step.kind {
                     StepKind::Exec => tx.execute_batch(&step.sql).map_err(fail)?,
-                    StepKind::Batched => loop {
-                        let changed = tx.execute(&step.sql, []).map_err(fail)? as u64;
-                        if changed == 0 {
-                            break;
-                        }
-                        report.batches += 1;
-                        report.rows += changed;
-                    },
+                    // Inside the plan's transaction: no pause between batches, which would only
+                    // hold the write lock longer.
+                    StepKind::Batched | StepKind::Keyset { .. } => ruin_core::batching::run(
+                        &self.dialect,
+                        &mut Batches { conn: &tx, node: step.node },
+                        step,
+                        &mut report,
+                        false,
+                    )?,
                     StepKind::Check { expect, message } => {
                         let got: Option<Value> =
                             tx.query_row(&step.sql, [], |r| r.get(0)).optional().map_err(fail)?;

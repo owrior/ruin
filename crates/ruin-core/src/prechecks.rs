@@ -1073,7 +1073,7 @@ mod tests {
                 table: "users".into(),
                 column: "mail".into(),
                 source: crate::lifecycle::BackfillSource::Sql("'x'".into()),
-                key: vec!["id".into()],
+                key: vec![crate::steps::KeyColumn { name: "id".into(), numeric: true, locator: false }],
                 batch_size: 100,
             },
             LogicalOp::VerifyFilled { table: "users".into(), column: "mail".into() },
@@ -1117,7 +1117,7 @@ mod tests {
             column: "mail".into(),
             r#enum: "e".into(),
             values: vec![("active".into(), "enabled".into())],
-            key: vec!["id".into()],
+            key: vec![crate::steps::KeyColumn { name: "id".into(), numeric: true, locator: false }],
             batch_size: 10,
             feature: None,
         };

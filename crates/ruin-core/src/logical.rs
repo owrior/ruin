@@ -167,7 +167,7 @@ pub enum LogicalOp {
         #[serde(rename = "enum")]
         r#enum: String,
         values: Vec<(String, String)>,
-        key: Vec<String>,
+        key: Vec<crate::steps::KeyColumn>,
         batch_size: u32,
         /// The lifecycle feature the rename moves through; `None` for a one-shot rename.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,7 +193,7 @@ pub enum LogicalOp {
         table: String,
         column: String,
         source: BackfillSource,
-        key: Vec<String>,
+        key: Vec<crate::steps::KeyColumn>,
         batch_size: u32,
     },
     /// Copy moved columns across to the table they move to (a table split or merge, see
@@ -202,6 +202,9 @@ pub enum LogicalOp {
     /// rows whose moved columns are all NULL.
     CopyAcross {
         link: crate::schema::TableLink,
+        /// The parent table's primary key, which the copy walks it by.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        key: Vec<crate::steps::KeyColumn>,
         batch_size: u32,
     },
     /// Install dual-write triggers for a lifecycle migration.
@@ -928,7 +931,7 @@ impl LogicalOp {
                     }
                 }],
             ),
-            LogicalOp::CopyAcross { link, batch_size } => {
+            LogicalOp::CopyAcross { link, batch_size, .. } => {
                 let cols: Vec<String> = link.columns.iter().map(|(from, _)| from.clone()).collect();
                 let key = |pairs: &[(String, String)]| {
                     pairs

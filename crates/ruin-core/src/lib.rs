@@ -12,6 +12,7 @@
 //! nothing about SQL. Optimizer rules rewrite it using the target dialect's capabilities, and the
 //! dialect finally lowers each operation to concrete statements.
 
+pub mod batching;
 pub mod casts;
 pub mod checks;
 pub mod data;

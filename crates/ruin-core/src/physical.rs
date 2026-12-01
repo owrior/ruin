@@ -38,6 +38,29 @@ pub enum StepKind {
     /// A statement that changes at most a batch of rows: run it repeatedly until it changes none.
     /// Outside a transaction (`transactional: false`), each batch commits on its own.
     Batched,
+    /// A change walking `table` in key order, a batch of at most `limit` rows at a time (see
+    /// `batching`): read the next batch's last key (`SELECT key FROM table WHERE key > :after
+    /// ORDER BY key LIMIT limit`), then run the step's SQL (which ends in a `WHERE` condition) for
+    /// the rows from just after the previous batch up to it (`... AND range > :after AND range <=
+    /// :last`). Each batch reads at most `limit` rows and no row is visited twice, so the work is
+    /// linear in the table's size whatever the change skips. Outside a transaction, each batch
+    /// commits on its own.
+    Keyset {
+        /// What the batches do, for progress output (`backfill t.c`).
+        label: String,
+        /// The walked table, quoted.
+        table: String,
+        /// Its key columns, quoted, to select and order by.
+        columns: Vec<String>,
+        /// The same columns, to write the keys read back as literals.
+        key: Vec<crate::steps::KeyColumn>,
+        /// The key as the step's SQL names it (qualified when it reads more than one table).
+        range: String,
+        limit: u32,
+        /// A query returning the table's (estimated) row count, for progress output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimate: Option<String>,
+    },
     /// A query that must return `expect` (as text); anything else aborts the apply with
     /// `message`. Checks run before the changes they guard.
     Check { expect: String, message: String },
@@ -131,6 +154,11 @@ impl PhysicalPlan {
             match &step.kind {
                 StepKind::Exec => {}
                 StepKind::Batched => out.push_str("-- (repeated until no rows change)\n"),
+                StepKind::Keyset { limit, .. } => writeln!(
+                    out,
+                    "-- (in batches of {limit} rows in key order: each batch's last key, then the change up to it)"
+                )
+                .unwrap(),
                 StepKind::Check { expect, .. } => writeln!(out, "-- (check: must return {expect})").unwrap(),
                 StepKind::Data { note } => writeln!(out, "-- ({note})").unwrap(),
             }
@@ -142,7 +170,13 @@ impl PhysicalPlan {
                     writeln!(out, "-- lock: {lock}").unwrap();
                 }
             }
-            writeln!(out, "{};", step.sql).unwrap();
+            match &step.kind {
+                StepKind::Keyset { .. } => {
+                    let (select, change) = crate::batching::templates(step).expect("a keyset step");
+                    writeln!(out, "{select};\n{change};").unwrap();
+                }
+                _ => writeln!(out, "{};", step.sql).unwrap(),
+            }
         }
         out
     }

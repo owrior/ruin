@@ -339,77 +339,21 @@ impl SqlWriter for MysqlDialect {
 
     /// MySQL can't `UPDATE ... WHERE key IN (SELECT ... FROM same table LIMIT n)`, but it can
     /// limit a single-table update directly.
-    fn backfill(
-        &self,
-        table: &str,
-        column: &str,
-        source: &BackfillSource,
-        _key: &[String],
-        batch_size: u32,
-    ) -> Statement {
-        let value = match source {
-            BackfillSource::Column(c) => self.quote_ident(c),
-            BackfillSource::Sql(s) => format!("({s})"),
-        };
-        let col = self.quote_ident(column);
+    fn batched_update_unkeyed(&self, table: &str, set: &str, pending: &str, batch_size: u32) -> Statement {
         Statement {
-            sql: format!(
-                "UPDATE {} SET {col} = {value} WHERE {col} IS NULL AND {value} IS NOT NULL LIMIT {batch_size}",
-                self.quote_ident(table)
-            ),
+            sql: format!("UPDATE {} SET {set} WHERE {pending} LIMIT {batch_size}", self.quote_ident(table)),
             transactional: false,
             kind: StepKind::Batched,
             locks: Vec::new(),
         }
     }
 
-    /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n` (the subqueries read the other
-    /// table, which MySQL allows).
-    fn copy_into_parent(
-        &self,
-        link: &ruin_core::TableLink,
-        any_value: &str,
-        matching: &str,
-        batch_size: u32,
-    ) -> String {
-        let q = |c: &str| self.quote_ident(c);
-        let (from, to) = (q(&link.from), q(&link.to));
-        let sets: Vec<String> = link
-            .columns
-            .iter()
-            .map(|(f, t)| format!("{} = (SELECT _s.{} FROM {from} AS _s WHERE {matching})", q(t), q(f)))
-            .collect();
-        let empty: Vec<String> = link.columns.iter().map(|(_, t)| format!("{to}.{} IS NULL", q(t))).collect();
-        format!(
-            "UPDATE {to} SET {} WHERE {} AND EXISTS (SELECT 1 FROM {from} AS _s WHERE {matching} AND {any_value}) \
-             LIMIT {batch_size}",
-            sets.join(", "),
-            empty.join(" AND "),
-        )
-    }
-
-    /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n`.
-    fn rewrite_value(
-        &self,
-        table: &str,
-        column: &str,
-        from: &str,
-        to: &str,
-        _key: &[String],
-        batch_size: u32,
-    ) -> Statement {
-        let col = self.quote_ident(column);
-        Statement {
-            sql: format!(
-                "UPDATE {} SET {col} = {} WHERE {col} = {} LIMIT {batch_size}",
-                self.quote_ident(table),
-                self.quote_literal(to),
-                self.quote_literal(from)
-            ),
-            transactional: false,
-            kind: StepKind::Batched,
-            locks: Vec::new(),
-        }
+    /// InnoDB's sampled row count.
+    fn estimate_rows(&self, table: &str) -> Option<String> {
+        Some(format!(
+            "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {}",
+            self.quote_literal(table)
+        ))
     }
 }
 

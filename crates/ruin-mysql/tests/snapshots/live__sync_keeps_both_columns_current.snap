@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
+assertion_line: 102
 expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
 ---
 === expand
@@ -40,9 +41,10 @@ CREATE TRIGGER `_ruin_sync_users_email_address_321cb93e_upd` BEFORE UPDATE ON `u
 CREATE TRIGGER `_ruin_sync_users_email_address_321cb93e_ins` BEFORE INSERT ON `users` FOR EACH ROW BEGIN IF NEW.`email_address` IS NULL THEN SET NEW.`email_address` = NEW.`email`; END IF; IF NEW.`email` IS NULL THEN SET NEW.`email` = NEW.`email_address`; END IF; END;
 
 -- #4
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
 -- (runs outside transaction)
-UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL LIMIT 1000;
+SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
+UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL AND `id` > :after AND `id` <= :last;
 
 === contract
 #0 - drop view user_emails  [email_rename]

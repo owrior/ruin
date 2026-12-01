@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
+assertion_line: 102
 expression: "$crate :: lifecycle_rename(& mut * db)"
 ---
 === off
@@ -47,9 +48,10 @@ ALTER TABLE `users` ADD COLUMN `email_address` VARCHAR(255);
 ALTER TABLE `users` ADD CONSTRAINT `users_email_address_key` UNIQUE (`email_address`);
 
 -- #3
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
 -- (runs outside transaction)
-UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL LIMIT 1000;
+SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
+UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL AND `id` > :after AND `id` <= :last;
 
 === migrate
 #0 ~ backfill users.email_address  [email_rename]
@@ -59,9 +61,10 @@ UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `
 Plan: 0 to add, 1 to change, 0 to destroy.
 
 -- #0
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
 -- (runs outside transaction)
-UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL LIMIT 1000;
+SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
+UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL AND `id` > :after AND `id` <= :last;
 
 === contract
 #0 ? verify users.email_address has no NULL rows  [email_rename]

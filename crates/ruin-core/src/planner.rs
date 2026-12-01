@@ -16,7 +16,7 @@ use crate::schema::{Column, Schema};
 use crate::state::{ExpressionSources, expression_sources};
 use crate::version::Version;
 
-pub const PLAN_FORMAT_VERSION: u32 = 3;
+pub const PLAN_FORMAT_VERSION: u32 = 4;
 
 /// A saved plan: what to run, and the exact database state it was computed against.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -251,18 +251,26 @@ pub fn plan(
     logical
         .nodes
         .splice(0..0, LogicalPlan::from_ops(renames.into_iter().chain(value_renames).chain(rewrites)).nodes);
-    let key_of = |table: &str| {
-        desired_n
-            .tables
-            .get(table)
-            .and_then(|t| t.primary_key.as_ref())
-            .map(|pk| pk.columns.clone())
-            .unwrap_or_default()
-    };
+    let key_of =
+        |table: &str| desired_n.tables.get(table).map(crate::steps::primary_key_columns).unwrap_or_default();
     logical.nodes.extend(
         LogicalPlan::from_ops(options.backfills.iter().map(|b| match &b.across {
             Some(link) => LogicalOp::CopyAcross {
                 link: link.clone(),
+                key: {
+                    // The parent's key, as the link names it: the copy walks the parent.
+                    let (parent, columns): (&str, Vec<String>) = if link.to_child {
+                        (&link.from, link.key.iter().map(|(f, _)| f.clone()).collect())
+                    } else {
+                        (&link.to, link.key.iter().map(|(_, t)| t.clone()).collect())
+                    };
+                    desired_n
+                        .tables
+                        .get(parent)
+                        .or_else(|| current_n.tables.get(parent))
+                        .map(|t| crate::steps::key_columns(t, &columns))
+                        .unwrap_or_default()
+                },
                 batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
             },
             None => LogicalOp::Backfill {

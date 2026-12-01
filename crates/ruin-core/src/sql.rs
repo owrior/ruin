@@ -15,6 +15,7 @@ use crate::schema::{
     Check, Column, Enum, ForeignKey, Index, IndexKey, KeyPart, NullsOrder, ReferentialAction, Role, Table,
     Unique, View,
 };
+use crate::steps::KeyColumn;
 use crate::types::LogicalType;
 
 pub trait SqlWriter {
@@ -111,15 +112,85 @@ pub trait SqlWriter {
         None
     }
 
-    /// Fills `column` from `source` for rows where it is NULL. With a key, one batch of at most
-    /// `batch_size` rows per execution (the driver repeats it until no rows change); rows whose
-    /// source is NULL are skipped, so the loop terminates.
+    /// How a batched change walks a table: by `key` (its primary key), else by the engine's
+    /// stable row id; `None` when there is nothing to order by.
+    fn walk_key(&self, key: &[KeyColumn]) -> Option<Vec<KeyColumn>> {
+        if !key.is_empty() {
+            return Some(key.to_vec());
+        }
+        self.stable_row_id().map(|l| vec![KeyColumn { name: l.into(), numeric: true, locator: true }])
+    }
+
+    /// A query for `table`'s estimated row count (from the engine's statistics where it keeps
+    /// them), for progress output.
+    fn estimate_rows(&self, _table: &str) -> Option<String> {
+        None
+    }
+
+    /// A change walking `table` by `key` in batches of `batch_size` rows (see
+    /// [`StepKind::Keyset`]). `sql` ends in a `WHERE` condition; the key range is added to it,
+    /// with each key column prefixed with `qualifier` (the table's name or alias in `sql`).
+    fn keyset(
+        &self,
+        label: String,
+        table: &str,
+        key: Vec<KeyColumn>,
+        qualifier: Option<&str>,
+        sql: String,
+        batch_size: u32,
+    ) -> Statement {
+        let columns: Vec<String> =
+            key.iter().map(|k| if k.locator { k.name.clone() } else { self.quote_ident(&k.name) }).collect();
+        let qualified: Vec<String> = match qualifier {
+            Some(q) => columns.iter().map(|c| format!("{q}.{c}")).collect(),
+            None => columns.clone(),
+        };
+        let range =
+            if qualified.len() == 1 { qualified[0].clone() } else { format!("({})", qualified.join(", ")) };
+        Statement {
+            sql,
+            transactional: false,
+            kind: StepKind::Keyset {
+                label,
+                table: self.quote_ident(table),
+                columns,
+                key,
+                range,
+                limit: batch_size,
+                estimate: self.estimate_rows(table),
+            },
+            locks: Vec::new(),
+        }
+    }
+
+    /// `UPDATE table SET set WHERE pending` for a table with nothing to walk it by: one batch
+    /// of at most `batch_size` rows per execution, located by the engine's row locator (the
+    /// driver repeats it until no rows change; changed rows no longer match `pending`, so the
+    /// loop terminates), else one statement.
+    fn batched_update_unkeyed(&self, table: &str, set: &str, pending: &str, batch_size: u32) -> Statement {
+        let t = self.quote_ident(table);
+        match self.row_locator() {
+            Some(l) => Statement {
+                sql: format!(
+                    "UPDATE {t} SET {set} WHERE {l} IN (SELECT {l} FROM {t} WHERE {pending} LIMIT {batch_size})"
+                ),
+                transactional: false,
+                kind: StepKind::Batched,
+                locks: Vec::new(),
+            },
+            None => Statement::non_transactional(format!("UPDATE {t} SET {set} WHERE {pending}")),
+        }
+    }
+
+    /// Fills `column` from `source` for rows where it is NULL, walking the table by `key` (see
+    /// [`SqlWriter::walk_key`]) a batch of `batch_size` rows at a time. Rows whose source is NULL
+    /// are left alone (and, walking by key, not read again).
     fn backfill(
         &self,
         table: &str,
         column: &str,
         source: &BackfillSource,
-        key: &[String],
+        key: &[KeyColumn],
         batch_size: u32,
     ) -> Statement {
         let value = match source {
@@ -127,34 +198,26 @@ pub trait SqlWriter {
             BackfillSource::Sql(s) => format!("({s})"),
         };
         let col = self.quote_ident(column);
-        let t = self.quote_ident(table);
+        let set = format!("{col} = {value}");
         let pending = format!("{col} IS NULL AND {value} IS NOT NULL");
-        let key: Vec<String> = if key.is_empty() {
-            self.row_locator().map(|l| vec![l.to_string()]).unwrap_or_default()
-        } else {
-            key.iter().map(|k| self.quote_ident(k)).collect()
-        };
-        if key.is_empty() {
-            return Statement::non_transactional(format!("UPDATE {t} SET {col} = {value} WHERE {pending}"));
-        }
-        let cols = key.join(", ");
-        let target = if key.len() == 1 { cols.clone() } else { format!("({cols})") };
-        Statement {
-            sql: format!(
-                "UPDATE {t} SET {col} = {value} WHERE {target} IN (SELECT {cols} FROM {t} WHERE {pending} LIMIT {batch_size})"
+        match self.walk_key(key) {
+            Some(key) => self.keyset(
+                format!("backfill {table}.{column}"),
+                table,
+                key,
+                None,
+                format!("UPDATE {} SET {set} WHERE {pending}", self.quote_ident(table)),
+                batch_size,
             ),
-            transactional: false,
-            kind: StepKind::Batched,
-            locks: Vec::new(),
+            None => self.batched_update_unkeyed(table, &set, &pending, batch_size),
         }
     }
 
-    /// Copies a table move's columns across (see `table_moves`), one batch of at most
-    /// `batch_size` rows per execution (the driver repeats it until no rows change). Into a child
-    /// table: inserts the rows it lacks that have a value in some moved column. Into a parent:
-    /// fills rows whose moved columns are all NULL from a child row with a value. Either way a
-    /// copied row no longer qualifies, so the loop terminates.
-    fn copy_across(&self, link: &crate::schema::TableLink, batch_size: u32) -> Statement {
+    /// Copies a table move's columns across (see `table_moves`), walking the parent table (the
+    /// one whose primary key is the link's) by `key` a batch of `batch_size` rows at a time. Into
+    /// a child table: inserts the rows it lacks that have a value in some moved column. Into a
+    /// parent: fills rows whose moved columns are all NULL from a child row with a value.
+    fn copy_across(&self, link: &crate::schema::TableLink, key: &[KeyColumn], batch_size: u32) -> Statement {
         let q = |c: &str| self.quote_ident(c);
         let (from, to) = (q(&link.from), q(&link.to));
         let matching = |src: &str, dst: &str| {
@@ -169,81 +232,75 @@ pub trait SqlWriter {
                 link.columns.iter().map(|c| format!("{alias}.{} IS NOT NULL", q(side(c)))).collect();
             format!("({})", cols.join(" OR "))
         };
-        let sql = if link.to_child {
+        // The parent's key columns, should the operation not name them (older plans).
+        let key: Vec<KeyColumn> = if key.is_empty() {
+            link.key
+                .iter()
+                .map(|(f, t)| KeyColumn {
+                    name: if link.to_child { f.clone() } else { t.clone() },
+                    numeric: false,
+                    locator: false,
+                })
+                .collect()
+        } else {
+            key.to_vec()
+        };
+        let label = format!("copy {} → {}", link.from, link.to);
+        if link.to_child {
             let cols: Vec<&(String, String)> = link.key.iter().chain(&link.columns).collect();
-            format!(
-                "INSERT INTO {to} ({}) SELECT {} FROM {from} AS _s WHERE {} AND NOT EXISTS (SELECT 1 FROM {to} AS _t WHERE {}) LIMIT {batch_size}",
+            let sql = format!(
+                "INSERT INTO {to} ({}) SELECT {} FROM {from} AS _s WHERE {} AND NOT EXISTS (SELECT 1 FROM {to} AS _t WHERE {})",
                 cols.iter().map(|(_, t)| q(t)).collect::<Vec<_>>().join(", "),
                 cols.iter().map(|(f, _)| format!("_s.{}", q(f))).collect::<Vec<_>>().join(", "),
                 any_value("_s", |c| &c.0),
                 matching("_s", "_t"),
-            )
+            );
+            self.keyset(label, &link.from, key, Some("_s"), sql, batch_size)
         } else {
-            self.copy_into_parent(link, &any_value("_s", |c| &c.0), &matching("_s", &to), batch_size)
-        };
-        Statement { sql, transactional: false, kind: StepKind::Batched, locks: Vec::new() }
+            let sets: Vec<String> = link
+                .columns
+                .iter()
+                .map(|(f, t)| {
+                    format!("{} = (SELECT _s.{} FROM {from} AS _s WHERE {})", q(t), q(f), matching("_s", &to))
+                })
+                .collect();
+            let empty: Vec<String> =
+                link.columns.iter().map(|(_, t)| format!("{to}.{} IS NULL", q(t))).collect();
+            let sql = format!(
+                "UPDATE {to} SET {} WHERE {} AND EXISTS (SELECT 1 FROM {from} AS _s WHERE {} AND {})",
+                sets.join(", "),
+                empty.join(" AND "),
+                matching("_s", &to),
+                any_value("_s", |c| &c.0),
+            );
+            self.keyset(label, &link.to, key, Some(&to), sql, batch_size)
+        }
     }
 
-    /// The `UPDATE` of [`SqlWriter::copy_across`] into a parent table: batched by its key, like a
-    /// backfill. `any_value` and `matching` are conditions on the child row `_s` (matching the
-    /// updated row, named by the table).
-    fn copy_into_parent(
-        &self,
-        link: &crate::schema::TableLink,
-        any_value: &str,
-        matching: &str,
-        batch_size: u32,
-    ) -> String {
-        let q = |c: &str| self.quote_ident(c);
-        let (from, to) = (q(&link.from), q(&link.to));
-        let sets: Vec<String> = link
-            .columns
-            .iter()
-            .map(|(f, t)| format!("{} = (SELECT _s.{} FROM {from} AS _s WHERE {matching})", q(t), q(f)))
-            .collect();
-        let empty: Vec<String> = link.columns.iter().map(|(_, t)| format!("{to}.{} IS NULL", q(t))).collect();
-        let keys: Vec<String> = link.key.iter().map(|(_, t)| format!("{to}.{}", q(t))).collect();
-        let target = if keys.len() == 1 { keys[0].clone() } else { format!("({})", keys.join(", ")) };
-        format!(
-            "UPDATE {to} SET {} WHERE {target} IN (SELECT {} FROM {to} WHERE {} AND EXISTS (SELECT 1 FROM {from} AS _s WHERE {matching} AND {any_value}) LIMIT {batch_size})",
-            sets.join(", "),
-            keys.join(", "),
-            empty.join(" AND "),
-        )
-    }
-
-    /// Rewrites rows of `column` holding `from` to `to` (an enum value rename), batched like
-    /// [`SqlWriter::backfill`]: rewritten rows no longer match, so the loop terminates.
+    /// Rewrites rows of `column` holding `from` to `to` (an enum value rename), walking the
+    /// table like [`SqlWriter::backfill`].
     fn rewrite_value(
         &self,
         table: &str,
         column: &str,
         from: &str,
         to: &str,
-        key: &[String],
+        key: &[KeyColumn],
         batch_size: u32,
     ) -> Statement {
         let col = self.quote_ident(column);
-        let t = self.quote_ident(table);
         let set = format!("{col} = {}", self.quote_literal(to));
         let pending = format!("{col} = {}", self.quote_literal(from));
-        let key: Vec<String> = if key.is_empty() {
-            self.row_locator().map(|l| vec![l.to_string()]).unwrap_or_default()
-        } else {
-            key.iter().map(|k| self.quote_ident(k)).collect()
-        };
-        if key.is_empty() {
-            return Statement::non_transactional(format!("UPDATE {t} SET {set} WHERE {pending}"));
-        }
-        let cols = key.join(", ");
-        let target = if key.len() == 1 { cols.clone() } else { format!("({cols})") };
-        Statement {
-            sql: format!(
-                "UPDATE {t} SET {set} WHERE {target} IN (SELECT {cols} FROM {t} WHERE {pending} LIMIT {batch_size})"
+        match self.walk_key(key) {
+            Some(key) => self.keyset(
+                format!("rewrite {table}.{column} {from} → {to}"),
+                table,
+                key,
+                None,
+                format!("UPDATE {} SET {set} WHERE {pending}", self.quote_ident(table)),
+                batch_size,
             ),
-            transactional: false,
-            kind: StepKind::Batched,
-            locks: Vec::new(),
+            None => self.batched_update_unkeyed(table, &set, &pending, batch_size),
         }
     }
 
@@ -575,8 +632,8 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::Backfill { table, column, source, key, batch_size } => {
             return Ok(vec![locked(d.backfill(table, column, source, key, *batch_size))]);
         }
-        LogicalOp::CopyAcross { link, batch_size } => {
-            return Ok(vec![locked(d.copy_across(link, *batch_size))]);
+        LogicalOp::CopyAcross { link, key, batch_size } => {
+            return Ok(vec![locked(d.copy_across(link, key, *batch_size))]);
         }
         LogicalOp::RewriteValues { table, column, values, key, batch_size, .. } => {
             return Ok(values

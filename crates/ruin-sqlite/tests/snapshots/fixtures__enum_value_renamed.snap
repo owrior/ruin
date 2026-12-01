@@ -24,8 +24,9 @@ Plan: 0 to add, 2 to change, 0 to destroy.
 
 -- #0
 PRAGMA ignore_check_constraints = ON;
--- (repeated until no rows change)
-UPDATE "accounts" SET "status" = 'enabled' WHERE "id" IN (SELECT "id" FROM "accounts" WHERE "status" = 'active' LIMIT 1000);
+-- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
+SELECT "id" FROM "accounts" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
+UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND "id" > :after AND "id" <= :last;
 PRAGMA ignore_check_constraints = OFF;
 
 -- #1

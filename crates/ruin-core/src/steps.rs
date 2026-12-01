@@ -534,16 +534,7 @@ fn batching(
         return Err(Error::Schema(format!("step {}: table {table} does not exist", step.name)));
     };
     if let Some(pk) = &t.primary_key {
-        let key = pk
-            .columns
-            .iter()
-            .map(|c| KeyColumn {
-                name: c.clone(),
-                numeric: t.columns.get(c).is_some_and(|col| is_integer(&col.ty)),
-                locator: false,
-            })
-            .collect();
-        return Ok((key, Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
+        return Ok((key_columns(t, &pk.columns), Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
     }
     if let Some(locator) = dialect.stable_row_id() {
         let key = vec![KeyColumn { name: locator.into(), numeric: true, locator: true }];
@@ -557,6 +548,23 @@ fn batching(
         )));
     }
     Ok((Vec::new(), None))
+}
+
+/// `columns` of `table` as a key to walk it by (see `batching`).
+pub fn key_columns(table: &crate::schema::Table, columns: &[String]) -> Vec<KeyColumn> {
+    columns
+        .iter()
+        .map(|c| KeyColumn {
+            name: c.clone(),
+            numeric: table.columns.get(c).is_some_and(|col| is_integer(&col.ty)),
+            locator: false,
+        })
+        .collect()
+}
+
+/// A table's primary key as a key to walk it by; empty without one.
+pub fn primary_key_columns(table: &crate::schema::Table) -> Vec<KeyColumn> {
+    table.primary_key.as_ref().map(|pk| key_columns(table, &pk.columns)).unwrap_or_default()
 }
 
 fn is_integer(ty: &LogicalType) -> bool {
@@ -821,6 +829,7 @@ pub fn run(
                     outcome.batches = r.batches;
                     outcome.resumed_after = Some(r.batches);
                 }
+                let label = format!("step {}", step.name);
                 loop {
                     let after = last.as_ref().map(|l| key_literal(db.dialect(), key, l));
                     let select =
@@ -869,9 +878,20 @@ pub fn run(
                     outcome.rows += changed;
                     outcome.batches += 1;
                     last = Some(end);
-                    if (found.len() as u64) < u64::from(limit) {
+                    let more = found.len() as u64 >= u64::from(limit);
+                    crate::batching::report_progress(&crate::batching::Progress {
+                        label: &label,
+                        batches: outcome.batches,
+                        changed: outcome.rows,
+                        scanned: None,
+                        total: None,
+                        done: !more,
+                    });
+                    if !more {
                         break;
                     }
+                    // Each batch commits with its progress: a pause leaves room for replicas.
+                    crate::batching::sleep_between(true);
                 }
                 let (rows, batches) = (outcome.rows, outcome.batches);
                 let done = |_| record(RecordStatus::Done, rows, batches, None);

@@ -422,7 +422,10 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
   and `ruin feature finish`. Example: `examples/rename-column`.
 - **E2** (done): batched, resumable backfill (primary key or row id, skipping NULL sources,
   per-batch commits on Postgres), checks before contract tightens columns, and apply reporting
-  rows backfilled.
+  rows backfilled. Since #32, backfills, table-move copies and enum value rewrites walk the
+  table by key (keyset batches, linear in the table's size; the repeated `LIMIT` statement only
+  for keyless tables on Postgres/MySQL), with `--batch-pause` / `batch_pause` between batches and
+  progress on stderr.
 - **E3** (done): dual-write sync triggers (`from { sync = "bidirectional" | "forward" }`) for
   Postgres and SQLite, plus views switched automatically between old and new columns (output
   names kept, written into the files by `feature finish`),
