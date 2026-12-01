@@ -71,6 +71,9 @@ pub struct FeatureDecl {
     pub name: String,
     pub default: FeatureValue,
     pub description: Option<String>,
+    /// `requires = [feature.f.contract]`: this lifecycle feature may leave off only once each
+    /// named feature has reached the named stage.
+    pub requires: Vec<(String, Stage)>,
 }
 
 impl FeatureDecl {
@@ -129,6 +132,12 @@ pub(crate) struct Presence {
     /// Absent because of a lifecycle stage (not an on/off flag). References to such elements are
     /// dropped along with them rather than reported as errors.
     pub absent_by_lifecycle: bool,
+    /// `from { backfill = ... }` (or `replaces`) as declared, whatever the stage: where the
+    /// column's data comes from and how the two are kept in step, for the rollback rules.
+    pub pair: Option<(BackfillSource, Option<SyncMode>)>,
+    /// `tighten` on a column `replaces` adds: its feature, its `fill` (until its contract) and
+    /// batch size, a backfill after the column's own.
+    pub tighten_fill: Option<(String, Option<BackfillSource>, Option<u32>)>,
 }
 
 /// What a `replaces` takes over from.
@@ -182,7 +191,7 @@ impl Features {
             for block in body.blocks().filter(|b| b.identifier.as_str() == "feature") {
                 let name = label(block)?;
                 let ctx = format!("{file}: feature {name}");
-                check_attrs(&block.body, &ctx, &["default", "description", "lifecycle"])?;
+                check_attrs(&block.body, &ctx, &["default", "description", "lifecycle", "requires"])?;
                 let lifecycle = match attr(&block.body, "lifecycle") {
                     None => false,
                     Some(Expression::Bool(b)) => *b,
@@ -205,12 +214,29 @@ impl Features {
                     Some(Expression::String(s)) => Some(s.clone()),
                     Some(_) => return Err(invalid(format!("{ctx}: `description` must be a string"))),
                 };
-                let decl = FeatureDecl { name: name.clone(), default, description };
+                let requires = match attr(&block.body, "requires") {
+                    None => Vec::new(),
+                    Some(_) if !lifecycle => {
+                        return Err(invalid(format!(
+                            "{ctx}: `requires` applies to lifecycle features (lifecycle = true)"
+                        )));
+                    }
+                    Some(Expression::Array(items)) => {
+                        items.iter().map(|e| requirement(e, &ctx)).collect::<Result<Vec<_>>>()?
+                    }
+                    Some(_) => {
+                        return Err(invalid(format!(
+                            "{ctx}: `requires` must be a list like [feature.other.contract]"
+                        )));
+                    }
+                };
+                let decl = FeatureDecl { name: name.clone(), default, description, requires };
                 if decls.insert(name.clone(), decl).is_some() {
                     return Err(invalid(format!("{file}: feature `{name}` declared twice")));
                 }
             }
         }
+        check_requires(&decls)?;
 
         let mut values: FeatureValues = decls.values().map(|d| (d.name.clone(), d.default)).collect();
         for (name, raw) in overrides {
@@ -220,6 +246,33 @@ impl Features {
             values.insert(name.clone(), decl.parse_value(raw)?);
         }
         Ok(Features { decls, values })
+    }
+
+    /// Every lifecycle feature's `requires`.
+    pub(crate) fn requires(&self) -> ruin_core::lifecycle::Requires {
+        self.decls
+            .values()
+            .filter(|d| !d.requires.is_empty())
+            .map(|d| (d.name.clone(), d.requires.clone()))
+            .collect()
+    }
+
+    /// Whether `a` requires `b`, directly or through other features.
+    pub(crate) fn orders(&self, a: &str, b: &str) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut todo = vec![a];
+        while let Some(f) = todo.pop() {
+            if !seen.insert(f) {
+                continue;
+            }
+            for (other, _) in self.decls.get(f).map(|d| d.requires.as_slice()).unwrap_or_default() {
+                if other == b {
+                    return true;
+                }
+                todo.push(other);
+            }
+        }
+        false
     }
 
     pub(crate) fn stage(&self, name: &str) -> Option<Stage> {
@@ -621,6 +674,7 @@ impl Features {
             if let Some(BackfillSource::Column(old)) = &backfill {
                 p.copy_of = Some(old.clone());
             }
+            p.pair = backfill.clone().map(|source| (source, sync));
             // Backfills run on entering expand and migrate; at contract the source may be gone.
             p.backfill = backfill.filter(|_| current < Stage::Contract);
             p.batch_size = batch_size;
@@ -645,12 +699,24 @@ impl Features {
         }
 
         if let Some((feature, fill, batch_size)) = self.tighten_spec(body, ctx)? {
-            if p.from_feature.is_some() {
-                return Err(invalid(format!(
-                    "{ctx}: `tighten` applies to existing columns, not ones added with `from`"
-                )));
-            }
             let current = self.stage(&feature).unwrap_or(Stage::Off);
+            if p.from_feature.is_some() {
+                // A column `replaces` adds: `fill` covers the rows its backfill leaves NULL (the
+                // old column's NULLs), after that backfill.
+                if p.replaces.is_none() {
+                    return Err(invalid(format!(
+                        "{ctx}: `tighten` applies to existing columns and to columns `replaces` adds, not ones added \
+                         with `from`"
+                    )));
+                }
+                p.relax_not_null |= current < Stage::Contract;
+                p.tighten_fill =
+                    Some((feature.clone(), fill.filter(|_| current < Stage::Contract), batch_size));
+                if !p.bound_by.contains(&feature) {
+                    p.bound_by.push(feature);
+                }
+                return Ok(p);
+            }
             p.relax_not_null |= current < Stage::Contract;
             p.from_feature = Some(feature.clone());
             p.backfill = fill.filter(|_| current < Stage::Contract);
@@ -675,6 +741,97 @@ impl Features {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+/// One entry of `requires`: `feature.f.<stage>` or `f.<stage>`; the stage defaults to contract.
+fn requirement(expr: &Expression, ctx: &str) -> Result<(String, Stage)> {
+    let err = || {
+        invalid(format!(
+            "{ctx}: each `requires` entry must be feature.<name>.<expand|migrate|contract> (e.g. feature.f.contract)"
+        ))
+    };
+    let path: Vec<&str> = match expr {
+        Expression::Variable(v) => vec![v.as_str()],
+        Expression::Traversal(t) => {
+            let Expression::Variable(v) = &t.expr else { return Err(err()) };
+            let mut path = vec![v.as_str()];
+            for op in &t.operators {
+                let TraversalOperator::GetAttr(id) = op else { return Err(err()) };
+                path.push(id.as_str());
+            }
+            path
+        }
+        _ => return Err(err()),
+    };
+    let path = match path.as_slice() {
+        ["feature", rest @ ..] if !rest.is_empty() => rest.to_vec(),
+        _ => path,
+    };
+    match path.as_slice() {
+        [name] => Ok((name.to_string(), Stage::Contract)),
+        [name, stage] => {
+            let stage = stage.parse::<Stage>().ok().filter(|s| *s != Stage::Off).ok_or_else(err)?;
+            Ok((name.to_string(), stage))
+        }
+        _ => Err(err()),
+    }
+}
+
+/// `requires` names declared lifecycle features other than its own, and has no cycle (features
+/// waiting on each other could never start).
+fn check_requires(decls: &BTreeMap<String, FeatureDecl>) -> Result<()> {
+    for decl in decls.values() {
+        for (other, _) in &decl.requires {
+            match decls.get(other) {
+                None => {
+                    return Err(invalid(format!(
+                        "feature {}: requires unknown feature `{other}`",
+                        decl.name
+                    )));
+                }
+                Some(d) if !d.is_lifecycle() => {
+                    return Err(invalid(format!(
+                        "feature {}: requires `{other}`, an on/off feature; requires names lifecycle features",
+                        decl.name
+                    )));
+                }
+                Some(d) if d.name == decl.name => {
+                    return Err(invalid(format!("feature {}: requires itself", decl.name)));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    // Depth-first search for a cycle.
+    fn visit<'a>(
+        name: &'a str,
+        decls: &'a BTreeMap<String, FeatureDecl>,
+        path: &mut Vec<&'a str>,
+        done: &mut std::collections::BTreeSet<&'a str>,
+    ) -> Result<()> {
+        if let Some(i) = path.iter().position(|n| *n == name) {
+            let mut cycle = path[i..].to_vec();
+            cycle.push(name);
+            return Err(invalid(format!(
+                "features require each other in a cycle ({}), so none of them could leave off",
+                cycle.join(" -> ")
+            )));
+        }
+        if !done.insert(name) {
+            return Ok(());
+        }
+        path.push(name);
+        for (other, _) in &decls[name].requires {
+            visit(other, decls, path, done)?;
+        }
+        path.pop();
+        Ok(())
+    }
+    let mut done = std::collections::BTreeSet::new();
+    for name in decls.keys() {
+        visit(name, decls, &mut Vec::new(), &mut done)?;
+    }
+    Ok(())
 }
 
 /// `batch_size = <positive whole number>`, if given.

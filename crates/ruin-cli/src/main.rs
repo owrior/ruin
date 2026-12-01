@@ -58,7 +58,8 @@ enum Command {
         /// Leave destructive changes out of the plan.
         #[arg(long)]
         non_destructive: bool,
-        /// Allow lifecycle features to move more than one stage at once.
+        /// Allow lifecycle features to move more than one stage at once, or to roll back where
+        /// their sync would lose the new app version's writes.
         #[arg(long)]
         allow_skip: bool,
         /// Move lifecycle features more than one stage behind through each stage in turn (the
@@ -209,7 +210,8 @@ struct ApplyFlags {
     /// Apply only the non-destructive changes; defer the rest.
     #[arg(long)]
     apply_non_destructive: bool,
-    /// Allow lifecycle features to move more than one stage at once.
+    /// Allow lifecycle features to move more than one stage at once, or to roll back where
+    /// their sync would lose the new app version's writes.
     #[arg(long)]
     allow_skip: bool,
     /// Move lifecycle features more than one stage behind through each stage in turn, as
@@ -796,7 +798,7 @@ fn walk_steps(
     if !walk || allow_skip || current.tables.is_empty() {
         return Vec::new();
     }
-    lifecycle::walk(recorded, &desired.stages).unwrap_or_default()
+    lifecycle::walk(recorded, &desired.stages, &desired.requires).unwrap_or_default()
 }
 
 /// A walk through several lifecycle stages, for output.
@@ -1000,8 +1002,13 @@ fn plan_options(
     allow_skip: bool,
 ) -> Result<PlanOptions> {
     let recorded = state::read_feature_stages(db)?;
-    let transitions =
-        lifecycle::transitions(&recorded, &desired.stages, current.tables.is_empty(), allow_skip)?;
+    let transitions = lifecycle::transitions(
+        &recorded,
+        &desired.stages,
+        &desired.pairs,
+        current.tables.is_empty(),
+        allow_skip,
+    )?;
     let backfills = lifecycle::due_backfills(&transitions, &desired.backfills).into_iter().cloned().collect();
     let verifications = lifecycle::due_verifications(&transitions, &desired.schema, &desired.bindings);
     Ok(PlanOptions {
@@ -1693,7 +1700,17 @@ fn main() -> Result<()> {
             for (feature, value) in &desired.features {
                 if matches!(value, FeatureValue::Stage(s) if *s < Stage::Contract) {
                     let mut overrides = cli.feature_overrides()?;
-                    overrides.insert(feature.clone(), Stage::Contract.to_string());
+                    // With the features it requires there too.
+                    let mut todo = vec![feature.clone()];
+                    let mut seen = std::collections::BTreeSet::new();
+                    while let Some(f) = todo.pop() {
+                        if seen.insert(f.clone()) {
+                            todo.extend(
+                                desired.requires.get(&f).into_iter().flatten().map(|(o, _)| o.clone()),
+                            );
+                            overrides.insert(f, Stage::Contract.to_string());
+                        }
+                    }
                     if let Err(e) = ruin_hcl::load(&cli.schema_path()?, &overrides) {
                         bail!("feature {feature} cannot reach contract: {e}");
                     }
@@ -2262,6 +2279,9 @@ struct FeatureTable {
     disposable: Vec<(String, Source)>,
     /// Only some environments are shown (`-e`): no "ready to finish" verdicts.
     partial: bool,
+    /// (feature, env index) -> the requirements keeping a feature at off from starting there
+    /// (`f.contract`).
+    blocked: BTreeMap<(String, usize), Vec<String>>,
 }
 
 /// Rows of cells, left-aligned in columns.
@@ -2293,6 +2313,7 @@ impl FeatureTable {
         let mut steps: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
         let mut local = std::collections::BTreeSet::new();
         let mut disposable = Vec::new();
+        let mut blocked = BTreeMap::new();
         for (i, (env_name, env)) in selected().enumerate() {
             let overrides = config_feature_values(&env.effective_features(), env_name)?;
             for feature in overrides.keys() {
@@ -2310,6 +2331,12 @@ impl FeatureTable {
                 let row = rows.entry(feature.clone()).or_insert_with(|| (lifecycle, Vec::new()));
                 row.1.resize(i, *value);
                 row.1.push(*value);
+                if *value == FeatureValue::Stage(Stage::Off) {
+                    let waits = lifecycle::blocked_by(feature, &loaded.stages, &loaded.requires);
+                    if !waits.is_empty() {
+                        blocked.insert((feature.clone(), i), waits);
+                    }
+                }
             }
             let cells = if let Some(recorded) = &mut recorded {
                 let read = env.resolved_url(env_name).and_then(|url| connect(&url)).and_then(|mut db| {
@@ -2356,6 +2383,7 @@ impl FeatureTable {
             local,
             disposable,
             partial: only.is_some(),
+            blocked,
         })
     }
 
@@ -2426,6 +2454,9 @@ impl FeatureTable {
                 let mut cell = value.to_string();
                 if self.local.contains(&(feature.clone(), i)) {
                     cell.push_str(" (local)");
+                }
+                if let Some(waits) = self.blocked.get(&(feature.clone(), i)) {
+                    cell.push_str(&format!(" (blocked: requires {})", waits.join(", ")));
                 }
                 match (&self.recorded, value) {
                     (Some(recorded), _) if recorded[i].is_none() => cell.push_str(" (db unreachable)"),
@@ -2820,6 +2851,16 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, local: bool, flags: &
             (next.as_str().into(), format!("\"{next}\""))
         }
     };
+    if let Some(stage) =
+        new_value.as_str().and_then(|s| s.parse::<Stage>().ok()).filter(|_| decl.is_lifecycle())
+    {
+        let mut stages = desired.stages.clone();
+        stages.insert(name.to_string(), stage);
+        if let Some(unmet) = lifecycle::unmet_requirements(&stages, &desired.requires).into_iter().next() {
+            bail!("{unmet} (in {env})");
+        }
+        println!("App versions at {stage}: {}.\n", stage.app_versions());
+    }
 
     let created = !target.exists();
     let old = if created {

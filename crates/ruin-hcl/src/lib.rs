@@ -51,7 +51,9 @@ use features::{Features, Presence, SyncMode};
 use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
 use ruin_core::ignore::{Ignore, ObjectKind};
-use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stage, Stages};
+use ruin_core::lifecycle::{
+    Backfill, BackfillSource, Binding, Element, Pair, PairSync, Requires, Stage, Stages,
+};
 use ruin_core::schema::{
     Check, Column, Enum, ForeignKey, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder, PrimaryKey,
     ReferentialAction, Role, Schema, Table, Unique, ValueRename, View,
@@ -98,6 +100,11 @@ pub struct Loaded {
     pub carried: Vec<CarriedConstraint>,
     /// Columns moving from one table to another (a table split or merge), at every stage.
     pub moves: Vec<ColumnMove>,
+    /// Every old/new pair of each lifecycle feature, at every stage, with how it is synced: what
+    /// decides which rollbacks are safe (see `ruin_core::lifecycle::transitions`).
+    pub pairs: Vec<Pair>,
+    /// Each lifecycle feature's `requires`.
+    pub requires: Requires,
 }
 
 /// A column moving to another table: `replaces { column = table.<from>.column.<c> }` on a column
@@ -188,6 +195,20 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
 
     // Pass 1: flags, from all files, so any file can use any flag.
     let features = Features::collect(bodies.iter().map(|(f, b)| (*f, b)), overrides)?;
+    let requires = features.requires();
+    let stages: Stages = features
+        .values
+        .iter()
+        .filter_map(|(name, v)| match v {
+            FeatureValue::Stage(s) => Some((name.clone(), *s)),
+            FeatureValue::Flag(_) => None,
+        })
+        .collect();
+    // Before the tables: a feature ahead of one it requires would fail on what that one has not
+    // added yet, with a less helpful message.
+    if let Some(unmet) = ruin_core::lifecycle::unmet_requirements(&stages, &requires).into_iter().next() {
+        return Err(invalid(unmet));
+    }
 
     // Pass 2: tables, with disabled elements left out.
     let mut parser = Parser {
@@ -207,6 +228,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         carried: Vec::new(),
         declared_columns: BTreeSet::new(),
         moves: scan_moves(&bodies, &features)?,
+        pairs: Vec::new(),
     };
     let mut data_sets = Vec::new();
     let mut grant_blocks = Vec::new();
@@ -254,15 +276,8 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
     parser.check_backfills()?;
     parser.check_data(data_sets)?;
     steps::check(&parser.schema, &features)?;
+    parser.check_overlaps()?;
 
-    let stages = features
-        .values
-        .iter()
-        .filter_map(|(name, v)| match v {
-            FeatureValue::Stage(s) => Some((name.clone(), *s)),
-            FeatureValue::Flag(_) => None,
-        })
-        .collect();
     Ok(Loaded {
         schema: parser.schema,
         features: features.values.clone(),
@@ -273,6 +288,8 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         existing_columns: parser.existing_columns,
         warnings: parser.warnings,
         carried: parser.carried,
+        pairs: parser.pairs,
+        requires,
         moves: parser
             .moves
             .iter()
@@ -361,6 +378,8 @@ struct Parser<'a> {
     /// Every `replaces` naming a column of another table, at any stage, found before the tables
     /// are read: their old columns go at contract (whether declared or derived).
     moves: Vec<MoveDecl>,
+    /// Every old/new pair of a lifecycle feature, at any stage (see `ruin_core::lifecycle::Pair`).
+    pairs: Vec<Pair>,
 }
 
 /// `column "new" { replaces { column = table.<from>.column.<old>, feature = f } }` on table `to`:
@@ -716,6 +735,15 @@ impl Parser<'_> {
             };
             self.bind(&presence, element);
             if kind == "column"
+                && let (Some((source, sync)), Some(feature)) = (&presence.pair, &presence.from_feature)
+            {
+                let what = match source {
+                    BackfillSource::Column(old) => format!("{name}.{old} -> {name}.{child_name}"),
+                    BackfillSource::Sql(expr) => format!("sql({expr}) -> {name}.{child_name}"),
+                };
+                self.pairs.push(Pair { feature: feature.clone(), what, sync: pair_sync(*sync) });
+            }
+            if kind == "column"
                 && let (Some(old), Some(feature)) = (&presence.copy_of, &presence.from_feature)
             {
                 self.column_copies.push((feature.clone(), name.clone(), child_name.clone(), old.clone()));
@@ -783,6 +811,17 @@ impl Parser<'_> {
                             across: None,
                         });
                     }
+                    // `tighten` on a column `replaces` adds: its fill runs after the copy.
+                    if let Some((feature, Some(fill), batch_size)) = &presence.tighten_fill {
+                        self.backfills.push(Backfill {
+                            feature: feature.clone(),
+                            table: name.clone(),
+                            column: col.name.clone(),
+                            source: fill.clone(),
+                            batch_size: *batch_size,
+                            across: None,
+                        });
+                    }
                     if table.columns.insert(col.name.clone(), col).is_some() {
                         return Err(invalid(format!("{ctx}: column `{child_name}` defined twice")));
                     }
@@ -839,6 +878,13 @@ impl Parser<'_> {
     /// tables' key is worked out, and the rows are copied across and kept in step.
     fn resolve_moves(&mut self) -> Result<()> {
         let moves = self.moves.clone();
+        for m in &moves {
+            self.pairs.push(Pair {
+                feature: m.feature.clone(),
+                what: format!("{}.{} -> {}.{}", m.from, m.from_column, m.to, m.to_column),
+                sync: pair_sync(m.sync),
+            });
+        }
         // One feature and one direction per pair of tables, with one sync and batch size.
         for m in &moves {
             for other in &moves {
@@ -1366,6 +1412,33 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Two lifecycle features touching one column must be ordered by `requires` (either way,
+    /// directly or through others): otherwise each environment could run them in either order,
+    /// and one would find the column shaped by the other's stage.
+    fn check_overlaps(&self) -> Result<()> {
+        let mut by_column: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        for b in &self.bindings {
+            if let Element::Column { table, column } = &b.element {
+                by_column.entry((table, column)).or_default().insert(&b.feature);
+            }
+        }
+        for ((table, column), features) in by_column {
+            let features: Vec<&str> = features.into_iter().collect();
+            for (i, a) in features.iter().enumerate() {
+                for b in &features[i + 1..] {
+                    if !self.features.orders(a, b) && !self.features.orders(b, a) {
+                        return Err(invalid(format!(
+                            "table {table}, column {column}: lifecycle features {a} and {b} both change it, with no \
+                             order between them. Declare which comes first: add requires = [feature.{a}.contract] to \
+                             feature \"{b}\" (or the other way round)"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_backfills(&self) -> Result<()> {
         for b in self.backfills.iter().filter(|b| b.across.is_none()) {
             if let BackfillSource::Column(source) = &b.source {
@@ -1407,6 +1480,15 @@ impl Parser<'_> {
         let presence = self.features.presence(&block.body, &ctx, None)?;
         self.bind(&presence, Element::Enum { name: name.clone() });
         let renames = enum_renames(&block.body, &ctx, self.features)?;
+        for r in &renames {
+            if let Some(feature) = &r.feature {
+                self.pairs.push(Pair {
+                    feature: feature.clone(),
+                    what: format!("enum {name}: {} -> {}", r.from, r.to),
+                    sync: PairSync::Rewrite,
+                });
+            }
+        }
         if let Some(feature) = renames.iter().find_map(|r| r.feature.clone())
             && !presence.bound_by.contains(&feature)
         {
@@ -1750,6 +1832,15 @@ fn check_attrs(body: &Body, ctx: &str, allowed: &[&str]) -> Result<()> {
 }
 
 /// An enum's renamed values: `renamed_values = { old = "new" }` (one-shot), or
+/// How a declared sync mode keeps a pair in step.
+fn pair_sync(sync: Option<SyncMode>) -> PairSync {
+    match sync {
+        Some(SyncMode::Bidirectional) => PairSync::Bidirectional,
+        Some(SyncMode::Forward) => PairSync::Forward,
+        None => PairSync::None,
+    }
+}
+
 /// `rename_values { feature = f, values = { old = "new" }, batch_size = n }` (a lifecycle
 /// change). Old values are object keys, bare or quoted.
 fn enum_renames(body: &Body, ctx: &str, features: &Features) -> Result<Vec<ValueRename>> {

@@ -125,6 +125,11 @@ pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result
             remove.push(i);
             continue;
         }
+        if kind == "feature" {
+            // A requirement on the finished feature always holds now.
+            drop_requirement(&mut block.body, feature);
+            continue;
+        }
         let path = format!("{kind} {name}");
         if kind == "step" {
             if inputs.steps.contains(&name) {
@@ -168,6 +173,30 @@ pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result
         first.decor_mut().set_prefix(prefix.trim_start_matches('\n').to_string());
     }
     Ok((body.to_string(), report))
+}
+
+/// Removes `feature` from another feature's `requires` list (and the list, once empty).
+fn drop_requirement(body: &mut Body, feature: &str) {
+    use hcl_edit::expr::{Array, Expression};
+    let Some(attr) = body.get_attribute("requires") else { return };
+    let Expression::Array(items) = &attr.value else { return };
+    let keep: Vec<Expression> =
+        items.iter().filter(|item| !refers_to(&item.to_string(), feature)).cloned().collect();
+    if keep.len() == items.len() {
+        return;
+    }
+    if keep.is_empty() {
+        body.remove_attribute("requires");
+        return;
+    }
+    let mut array = Array::new();
+    for mut item in keep {
+        item.decor_mut().clear();
+        array.push(item);
+    }
+    if let Some(mut attr) = body.get_attribute_mut("requires") {
+        *attr.value_mut() = Expression::Array(array);
+    }
 }
 
 /// Removes finished steps from a remaining step's `after` list (and the list, once empty).
@@ -727,6 +756,25 @@ enum "account_status" {
         let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
         assert_eq!(schema.enums["account_status"].values, ["pending", "enabled", "closed"]);
         assert!(schema.enums["account_status"].renamed_values.is_empty());
+    }
+
+    #[test]
+    fn finishing_drops_requirements_on_the_feature() {
+        let src = r#"feature "f" { lifecycle = true }
+feature "h" { lifecycle = true }
+feature "g" {
+  lifecycle = true
+  requires  = [feature.f.contract, feature.h.migrate]
+}
+feature "k" {
+  lifecycle = true
+  requires  = [f]
+}
+"#;
+        let (out, _) = finish_feature(src, "f", &FinishInputs::default()).unwrap();
+        assert!(out.contains("requires  = [feature.h.migrate]"), "{out}");
+        assert!(out.contains("feature \"k\" {\n  lifecycle = true\n}"), "{out}");
+        crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
     }
 
     #[test]

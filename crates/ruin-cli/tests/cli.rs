@@ -159,12 +159,17 @@ table "t" {
     assert!(out.contains("f        lifecycle  off"), "{out}");
     assert!(!out.contains("db:"), "{out}");
 
-    // Moving back from migrate is not a skip, and says so.
+    // A tighten has no pair whose writes a rollback could lose: back from migrate too.
     ok(&dir, &["-F", "f=expand", "apply", "--auto-approve"]);
     ok(&dir, &["-F", "f=migrate", "apply", "--auto-approve"]);
-    let out = ruin(&dir, &["-F", "f=expand", "plan"]);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("cannot move backwards from migrate to expand"), "{err}");
+    let out = ok(&dir, &["-F", "f=expand", "apply", "--auto-approve"]);
+    assert!(out.contains("Recorded f = expand"), "{out}");
+    assert!(out.contains("rolled back from migrate"), "{out}");
+    // Never back from contract.
+    ok(&dir, &["-F", "f=migrate", "apply", "--auto-approve"]);
+    ok(&dir, &["-F", "f=contract", "apply", "--auto-approve"]);
+    let out = ruin(&dir, &["-F", "f=migrate", "plan"]);
+    assert!(stderr(&out).contains("cannot move backwards from contract to migrate"), "{}", stderr(&out));
 }
 
 #[test]
@@ -325,11 +330,16 @@ fn feature_set_restores_ruin_toml_when_the_apply_fails_or_is_refused() {
     let out = ok(&dir, &["-e", "prod", "feature", "set", "er", "expand", "--auto-approve"]);
     assert!(out.contains("Set er = \"expand\" in [env.prod.features]"), "{out}");
 
-    // Moving backwards past expand follows the rollback rules.
+    // A bidirectional pair may roll back from migrate; dropping the new column still needs
+    // approval, and ruin.toml is restored without it.
     ok(&dir, &["feature", "set", "er", "migrate", "--auto-approve"]);
     let out = ruin(&dir, &["feature", "set", "er", "off", "--auto-approve"]);
-    assert!(stderr(&out).contains("cannot move backwards from migrate to off"), "{}", stderr(&out));
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--allow-destructive"), "{}", stderr(&out));
     assert!(read(dir.join("ruin.toml")).contains("er = \"migrate\""));
+    let out = ok(&dir, &["feature", "set", "er", "off", "--auto-approve", "--allow-destructive=er"]);
+    assert!(out.contains("rolled back from migrate"), "{out}");
+    assert!(read(dir.join("ruin.toml")).contains("er = \"off\""));
 
     let out = ruin(&dir, &["feature", "set", "er", "later", "--auto-approve"]);
     assert!(stderr(&out).contains("unknown stage `later`"), "{}", stderr(&out));
@@ -2006,4 +2016,183 @@ fn apply_no_state_leaves_no_bookkeeping() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn rollbacks_follow_the_sync_mode() {
+    let schema = RENAME.replace("feature = er\n", "feature = er\n      sync    = \"forward\"\n");
+    let dir = project("rollback-sync", COMMENTED_TOML, &schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    let out = ok(&dir, &["feature", "advance", "er", "--auto-approve"]);
+    assert!(out.contains("App versions at expand: the old and the new app version side by side"), "{out}");
+    let out = ok(&dir, &["feature", "advance", "er", "--plan-only"]);
+    assert!(out.contains("App versions at migrate: only the new app version"), "{out}");
+
+    // Writes the new version makes reach only email_address: rolling back would lose them.
+    let out = ruin(&dir, &["feature", "set", "er", "off", "--auto-approve", "--allow-destructive=er"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("rolling back from expand to off would lose writes: users.email -> users.email_address")
+    );
+    assert!(err.contains("--allow-skip to roll back anyway"), "{err}");
+    assert!(read(dir.join("ruin.toml")).contains("er = \"expand\""));
+    // Forced.
+    let out = ok(
+        &dir,
+        &["feature", "set", "er", "off", "--auto-approve", "--allow-destructive=er", "--allow-skip"],
+    );
+    assert!(out.contains("rolled back from expand"), "{out}");
+}
+
+/// `b replaces a` under f, `c replaces b` under g: a chained rename.
+const CHAIN: &str = r#"feature "f" { lifecycle = true }
+feature "g" {
+  lifecycle = true
+  requires  = [feature.f.contract]
+}
+table "t" {
+  column "id" { type = int }
+  column "b" {
+    type = text
+    replaces {
+      column  = column.a
+      feature = f
+    }
+  }
+  column "c" {
+    type = text
+    replaces {
+      column  = column.b
+      feature = g
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+#[test]
+fn features_touching_one_column_need_an_order() {
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n";
+    let unordered = CHAIN.replace("  requires  = [feature.f.contract]\n", "");
+    let dir = project("requires-unordered", toml, &unordered);
+    let out = ruin(&dir, &["validate"]);
+    let err = stderr(&out);
+    assert!(
+        err.contains("table t, column b: lifecycle features f and g both change it, with no order"),
+        "{err}"
+    );
+    assert!(err.contains("requires = [feature.f.contract]"), "{err}");
+
+    // Cycles and unknown names are refused.
+    let cycle = CHAIN.replace(
+        "feature \"f\" { lifecycle = true }",
+        "feature \"f\" {\n  lifecycle = true\n  requires = [feature.g.expand]\n}",
+    );
+    let dir = project("requires-cycle", toml, &cycle);
+    assert!(stderr(&ruin(&dir, &["validate"])).contains("cycle (f -> g -> f)"));
+    let unknown = CHAIN.replace("feature.f.contract", "feature.h.contract");
+    let dir = project("requires-unknown", toml, &unknown);
+    assert!(stderr(&ruin(&dir, &["validate"])).contains("requires unknown feature `h`"));
+}
+
+#[test]
+fn feature_requirements_hold_per_environment() {
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n\n[env.prod]\nurl = \"sqlite://prod.db\"\nschema = \"schema\"\n[env.prod.features]\nf = \"expand\"\n";
+    let dir = project("requires", toml, CHAIN);
+    ok(&dir, &["validate"]);
+    ok(&dir, &["apply", "--auto-approve"]);
+
+    // g waits for f, and says so.
+    let out = ok(&dir, &["features"]);
+    assert!(out.contains("off (blocked: requires f.contract)"), "{out}");
+    let out = ruin(&dir, &["feature", "advance", "g", "--auto-approve"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("it requires f at contract or later, and f is at off"), "{}", stderr(&out));
+    assert!(!read(dir.join("ruin.toml")).contains("g ="), "ruin.toml untouched");
+    // An environment set out of order fails to load, naming the requirement.
+    let out = ruin(&dir, &["-e", "prod", "-F", "g=expand", "validate"]);
+    assert!(
+        stderr(&out).contains("feature g is at expand, but it requires f at contract"),
+        "{}",
+        stderr(&out)
+    );
+    // validate still checks that g can reach contract (with f there too).
+    ok(&dir, &["-e", "prod", "validate"]);
+
+    // A walk takes f to contract before g leaves off.
+    let out = ok(
+        &dir,
+        &[
+            "-F",
+            "f=contract",
+            "-F",
+            "g=contract",
+            "apply",
+            "--walk",
+            "--auto-approve",
+            "--allow-destructive=f,g",
+        ],
+    );
+    assert!(out.contains("Step 2 of 5: f: expand -> migrate\n"), "{out}");
+    assert!(out.contains("Step 3 of 5: f: migrate -> contract, g: off -> expand"), "{out}");
+    assert!(ok(&dir, &["-F", "f=contract", "-F", "g=contract", "plan"]).contains("No changes"));
+}
+
+#[test]
+fn tighten_fills_a_column_replaces_adds() {
+    let schema = r#"feature "f" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "nick" { type = text }
+  column "name" {
+    type = text
+    null = false
+    replaces {
+      column  = column.nick
+      feature = f
+    }
+    tighten {
+      feature = f
+      fill    = "anon"
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let before = r#"table "t" {
+  column "id" { type = int }
+  column "nick" { type = text }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let dir =
+        project("tighten-replaces", "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n", before);
+    ok(&dir, &["apply", "--auto-approve"]);
+    let db = || rusqlite::Connection::open(dir.join("dev.db")).unwrap();
+    db().execute_batch("INSERT INTO t (id, nick) VALUES (1, 'ann'), (2, NULL)").unwrap();
+    std::fs::write(dir.join("schema/s.hcl"), schema).unwrap();
+    ok(&dir, &["validate"]);
+    ok(&dir, &["-F", "f=expand", "apply", "--auto-approve"]);
+    ok(&dir, &["-F", "f=migrate", "apply", "--auto-approve"]);
+    // The copy runs, then the fill covers the rows whose old value is NULL, so contract tightens.
+    let out = ok(&dir, &["-F", "f=contract", "apply", "--auto-approve", "--allow-destructive=f"]);
+    assert!(out.contains("Apply complete!"), "{out}");
+    let rows: Vec<(i64, String)> = db()
+        .prepare("SELECT id, name FROM t ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, vec![(1, "ann".to_string()), (2, "anon".to_string())]);
+
+    // Under another feature, it needs an order like any other two features on one column.
+    let other =
+        schema.replace("    tighten {\n      feature = f", "    tighten {\n      feature = h").replace(
+            "feature \"f\" { lifecycle = true }",
+            "feature \"f\" { lifecycle = true }\nfeature \"h\" { lifecycle = true }",
+        );
+    std::fs::write(dir.join("schema/s.hcl"), other).unwrap();
+    assert!(stderr(&ruin(&dir, &["validate"])).contains("lifecycle features f and h both change it"));
 }

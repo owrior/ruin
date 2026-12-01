@@ -69,13 +69,24 @@ pub(super) enum Version {
 }
 
 impl Migration {
-    /// The versions running at the current stage: the old one until contract, the new one from
-    /// expand.
+    /// The versions running at the current stage (see `Stage::app_versions`): the old one until
+    /// migrate, the new one from expand. A rollback from migrate brings the old one back.
     fn versions(&self) -> &'static [Version] {
         match self.stage {
             Stage::Off => &[Version::Old],
-            Stage::Expand | Stage::Migrate => &[Version::Old, Version::New],
-            Stage::Contract => &[Version::New],
+            Stage::Expand => &[Version::Old, Version::New],
+            Stage::Migrate | Stage::Contract => &[Version::New],
+        }
+    }
+
+    /// Whether rolling back from `from` to `to` keeps the new version's writes where the old one
+    /// reads them, so `ruin feature set` allows it without --allow-skip: every pair synced both
+    /// ways (a tighten has none), or an enum rename going to off (which rewrites rows back).
+    fn rollback_allowed(&self, from: Stage, to: Stage) -> bool {
+        match &self.change {
+            Change::Replace { .. } | Change::Tighten { .. } => true,
+            Change::Split { forward, .. } => !forward,
+            Change::RenameValue { .. } => to == Stage::Off || from == Stage::Expand,
         }
     }
 
@@ -100,8 +111,7 @@ impl Sim<'_> {
             Stage::Off => unreachable!("a migration rolled back to off ends"),
             Stage::Expand => {
                 if self.prng.chance(ratio(1, 6)) {
-                    self.stage_apply(Stage::Off, "set");
-                    self.end_rolled_back();
+                    self.rollback(Stage::Expand, Stage::Off);
                 } else if self.prng.chance(ratio(1, 8)) {
                     self.expect_refused(Stage::Contract);
                     self.walk(Stage::Contract);
@@ -112,11 +122,28 @@ impl Sim<'_> {
             Stage::Migrate => {
                 if self.prng.chance(ratio(1, 8)) {
                     let back = if self.prng.boolean() { Stage::Expand } else { Stage::Off };
-                    self.expect_refused(back);
+                    self.rollback(Stage::Migrate, back);
+                } else {
+                    self.stage_apply(Stage::Contract, "advance");
                 }
-                self.stage_apply(Stage::Contract, "advance");
             }
             Stage::Contract => self.finish(&feature),
+        }
+    }
+
+    /// `ruin feature set f <to>` back from `from`: applied where the sync keeps every write
+    /// (ending the migration at off), refused otherwise (the migration then goes on forward).
+    fn rollback(&mut self, from: Stage, to: Stage) {
+        let m = self.migration.as_ref().expect("a migration");
+        if !m.rollback_allowed(from, to) {
+            self.expect_refused(to);
+            let next = from.next().expect("before contract");
+            self.stage_apply(next, "advance");
+            return;
+        }
+        self.stage_apply(to, "set");
+        if to == Stage::Off {
+            self.end_rolled_back();
         }
     }
 
@@ -341,8 +368,14 @@ impl Sim<'_> {
         let current = current_state(self.db).unwrap_or_else(|e| fail(self.round, check, e.to_string()));
         let recorded = ruin_core::state::read_feature_stages(self.db)
             .unwrap_or_else(|e| fail(self.round, check, e.to_string()));
-        let transitions = lifecycle::transitions(&recorded, &loaded.stages, current.tables.is_empty(), false)
-            .unwrap_or_else(|e| fail(self.round, check, format!("{describe} -> {stage}: {e}")));
+        let transitions = lifecycle::transitions(
+            &recorded,
+            &loaded.stages,
+            &loaded.pairs,
+            current.tables.is_empty(),
+            false,
+        )
+        .unwrap_or_else(|e| fail(self.round, check, format!("{describe} -> {stage}: {e}")));
         let options = PlanOptions {
             defer_destructive: false,
             backfills: lifecycle::due_backfills(&transitions, &loaded.backfills)
@@ -362,13 +395,15 @@ impl Sim<'_> {
         (current, p)
     }
 
-    /// A move the one-step rule refuses (a skip, or a backwards move other than expand -> off).
+    /// A move the transition rules refuse: a skip, or a rollback the feature's sync does not
+    /// make safe.
     fn expect_refused(&mut self, target: Stage) {
         let m = self.migration.as_ref().expect("a migration");
         let recorded = ruin_core::state::read_feature_stages(self.db)
             .unwrap_or_else(|e| fail(self.round, "read stages", e.to_string()));
         let target_stages = self.stages_at(target);
-        if lifecycle::transitions(&recorded, &target_stages, false, false).is_ok() {
+        let pairs = self.load_at(&m.src, &target_stages, &m.change).pairs;
+        if lifecycle::transitions(&recorded, &target_stages, &pairs, false, false).is_ok() {
             fail(
                 self.round,
                 "stages move one at a time",
@@ -383,9 +418,14 @@ impl Sim<'_> {
         let m = self.migration.as_ref().expect("a migration");
         let recorded = ruin_core::state::read_feature_stages(self.db)
             .unwrap_or_else(|e| fail(self.round, "read stages", e.to_string()));
-        let steps = lifecycle::walk(&recorded, &self.stages_at(target)).unwrap_or_else(|| {
-            fail(self.round, "a walk is planned", format!("{}: {} -> {target}", m.change.describe(), m.stage))
-        });
+        let steps =
+            lifecycle::walk(&recorded, &self.stages_at(target), &Default::default()).unwrap_or_else(|| {
+                fail(
+                    self.round,
+                    "a walk is planned",
+                    format!("{}: {} -> {target}", m.change.describe(), m.stage),
+                )
+            });
         let feature = m.feature.clone();
         for step in steps {
             self.stage_apply(step[&feature], "walk");

@@ -98,18 +98,26 @@ rewrites from the database and the stage transition:
 | contract | new | rewritten again, then the old value removed | dropped | new value |
 
 Why rows change at migrate rather than expand: an enum value lives in one column, so unlike a
-column rename there is no second copy for the old app version to keep reading. At expand the old
-version is still running and reading rows, so nothing is rewritten; the version deployed after
-expand must read both values as the same thing. Entering migrate means every running version reads
-both: the trigger and the rewrite make every row say the new value, and versions that still
-*write* the old one keep working through the trigger until contract. Contract requires that
-nothing writes the old value any more; its rewrite catches anything that slipped past (rows
-written with the trigger disabled, say) and makes the removal safe. Defaults keep the old value
-until contract, so an old version inserting with the default never sees the new value before it
-can read it.
+column rename there is no second copy for the old app version to keep reading. The stages mean
+what they mean for every feature (see "Which app versions run at each stage" in
+[expand / migrate / contract](expand-migrate-contract.md)), with "new" being the version that
+reads both values as the same thing:
 
-Rolling back expand -> off rewrites rows the new version wrote with the new value back to the old
-one before the value is removed. migrate -> expand is refused as for any feature.
+- **expand:** the old version (reading only the old value) and the new one run side by side, so
+  nothing is rewritten.
+- **migrate:** only the new version runs, so every running version reads both: the trigger and
+  the rewrite make every row say the new value, and code paths of the new version that still
+  *write* the old one keep working through the trigger until contract.
+- **contract:** nothing writes the old value any more; its rewrite catches anything that slipped
+  past (rows written with the trigger disabled, say) and makes the removal safe.
+
+Defaults keep the old value until contract, so an old version inserting with the default never
+sees the new value before it can read it.
+
+Rolling back to off (from expand or migrate) rewrites rows that say the new value back to the old
+one before the value is removed, so the old version reads every row again. migrate -> expand is
+refused: the rows stay rewritten at expand, where the old version may run and cannot read them
+(see the rollback rules in [expand / migrate / contract](expand-migrate-contract.md)).
 
 Engine details:
 

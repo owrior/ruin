@@ -85,10 +85,15 @@ checks, references to existing parents, now and then a bigint too big for an int
   `batch_size` now and then; `ruin_hcl::parse_str_with` resolves each stage, and planning
   follows the CLI (the one-step rule against the recorded stage, the backfills and NOT NULL
   verifications the move triggers). Moves are what `ruin feature advance` and `set` do (off
-  -> expand -> migrate -> contract, and the expand -> off rollback), `--walk` (expand or off
+  -> expand -> migrate -> contract, and the rollbacks from expand or migrate), `--walk` (expand or off
   to contract, each stage applied in turn), and `ruin feature finish` at contract. Then:
   - declaring the feature at off plans nothing;
-  - skips and backward moves other than expand -> off are refused;
+  - skips are refused; a rollback is applied where the change's sync keeps the new version's
+    writes (two-way `replaces` and splits, `tighten`, an enum rename going to off) and refused
+    otherwise (a forward split, an enum rename from migrate to expand), the migration then going
+    on forward;
+  - the old app version writes at off and expand, the new one from expand on (see "Which app
+    versions run at each stage");
   - the plan is destructive exactly when a column goes (`replaces` at contract or on
     rollback); the executed statements are the plan's; the stage reached is recorded, and a
     crashed apply leaves the previous one, then planning again recovers;

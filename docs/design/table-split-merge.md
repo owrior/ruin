@@ -110,8 +110,10 @@ design note and the skill say so.
 | migrate | as expand | as expand | copied again (catch-up) | in place |
 | contract | dropped (merge: the `until` table) | tightened (after `VerifyFilled`) | | dropped |
 
-Rolling back expand -> off drops the new column (or table); with two-way sync the old columns
-hold what the new version wrote. Contract and rollback drops are destructive as for any lifecycle
+Rolling back (expand -> off, or from migrate) drops the new column (or table); with two-way sync
+the old columns hold what the new version wrote, so it is allowed; with `sync = "forward"` or
+`"none"` (MySQL: forward only) it would lose those writes and is refused unless `--allow-skip`
+(see the rollback rules in [expand / migrate / contract](expand-migrate-contract.md)). Contract and rollback drops are destructive as for any lifecycle
 feature (`--allow-destructive=<feature>`).
 
 `CopyAcross` is a new logical operation (`copy bio, avatar from users to user_profiles`),

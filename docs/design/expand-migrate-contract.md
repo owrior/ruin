@@ -3,7 +3,8 @@
 Status: **E1–E4 implemented**: lifecycle features, stage tracking, batched backfill,
 verification before contract, dual-write triggers, automatic view switching, shorthands
 (`replaces`, `tighten`), `ruin features` and `ruin feature finish`; table splits and merges
-([design](table-split-merge.md)). E5 remains. A runnable example is in
+([design](table-split-merge.md)); rollbacks by sync mode and feature dependencies (`requires`).
+E5 remains. A runnable example is in
 [`examples/rename-column`](../../examples/rename-column).
 
 ## Problem
@@ -15,9 +16,29 @@ column, change its type, add `NOT NULL`, split a table) breaks one of them.
 Expand/migrate/contract (EMC) splits a breaking change into phases, each compatible with every
 app version running at that moment:
 
-1. **Expand**: add the new structures alongside the old ones.
-2. **Migrate**: copy existing data across (backfill) while both app versions run.
-3. **Contract**: once only the new app runs, remove the old structures and tighten constraints.
+1. **Expand**: add the new structures alongside the old ones, and copy existing data across
+   (backfill). The new app version rolls out while the old one still runs.
+2. **Migrate**: once the rollout is done, catch up what old instances wrote meanwhile. Only the
+   new version runs; the old structures stay, so it can still be rolled back.
+3. **Contract**: once the old version need not come back, remove the old structures and tighten
+   constraints.
+
+## Which app versions run at each stage
+
+This is the one definition the stage rules, the docs and `ruin feature advance --plan-only`
+(which prints it) share. "Old" is the app version from before the feature, "new" the one
+written for its final shape.
+
+| Stage    | App versions that may run |
+|----------|---------------------------|
+| off      | only the old one |
+| expand   | the old and the new one side by side: the new one rolls out during expand |
+| migrate  | only the new one: every old instance is gone. The old one may come back only through a rollback the feature's sync allows (below) |
+| contract | only the new one, which no longer touches the old structures |
+
+So `advance` to migrate means "the rollout is finished", and `advance` to contract means "we no
+longer need to roll the app back". Enum value renames read the same table with "new" being a
+version that reads both values (see [enum value renames](enum-value-renames.md)).
 
 ## Prior art
 
@@ -96,10 +117,11 @@ The schema files describe the final shape. ruin derives the shape for each stage
 ### Why only `NOT NULL` is relaxed
 
 The data copy is not the problem; backfill fills existing rows from the old column. The problem
-is the rollout window. During expand and migrate, old app instances are still running and their
-`INSERT`s don't know the new column exists, so a `NOT NULL` new column would reject them. In
-the same way, the new app stops writing the old column, so its `NOT NULL` would reject the new
-app's inserts. Both are relaxed until contract, once no old instances remain.
+is the rollout window. During expand, old app instances are still running and their `INSERT`s
+don't know the new column exists, so a `NOT NULL` new column would reject them. In the same way,
+the new app stops writing the old column, so its `NOT NULL` would reject the new app's inserts.
+Both stay relaxed through migrate, where a rollback may bring the old version back, until
+contract.
 
 Everything else stays enforced from expand. Unique, check and foreign-key constraints all accept
 NULL, which is exactly how a not-yet-backfilled row looks. So new-app writes can't violate them,
@@ -131,7 +153,7 @@ column it moves to.
 `backfill` fills the new column where it is NULL:
 
 - on **entering expand**, to fill existing rows as soon as the column exists, and
-- on **entering migrate**, to catch up rows that old app instances wrote in the meantime.
+- on **entering migrate**, to catch up rows that old app instances wrote during the rollout.
 
 It runs in **batches**, by default 1000 rows; set this with `from { batch_size = 5000 }`:
 
@@ -165,7 +187,7 @@ whichever app version writes:
 - Updating the new column independently carries back to the old one, so anything still reading
   the old column (old instances, reports, other services, replicas) stays correct.
 
-Two modes:
+Two modes (the choice also decides which rollbacks are safe, see below):
 
 - `"bidirectional"`: the above. Automatic for column copies. For a `sql()` backfill it needs
   `reverse = sql("...")`, which writes the one column the backfill reads.
@@ -316,9 +338,8 @@ NULL` must be 0):
 A failing check usually means rows whose backfill source is NULL, which no backfill can fill.
 Fix the data, then apply again.
 
-Rolling back from expand (or migrate, with `--allow-skip`) to off makes the old columns
-`NOT NULL` again, and the new app may have left them NULL, so the same checks run there, for
-the old columns.
+Rolling back from expand or migrate to off makes the old columns `NOT NULL` again, and the new
+app may have left them NULL, so the same checks run there, for the old columns.
 
 Without `sync`, a row that an old app instance *updates* after it was copied keeps the stale
 copy, because catch-up only fills NULLs. Sync triggers (below) close that gap.
@@ -328,11 +349,35 @@ copy, because catch-up only fills NULLs. Sync triggers (below) close that gap.
 Each database records the stage it has reached per feature in `_ruin_meta`. Plans compare the
 configured stage against that record:
 
-- Allowed moves are staying put, one step forward, and expand → off (abandoning before anything
-  was migrated).
-- Anything else is refused unless `--allow-skip` is given. Empty databases may skip, since there
-  is nothing to migrate. A backwards move other than expand → off is reported as such, with why
-  it is unsafe, rather than as a skip.
+- Allowed moves are staying put, one step forward, and the rollbacks below.
+- Skipping a stage is refused unless `--allow-skip` (or `--walk`, which applies each stage in
+  turn) is given. Empty databases may skip, since there is nothing to migrate.
+
+### Rollbacks follow the sync mode
+
+A rollback (expand → off, migrate → expand, migrate → off) brings the old app version back, so it
+is safe only if every write the new version made is where the old one reads it. That depends on
+how each of the feature's *pairs* (a `replaces` or `from { backfill }` column and its source, a
+column moving to another table, an enum value and its new name) is kept in step, not on the
+stage:
+
+| Pair synced | expand → off | migrate → expand | migrate → off |
+|---|---|---|---|
+| `"bidirectional"` | allowed | allowed | allowed |
+| `"forward"` or `"none"` | refused | refused | refused |
+| enum value rename | allowed (rows rewritten back) | refused (rows say the new value) | allowed (rows rewritten back) |
+
+- With `"forward"` or `"none"`, rows the new version writes from expand on exist only in the new
+  structures, so even expand → off would lose them (the old column of those rows is NULL or
+  stale, and the rollback drops the new one). The refusal names the pairs; `--allow-skip` rolls
+  back anyway.
+- With `"bidirectional"` the old structures stay current whichever version writes, so migrate is
+  no different from expand: the old version can come back from either.
+- A feature with no pairs (`tighten`, a standalone `until`, new tables or columns with no source)
+  may roll back from expand or migrate. What it drops is new data the old version never read,
+  and dropping it is DATA LOSS, so the rollback needs `--allow-destructive=<feature>`.
+- Back from contract is always refused (the old structures are gone), unless `--allow-skip`.
+- Data steps that ran are not undone by a rollback.
 - A move is recorded even when it needs no DDL (say, rolling back a `tighten`, whose column is
   nullable until contract anyway).
 - Saved plans record the stages they were made against and go stale if those change.
@@ -384,7 +429,8 @@ are dead code. `ruin validate` points this out, and `ruin feature finish <name>`
 - It drops `from` bindings, so those elements become permanent.
 - It writes out what ruin derived at contract: constraints `replaces` carried, and foreign keys
   referencing a removed column pointed at its replacement (or deleted, if they were dropped).
-- It removes the feature block and its `ruin.toml` entries.
+- It removes the feature block and its `ruin.toml` entries, and drops it from other features'
+  `requires` (a requirement on a finished feature always holds).
 - It deletes the `step` blocks attached to the feature (see [data steps](data-steps.md)); their
   records stay in the databases.
 - Edits preserve formatting (via `hcl-edit` and `toml_edit`). It shows a diff and asks first.
@@ -404,8 +450,42 @@ Done: `replaces` naming a column of another table, see [table split and merge](t
 pgroll-style: each app version connects with a `search_path` pointing at a view schema that
 shows its own shape, so apps don't need to know about both columns.
 
+## Feature dependencies
+
+`requires` orders lifecycle features:
+
+```hcl
+feature "email_trim" {
+  lifecycle = true
+  requires  = [feature.email_rename.contract]   # the stage defaults to contract
+}
+```
+
+- `email_trim` may leave off only once `email_rename` is at contract (or the stage named). Every
+  load checks it against the environment's stages, so `validate`, `plan`, `apply`, `feature
+  advance` and `feature set` refuse an environment that has the features out of order, naming the
+  requirement (`feature set` before it writes ruin.toml). A rollback of `email_rename` below the
+  stage while `email_trim` is past off is refused the same way.
+- `--walk` holds a feature at its stage until the step meets its requirements: walking both to
+  contract from off takes `email_rename` through expand and migrate first, then moves it to
+  contract and `email_trim` to expand in one step.
+- `ruin features` marks a feature at off whose requirements are not met in an environment:
+  `off (blocked: requires email_rename.contract)`.
+- `requires` names declared lifecycle features other than its own; a cycle is refused, since
+  none of its features could ever start.
+
+**Two features touching one column** must be ordered by `requires` (either way, directly or
+through other features); otherwise the load is refused, naming the column and suggesting the
+declaration. Without an order, each environment could run them in either order, and one would
+find the column shaped by the other's stage: a chained rename (`b replaces a` under f, `c
+replaces b` under g) with g ahead of f failed on the missing `b`.
+
+`tighten` may also sit on a column that `replaces` adds, under the same feature or (ordered)
+another one: its `fill` runs as a second backfill after the copy, for the rows whose old value is
+NULL, so the new column can be `NOT NULL` at contract although the old one was not. With
+bidirectional sync the filled value is written back to the old column too.
+
 ## Open questions
 
 - Should reaching contract count as approval for that feature's own drops? For now the approval
   is explicit but can be scoped: `--allow-destructive=<feature>`.
-- How should two lifecycle features touching the same column interact? Probably reject it.
