@@ -272,12 +272,38 @@ backlog: reviewers had to infer which statements belonged together and what they
 - Tested on Postgres 14–18 (every fixture statement's declared locks against `pg_locks`, both
   ways) and MySQL 8.0/8.4 (every fixture statement run with its declared `ALGORITHM`/`LOCK`),
   plus snapshots of every fixture on every engine and a CLI test.
-- *Possible refinements:* Postgres `SET NOT NULL` via `CHECK (c IS NOT NULL) NOT VALID` +
-  `VALIDATE` (12+ then skips the scan under `ACCESS EXCLUSIVE`; contract stages would gain most);
-  unique constraints and primary keys built `CREATE UNIQUE INDEX CONCURRENTLY` + `ADD CONSTRAINT
-  ... USING INDEX`; a `lock_timeout` / `lock_wait_timeout` setting for apply; an option to
-  require MySQL's online algorithms (`LOCK=NONE`) so a copy fails instead of blocking writes;
-  schema-dependent locks for saved plans that rename and retype the same column.
+- *Possible refinements:* a MySQL `lock_wait_timeout` setting for apply (Postgres got
+  `lock_timeout`, see "Done: lock safety"); an option to require MySQL's online algorithms
+  (`LOCK=NONE`) so a copy fails instead of blocking writes; schema-dependent locks for saved
+  plans that rename and retype the same column.
+
+## Done: lock safety
+
+Design: [`design/lock-safety.md`](design/lock-safety.md). Issue #31, from the design review of
+2026-12-01, which put these ahead of new engines: they were the "possible refinements" above.
+- **`lock_timeout` with retry** (Postgres): every transaction of a plan, and each statement
+  outside one whose lock makes reads or writes wait, runs under `lock_timeout` (`--lock-timeout`,
+  2s); a wait longer than that rolls back, lets the queued queries through, and runs again after
+  1s, 2s, 4s... (`--lock-retries`, 5), then fails saying why. Concurrent builds, validations and
+  row batches wait as long as it takes: they queue nobody. The plan's lock note says so.
+- **NOT NULL without a scan under `ACCESS EXCLUSIVE`** (Postgres 12+): `tighten`, `replaces`
+  contracts and any column made NOT NULL on its own add `CHECK (c IS NOT NULL) NOT VALID`
+  (`<table>_<column>__ruin_not_null`), validate it outside the transaction, then `SET NOT NULL`
+  (no scan) and drop the check. NULLs fail the apply and leave nothing behind.
+- **Unique constraints and primary keys from `CREATE UNIQUE INDEX CONCURRENTLY`** + `ADD
+  CONSTRAINT ... USING INDEX` on existing tables (the `concurrently` flag on `AddUnique` and
+  `SetPrimaryKey`); a new key's index is built beside the old key and swapped in one transaction.
+- **An apply lock on every engine**: `pg_advisory_lock` on the schema and MySQL `GET_LOCK` on
+  the database, from before planning to the end of the apply (a second apply waits, then plans
+  against what the first left); SQLite's write lock while the apply runs. Under it,
+  `state::apply` checks the database is still as planned, so a walk, a saved plan or a plan made
+  elsewhere is refused as stale rather than interleaved. Plans show the lock.
+- Tested on the live suites (lock timeouts with a long reader, the apply lock with a second
+  session, NULLs and duplicates, leftovers of stopped applies), `declared_locks_match_pg_locks`,
+  and `ruin-sim` crash injection on Postgres 17.
+- *Possible refinements:* the same `lock_wait_timeout` retry for MySQL; a `--lock-wait` limit on
+  waiting for another apply; SQLite data steps outside the apply's write transaction (they now
+  hold the application's writes until the apply ends).
 
 ## Done: enum value renames
 

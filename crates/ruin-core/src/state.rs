@@ -392,11 +392,32 @@ pub(crate) fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<Str
 /// with the feature values apps read (`_ruin_features`, see [`crate::features`]; flags turning
 /// off and lifecycle features moving back are written first, before the DDL).
 ///
+/// All of it under the apply lock (see [`Database::lock_apply`]), so two applies never
+/// interleave, and only once the database is checked to be still as the plan was made from
+/// (`Error::StalePlan` otherwise): another apply may have run between planning and taking the
+/// lock, where the lock is not held from before planning (SQLite), or for plans made elsewhere.
+///
 /// The record is written after the DDL commits. If writing it fails, the schema change has still
 /// happened; the next plan may show cosmetic default changes, and applying them re-records. A
 /// failing data step leaves the stages unrecorded, so the next apply makes the same move again
 /// (re-running its backfills, which only fill what is still missing) and resumes the step.
 pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
+    db.lock_apply()?;
+    let result = verify_unchanged(db, plan).and_then(|()| apply_locked(db, plan));
+    let unlocked = db.unlock_apply();
+    let report = result?;
+    unlocked?;
+    Ok(report)
+}
+
+/// Fails if the database is not the one `plan` was made from (see [`Plan::verify_against`]).
+fn verify_unchanged(db: &mut dyn Database, plan: &Plan) -> Result<()> {
+    let mut current = current_state(db)?;
+    current.rows = crate::data::read(db, &plan.data_reads)?;
+    plan.verify_against(&current)
+}
+
+fn apply_locked(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     use crate::logical::LogicalOp;
     let schema_steps = crate::physical::PhysicalPlan {
         dialect: plan.physical.dialect.clone(),

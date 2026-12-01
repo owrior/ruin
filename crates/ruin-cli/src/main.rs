@@ -228,9 +228,43 @@ struct ApplyFlags {
     /// before applying (each is a scan of its table; the engine still checks them).
     #[arg(long)]
     skip_prechecks: bool,
+    /// Postgres: the longest a statement that makes reads or writes wait may wait for its lock
+    /// (`lock_timeout`), meanwhile queueing the table's other queries behind it: `2s` (the
+    /// default), `500ms`, or `0` to wait as long as it takes.
+    #[arg(long, value_name = "DURATION", value_parser = parse_lock_timeout)]
+    lock_timeout: Option<std::time::Duration>,
+    /// Postgres: how many times a statement (or its transaction) that waited longer than
+    /// --lock-timeout runs again, after a pause of 1s, 2s, 4s... (default 5).
+    #[arg(long, value_name = "N")]
+    lock_retries: Option<u32>,
     /// Show the plan and stop (set by `feature set/advance --plan-only`).
     #[arg(skip)]
     plan_only: bool,
+}
+
+/// `2s`, `500ms`, `1m` or `0` (a bare number is seconds).
+fn parse_lock_timeout(s: &str) -> std::result::Result<std::time::Duration, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: u64 = n.parse().map_err(|_| format!("`{s}` is not a duration: write 2s, 500ms, 1m or 0"))?;
+    match unit {
+        "ms" => Ok(std::time::Duration::from_millis(n)),
+        "" | "s" => Ok(std::time::Duration::from_secs(n)),
+        "m" | "min" => Ok(std::time::Duration::from_secs(n * 60)),
+        _ => Err(format!("`{s}` is not a duration: write 2s, 500ms, 1m or 0")),
+    }
+}
+
+impl ApplyFlags {
+    /// The lock timeout policy these flags ask for, the defaults filling in the rest.
+    fn lock_timeout(&self) -> ruin_core::locks::LockTimeout {
+        let default = ruin_core::locks::LockTimeout::default();
+        ruin_core::locks::LockTimeout {
+            timeout: self.lock_timeout.unwrap_or(default.timeout),
+            retries: self.lock_retries.unwrap_or(default.retries),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -1344,6 +1378,9 @@ fn print_plan(plan: &Plan, dialect: &dyn Dialect) {
         {
             println!("Note: {note}\n");
         }
+        if let Some(lock) = dialect.apply_lock() {
+            println!("Apply lock: {lock}.\n");
+        }
         if verbose {
             println!(
                 "SQL ({} {}), with the locks each statement takes:\n",
@@ -1828,6 +1865,13 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         Some(path) => registry::is_missing(&url)? && planned_from_nothing(path)?,
     };
     let mut db = if creates { connect_or_create(&url)? } else { connect(&url)? };
+    db.set_lock_timeout(flags.lock_timeout());
+    // Where the apply lock may be held while a person confirms (it holds only other applies),
+    // it is taken before the database is read, so a second apply plans against what the first
+    // left; released when the connection closes. Elsewhere `state::apply` takes it.
+    if !flags.plan_only && db.dialect().apply_lock().is_some_and(|l| l.whole_apply) {
+        db.lock_apply()?;
+    }
     let mut current = state::current_state(db.as_mut())?;
     let disposable = cli.disposable()?;
     if let Some(path) = plan_file {
@@ -2066,6 +2110,13 @@ impl Run<'_> {
                 plan.logical.ops().any(|op| matches!(op, ruin_core::LogicalOp::RewriteValues { .. }));
             let what = if rewrites { "Backfilled or rewrote" } else { "Backfilled" };
             println!("{what} {} row(s) in {} batch(es).", report.rows, report.batches);
+        }
+        if report.lock_retries > 0 {
+            println!(
+                "Waited longer than the lock timeout {} time(s), each time letting the table's queries through \
+                 and trying again.",
+                report.lock_retries
+            );
         }
         for step in &report.steps {
             let batches =

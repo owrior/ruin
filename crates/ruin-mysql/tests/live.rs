@@ -37,6 +37,16 @@ impl Database for TempDb {
     fn execute_script(&mut self, sql: &str) -> Result<()> {
         self.db.execute_script(sql)
     }
+
+    fn set_lock_timeout(&mut self, policy: ruin_core::locks::LockTimeout) {
+        self.db.set_lock_timeout(policy)
+    }
+    fn lock_apply(&mut self) -> Result<()> {
+        self.db.lock_apply()
+    }
+    fn unlock_apply(&mut self) -> Result<()> {
+        self.db.unlock_apply()
+    }
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         self.db.query_scalar(sql)
     }
@@ -590,4 +600,43 @@ fn half_made_sync_is_made_again() {
         db.query_scalar("SELECT email_address FROM users WHERE id = 1").unwrap().as_deref(),
         Some("b")
     );
+}
+
+/// Two applies never interleave: one waits for the other's `GET_LOCK`, then refuses a plan
+/// made before the other changed the database.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn apply_waits_for_the_apply_lock() {
+    use std::time::{Duration, Instant};
+    let (mut db, url) = fresh_db_and_url();
+    let schema = |extra: &str| {
+        ruin_hcl::parse_str(&format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}{extra}\n  primary_key {{ columns = [column.id] }}\n}}\n"
+        ))
+        .unwrap()
+    };
+    apply_converged(&mut *db, &schema(""), &PlanOptions::default());
+    let desired = schema("\n  column \"n\" { type = int }");
+    let p =
+        ruin_core::plan(&current_state(&mut *db).unwrap(), &desired, db.dialect(), &PlanOptions::default())
+            .unwrap();
+
+    let mut other = MysqlDatabase::connect(&url).unwrap();
+    other.lock_apply().unwrap();
+    other.lock_apply().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1000));
+        other.unlock_apply().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        other.unlock_apply().unwrap();
+    });
+    let start = Instant::now();
+    ruin_core::state::apply(&mut *db, &p).unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(1100), "applied while another apply held the lock");
+    release.join().unwrap();
+    let held = db.query_scalar("SELECT IS_USED_LOCK(CONCAT('ruin_apply:', MD5(DATABASE())))").unwrap();
+    assert_eq!(held, None, "released after the apply");
+
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    assert!(err.contains("stale"), "{err}");
 }

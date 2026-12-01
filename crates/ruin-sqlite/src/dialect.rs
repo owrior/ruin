@@ -435,6 +435,16 @@ impl Dialect for SqliteDialect {
         }
     }
 
+    /// The write lock, for the whole apply (see `SqliteDatabase::lock_apply`).
+    fn apply_lock(&self) -> Option<ruin_core::dialect::ApplyLock> {
+        Some(ruin_core::dialect::ApplyLock {
+            mode: "write lock",
+            on: "the database",
+            whole_apply: false,
+            blocks: Blocks::Writes,
+        })
+    }
+
     fn lock_note(&self) -> Option<&'static str> {
         Some(
             "SQLite applies the plan in one transaction holding the database's write lock: other \

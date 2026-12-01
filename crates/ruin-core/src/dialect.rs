@@ -178,6 +178,12 @@ pub trait Dialect: SqlWriter {
         None
     }
 
+    /// How this engine keeps two applies to one database apart (see [`Database::lock_apply`]),
+    /// shown under every plan.
+    fn apply_lock(&self) -> Option<ApplyLock> {
+        None
+    }
+
     /// Why this engine runs `op` as the statements it does, when they need explaining (a check
     /// added under a temporary name and swapped in, say). Shown with the plan's linked steps.
     fn explain_lowering(&self, _op: &LogicalOp) -> Option<String> {
@@ -216,6 +222,37 @@ pub trait Dialect: SqlWriter {
     }
 }
 
+/// The lock that keeps two applies to one database apart (see `docs/design/lock-safety.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyLock {
+    /// The engine's name for it: `pg_advisory_lock`, `GET_LOCK`, `write lock`.
+    pub mode: &'static str,
+    /// What it covers: `this schema`, `this database`.
+    pub on: &'static str,
+    /// Held from before the plan is made until the apply ends, so a second apply plans against
+    /// what the first left. Otherwise (SQLite, whose lock holds the application's writes too) it
+    /// is held only while the apply runs, which first checks the database is still as planned.
+    pub whole_apply: bool,
+    /// What the application's statements wait for while it is held (another apply always waits).
+    pub blocks: crate::locks::Blocks,
+}
+
+impl std::fmt::Display for ApplyLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let when = if self.whole_apply {
+            "from before the plan is made until the apply ends"
+        } else {
+            "while the apply runs, after checking the database is still as planned"
+        };
+        let app = match self.blocks {
+            crate::locks::Blocks::Nothing => "the application's reads and writes continue",
+            crate::locks::Blocks::Writes => "the application's writes wait, reads continue",
+            crate::locks::Blocks::ReadsAndWrites => "the application's reads and writes wait",
+        };
+        write!(f, "{} on {}, {when}: another ruin apply waits; {app}", self.mode, self.on)
+    }
+}
+
 /// A live connection: the I/O half of a dialect. Its dialect is built for the connected
 /// server's version.
 pub trait Database {
@@ -232,6 +269,22 @@ pub trait Database {
     /// Runs a plan's steps in order, honouring each step's kind (batched steps repeat until they
     /// change no rows; checks abort if their query returns something unexpected).
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport>;
+
+    /// How [`Database::execute`] bounds lock waits from now on, where the engine queues other
+    /// sessions behind a waiting lock request (Postgres). Elsewhere it does nothing.
+    fn set_lock_timeout(&mut self, _policy: crate::locks::LockTimeout) {}
+
+    /// Takes the apply lock (see [`Dialect::apply_lock`]), waiting while another apply holds it
+    /// (saying so on stderr). Taken again by the same connection, it is held until released as
+    /// many times; closing the connection releases it.
+    fn lock_apply(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Releases the apply lock once (see [`Database::lock_apply`]).
+    fn unlock_apply(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Runs raw SQL outside any plan (data fixes, test seeding).
     fn execute_script(&mut self, sql: &str) -> Result<()>;

@@ -152,6 +152,40 @@ impl fmt::Display for Lock {
     }
 }
 
+/// How an apply bounds each wait for a lock that makes other sessions wait, on engines whose
+/// waiting lock request queues everyone else behind it (Postgres: `lock_timeout`), and how often
+/// it tries again after giving up (see `docs/design/lock-safety.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockTimeout {
+    /// The longest one wait lasts; zero waits as long as it takes (no timeout).
+    pub timeout: std::time::Duration,
+    /// How many times a statement (or the transaction it belongs to) that timed out runs again.
+    pub retries: u32,
+}
+
+impl Default for LockTimeout {
+    fn default() -> Self {
+        LockTimeout { timeout: std::time::Duration::from_secs(2), retries: 5 }
+    }
+}
+
+impl LockTimeout {
+    /// The pause before attempt `attempt` (1 for the first retry): 1s, 2s, 4s, ..., at most 30s,
+    /// so the transaction in the way can finish while the table serves its queries.
+    pub fn backoff(&self, attempt: u32) -> std::time::Duration {
+        std::time::Duration::from_secs(1u64 << attempt.saturating_sub(1).min(5))
+            .min(std::time::Duration::from_secs(30))
+    }
+
+    /// Whether `step` runs under the timeout: it takes a lock that makes reads or writes wait for
+    /// more than the rows it changes. A lock that lets them through (`CREATE INDEX CONCURRENTLY`,
+    /// `VALIDATE CONSTRAINT`) queues nobody behind it while it waits, so it waits as long as it
+    /// takes.
+    pub fn bounds(step: &Step) -> bool {
+        step.locks.iter().any(|l| l.blocks != Blocks::Nothing && l.duration != Duration::Rows)
+    }
+}
+
 /// The locks of one operation's statements, for a one-line-per-lock summary: one per lock mode
 /// and target, with the longest duration any of the statements holds it for, leaving out what
 /// another of them already says (a lock on the same target that lets no more through and is held

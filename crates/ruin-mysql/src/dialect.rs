@@ -910,6 +910,15 @@ impl Dialect for MysqlDialect {
         ]
     }
 
+    fn apply_lock(&self) -> Option<ruin_core::dialect::ApplyLock> {
+        Some(ruin_core::dialect::ApplyLock {
+            mode: "GET_LOCK",
+            on: "this database",
+            whole_apply: true,
+            blocks: Blocks::Nothing,
+        })
+    }
+
     fn lock_note(&self) -> Option<&'static str> {
         Some(
             "Every ALTER TABLE, even an INSTANT one, takes the table's metadata lock exclusively at its start and \

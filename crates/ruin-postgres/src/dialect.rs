@@ -1000,11 +1000,21 @@ impl Dialect for PostgresDialect {
         locks
     }
 
+    fn apply_lock(&self) -> Option<ruin_core::dialect::ApplyLock> {
+        Some(ruin_core::dialect::ApplyLock {
+            mode: "pg_advisory_lock",
+            on: "this schema",
+            whole_apply: true,
+            blocks: Blocks::Nothing,
+        })
+    }
+
     fn lock_note(&self) -> Option<&'static str> {
         Some(
             "A lock that makes reads or writes wait first waits for the transactions already using the table, and \
              the table's other queries queue behind it meanwhile: a long transaction can stall a table even for a \
-             brief change (Postgres' lock_timeout bounds the wait).",
+             brief change. ruin apply bounds each such wait with lock_timeout (2s, --lock-timeout), then rolls back, \
+             lets the queue through and tries again after a pause (5 times, --lock-retries).",
         )
     }
 

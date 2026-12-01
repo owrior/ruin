@@ -83,12 +83,22 @@ impl Database for Recorder<'_> {
             let r = self.inner.execute(unit)?;
             report.rows += r.rows;
             report.batches += r.batches;
+            report.lock_retries += r.lock_retries;
             report.steps.extend(r.steps);
         }
         Ok(report)
     }
     fn execute_script(&mut self, sql: &str) -> Result<()> {
         self.inner.execute_script(sql)
+    }
+    fn set_lock_timeout(&mut self, policy: ruin_core::locks::LockTimeout) {
+        self.inner.set_lock_timeout(policy)
+    }
+    fn lock_apply(&mut self) -> Result<()> {
+        self.inner.lock_apply()
+    }
+    fn unlock_apply(&mut self) -> Result<()> {
+        self.inner.unlock_apply()
     }
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         self.inner.query_scalar(sql)

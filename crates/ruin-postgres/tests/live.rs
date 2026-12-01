@@ -37,6 +37,16 @@ impl Database for TempDb {
         self.db.execute_script(sql)
     }
 
+    fn set_lock_timeout(&mut self, policy: ruin_core::locks::LockTimeout) {
+        self.db.set_lock_timeout(policy)
+    }
+    fn lock_apply(&mut self) -> Result<()> {
+        self.db.lock_apply()
+    }
+    fn unlock_apply(&mut self) -> Result<()> {
+        self.db.unlock_apply()
+    }
+
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         self.db.query_scalar(sql)
     }
@@ -916,6 +926,94 @@ fn lock_safety_schema(n_null: bool, unique: bool) -> Schema {
          primary_key {{ columns = [column.id] }}\n}}\n"
     ))
     .unwrap()
+}
+
+/// A statement that makes reads or writes wait gives up after `lock_timeout` while another
+/// transaction holds the table, lets the queue through, and runs again once it is free; with no
+/// retries left the apply fails, saying why.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn lock_timeout_retries_then_succeeds() {
+    use ruin_core::locks::LockTimeout;
+    use ruin_core::{PlanOptions, plan};
+    use std::time::{Duration, Instant};
+    let (mut db, url) = fresh_db_and_url();
+    ruin_testkit::apply_converged(&mut *db, &lock_safety_schema(true, false), &PlanOptions::default());
+    let desired = ruin_hcl::parse_str(
+        "table \"t\" {\n  column \"id\" { type = int }\n  column \"n\" { type = text }\n  column \"m\" { type = int }\n  \
+         primary_key { columns = [column.id] }\n}\n",
+    )
+    .unwrap();
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+
+    // A reader in a long transaction: ADD COLUMN's ACCESS EXCLUSIVE waits for it.
+    let mut reader = PostgresDatabase::connect(&url).unwrap();
+    reader.execute_script("BEGIN; SELECT * FROM t").unwrap();
+    db.set_lock_timeout(LockTimeout { timeout: Duration::from_millis(200), retries: 0 });
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    assert!(err.contains("lock timeout") && err.contains("gave up after 1 attempt"), "{err}");
+
+    // While ruin waits for its turn, the table's other queries run (they would queue behind a
+    // waiting ACCESS EXCLUSIVE request for as long as the reader lasts).
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut other = PostgresDatabase::connect(&url).unwrap();
+        let start = Instant::now();
+        other.query_scalar("SELECT count(*) FROM t").unwrap();
+        let waited = start.elapsed();
+        reader.execute_script("COMMIT").unwrap();
+        waited
+    });
+    db.set_lock_timeout(LockTimeout { timeout: Duration::from_millis(200), retries: 5 });
+    let report = ruin_core::state::apply(&mut *db, &p).unwrap();
+    assert!(report.lock_retries >= 1, "{report:?}");
+    assert!(
+        release.join().unwrap() < Duration::from_millis(500),
+        "a query waited behind ruin's lock request"
+    );
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+}
+
+/// Two applies never interleave: one waits for the other's advisory lock.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn apply_waits_for_the_apply_lock() {
+    use ruin_core::{PlanOptions, plan};
+    use std::time::{Duration, Instant};
+    let (mut db, url) = fresh_db_and_url();
+    ruin_testkit::apply_converged(&mut *db, &lock_safety_schema(true, false), &PlanOptions::default());
+    let desired = lock_safety_schema(true, true);
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+
+    let mut other = PostgresDatabase::connect(&url).unwrap();
+    other.lock_apply().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1000));
+        other.unlock_apply().unwrap();
+    });
+    let start = Instant::now();
+    ruin_core::state::apply(&mut *db, &p).unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(900), "applied while another apply held the lock");
+    release.join().unwrap();
+
+    // Taken twice, released twice; released at the end of an apply that took it.
+    db.lock_apply().unwrap();
+    db.lock_apply().unwrap();
+    let mut probe = PostgresDatabase::connect(&url).unwrap();
+    let held = || {
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 1920298350 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+    };
+    db.unlock_apply().unwrap();
+    assert_eq!(probe.query_scalar(held()).unwrap().as_deref(), Some("1"));
+    db.unlock_apply().unwrap();
+    assert_eq!(probe.query_scalar(held()).unwrap().as_deref(), Some("0"));
+
+    // A plan made before another apply changed the database is refused under the lock.
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    assert!(err.contains("stale"), "{err}");
 }
 
 /// NOT NULL goes in through a check validated without blocking writes: NULLs make the apply
