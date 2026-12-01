@@ -562,9 +562,27 @@ pub fn key_columns(table: &crate::schema::Table, columns: &[String]) -> Vec<KeyC
         .collect()
 }
 
-/// A table's primary key as a key to walk it by; empty without one.
-pub fn primary_key_columns(table: &crate::schema::Table) -> Vec<KeyColumn> {
-    table.primary_key.as_ref().map(|pk| key_columns(table, &pk.columns)).unwrap_or_default()
+/// The key a batched change filling `filled` walks a table by: its primary key as the database
+/// has it now (`current`), whose columns hold values already, if the plan keeps those columns;
+/// else the wanted one (`desired`), if its columns exist now and do not include `filled`. Empty:
+/// nothing to walk by (see `SqlWriter::walk_key`).
+pub fn walk_key(
+    current: Option<&crate::schema::Table>,
+    desired: Option<&crate::schema::Table>,
+    filled: &[&str],
+) -> Vec<KeyColumn> {
+    let usable = |t: &crate::schema::Table, other: Option<&crate::schema::Table>| {
+        let pk = t.primary_key.as_ref()?;
+        let ok = pk
+            .columns
+            .iter()
+            .all(|c| !filled.contains(&c.as_str()) && other.is_none_or(|o| o.columns.contains_key(c)));
+        ok.then(|| key_columns(t, &pk.columns))
+    };
+    current
+        .and_then(|t| usable(t, desired))
+        .or_else(|| desired.and_then(|t| usable(t, current)))
+        .unwrap_or_default()
 }
 
 fn is_integer(ty: &LogicalType) -> bool {

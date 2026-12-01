@@ -251,8 +251,9 @@ pub fn plan(
     logical
         .nodes
         .splice(0..0, LogicalPlan::from_ops(renames.into_iter().chain(value_renames).chain(rewrites)).nodes);
-    let key_of =
-        |table: &str| desired_n.tables.get(table).map(crate::steps::primary_key_columns).unwrap_or_default();
+    let key_of = |table: &str, filled: &[&str]| {
+        crate::steps::walk_key(current_n.tables.get(table), desired_n.tables.get(table), filled)
+    };
     logical.nodes.extend(
         LogicalPlan::from_ops(options.backfills.iter().map(|b| match &b.across {
             Some(link) => LogicalOp::CopyAcross {
@@ -264,10 +265,10 @@ pub fn plan(
                     } else {
                         (&link.to, link.key.iter().map(|(_, t)| t.clone()).collect())
                     };
-                    desired_n
+                    current_n
                         .tables
                         .get(parent)
-                        .or_else(|| current_n.tables.get(parent))
+                        .or_else(|| desired_n.tables.get(parent))
                         .map(|t| crate::steps::key_columns(t, &columns))
                         .unwrap_or_default()
                 },
@@ -277,7 +278,7 @@ pub fn plan(
                 table: b.table.clone(),
                 column: b.column.clone(),
                 source: b.source.clone(),
-                key: key_of(&b.table),
+                key: key_of(&b.table, &[b.column.as_str()]),
                 batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
             },
         }))
