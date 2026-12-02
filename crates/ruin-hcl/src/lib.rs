@@ -206,6 +206,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         constraint_names: BTreeMap::new(),
         carried: Vec::new(),
         declared_columns: BTreeSet::new(),
+        declared_defaults: BTreeMap::new(),
         moves: scan_moves(&bodies, &features)?,
     };
     let mut data_sets = Vec::new();
@@ -246,6 +247,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         parser.grant(block, file)?;
     }
     parser.resolve_moves()?;
+    parser.warn_differing_defaults();
     parser.carry_constraints();
     parser.inherit_lifecycle();
     parser.switch_views()?;
@@ -358,6 +360,9 @@ struct Parser<'a> {
     carried: Vec<CarriedConstraint>,
     /// Every column block, as `(table, column)`, whatever its flags or stage.
     declared_columns: BTreeSet<(String, String)>,
+    /// The declared default of every column not switched off by a flag, at any stage (a column
+    /// added by copying has none in the schema until contract).
+    declared_defaults: BTreeMap<(String, String), Option<String>>,
     /// Every `replaces` naming a column of another table, at any stage, found before the tables
     /// are read: their old columns go at contract (whether declared or derived).
     moves: Vec<MoveDecl>,
@@ -617,10 +622,13 @@ impl Parser<'_> {
         if self.schema.tables.contains_key(&name) {
             return Err(invalid(format!("{file}: table `{name}` defined twice")));
         }
+        // The feature that creates this table, if any: its columns start out with the table, so
+        // there are no existing rows for a default to mask.
+        let created_by = presence.from_feature.clone();
 
         let mut table =
             Table { renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?, ..Table::new(&name) };
-        let mut pending_syncs: Vec<(String, BackfillSource, SyncMode, Option<String>)> = Vec::new();
+        let mut pending_syncs: Vec<PendingSync> = Vec::new();
 
         // Columns a sibling `replaces`: they are removed at that feature's contract.
         let declared: BTreeSet<String> = block
@@ -751,6 +759,13 @@ impl Parser<'_> {
                     }
                 }
             };
+            let parsed = if kind == "column" && (presence.present || presence.absent_by_lifecycle) {
+                let col = parse_column(child, &ctx)?;
+                self.declared_defaults.insert((name.clone(), child_name.clone()), col.default.clone());
+                Some(col)
+            } else {
+                None
+            };
             if !self.admit(&presence, key, &child.body) {
                 continue;
             }
@@ -761,17 +776,34 @@ impl Parser<'_> {
 
             match kind {
                 "column" => {
-                    let mut col = parse_column(child, &ctx)?;
+                    let mut col = match parsed {
+                        Some(col) => col,
+                        None => parse_column(child, &ctx)?,
+                    };
                     if presence.relax_not_null && !col.identity {
                         col.nullable = true;
                     }
+                    // Filled by copying into a table that has rows: no default while the copy
+                    // runs, so it and the triggers see which rows are not copied yet (#21, #27).
+                    // Until contract where a trigger fills inserts that leave the column out (a
+                    // sync); otherwise until migrate, after the catch-up copy, so the new
+                    // version's inserts get the default from then on.
+                    // (A moved column's, which depends on which way it moves, in `resolve_moves`.)
+                    let until = if presence.sync.is_some() { Stage::Contract } else { Stage::Migrate };
+                    let stage = presence.from_feature.as_ref().and_then(|f| self.features.stage(f));
+                    let defer = presence.defer_default
+                        && presence.moves_from.is_none()
+                        && stage.unwrap_or(Stage::Off) < until
+                        && (created_by.is_none() || created_by != presence.from_feature);
+                    let declared_default = if defer { col.default.take() } else { col.default.clone() };
                     if let (Some(mode), Some(source)) = (presence.sync, &presence.backfill) {
-                        pending_syncs.push((
-                            col.name.clone(),
-                            source.clone(),
+                        pending_syncs.push(PendingSync {
+                            column: col.name.clone(),
+                            source: source.clone(),
                             mode,
-                            presence.reverse.clone(),
-                        ));
+                            reverse: presence.reverse.clone(),
+                            default: declared_default,
+                        });
                     }
                     if let (Some(source), Some(feature)) = (&presence.backfill, &presence.from_feature) {
                         self.backfills.push(Backfill {
@@ -781,6 +813,7 @@ impl Parser<'_> {
                             source: source.clone(),
                             batch_size: presence.batch_size,
                             across: None,
+                            synced: presence.sync.is_some(),
                         });
                     }
                     if table.columns.insert(col.name.clone(), col).is_some() {
@@ -790,8 +823,12 @@ impl Parser<'_> {
                 other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
             }
         }
-        for (column, source, mode, reverse) in pending_syncs {
-            let sync = build_sync(&table, column, source, mode, reverse, &ctx)?;
+        for pending in pending_syncs {
+            let unique = |c: &str| {
+                table.primary_key.as_ref().is_some_and(|pk| pk.columns.iter().any(|x| x == c))
+                    || self.declared_unique(&name, c)
+            };
+            let sync = build_sync(&table, pending, &unique, &ctx)?;
             self.schema.syncs.insert(sync.name.clone(), sync);
         }
         self.schema.tables.insert(name, table);
@@ -931,8 +968,88 @@ impl Parser<'_> {
                 })
                 .map(|m| (m.from_column.clone(), m.to_column.clone()))
                 .collect();
-            let link = ruin_core::table_moves::link(&self.schema, &first.feature, &from, &to, both.clone())
-                .map_err(|e| invalid(format!("{}: {e}", first.ctx)))?;
+            let mut link =
+                ruin_core::table_moves::link(&self.schema, &first.feature, &from, &to, both.clone())
+                    .map_err(|e| invalid(format!("{}: {e}", first.ctx)))?;
+            // The new copies' declared defaults, for an insert leaving a pair unset where both
+            // rows exist, and for the rows the triggers insert (rule 3 of #27; the copy leaves
+            // existing rows as they are): only into a table that has rows (one the feature creates
+            // gets its columns with their defaults), where the old column has no default (a NULL
+            // in one with a default was written on purpose) and no unique key covers either
+            // column at any stage (every such row would get the same value).
+            let created = self.bindings.iter().any(|b| {
+                b.feature == first.feature && matches!(&b.element, Element::Table { table } if *table == to)
+            });
+            // The moved columns' defaults, held back while the copy runs into a table that has
+            // rows (#27): until contract with two-way sync, and for a merge whatever the sync
+            // (the parent's default would read as a value the new version wrote, and win over
+            // the old version's inserts of the child row); a split with one-way sync gets it at
+            // migrate, after the catch-up, as its new side has no trigger to fill inserts.
+            let stage = self.features.stage(&first.feature).unwrap_or(Stage::Off);
+            let until = if first.sync == Some(SyncMode::Bidirectional) || !link.to_child {
+                Stage::Contract
+            } else {
+                Stage::Migrate
+            };
+            if !created && stage < until {
+                let table = self.schema.tables.get_mut(&to).expect("both tables exist");
+                for (_, t) in &both {
+                    if let Some(c) = table.columns.get_mut(t) {
+                        c.default = None;
+                    }
+                }
+            }
+            let unique = |t: &str, c: &str| self.declared_unique(t, c);
+            let old_default =
+                |c: &str| self.schema.tables[&from].columns.get(c).is_some_and(|c| c.default.is_some());
+            let defaults: Vec<Option<String>> = both
+                .iter()
+                .map(|(f, t)| {
+                    let declared =
+                        group.iter().find(|m| m.from_column == *f).and_then(|m| m.column.default.clone());
+                    declared.filter(|_| !created && !old_default(f) && !unique(&from, f) && !unique(&to, t))
+                })
+                .collect();
+            if defaults.iter().any(Option::is_some) {
+                link.defaults = defaults;
+            }
+            // A split into a table that has rows of its own: the copy and the triggers insert
+            // rows with only the key and the moved columns.
+            if link.to_child && !created && !both.is_empty() {
+                let stage = self.features.stage(&first.feature).unwrap_or(Stage::Off);
+                let child = &self.schema.tables[&to];
+                let keys: Vec<&String> = link.key.iter().map(|(_, k)| k).collect();
+                let required: Vec<&String> = child
+                    .columns
+                    .values()
+                    .filter(|c| !c.nullable && c.default.is_none() && !c.identity)
+                    .map(|c| &c.name)
+                    .filter(|c| !keys.contains(c) && !both.iter().any(|(_, t)| t == *c))
+                    .collect();
+                if stage < Stage::Contract && !required.is_empty() {
+                    return Err(invalid(format!(
+                        "{}: moving columns into {to}, which already exists, means inserting {to} rows for the {from} rows \
+                         that have none (with only the key and the moved columns), but {} {} NOT NULL without a default; \
+                         give {} a default, or make the column{} nullable while {} is in progress",
+                        first.ctx,
+                        required.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
+                        if required.len() == 1 { "is" } else { "are" },
+                        if required.len() == 1 { "it" } else { "them" },
+                        if required.len() == 1 { "" } else { "s" },
+                        first.feature
+                    )));
+                }
+                let warning = format!(
+                    "table {to}: {} moves columns from {from} into {to}, which already exists: the copy and the \
+                     triggers insert {to} rows for {from} rows with a value that have none, so the old version's own \
+                     inserts into {to} can conflict with them (have it upsert), and rolling back to off leaves those \
+                     rows behind (with the moved columns dropped)",
+                    first.feature
+                );
+                if stage < Stage::Contract && !self.warnings.contains(&warning) {
+                    self.warnings.push(warning);
+                }
+            }
             if both.is_empty() {
                 continue;
             }
@@ -952,10 +1069,83 @@ impl Parser<'_> {
                 source: BackfillSource::Column(both[0].0.clone()),
                 batch_size: first.batch_size,
                 across: Some(link),
+                synced: first.sync.is_some(),
             });
         }
         self.warn_moved_constraints(&moves);
         Ok(())
+    }
+
+    /// Whether a unique key covers `table.column` at any stage (a primary key, a unique
+    /// constraint or index), not counting those switched off by a flag.
+    fn declared_unique(&self, table: &str, column: &str) -> bool {
+        let pk = self.schema.tables.get(table).and_then(|t| t.primary_key.as_ref());
+        pk.is_some_and(|pk| pk.columns.iter().any(|c| c == column))
+            || self.constraint_sources.get(table).into_iter().flatten().any(|c| match c {
+                TableConstraint::Index(i) => i.unique && i.referenced_columns().iter().any(|c| c == column),
+                TableConstraint::Unique(u) => u.columns.iter().any(|c| c == column),
+                _ => false,
+            })
+    }
+
+    /// A copy pair whose defaults differ (#27). Where the old column has one the new one does not
+    /// share, an insert omitting either column looks the same to the copy triggers, so the new
+    /// version's inserts omitting the new column get the old default copied. Where only the new
+    /// column has one, inserts leaving both NULL get it in both, the old column included. Plain
+    /// copies and moved columns (with `using` the values differ by design); only before contract.
+    fn warn_differing_defaults(&mut self) {
+        // (feature, old (table, column), new (table, column))
+        type TableColumn = (String, String);
+        let mut pairs: Vec<(String, TableColumn, TableColumn)> = self
+            .column_copies
+            .iter()
+            .map(|(f, t, new, old)| (f.clone(), (t.clone(), old.clone()), (t.clone(), new.clone())))
+            .collect();
+        for m in &self.moves {
+            pairs.push((
+                m.feature.clone(),
+                (m.from.clone(), m.from_column.clone()),
+                (m.to.clone(), m.to_column.clone()),
+            ));
+        }
+        for (feature, old, new) in pairs {
+            if self.features.stage(&feature).unwrap_or(Stage::Off) >= Stage::Contract {
+                continue;
+            }
+            // An undeclared old column is derived from the new one, default included.
+            let (Some(old_default), Some(new_default)) =
+                (self.declared_defaults.get(&old).cloned(), self.declared_defaults.get(&new).cloned())
+            else {
+                continue;
+            };
+            let warning = match (old_default, new_default) {
+                (Some(old_default), new_default) if new_default.as_deref() != Some(old_default.as_str()) => {
+                    let new_says = match new_default {
+                        Some(d) => format!("{}.{} declares {d}", new.0, new.1),
+                        None => format!("{}.{} declares none", new.0, new.1),
+                    };
+                    format!(
+                        "table {}: column {} has default {old_default} and {new_says}: while {feature} copies \
+                         {}.{} to {}.{}, an insert by the new version that omits {} gets {old_default} copied from {} \
+                         (a trigger cannot tell it from an old-version insert omitting {}); give both the same \
+                         default, or have the new version write {}",
+                        old.0, old.1, old.0, old.1, new.0, new.1, new.1, old.1, old.1, new.1
+                    )
+                }
+                (None, Some(new_default)) => format!(
+                    "table {}: column {} has no default and {}.{} declares {new_default}: while {feature} copies {}.{} \
+                     to {}.{}, rows inserted with neither set (the old version's inserts with {} NULL included) get \
+                     {new_default} in both, so the old version reads {new_default} where it wrote NULL (a trigger \
+                     cannot tell an omitted column from NULL); rows from before expand keep NULL, and with a unique \
+                     key on either column or a transform, inserts keep NULL too",
+                    old.0, old.1, new.0, new.1, old.0, old.1, new.0, new.1, old.1
+                ),
+                _ => continue,
+            };
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
     }
 
     /// Constraints do not follow a column to another table: those on (or referencing) a moving
@@ -1962,16 +2152,26 @@ fn retarget_foreign_key(
     }
 }
 
-/// The dual-write trigger for a synced column. Column copies sync both ways; a `sql()` backfill
-/// syncs back only with `reverse`, into the one column it reads.
-fn build_sync(
-    table: &Table,
+/// A synced column of a table being read: its trigger is built once every column is known.
+struct PendingSync {
     column: String,
     source: BackfillSource,
     mode: SyncMode,
     reverse: Option<String>,
+    /// The column's declared default (it has none in the schema until contract).
+    default: Option<String>,
+}
+
+/// The dual-write trigger for a synced column. Column copies sync both ways; a `sql()` backfill
+/// syncs back only with `reverse`, into the one column it reads.
+/// `unique` says whether a unique key covers a column at any stage.
+fn build_sync(
+    table: &Table,
+    pending: PendingSync,
+    unique: &dyn Fn(&str) -> bool,
     ctx: &str,
 ) -> Result<ruin_core::SyncTrigger> {
+    let PendingSync { column, source, mode, reverse, default } = pending;
     let cctx = format!("{ctx}, column {column}");
     // Trigger bodies see the row as NEW, not under the table's name: `p.price` -> `price`.
     let own = |s: String| ruin_core::views::unqualify_table(&s, &table.name).unwrap_or(s);
@@ -2012,13 +2212,16 @@ fn build_sync(
     {
         return Err(invalid(format!("{cctx}: sync source column `{target}` does not exist at this stage")));
     }
-    let name = ruin_core::lifecycle::sync_name(&table.name, &column, &source, reverse.as_ref());
+    let default = both_unset_default(table, &column, &source, default, unique);
+    let name =
+        ruin_core::lifecycle::sync_name(&table.name, &column, &source, reverse.as_ref(), default.as_deref());
     Ok(ruin_core::SyncTrigger {
         name,
         table: table.name.clone(),
         column,
         source: Some(source),
         reverse: reverse.map(|(column, value)| ruin_core::SyncReverse { column, value }),
+        default,
         key: table.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default(),
         columns: table.columns.keys().cloned().collect(),
         rewrite: None,
@@ -2026,6 +2229,23 @@ fn build_sync(
         on_delete: false,
         incomplete: false,
     })
+}
+
+/// The default an insert leaving both columns of a copy pair unset gets (rule 3 of #27); rows
+/// that existed before expand are copied as they are. Only for a plain copy (with a transform, a
+/// NULL result need not mean a NULL source), whose old column has no default (a NULL in one with
+/// a default was written on purpose), and where no unique key covers either column at any stage
+/// (every such row would get the same value).
+fn both_unset_default(
+    table: &Table,
+    column: &str,
+    source: &BackfillSource,
+    default: Option<String>,
+    unique: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let BackfillSource::Column(old) = source else { return None };
+    let old_default = table.columns.get(old).is_some_and(|c| c.default.is_some());
+    default.filter(|_| !old_default && !unique(old) && !unique(column))
 }
 
 /// `column.<name>` or `sql("...")`.
@@ -3074,6 +3294,7 @@ table "users" {
                 source: BackfillSource::Column("email".into()),
                 batch_size: None,
                 across: None,
+                synced: false,
             }]
         );
         let constraint =
@@ -4127,5 +4348,101 @@ table "user_profiles" {
         let view = format!("{SPLIT}\nview \"bios\" {{\n  sql = \"SELECT id, bio FROM users\"\n}}\n");
         let e = parse_str_with(&view, &flags(&[("profile_split", "contract")])).unwrap_err().to_string();
         assert!(e.contains("moves to user_profiles.bio") && e.contains("Declare the view twice"), "{e}");
+    }
+
+    /// A column filled by copying has no default until contract (#21, #27); the sync knows the
+    /// declared one. Differing defaults on a copy pair are warned about.
+    #[test]
+    fn copied_columns_get_their_default_at_contract() {
+        let src = |old_default: &str| {
+            format!(
+                r#"
+feature "f" {{ lifecycle = true }}
+table "t" {{
+  column "id" {{ type = int }}
+  column "a" {{
+    type = text
+    {old_default}
+  }}
+  column "b" {{
+    type    = text
+    default = "d"
+    replaces {{
+      column  = column.a
+      feature = f
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+            )
+        };
+        let same = src("default = \"d\"");
+        for stage in ["expand", "migrate"] {
+            let loaded = parse_str_with(&same, &flags(&[("f", stage)])).unwrap();
+            let t = &loaded.schema.tables["t"];
+            assert_eq!(t.columns["b"].default, None, "{stage}");
+            assert_eq!(t.columns["a"].default.as_deref(), Some("'d'"), "{stage}: the old column keeps it");
+            // a has a default, so a NULL in it was written on purpose: no default for both-unset.
+            let sync = loaded.schema.syncs.values().next().unwrap();
+            assert_eq!(sync.default, None);
+            assert!(loaded.backfills.iter().all(|b| b.synced));
+            assert!(loaded.warnings.iter().all(|w| !w.contains("has default")), "{:?}", loaded.warnings);
+        }
+        let contract = parse_str_with(&same, &flags(&[("f", "contract")])).unwrap();
+        assert_eq!(contract.schema.tables["t"].columns["b"].default.as_deref(), Some("'d'"));
+
+        let differ = parse_str_with(&src("default = \"x\""), &flags(&[("f", "expand")])).unwrap();
+        let warning = differ.warnings.iter().find(|w| w.contains("has default")).expect("warned");
+        assert!(warning.contains("column a has default 'x' and t.b declares 'd'"), "{warning}");
+        assert!(!warning.contains("  "), "{warning}");
+        // No default on the old column: an insert leaving both unset gets the new one's.
+        let none = parse_str_with(&src(""), &flags(&[("f", "expand")])).unwrap();
+        assert!(none.warnings.iter().all(|w| !w.contains("has default")), "{:?}", none.warnings);
+        let warning = none.warnings.iter().find(|w| w.contains("has no default")).expect("warned");
+        assert!(warning.contains("column a has no default and t.b declares 'd'"), "{warning}");
+        assert!(!warning.contains("  "), "{warning}");
+        assert_eq!(none.schema.syncs.values().next().unwrap().default.as_deref(), Some("'d'"));
+    }
+
+    /// A split into a table that already exists: refused while a column of it would block the
+    /// rows the copy inserts, warned about otherwise (#24 review).
+    #[test]
+    fn splits_into_existing_tables_are_checked() {
+        let src = |extra: &str| {
+            format!(
+                r#"
+feature "f" {{ lifecycle = true }}
+table "users" {{
+  column "id" {{ type = int }}
+  primary_key {{ columns = [column.id] }}
+}}
+table "profiles" {{
+  column "user_id" {{ type = int }}
+  {extra}
+  column "bio" {{
+    type = text
+    replaces {{
+      column  = table.users.column.bio
+      feature = f
+    }}
+  }}
+  primary_key {{ columns = [column.user_id] }}
+  foreign_key "profiles_user_fk" {{
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }}
+}}
+"#
+            )
+        };
+        let required = src("column \"avatar\" {\n    type = text\n    null = false\n  }");
+        let e = parse_str_with(&required, &flags(&[("f", "expand")])).unwrap_err().to_string();
+        assert!(e.contains("avatar is NOT NULL without a default"), "{e}");
+        let ok =
+            parse_str_with(&src("column \"avatar\" { type = text }"), &flags(&[("f", "expand")])).unwrap();
+        let warning = ok.warnings.iter().find(|w| w.contains("which already exists")).expect("warned");
+        assert!(warning.contains("conflict") && !warning.contains("  "), "{warning}");
     }
 }

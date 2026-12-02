@@ -107,7 +107,7 @@ design note and the skill say so.
 |---|---|---|---|---|
 | off | as declared | absent (the child table too, with a table-level `from`) | | |
 | expand | `NOT NULL` relaxed | present, relaxed | copied across in batches | in place |
-| migrate | as expand | as expand | copied again (catch-up) | in place |
+| migrate | as expand | as expand | copied again without sync (catch-up) | in place |
 | contract | dropped (merge: the `until` table) | tightened (after `VerifyFilled`) | | dropped |
 
 Rolling back expand -> off drops the new column (or table); with two-way sync the old columns
@@ -115,13 +115,29 @@ hold what the new version wrote. Contract and rollback drops are destructive as 
 feature (`--allow-destructive=<feature>`).
 
 `CopyAcross` is a new logical operation (`copy bio, avatar from users to user_profiles`),
-batched like a backfill and resumable the same way (a copied row no longer qualifies):
+batched like a backfill and resumable the same way (a copied row no longer qualifies). Each moved
+column is copied on its own, into rows where it is NULL and the source has a value (#24, #27):
 
-- into a child: `INSERT INTO child (key, cols) SELECT ... FROM parent AS _s WHERE (any col NOT
-  NULL) AND NOT EXISTS (SELECT 1 FROM child AS _t WHERE <key>) LIMIT n`;
-- into a parent: `UPDATE parent SET col = (SELECT ... FROM child WHERE <key>), ... WHERE parent.key
-  IN (SELECT ... WHERE <all cols NULL> AND EXISTS (child row with a value) LIMIT n)`; MySQL
-  `UPDATE ... WHERE ... LIMIT n` (the subqueries read the other table, which MySQL allows).
+- into a child, two passes: `INSERT INTO child (key, cols) SELECT ... FROM parent AS _s WHERE
+  (any col NOT NULL) AND NOT EXISTS (SELECT 1 FROM child AS _t WHERE <key>) LIMIT n` for the rows
+  the child lacks, then `UPDATE child SET col = coalesce(col, (SELECT ... FROM parent WHERE
+  <key>)), ... WHERE child.key IN (SELECT ... WHERE (col IS NULL AND parent's col IS NOT NULL) OR
+  ... LIMIT n)` for the rows it already has (a split into an existing table: before #24 those
+  rows never got the value, and contract dropped it);
+- into a parent: the same `UPDATE`, keyed by the parent (before, only rows whose moved columns
+  were *all* NULL were filled); MySQL `UPDATE ... WHERE ... LIMIT n` (the subqueries read the
+  other table, which MySQL allows).
+
+As for column copies, the new column is added without its default while the copy runs (so
+existing rows are NULL there until copied): until contract with two-way sync and for every
+merge, until migrate for a split synced one way (its new side has no trigger to fill its
+inserts), and not at all into a table the feature creates. A value already in the new copy is
+kept, and the copy leaves both NULL where both are (the new column's default is for inserts
+leaving both unset, and the rows the triggers insert, only where the old column has no default
+and no unique key covers either column). With sync there is no catch-up
+copy at migrate (see
+[defaults](expand-migrate-contract.md#defaults-and-what-an-insert-trigger-does)). Plans warn
+when the old column has a default the new one does not share.
 
 ## Triggers
 
@@ -132,6 +148,17 @@ drop/restore machinery treat them like column syncs. Every write is guarded by "
 values differ", so the trigger writing back changes nothing and the ping-pong stops after one
 hop. Into a child, an update that finds no row inserts one if there is a value; into a parent
 (the parent row always exists), an update; deleting a child row clears the parent's copies.
+
+An insert follows the per-pair rules of column syncs (#27), column by column, where the other
+row exists: a value in the new copy wins (the old version never writes it, and it has no
+default yet), else the old copy's value is taken, else the new column's declared default (where
+the old column has none); with
+two-way sync the row just inserted is then updated to match (its own trigger finds nothing left
+to write). Before, an insert wrote every moved column across, NULLs included, so the new version
+inserting a child row without the moved column cleared the parent's value, and an old-version
+insert overwrote what the new version had written. Where the other row is missing (a child row
+not created yet), nothing is invented for a default: the pair reads NULL, as any missing child
+row does, until contract gives the column its default.
 
 - **Postgres:** an `AFTER INSERT OR UPDATE [OR DELETE]` row trigger running a plpgsql function:
   `UPDATE other ... WHERE key AND (col IS DISTINCT FROM NEW.col ...)`, then `IF NOT FOUND AND
@@ -185,3 +212,11 @@ source table's block (declared ones too, with the constraints on them) and an `u
   the new version's deletes are not seen by the old version.
 - SQLite enforces the cascade only on connections with `PRAGMA foreign_keys = ON`; without it a
   deleted parent leaves its child row (as it would without ruin).
+- During expand and migrate, a row inserted on the new side whose counterpart is missing (a
+  merge's parent row with no child row) gets NULL rather than the new column's default; the
+  default applies from contract.
+- A split into a table that already has rows (#24): the copy and the triggers insert rows with
+  only the key and the moved columns. Refused while another column of the child is NOT NULL
+  without a default (the insert would fail); warned about otherwise, since the old version's own
+  inserts into the child can then conflict with a row the trigger made (it must upsert), and
+  rolling back to off keeps the rows they inserted (the moved columns go).

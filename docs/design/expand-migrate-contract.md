@@ -89,8 +89,8 @@ The schema files describe the final shape. ruin derives the shape for each stage
 | Stage    | Old column | New column | Constraints | Runs |
 |----------|------------|------------|-------------|------|
 | off      | as declared | absent | old only | none |
-| expand   | `NOT NULL` relaxed | present, `NOT NULL` relaxed | old and new, enforced | backfill (fills existing rows) |
-| migrate  | same as expand | same as expand | same as expand | backfill again (catches up) |
+| expand   | `NOT NULL` relaxed | present, `NOT NULL` relaxed, no default (a copied column) | old and new, enforced | backfill (fills existing rows) |
+| migrate  | same as expand | same as expand (without sync: its default) | same as expand | without sync: backfill again (catches up) |
 | contract | removed | as declared (tightened) | new only | none |
 
 ### Why only `NOT NULL` is relaxed
@@ -131,7 +131,8 @@ column it moves to.
 `backfill` fills the new column where it is NULL:
 
 - on **entering expand**, to fill existing rows as soon as the column exists, and
-- on **entering migrate**, to catch up rows that old app instances wrote in the meantime.
+- on **entering migrate**, to catch up rows that old app instances wrote in the meantime (only
+  without sync: a sync trigger already copied them, see [defaults](#defaults-and-what-an-insert-trigger-does)).
 
 It runs in **batches**, by default 1000 rows; set this with `from { batch_size = 5000 }`:
 
@@ -200,6 +201,77 @@ Implementation:
   stops the plan, up front and before anything changes, instead of failing in the backfill after
   the trigger is already committed. (MySQL only warns on bad casts in a `SELECT`, so there the
   check catches less.)
+
+### Defaults, and what an insert trigger does
+
+Issues #21, #24 and #27. Copies used to treat "the new column is NULL" as "not copied yet", so
+a default on either column defeated them: adding the new column with its default filled every
+existing row, so the backfill (`WHERE new IS NULL`) copied nothing and contract dropped the
+original; insert triggers (`coalesce`, `WHEN new IS NULL`) left a defaulted side alone. Now:
+
+- **The new column is added without its default while the copy runs**, so existing rows are
+  NULL there until copied and an old-version insert leaves it NULL. With sync, until contract:
+  the triggers fill inserts that leave it out meanwhile. Without sync (and for a split synced
+  one way, whose new side has no trigger), until migrate, so the new version's inserts get it
+  from then on (the review of #46 found the until-contract version left them NULL for good). A
+  merge keeps it back until contract whatever the sync: the parent's default would read as a
+  value the new version wrote and win over the old version's inserts of the child row, which
+  the old version still makes at migrate. A table the feature creates has no rows for a default
+  to mask, so its columns keep theirs throughout. The old column keeps its default: the old
+  version may rely on it. Setting the default is `ALTER ... SET DEFAULT` on Postgres and MySQL;
+  SQLite cannot alter a default, so it rebuilds the table for it (at migrate or contract).
+- **Without sync, the default comes before the catch-up.** The plan's DDL (the `SET DEFAULT`)
+  runs before its batched copies, so an old-version insert made while the migrate catch-up runs
+  (or any time after it) gets the default rather than a copy; without sync, rows the old
+  version writes after the catch-up were never copied anyway. Use sync where that matters.
+- **Insert triggers apply one rule per column pair**, instead of filling whichever side is NULL:
+  1. The new column has a value: the new version wrote it (the old one never does, and it has
+     no default yet). With two-way sync it is mirrored to the old column, overriding the old
+     column's default.
+  2. Otherwise the old column's value is copied to the new one.
+  3. If that leaves the new column NULL (both unset) and it declares a default, the default is
+     applied, and with two-way sync reversed into the old column, so the row reads the same
+     either way and at contract. Only for a plain copy (with a transform a NULL result need not
+     mean a NULL source), whose old column has no default of its own (a NULL in one with a
+     default was written on purpose: an insert leaving it out gets the default), and where no
+     unique key covers either column (every such row would get the same value, and a write the
+     old version could always make would start failing), counting keys declared for any stage
+     (one only added at contract too).
+  Rule 3 is for inserts only (and for the rows a move's triggers insert): rows from before
+  expand are copied as they are, so an existing row whose old column is NULL keeps NULL in
+  both, while a row inserted after expand with neither column set gets the default in both.
+  Rewriting history at expand, before any new version is deployed, would change what the old
+  version reads and survive a rollback.
+  Update triggers are unchanged: they carry a changed side over, whatever was there.
+- **A trigger cannot tell an explicit NULL from an omitted column.** The new column has no
+  default yet, so a NULL in it may be the old version leaving it out or the new version writing
+  NULL: an insert writing NULL to the new column gets the old column's value copied, its default
+  included, which a unique key on the pair can then reject a second time. Where the old column
+  has no default, an insert writing NULL to both gets the new column's default (rule 3).
+- **SQLite mirrors after the insert.** Its triggers run `AFTER` the row is stored, so the old
+  column's default is checked by the old column's constraints before rule 1 replaces it: a unique
+  constraint on the old column can reject a new-version insert that omits it once another row
+  holds the default. Postgres and MySQL set the row in a `BEFORE` trigger.
+- **Differing defaults are ambiguous**: when the old column has a default and the new one
+  declares another (or none), "the old version omitted the old column" and "the new version
+  omitted the new one" look the same to the trigger, and the new version's insert gets the old
+  default copied. `ruin validate` and plans warn about such pairs (plain copies and moved
+  columns; with `using` the values differ by design).
+- **SQLite's forward trigger skips the reverse's own write.** Its triggers update the row after
+  the fact, so the reverse filling the old column fired the forward trigger, which copied it
+  back over the new column: with a lossy pair (`cents` from `price * 100`, reverse
+  `cents / 100`) every new-version write of `cents` was clobbered. The forward trigger now skips
+  an old value equal to the reverse of the new one (an old-version write of exactly that value
+  changes nothing it reads).
+- **Databases already at expand or migrate under an older ruin** hold the new column with its
+  default, which filled the rows the copy was to fill. Plans warn about such columns (compare
+  them with their source before contract); the plan drops the default until then.
+- **No catch-up at migrate for synced columns.** With a sync trigger every write after expand is
+  already copied (the expand backfill runs after the triggers exist), and the catch-up could
+  only do harm: it would overwrite a NULL the new version wrote on purpose with the old value.
+  Columns without sync still get the catch-up, which cannot tell such a NULL apart.
+- Sync trigger names hash a rules version and the new column's default, so databases at expand
+  or migrate with triggers made by an older ruin get them replaced.
 
 `NOT NULL` stays relaxed even with triggers. Postgres could enforce it from expand, since its
 trigger fills the row before the check, but SQLite's `AFTER` triggers run only after the

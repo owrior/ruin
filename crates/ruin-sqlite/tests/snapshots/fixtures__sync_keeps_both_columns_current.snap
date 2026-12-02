@@ -11,7 +11,7 @@ expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
       ! table rewrite: users is recreated and its rows copied
       ! may fail: users: fails if existing rows have duplicate (email_address)
       lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
-#2 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1, #0)  [email_rename]
+#2 + create sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #1, #0)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
 #3 + create view user_emails  (after #1, #2, #0)
@@ -45,9 +45,9 @@ DROP TABLE "users";
 ALTER TABLE "_ruin_new_users" RENAME TO "users";
 
 -- #2
-CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e_ins" AFTER INSERT ON "users" WHEN NEW."email_address" IS NULL OR NEW."email" IS NULL BEGIN UPDATE "users" SET "email_address" = coalesce("email_address", "email"), "email" = coalesce("email", "email_address") WHERE "id" = NEW."id"; END;
-CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e_fwd" AFTER UPDATE OF "email" ON "users" WHEN (NEW."email" IS NOT OLD."email") AND NEW."email_address" IS OLD."email_address" BEGIN UPDATE "users" SET "email_address" = "email" WHERE "id" = NEW."id"; END;
-CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e_rev" AFTER UPDATE OF "email_address" ON "users" WHEN NEW."email_address" IS NOT OLD."email_address" AND NEW."email" IS OLD."email" AND NEW."email_address" IS NOT NEW."email" BEGIN UPDATE "users" SET "email" = "email_address" WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_users_email_address_ed7b8cfa_ins" AFTER INSERT ON "users" BEGIN UPDATE "users" SET "email" = "email_address" WHERE "id" = NEW."id" AND NEW."email_address" IS NOT NULL; UPDATE "users" SET "email_address" = "email" WHERE "id" = NEW."id" AND NEW."email_address" IS NULL; END;
+CREATE TRIGGER "_ruin_sync_users_email_address_ed7b8cfa_fwd" AFTER UPDATE OF "email" ON "users" WHEN (NEW."email" IS NOT OLD."email") AND NEW."email_address" IS OLD."email_address" AND NEW."email" IS NOT NEW."email_address" BEGIN UPDATE "users" SET "email_address" = "email" WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_users_email_address_ed7b8cfa_rev" AFTER UPDATE OF "email_address" ON "users" WHEN NEW."email_address" IS NOT OLD."email_address" AND NEW."email" IS OLD."email" AND NEW."email_address" IS NOT NEW."email" BEGIN UPDATE "users" SET "email" = "email_address" WHERE "id" = NEW."id"; END;
 
 -- #3
 CREATE VIEW "user_emails" AS SELECT id, email FROM users;
@@ -61,7 +61,7 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
 #1 ? verify users.email_address has no NULL rows  (after #0)  [email_rename]
       required before it is tightened
       lock: write lock on the database: writes wait while it scans users (time grows with the table)
-#2 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0, #1)  [email_rename]
+#2 - drop sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #0, #1)  [email_rename]
 #3 ± rebuild table users  (after #2, #0, #1)  [email_rename]
       ~ email_address: set not null
       - email
@@ -89,9 +89,9 @@ DROP VIEW "user_emails";
 SELECT count(*) FROM "users" WHERE "email_address" IS NULL;
 
 -- #2
-DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_321cb93e_ins";
-DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_321cb93e_fwd";
-DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_321cb93e_rev";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_ed7b8cfa_ins";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_ed7b8cfa_fwd";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_ed7b8cfa_rev";
 
 -- #3
 CREATE TABLE "_ruin_new_users" (

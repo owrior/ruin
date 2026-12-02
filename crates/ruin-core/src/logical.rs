@@ -937,10 +937,14 @@ impl LogicalOp {
                         .collect::<Vec<_>>()
                 };
                 let how = if link.to_child {
-                    format!("inserts the missing {} rows of {} rows with a value to move", link.to, link.from)
+                    format!(
+                        "inserts the missing {} rows of {} rows with a value to move, then fills each moved column \
+                         that is null in the existing ones",
+                        link.to, link.from
+                    )
                 } else {
                     format!(
-                        "fills the {} rows whose moved columns are all null, from {} rows with a value",
+                        "fills each moved column that is null in the {} rows, from {} rows with a value",
                         link.to, link.from
                     )
                 };

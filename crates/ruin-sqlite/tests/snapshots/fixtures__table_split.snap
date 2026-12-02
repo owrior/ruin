@@ -1,12 +1,11 @@
 ---
 source: crates/ruin-sqlite/tests/fixtures.rs
-assertion_line: 12
 expression: "$crate :: run_fixture(& mut * db, stringify! (table_split))"
 ---
 #0 + create table user_profiles
       user_id bigint not null
       bio text
-#1 + create sync trigger _ruin_sync_users_bio_55cfb84c on users  (after #0)
+#1 + create sync trigger _ruin_sync_users_bio_1cebdd5b on users  (after #0)
       writes to users.{bio} are written to the same user_profiles row (inserted if missing and there is a value)
 
 Plan: 2 to add, 0 to change, 0 to destroy.
@@ -20,5 +19,5 @@ CREATE TABLE "user_profiles" (
 );
 
 -- #1
-CREATE TRIGGER "_ruin_sync_users_bio_55cfb84c_ins" AFTER INSERT ON "users" BEGIN UPDATE "user_profiles" SET "bio" = NEW."bio" WHERE "user_id" = NEW."id" AND ("bio" IS NOT NEW."bio"); INSERT INTO "user_profiles" ("user_id", "bio") SELECT NEW."id", NEW."bio" WHERE (NEW."bio" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" WHERE "user_id" = NEW."id"); END;
-CREATE TRIGGER "_ruin_sync_users_bio_55cfb84c_fwd" AFTER UPDATE OF "bio" ON "users" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "user_profiles" SET "bio" = NEW."bio" WHERE "user_id" = NEW."id" AND ("bio" IS NOT NEW."bio"); INSERT INTO "user_profiles" ("user_id", "bio") SELECT NEW."id", NEW."bio" WHERE (NEW."bio" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" WHERE "user_id" = NEW."id"); END;
+CREATE TRIGGER "_ruin_sync_users_bio_1cebdd5b_ins" AFTER INSERT ON "users" BEGIN UPDATE "user_profiles" SET "bio" = coalesce("user_profiles"."bio", NEW."bio") WHERE "user_id" = NEW."id" AND ("user_profiles"."bio" IS NOT coalesce("user_profiles"."bio", NEW."bio")); INSERT INTO "user_profiles" ("user_id", "bio") SELECT NEW."id", NEW."bio" WHERE (NEW."bio" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" WHERE "user_id" = NEW."id"); END;
+CREATE TRIGGER "_ruin_sync_users_bio_1cebdd5b_fwd" AFTER UPDATE OF "bio" ON "users" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "user_profiles" SET "bio" = NEW."bio" WHERE "user_id" = NEW."id" AND ("bio" IS NOT NEW."bio"); INSERT INTO "user_profiles" ("user_id", "bio") SELECT NEW."id", NEW."bio" WHERE (NEW."bio" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" WHERE "user_id" = NEW."id"); END;
