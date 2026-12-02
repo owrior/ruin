@@ -116,15 +116,30 @@ impl Database for MysqlDatabase {
             };
             match &step.kind {
                 StepKind::Exec => run_all(&mut self.conn, &step.sql).map_err(fail)?,
-                StepKind::Batched => loop {
-                    self.conn.query_drop(&step.sql).map_err(fail)?;
-                    let changed = self.conn.affected_rows();
-                    if changed == 0 {
-                        break;
+                StepKind::Batched { pending } => {
+                    let count = |conn: &mut Conn, sql: &str| -> Result<u64> {
+                        let n: Option<u64> = conn.query_first(sql).map_err(fail)?;
+                        Ok(n.unwrap_or(0))
+                    };
+                    let mut progress = match pending.as_deref() {
+                        Some(sql) => Some(ruin_core::physical::Progress::new(count(&mut self.conn, sql)?)),
+                        None => None,
+                    };
+                    loop {
+                        self.conn.query_drop(&step.sql).map_err(fail)?;
+                        let changed = self.conn.affected_rows();
+                        if changed == 0 {
+                            break;
+                        }
+                        report.batches += 1;
+                        report.rows += changed;
+                        if let (Some(p), Some(sql)) = (&mut progress, pending)
+                            && p.batch(changed)
+                        {
+                            p.recount(count(&mut self.conn, sql)?, &step.sql)?;
+                        }
                     }
-                    report.batches += 1;
-                    report.rows += changed;
-                },
+                }
                 StepKind::Check { expect, message } => {
                     let row: Option<Row> = self.conn.query_first(&step.sql).map_err(fail)?;
                     let got = row.and_then(|r| r.as_ref(0).and_then(value_text)).unwrap_or_default();

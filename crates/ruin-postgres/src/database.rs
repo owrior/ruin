@@ -45,15 +45,31 @@ fn run_step(client: &mut impl GenericClient, step: &Step, report: &mut ExecRepor
     };
     match &step.kind {
         StepKind::Exec => client.batch_execute(&step.sql).map_err(fail),
-        StepKind::Batched => loop {
-            // Outside a transaction each execution commits on its own.
-            let changed = client.execute(step.sql.as_str(), &[]).map_err(fail)?;
-            if changed == 0 {
-                return Ok(());
+        StepKind::Batched { pending } => {
+            let mut count = |sql: &str| -> Result<u64> {
+                let n: i64 = client.query_one(sql, &[]).map_err(fail)?.get(0);
+                Ok(n as u64)
+            };
+            let mut progress = match pending.as_deref() {
+                Some(sql) => Some(ruin_core::physical::Progress::new(count(sql)?)),
+                None => None,
+            };
+            loop {
+                // Outside a transaction each execution commits on its own.
+                let changed = client.execute(step.sql.as_str(), &[]).map_err(fail)?;
+                if changed == 0 {
+                    return Ok(());
+                }
+                report.batches += 1;
+                report.rows += changed;
+                if let (Some(p), Some(sql)) = (&mut progress, pending)
+                    && p.batch(changed)
+                {
+                    let n: i64 = client.query_one(sql.as_str(), &[]).map_err(fail)?.get(0);
+                    p.recount(n as u64, &step.sql)?;
+                }
             }
-            report.batches += 1;
-            report.rows += changed;
-        },
+        }
         StepKind::Check { expect, message } => {
             let got = client
                 .simple_query(&step.sql)

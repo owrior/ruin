@@ -134,14 +134,29 @@ impl Database for SqliteDatabase {
                 };
                 match &step.kind {
                     StepKind::Exec => tx.execute_batch(&step.sql).map_err(fail)?,
-                    StepKind::Batched => loop {
-                        let changed = tx.execute(&step.sql, []).map_err(fail)? as u64;
-                        if changed == 0 {
-                            break;
+                    StepKind::Batched { pending } => {
+                        let count = |sql: &str| -> Result<u64> {
+                            tx.query_row(sql, [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(fail)
+                        };
+                        let mut progress = pending
+                            .as_deref()
+                            .map(count)
+                            .transpose()?
+                            .map(ruin_core::physical::Progress::new);
+                        loop {
+                            let changed = tx.execute(&step.sql, []).map_err(fail)? as u64;
+                            if changed == 0 {
+                                break;
+                            }
+                            report.batches += 1;
+                            report.rows += changed;
+                            if let (Some(p), Some(sql)) = (&mut progress, pending)
+                                && p.batch(changed)
+                            {
+                                p.recount(count(sql)?, &step.sql)?;
+                            }
                         }
-                        report.batches += 1;
-                        report.rows += changed;
-                    },
+                    }
                     StepKind::Check { expect, message } => {
                         let got: Option<Value> =
                             tx.query_row(&step.sql, [], |r| r.get(0)).optional().map_err(fail)?;

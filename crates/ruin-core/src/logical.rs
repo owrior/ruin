@@ -172,6 +172,10 @@ pub enum LogicalOp {
         /// The lifecycle feature the rename moves through; `None` for a one-shot rename.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         feature: Option<String>,
+        /// Rows move back to the old value (a lifecycle rename rolled back to off): the trigger
+        /// turning the old value into the new one must be gone first.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        back: bool,
     },
     CreateView {
         view: View,

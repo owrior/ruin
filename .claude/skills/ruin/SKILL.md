@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), ruin feature advance, ruin feature set, ruin feature finish, rolling back a lifecycle feature, feature dependencies (requires), --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
 ---
 
 # ruin
@@ -678,7 +678,8 @@ column "account_id" {
 }
 ```
 
-`tighten { fill }` runs as a batched backfill at expand and again as the catch-up at migrate;
+`tighten { fill }` runs as a batched backfill at expand and again as the catch-up at migrate
+(also on a `replaces` column, whose own copy has no catch-up when synced);
 rows it leaves NULL (the subquery found nothing) stay NULL, and contract refuses until they're
 fixed. No separate data step is needed for the fill. A standalone `until` column (no
 `replaces`/`from` partner) is relaxed to nullable at expand, so the new app version can stop
@@ -704,6 +705,16 @@ column "email_address" {
 }
 ```
 
+Which app versions may run at each stage (the one definition; `feature advance --plan-only`
+prints it):
+
+| stage | app versions |
+|---|---|
+| off | only the old one |
+| expand | old and new side by side (roll the new one out here) |
+| migrate | only the new one (advance once the rollout is done); the old one can come back only through a rollback the sync allows |
+| contract | only the new one, no longer touching the old structures (advance once no rollback is needed) |
+
 What each stage does:
 
 - **expand:** adds the new structures. `NOT NULL` is relaxed on both columns, because old and
@@ -713,8 +724,9 @@ What each stage does:
   with sync it gets the default at contract (the triggers fill inserts that leave it out
   meanwhile), without sync at migrate (a merge: at contract). Into a table the feature creates,
   it has it from the start. SQLite rebuilds the table to set it.
-- **migrate:** without sync, a catch-up backfill (and the copy's default); with sync, nothing to
-  catch up (the triggers copied every write).
+- **migrate:** without sync, a catch-up backfill (rows old instances wrote during the rollout)
+  and the copy's default; with sync, nothing to catch up (the triggers copied every write).
+  Columns stay relaxed and triggers stay, so the app can still be rolled back.
 - Insert triggers, per column pair: a value in the new column wins (mirrored back with two-way
   sync), else the old column's value is copied; for a plain copy whose old column has no default
   and no unique key on either, an insert leaving both NULL gets the new column's default in
@@ -724,6 +736,28 @@ What each stage does:
   rows), drops the old structures, and switches views to the new columns, keeping the views'
   output names.
   Needs `--allow-destructive=email_rename` (approves only this feature's drops).
+
+Rollbacks (`ruin feature set f off`, or `expand` from migrate) follow the sync mode, not the
+stage: allowed when every pair of the feature (`replaces`/`from { backfill }` column whose source
+the same feature removes, moved column) is `sync = "bidirectional"` (the default for plain-copy `replaces` and moves), refused
+when one is `"forward"` or `"none"` (the new version's writes exist only in the new column; the
+error names the pairs, `--allow-skip` forces it). An enum value rename may roll back to off from
+expand or migrate (rows rewritten back), not migrate -> expand. Features without pairs (`tighten`,
+standalone `until`) may roll back from expand or migrate. Never from contract. Dropping new
+columns on the way back still needs `--allow-destructive=<feature>`.
+
+**Feature dependencies:** `requires = [feature.f.contract]` in `feature "g"` (next to
+`lifecycle = true`; the stage defaults to contract): g may leave off only once f is there, in each environment. Load
+A move breaking it is refused (plan/apply, `feature advance`/`set`), whatever the flags; files
+already out of order still load, so moves that don't make it worse (advance f, set g off) put it
+right, and `validate` reports it. `--walk` moves f first; `ruin features` shows `off (blocked:
+requires f.contract)` or `expand (out of order: ...)`. Two lifecycle features touching the same
+column (a chained rename `b replaces a` under f then `c replaces b` under g, or a `tighten` under
+g on f's column) are refused unless the later requires the earlier at **contract**. Cycles are
+refused.
+
+`tighten` can sit on a column `replaces` adds (same feature, or an ordered other one): its
+`fill` runs after the copy, for rows whose old value is NULL, so the new column can be NOT NULL.
 - **finish:** once every environment is at contract, `ruin feature finish email_rename`
   rewrites the files into the final shape (carried constraints and moved foreign keys written
   out). `ruin plan` then shows no changes.
@@ -755,14 +789,15 @@ enum "account_status" {
 - **expand:** both values admitted (Postgres `ADD VALUE ... AFTER` the old one; elsewhere the
   check widened). No row changes. Then deploy the app version that reads both as the same
   (writing either is fine once nothing older runs).
-- **migrate** (once every running version reads both): a trigger on each column using the enum
+- **migrate** (once only the new version, reading both, runs): a trigger on each column using the enum
   turns writes of the old value into the new one, then rows are rewritten in batches. Every row
   says the new value from here on; versions still writing the old value keep working.
 - **contract** (once nothing writes the old value): rows rewritten again (stragglers), the old
   value removed, the trigger dropped. On Postgres removing a value recreates the type and
   converts the columns (a table rewrite under ACCESS EXCLUSIVE), the same as any removed value;
   the one-shot `renamed_values` is instant there, at the cost of the overlap.
-- **expand -> off** rewrites rows written with the new value back to the old one. `feature
+- **expand -> off** and **migrate -> off** rewrite rows saying the new value back to the old one;
+  migrate -> expand is refused (rows stay rewritten where the old version may run). `feature
   finish` removes the `rename_values` block. Not destructive: no `--allow-destructive` needed.
 
 **Table split and merge** (moving columns between two tables keyed one to one; design:
@@ -847,4 +882,5 @@ Things worth checking in any scenario:
 - **Data survival:** no row or value lost without a `DATA LOSS` hazard.
 - **SQL:** what's shown matches what runs.
 - **Errors:** they name the problem and the fix.
-- **Lifecycle safety:** each stage stays compatible with both app versions.
+- **Lifecycle safety:** each stage stays compatible with the app versions that may run at it
+  (old and new at expand; only new at migrate and contract), and allowed rollbacks lose no writes.

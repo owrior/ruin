@@ -144,7 +144,7 @@ pub trait SqlWriter {
                 "UPDATE {t} SET {col} = {value} WHERE {target} IN (SELECT {cols} FROM {t} WHERE {pending} LIMIT {batch_size})"
             ),
             transactional: false,
-            kind: StepKind::Batched,
+            kind: StepKind::Batched { pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")) },
             locks: Vec::new(),
         }
     }
@@ -165,8 +165,12 @@ pub trait SqlWriter {
                 .collect::<Vec<_>>()
                 .join(" AND ")
         };
-        let batched =
-            |sql: String| Statement { sql, transactional: false, kind: StepKind::Batched, locks: Vec::new() };
+        let batched = |sql: String| Statement {
+            sql,
+            transactional: false,
+            kind: StepKind::Batched { pending: None },
+            locks: Vec::new(),
+        };
         let mut out = Vec::new();
         if link.to_child {
             let cols: Vec<&(String, String)> = link.key.iter().chain(&link.columns).collect();
@@ -256,7 +260,7 @@ pub trait SqlWriter {
                 "UPDATE {t} SET {set} WHERE {target} IN (SELECT {cols} FROM {t} WHERE {pending} LIMIT {batch_size})"
             ),
             transactional: false,
-            kind: StepKind::Batched,
+            kind: StepKind::Batched { pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")) },
             locks: Vec::new(),
         }
     }

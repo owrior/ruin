@@ -1120,6 +1120,7 @@ mod tests {
             key: vec!["id".into()],
             batch_size: 10,
             feature: None,
+            back: false,
         };
         // The column's enum check admits the rewritten value: rows holding it pass.
         let name = crate::planner::enum_check_name("users", "mail");
