@@ -2136,10 +2136,8 @@ fn rollbacks_follow_the_sync_mode() {
     assert!(err.contains("--allow-backward to roll back anyway"), "{err}");
     assert!(read(dir.join("ruin.toml")).contains("er = \"expand\""));
     // --allow-skip still lifts it, with a deprecation warning.
-    let out = ok(
-        &dir,
-        &["feature", "set", "er", "off", "--plan-only", "--allow-destructive=er", "--allow-skip"],
-    );
+    let out =
+        ok(&dir, &["feature", "set", "er", "off", "--plan-only", "--allow-destructive=er", "--allow-skip"]);
     assert!(out.contains("--allow-skip permitting a backward stage move is deprecated"), "{out}");
     // Forced, through `feature set`.
     let out = ok(
@@ -2359,4 +2357,34 @@ fn examples_are_valid_in_every_environment() {
             ok(&dir, &["validate", "-e", env]);
         }
     }
+}
+
+#[test]
+fn reaching_contract_moves_required_features_along() {
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n[env.dev.features]\nf = \"migrate\"\ng = \"off\"\n";
+    let dir = project(
+        "contract-requires",
+        toml,
+        r#"feature "f" { lifecycle = true }
+feature "g" {
+  lifecycle = true
+  requires  = [feature.f.contract]
+}
+table "t" {
+  column "id" { type = int }
+  column "new" {
+    type = text
+    from { feature = f.contract }
+  }
+  primary_key { columns = [column.id] }
+}
+view "v" {
+  sql = "SELECT id, new FROM t"
+  from { feature = g }
+}
+"#,
+    );
+    // g at contract needs f at contract, which its `requires` puts there first: no order note.
+    let out = ok(&dir, &["validate"]);
+    assert!(!out.contains("Note") && !out.contains("Warning"), "{out}");
 }

@@ -1105,9 +1105,10 @@ impl StageMoves {
     /// `requires` refusal is never lifted.
     fn overrides(self, recorded: &lifecycle::Stages, desired: &Loaded) -> lifecycle::Overrides {
         use lifecycle::Refusal;
-        let backward_refused = lifecycle::refusals(recorded, &desired.stages, &desired.pairs, &desired.requires)
-            .iter()
-            .any(|r| matches!(r.kind, Refusal::LossyRollback | Refusal::FromContract));
+        let backward_refused =
+            lifecycle::refusals(recorded, &desired.stages, &desired.pairs, &desired.requires)
+                .iter()
+                .any(|r| matches!(r.kind, Refusal::LossyRollback | Refusal::FromContract));
         let deprecated = backward_refused && self.skip && !self.backward;
         if deprecated {
             println!(

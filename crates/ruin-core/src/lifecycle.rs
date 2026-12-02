@@ -897,14 +897,28 @@ mod tests {
         }
         // --allow-backward lifts a lossy rollback; --allow-skip alone does not, nor a skip.
         let lossy = |o: Overrides| {
-            transitions(&stages(&[("f", Stage::Migrate)]), &stages(&[("f", Stage::Off)]), &forward, &Requires::new(), false, o)
-                .is_ok()
+            transitions(
+                &stages(&[("f", Stage::Migrate)]),
+                &stages(&[("f", Stage::Off)]),
+                &forward,
+                &Requires::new(),
+                false,
+                o,
+            )
+            .is_ok()
         };
         assert!(lossy(Overrides { backward: true, skip: false }));
         assert!(!lossy(Overrides { backward: false, skip: true }));
         let skip = |o: Overrides| {
-            transitions(&stages(&[("f", Stage::Off)]), &stages(&[("f", Stage::Contract)]), &[], &Requires::new(), false, o)
-                .is_ok()
+            transitions(
+                &stages(&[("f", Stage::Off)]),
+                &stages(&[("f", Stage::Contract)]),
+                &[],
+                &Requires::new(),
+                false,
+                o,
+            )
+            .is_ok()
         };
         assert!(skip(Overrides { skip: true, backward: false }));
         assert!(!skip(Overrides { skip: false, backward: true }));
