@@ -264,10 +264,6 @@ pub struct Backfill {
     /// (which could only overwrite a NULL the new version wrote on purpose).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub synced: bool,
-    /// What a row whose source is NULL gets: the new column's declared default, matching what
-    /// the sync trigger gives an insert leaving both columns unset (see `SyncTrigger::default`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
 }
 
 /// A column that must have no NULL rows before its feature's contract tightens it.
@@ -724,7 +720,6 @@ mod tests {
             batch_size: None,
             across: None,
             synced: false,
-            default: None,
         };
         let backfills = [fill.clone()];
         let start = [Transition { feature: "f", from: Stage::Off, to: Stage::Expand }];

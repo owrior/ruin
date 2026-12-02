@@ -785,14 +785,14 @@ impl Parser<'_> {
                     }
                     // Filled by copying into a table that has rows: no default while the copy
                     // runs, so it and the triggers see which rows are not copied yet (#21, #27).
-                    // Until contract where a trigger on this table fills inserts that leave the
-                    // column out (a column sync, a two-way move); otherwise until migrate, after
-                    // the catch-up copy, so the new version's inserts get the default from then on.
-                    let triggered =
-                        presence.sync.is_some() || presence.move_sync == Some(SyncMode::Bidirectional);
-                    let until = if triggered { Stage::Contract } else { Stage::Migrate };
+                    // Until contract where a trigger fills inserts that leave the column out (a
+                    // sync); otherwise until migrate, after the catch-up copy, so the new
+                    // version's inserts get the default from then on.
+                    // (A moved column's, which depends on which way it moves, in `resolve_moves`.)
+                    let until = if presence.sync.is_some() { Stage::Contract } else { Stage::Migrate };
                     let stage = presence.from_feature.as_ref().and_then(|f| self.features.stage(f));
                     let defer = presence.defer_default
+                        && presence.moves_from.is_none()
                         && stage.unwrap_or(Stage::Off) < until
                         && (created_by.is_none() || created_by != presence.from_feature);
                     let declared_default = if defer { col.default.take() } else { col.default.clone() };
@@ -814,7 +814,6 @@ impl Parser<'_> {
                             batch_size: presence.batch_size,
                             across: None,
                             synced: presence.sync.is_some(),
-                            default: None,
                         });
                     }
                     if table.columns.insert(col.name.clone(), col).is_some() {
@@ -825,15 +824,11 @@ impl Parser<'_> {
             }
         }
         for pending in pending_syncs {
-            let sync = build_sync(&table, pending, &ctx)?;
-            // The backfill gives existing rows what an insert leaving both unset gets.
-            if let Some(b) = self
-                .backfills
-                .iter_mut()
-                .find(|b| b.table == name && b.column == sync.column && b.across.is_none())
-            {
-                b.default = sync.default.clone();
-            }
+            let unique = |c: &str| {
+                table.primary_key.as_ref().is_some_and(|pk| pk.columns.iter().any(|x| x == c))
+                    || self.declared_unique(&name, c)
+            };
+            let sync = build_sync(&table, pending, &unique, &ctx)?;
             self.schema.syncs.insert(sync.name.clone(), sync);
         }
         self.schema.tables.insert(name, table);
@@ -976,22 +971,35 @@ impl Parser<'_> {
             let mut link =
                 ruin_core::table_moves::link(&self.schema, &first.feature, &from, &to, both.clone())
                     .map_err(|e| invalid(format!("{}: {e}", first.ctx)))?;
-            // The new copies' declared defaults, for a pair left unset where both rows exist (rule
-            // 3 of #27; the copy and the triggers agree): only into a table that has rows (one the
-            // feature creates gets its columns with their defaults), where the old column has no
-            // default (a NULL in one with a default was written on purpose) and no unique key
-            // covers either column (every such row would get the same value).
+            // The new copies' declared defaults, for an insert leaving a pair unset where both
+            // rows exist, and for the rows the triggers insert (rule 3 of #27; the copy leaves
+            // existing rows as they are): only into a table that has rows (one the feature creates
+            // gets its columns with their defaults), where the old column has no default (a NULL
+            // in one with a default was written on purpose) and no unique key covers either
+            // column at any stage (every such row would get the same value).
             let created = self.bindings.iter().any(|b| {
                 b.feature == first.feature && matches!(&b.element, Element::Table { table } if *table == to)
             });
-            let unique = |t: &str, c: &str| {
-                self.schema.tables.get(t).is_some_and(|t| {
-                    t.uniques.values().any(|u| u.columns.iter().any(|x| x == c))
-                        || t.indexes
-                            .values()
-                            .any(|i| i.unique && i.referenced_columns().iter().any(|x| x == c))
-                })
+            // The moved columns' defaults, held back while the copy runs into a table that has
+            // rows (#27): until contract with two-way sync, and for a merge whatever the sync
+            // (the parent's default would read as a value the new version wrote, and win over
+            // the old version's inserts of the child row); a split with one-way sync gets it at
+            // migrate, after the catch-up, as its new side has no trigger to fill inserts.
+            let stage = self.features.stage(&first.feature).unwrap_or(Stage::Off);
+            let until = if first.sync == Some(SyncMode::Bidirectional) || !link.to_child {
+                Stage::Contract
+            } else {
+                Stage::Migrate
             };
+            if !created && stage < until {
+                let table = self.schema.tables.get_mut(&to).expect("both tables exist");
+                for (_, t) in &both {
+                    if let Some(c) = table.columns.get_mut(t) {
+                        c.default = None;
+                    }
+                }
+            }
+            let unique = |t: &str, c: &str| self.declared_unique(t, c);
             let old_default =
                 |c: &str| self.schema.tables[&from].columns.get(c).is_some_and(|c| c.default.is_some());
             let defaults: Vec<Option<String>> = both
@@ -1062,17 +1070,28 @@ impl Parser<'_> {
                 batch_size: first.batch_size,
                 across: Some(link),
                 synced: first.sync.is_some(),
-                default: None,
             });
         }
         self.warn_moved_constraints(&moves);
         Ok(())
     }
 
+    /// Whether a unique key covers `table.column` at any stage (a primary key, a unique
+    /// constraint or index), not counting those switched off by a flag.
+    fn declared_unique(&self, table: &str, column: &str) -> bool {
+        let pk = self.schema.tables.get(table).and_then(|t| t.primary_key.as_ref());
+        pk.is_some_and(|pk| pk.columns.iter().any(|c| c == column))
+            || self.constraint_sources.get(table).into_iter().flatten().any(|c| match c {
+                TableConstraint::Index(i) => i.unique && i.referenced_columns().iter().any(|c| c == column),
+                TableConstraint::Unique(u) => u.columns.iter().any(|c| c == column),
+                _ => false,
+            })
+    }
+
     /// A copy pair whose defaults differ (#27). Where the old column has one the new one does not
     /// share, an insert omitting either column looks the same to the copy triggers, so the new
     /// version's inserts omitting the new column get the old default copied. Where only the new
-    /// column has one, rows left NULL in both get it in both, the old column included. Plain
+    /// column has one, inserts leaving both NULL get it in both, the old column included. Plain
     /// copies and moved columns (with `using` the values differ by design); only before contract.
     fn warn_differing_defaults(&mut self) {
         // (feature, old (table, column), new (table, column))
@@ -1115,10 +1134,10 @@ impl Parser<'_> {
                 }
                 (None, Some(new_default)) => format!(
                     "table {}: column {} has no default and {}.{} declares {new_default}: while {feature} copies {}.{} \
-                     to {}.{}, rows written with neither set (the old version's inserts with {} NULL, and existing \
-                     rows where it is NULL) may get {new_default} in both, so the old version reads {new_default} \
-                     where it wrote NULL (a trigger cannot tell an omitted column from NULL); unless a unique key \
-                     covers either column or the copy transforms the value, in which case they stay NULL",
+                     to {}.{}, rows inserted with neither set (the old version's inserts with {} NULL included) get \
+                     {new_default} in both, so the old version reads {new_default} where it wrote NULL (a trigger \
+                     cannot tell an omitted column from NULL); rows from before expand keep NULL, and with a unique \
+                     key on either column or a transform, inserts keep NULL too",
                     old.0, old.1, new.0, new.1, old.0, old.1, new.0, new.1, old.1
                 ),
                 _ => continue,
@@ -2145,7 +2164,13 @@ struct PendingSync {
 
 /// The dual-write trigger for a synced column. Column copies sync both ways; a `sql()` backfill
 /// syncs back only with `reverse`, into the one column it reads.
-fn build_sync(table: &Table, pending: PendingSync, ctx: &str) -> Result<ruin_core::SyncTrigger> {
+/// `unique` says whether a unique key covers a column at any stage.
+fn build_sync(
+    table: &Table,
+    pending: PendingSync,
+    unique: &dyn Fn(&str) -> bool,
+    ctx: &str,
+) -> Result<ruin_core::SyncTrigger> {
     let PendingSync { column, source, mode, reverse, default } = pending;
     let cctx = format!("{ctx}, column {column}");
     // Trigger bodies see the row as NEW, not under the table's name: `p.price` -> `price`.
@@ -2187,7 +2212,7 @@ fn build_sync(table: &Table, pending: PendingSync, ctx: &str) -> Result<ruin_cor
     {
         return Err(invalid(format!("{cctx}: sync source column `{target}` does not exist at this stage")));
     }
-    let default = both_unset_default(table, &column, &source, default);
+    let default = both_unset_default(table, &column, &source, default, unique);
     let name =
         ruin_core::lifecycle::sync_name(&table.name, &column, &source, reverse.as_ref(), default.as_deref());
     Ok(ruin_core::SyncTrigger {
@@ -2206,23 +2231,19 @@ fn build_sync(table: &Table, pending: PendingSync, ctx: &str) -> Result<ruin_cor
     })
 }
 
-/// The default an insert leaving both columns of a copy pair unset gets (rule 3 of #27), which
-/// the backfill gives existing rows whose old column is NULL too, so both agree. Only for a plain
-/// copy (with a transform, a NULL result need not mean a NULL source), whose old column has no
-/// default (a NULL in one with a default was written on purpose), and where no unique key covers
-/// either column (every such row would get the same value).
+/// The default an insert leaving both columns of a copy pair unset gets (rule 3 of #27); rows
+/// that existed before expand are copied as they are. Only for a plain copy (with a transform, a
+/// NULL result need not mean a NULL source), whose old column has no default (a NULL in one with
+/// a default was written on purpose), and where no unique key covers either column at any stage
+/// (every such row would get the same value).
 fn both_unset_default(
     table: &Table,
     column: &str,
     source: &BackfillSource,
     default: Option<String>,
+    unique: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     let BackfillSource::Column(old) = source else { return None };
-    let unique = |c: &str| {
-        table.uniques.values().any(|u| u.columns.iter().any(|x| x == c))
-            || table.indexes.values().any(|i| i.unique && i.referenced_columns().iter().any(|x| x == c))
-            || table.primary_key.as_ref().is_some_and(|pk| pk.columns.iter().any(|x| x == c))
-    };
     let old_default = table.columns.get(old).is_some_and(|c| c.default.is_some());
     default.filter(|_| !old_default && !unique(old) && !unique(column))
 }
@@ -3274,7 +3295,6 @@ table "users" {
                 batch_size: None,
                 across: None,
                 synced: false,
-                default: None,
             }]
         );
         let constraint =

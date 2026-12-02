@@ -711,13 +711,14 @@ What each stage does:
   columns' stage. Backfills existing rows and installs sync triggers. A column filled by
   copying is added **without its default** (so the copy sees which rows it has not filled):
   with sync it gets the default at contract (the triggers fill inserts that leave it out
-  meanwhile), without sync at migrate. Into a table the feature creates, it has it from the start.
+  meanwhile), without sync at migrate (a merge: at contract). Into a table the feature creates,
+  it has it from the start. SQLite rebuilds the table to set it.
 - **migrate:** without sync, a catch-up backfill (and the copy's default); with sync, nothing to
   catch up (the triggers copied every write).
 - Insert triggers, per column pair: a value in the new column wins (mirrored back with two-way
   sync), else the old column's value is copied; for a plain copy whose old column has no default
-  and no unique key on either, both left NULL get the new column's default in both (existing
-  rows too). A trigger cannot tell an omitted column from NULL. Validate warns when the two
+  and no unique key on either, an insert leaving both NULL gets the new column's default in
+  both (existing rows are copied as they are). A trigger cannot tell an omitted column from NULL. Validate warns when the two
   columns' defaults differ; give them the same one where you can.
 - **contract:** checks that tightened columns have no NULLs (refusing otherwise, listing the
   rows), drops the old structures, and switches views to the new columns, keeping the views'

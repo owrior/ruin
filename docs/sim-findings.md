@@ -225,7 +225,7 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   per-pair rules instead of filling a NULL side, `CopyAcross` copies column by column (and fills
   a split's existing child rows, #24), and synced copies have no catch-up at migrate. See
   [the design note](design/expand-migrate-contract.md#defaults-and-what-an-insert-trigger-does).
-  Tests: `replaces_with_default_keeps_values`, `default_for_both_unset_agrees`,
+  Tests: `replaces_with_default_keeps_values`, `default_for_both_unset_on_insert`,
   `unsynced_copy_gets_its_default_at_migrate`, `table_split_into_existing_table` and others,
   every engine. The simulator now picks columns with a default (except unique ones, see #16)
   in the cases it models: both columns with the same default, two-way sync (forward on MySQL
@@ -296,11 +296,11 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 - **Fix**: the default applies only to plain copies whose old column has no default of its own
   (in a column with a default, NULL is never what an insert leaving it out gets, so it was
   written on purpose) and where no unique key covers either column (the review of #46 showed the
-  same failure with an old column without a default); the backfill gives existing rows the same
-  default, so trigger and copy agree. What remains is inherent and documented: a new-version
+  same failure with an old column without a default, and keys declared for contract only count
+  too); rows from before expand are copied as they are. What remains is inherent and documented: a new-version
   insert writing NULL into the new column gets the old column's value copied (its default, if
   the insert left the old column out), which a unique key can reject; the simulator leaves
-  unique columns with a default out of `replaces`. Test: `default_for_both_unset_agrees`.
+  unique columns with a default out of `replaces`. Test: `default_for_both_unset_on_insert`.
 - **Without the simulator**: the rule came from the design review; a unique column with a
   default and NULL inserts is rare enough that it would have surfaced in production, as
   failed writes mid-migration.

@@ -152,10 +152,9 @@ pub trait SqlWriter {
     /// Copies a table move's columns across (see `table_moves`), each statement one batch of at
     /// most `batch_size` rows per execution (the driver repeats it until no rows change). Each
     /// moved column is copied into rows where it is NULL and the source has a value; a value
-    /// already there is kept (#24, #27); where the source is NULL too, the new column's declared
-    /// default in `link.defaults`, as the triggers do. Into a child table, the rows it lacks that
-    /// have a value in some moved column are inserted first. Either way a copied row no longer
-    /// qualifies, so the loop terminates.
+    /// already there is kept (#24, #27). Into a child table, the rows it lacks that have a value
+    /// in some moved column are inserted first. Either way a copied row no longer qualifies, so
+    /// the loop terminates.
     fn copy_across(&self, link: &crate::schema::TableLink, batch_size: u32) -> Vec<Statement> {
         let q = |c: &str| self.quote_ident(c);
         let (from, to) = (q(&link.from), q(&link.to));
@@ -176,15 +175,7 @@ pub trait SqlWriter {
             out.push(batched(format!(
                 "INSERT INTO {to} ({}) SELECT {} FROM {from} AS _s WHERE ({}) AND NOT EXISTS (SELECT 1 FROM {to} AS _t WHERE {}) LIMIT {batch_size}",
                 cols.iter().map(|(_, t)| q(t)).collect::<Vec<_>>().join(", "),
-                link.key
-                    .iter()
-                    .map(|(f, _)| format!("_s.{}", q(f)))
-                    .chain(link.columns.iter().enumerate().map(|(i, (f, _))| match link.default_of(i) {
-                        Some(d) => format!("coalesce(_s.{}, {d})", q(f)),
-                        None => format!("_s.{}", q(f)),
-                    }))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                cols.iter().map(|(f, _)| format!("_s.{}", q(f))).collect::<Vec<_>>().join(", "),
                 any_value.join(" OR "),
                 matching("_s", "_t"),
             )));
@@ -192,11 +183,7 @@ pub trait SqlWriter {
         let pending: Vec<String> = link
             .columns
             .iter()
-            .enumerate()
-            .map(|(i, (f, t))| match link.default_of(i) {
-                Some(_) => format!("{to}.{} IS NULL", q(t)),
-                None => format!("({to}.{} IS NULL AND _s.{} IS NOT NULL)", q(t), q(f)),
-            })
+            .map(|(f, t)| format!("({to}.{} IS NULL AND _s.{} IS NOT NULL)", q(t), q(f)))
             .collect();
         out.push(batched(self.copy_into_existing(
             link,
@@ -222,11 +209,9 @@ pub trait SqlWriter {
         let sets: Vec<String> = link
             .columns
             .iter()
-            .enumerate()
-            .map(|(i, (f, t))| {
-                let or = link.default_of(i).map(|d| format!(", {d}")).unwrap_or_default();
+            .map(|(f, t)| {
                 format!(
-                    "{0} = coalesce({to}.{0}, (SELECT _s.{1} FROM {from} AS _s WHERE {matching}){or})",
+                    "{0} = coalesce({to}.{0}, (SELECT _s.{1} FROM {from} AS _s WHERE {matching}))",
                     q(t),
                     q(f)
                 )
@@ -601,15 +586,8 @@ pub trait SqlWriter {
 pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<Statement>> {
     let locked = |stmt: Statement| stmt.locks(d.locks(op));
     match op {
-        LogicalOp::Backfill { table, column, source, key, batch_size, default } => {
-            // A plain copy whose NULLs get the new column's default: `coalesce(old, default)`.
-            let source = match (source, default) {
-                (BackfillSource::Column(c), Some(v)) => {
-                    BackfillSource::Sql(format!("coalesce({}, {v})", d.quote_ident(c)))
-                }
-                _ => source.clone(),
-            };
-            return Ok(vec![locked(d.backfill(table, column, &source, key, *batch_size))]);
+        LogicalOp::Backfill { table, column, source, key, batch_size } => {
+            return Ok(vec![locked(d.backfill(table, column, source, key, *batch_size))]);
         }
         LogicalOp::CopyAcross { link, batch_size } => {
             return Ok(d.copy_across(link, *batch_size).into_iter().map(locked).collect());

@@ -1307,9 +1307,10 @@ pub fn split_into_a_new_table_keeps_its_default(db: &mut dyn Database) {
     assert_eq!(profile(db, 2).as_deref(), Some("none"));
 }
 
-/// The new column's default for rows left NULL in both (rule 3 of #27), where the old column has
-/// none: inserts and existing rows alike (the backfill agrees), mirrored to the old column; not
-/// where a unique key covers the pair, where every such row would get the same value.
+/// The new column's default for inserts leaving both columns NULL (rule 3 of #27), where the old
+/// column has none, mirrored to the old column. Rows from before expand are copied as they are,
+/// NULL included. Not where a unique key covers the pair at any stage (every such row would get
+/// the same value): here on the old column of `u`, and only at contract on the new one of `v`.
 pub const DEFAULT_FOR_BOTH_UNSET: &str = r#"
 feature "f" { lifecycle = true }
 
@@ -1343,9 +1344,28 @@ table "u" {
   primary_key { columns = [column.id] }
   unique "u_a_key" { columns = [column.a] }
 }
+
+table "v" {
+  column "id" { type = int }
+  column "a" { type = varchar(20) }
+  column "b" {
+    type    = varchar(20)
+    default = "d"
+    replaces {
+      column  = column.a
+      feature = f
+    }
+  }
+
+  primary_key { columns = [column.id] }
+  unique "v_b_key" {
+    columns = [column.b]
+    from { feature = f.contract }
+  }
+}
 "#;
 
-pub fn default_for_both_unset_agrees(db: &mut dyn Database) {
+pub fn default_for_both_unset_on_insert(db: &mut dyn Database) {
     let stage = |db: &mut dyn Database, s| apply_stage(db, DEFAULT_FOR_BOTH_UNSET, "f", s).unwrap().0;
     let row = |db: &mut dyn Database, t: &str, id: u32| {
         db.query_scalar(&format!(
@@ -1365,11 +1385,16 @@ pub fn default_for_both_unset_agrees(db: &mut dyn Database) {
     db.execute_script("INSERT INTO t (id, a) VALUES (1, NULL), (2, 'x')").unwrap();
     db.execute_script("INSERT INTO u (id, a) VALUES (1, NULL), (2, NULL)").unwrap();
     stage(db, Stage::Expand);
-    // Existing rows: the backfill gives the default where a is NULL, as the trigger does on insert.
-    assert_eq!(row(db, "t", 1), "d/d");
+    // Existing rows are copied as they are.
+    assert_eq!(row(db, "t", 1), "-/-");
     assert_eq!(row(db, "t", 2), "x/x");
+    // An insert leaving both unset gets the default in both.
     db.execute_script("INSERT INTO t (id) VALUES (3)").unwrap();
     assert_eq!(row(db, "t", 3), "d/d");
+    // A unique key only from contract still counts: two such inserts stay NULL, and contract
+    // can add the key.
+    db.execute_script("INSERT INTO v (id) VALUES (1), (2)").unwrap();
+    assert_eq!(row(db, "v", 2), "-/-");
     // With a unique key: NULLs stay NULL, and more of them can be written.
     assert_eq!(row(db, "u", 1), "-/-");
     db.execute_script("INSERT INTO u (id) VALUES (3)").unwrap();
@@ -1498,11 +1523,8 @@ pub fn table_split_into_existing_table(db: &mut dyn Database) {
         Some("av1")
     );
     assert_eq!(profile(db, 2).as_deref(), Some("bio2"), "a missing row is inserted");
-    // Neither has a value, both rows exist: the new column's default, as for an insert (rule 3).
-    assert_eq!(profile(db, 3).as_deref(), Some("none"));
-    if both {
-        assert_eq!(db.query_scalar("SELECT bio FROM users WHERE id = 3").unwrap().as_deref(), Some("none"));
-    }
+    // Neither has a value: copied as it is (the default is for inserts only).
+    assert_eq!(profile(db, 3).as_deref(), Some("-"));
 
     // The old version inserts users with and without bio: a profile row only for a value.
     db.execute_script("INSERT INTO users (id, email, bio) VALUES (4, 'd', 'bio4'), (6, 'f', NULL)").unwrap();
@@ -1530,7 +1552,7 @@ pub fn table_split_into_existing_table(db: &mut dyn Database) {
     assert!(!after.tables["users"].columns.contains_key("bio"));
     assert_eq!(after.tables["user_profiles"].columns["bio"].default.as_deref(), Some("'none'"));
     let bios = (1..=7).filter_map(|id| profile(db, id)).collect::<Vec<_>>();
-    assert_eq!(bios, ["bio1", "bio2", "none", "bio4", expected, "none"]);
+    assert_eq!(bios, ["bio1", "bio2", "-", "bio4", expected, "none"]);
 }
 
 /// Inserting a row on the old side of a move keeps what the new version already wrote on the
@@ -1538,7 +1560,11 @@ pub fn table_split_into_existing_table(db: &mut dyn Database) {
 /// new version writes the parent's copy and the old version then inserts the child row.
 pub fn table_moves_keep_new_values_on_insert(db: &mut dyn Database) {
     enforce_foreign_keys(db);
-    let schema = TABLE_MERGE.replace("\"SYNC\"", "\"forward\"");
+    let schema = TABLE_MERGE.replace("\"SYNC\"", "\"forward\"").replace(
+        "  column \"bio\" {\n    type = text\n",
+        "  column \"bio\" {\n    type    = text\n    default = \"none\"\n",
+    );
+    assert!(schema.contains("default = \"none\""));
     let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_merge", s).unwrap().0;
     let bio = |db: &mut dyn Database, id: u32| {
         db.query_scalar(&format!("SELECT bio FROM users WHERE id = {id}")).unwrap()
@@ -1559,8 +1585,14 @@ pub fn table_moves_keep_new_values_on_insert(db: &mut dyn Database) {
     assert_eq!(bio(db, 3).as_deref(), Some("c"));
 
     stage(db, Stage::Migrate);
+    // The old version still runs at migrate: the parent's copy has no default yet (a merge keeps
+    // it back until contract), so its profile rows still reach it (#46 review).
+    db.execute_script("INSERT INTO users (id) VALUES (4)").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (4, 'd')").unwrap();
+    assert_eq!(bio(db, 4).as_deref(), Some("d"));
     stage(db, Stage::Contract);
     assert_eq!(bio(db, 2).as_deref(), Some("b"));
+    assert_eq!(bio(db, 4).as_deref(), Some("d"));
 }
 
 /// Privileges on the tables of a split or merge follow them through the stages: a grant on a
@@ -3260,9 +3292,9 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
-        fn default_for_both_unset_agrees() {
+        fn default_for_both_unset_on_insert() {
             let mut db = $db;
-            $crate::default_for_both_unset_agrees(&mut *db);
+            $crate::default_for_both_unset_on_insert(&mut *db);
         }
 
         #[test]

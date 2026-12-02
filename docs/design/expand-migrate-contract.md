@@ -211,12 +211,19 @@ original; insert triggers (`coalesce`, `WHEN new IS NULL`) left a defaulted side
 
 - **The new column is added without its default while the copy runs**, so existing rows are
   NULL there until copied and an old-version insert leaves it NULL. With sync, until contract:
-  the triggers fill inserts that leave it out meanwhile. Without sync (and for a move synced one
-  way, whose new side has no trigger), until migrate: the diff sets it after the catch-up copy,
-  so the new version's inserts get it from then on (the review of #46 found the
-  until-contract version left them NULL for good). A table the feature creates has no rows for a
-  default to mask, so its columns keep theirs throughout. The old column keeps its default: the
-  old version may rely on it.
+  the triggers fill inserts that leave it out meanwhile. Without sync (and for a split synced
+  one way, whose new side has no trigger), until migrate, so the new version's inserts get it
+  from then on (the review of #46 found the until-contract version left them NULL for good). A
+  merge keeps it back until contract whatever the sync: the parent's default would read as a
+  value the new version wrote and win over the old version's inserts of the child row, which
+  the old version still makes at migrate. A table the feature creates has no rows for a default
+  to mask, so its columns keep theirs throughout. The old column keeps its default: the old
+  version may rely on it. Setting the default is `ALTER ... SET DEFAULT` on Postgres and MySQL;
+  SQLite cannot alter a default, so it rebuilds the table for it (at migrate or contract).
+- **Without sync, the default comes before the catch-up.** The plan's DDL (the `SET DEFAULT`)
+  runs before its batched copies, so an old-version insert made while the migrate catch-up runs
+  (or any time after it) gets the default rather than a copy; without sync, rows the old
+  version writes after the catch-up were never copied anyway. Use sync where that matters.
 - **Insert triggers apply one rule per column pair**, instead of filling whichever side is NULL:
   1. The new column has a value: the new version wrote it (the old one never does, and it has
      no default yet). With two-way sync it is mirrored to the old column, overriding the old
@@ -228,8 +235,13 @@ original; insert triggers (`coalesce`, `WHEN new IS NULL`) left a defaulted side
      mean a NULL source), whose old column has no default of its own (a NULL in one with a
      default was written on purpose: an insert leaving it out gets the default), and where no
      unique key covers either column (every such row would get the same value, and a write the
-     old version could always make would start failing). The backfill gives existing rows whose
-     old column is NULL the same default, so a row reads the same whenever it was written.
+     old version could always make would start failing), counting keys declared for any stage
+     (one only added at contract too).
+  Rule 3 is for inserts only (and for the rows a move's triggers insert): rows from before
+  expand are copied as they are, so an existing row whose old column is NULL keeps NULL in
+  both, while a row inserted after expand with neither column set gets the default in both.
+  Rewriting history at expand, before any new version is deployed, would change what the old
+  version reads and survive a rollback.
   Update triggers are unchanged: they carry a changed side over, whatever was there.
 - **A trigger cannot tell an explicit NULL from an omitted column.** The new column has no
   default yet, so a NULL in it may be the old version leaving it out or the new version writing

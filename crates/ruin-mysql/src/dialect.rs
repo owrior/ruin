@@ -377,11 +377,9 @@ impl SqlWriter for MysqlDialect {
         let sets: Vec<String> = link
             .columns
             .iter()
-            .enumerate()
-            .map(|(i, (f, t))| {
-                let or = link.default_of(i).map(|d| format!(", {d}")).unwrap_or_default();
+            .map(|(f, t)| {
                 format!(
-                    "{to}.{0} = coalesce({to}.{0}, (SELECT _s.{1} FROM {from} AS _s WHERE {matching}){or})",
+                    "{to}.{0} = coalesce({to}.{0}, (SELECT _s.{1} FROM {from} AS _s WHERE {matching}))",
                     q(t),
                     q(f)
                 )

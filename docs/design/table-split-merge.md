@@ -129,11 +129,12 @@ column is copied on its own, into rows where it is NULL and the source has a val
   other table, which MySQL allows).
 
 As for column copies, the new column is added without its default while the copy runs (so
-existing rows are NULL there until copied): until contract with two-way sync, until migrate
-otherwise (the new side has no trigger to fill its inserts), and not at all into a table the
-feature creates. A value already in the new copy is kept; where both copies are NULL and both
-rows exist, the copy gives the new column's default, as the triggers do (only where the old
-column has no default and no unique key covers either column). With sync there is no catch-up
+existing rows are NULL there until copied): until contract with two-way sync and for every
+merge, until migrate for a split synced one way (its new side has no trigger to fill its
+inserts), and not at all into a table the feature creates. A value already in the new copy is
+kept, and the copy leaves both NULL where both are (the new column's default is for inserts
+leaving both unset, and the rows the triggers insert, only where the old column has no default
+and no unique key covers either column). With sync there is no catch-up
 copy at migrate (see
 [defaults](expand-migrate-contract.md#defaults-and-what-an-insert-trigger-does)). Plans warn
 when the old column has a default the new one does not share.

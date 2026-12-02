@@ -195,9 +195,6 @@ pub enum LogicalOp {
         source: BackfillSource,
         key: Vec<String>,
         batch_size: u32,
-        /// For rows whose source is NULL (see `lifecycle::Backfill::default`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        default: Option<String>,
     },
     /// Copy moved columns across to the table they move to (a table split or merge, see
     /// `table_moves`), for rows that do not have them yet, in batches of `batch_size` rows: into
@@ -920,15 +917,11 @@ impl LogicalOp {
             LogicalOp::RevokePrivileges { role, object, privileges } => {
                 (format!("revoke {} on {object} from {role}", privileges.join(", ")), Vec::new())
             }
-            LogicalOp::Backfill { table, column, source, batch_size, default, .. } => (
+            LogicalOp::Backfill { table, column, source, batch_size, .. } => (
                 format!("backfill {table}.{column}"),
                 vec![match source {
                     BackfillSource::Column(c) => {
-                        let or = default
-                            .as_ref()
-                            .map(|d| format!(" (or {d} where {c} is null)"))
-                            .unwrap_or_default();
-                        format!("from {c}{or}, where {column} is null, {batch_size} rows at a time")
+                        format!("from {c}, where {column} is null, {batch_size} rows at a time")
                     }
                     BackfillSource::Sql(s) => {
                         format!("= {s}, where {column} is null, {batch_size} rows at a time")
