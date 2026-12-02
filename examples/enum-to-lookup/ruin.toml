@@ -1,0 +1,6 @@
+[env.dev]
+url    = "sqlite://dev.db"
+schema = "schema"
+
+[env.dev.features]
+status_lookup = "off"

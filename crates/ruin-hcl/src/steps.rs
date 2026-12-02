@@ -16,6 +16,14 @@
 //!   verify     = sql("SELECT count(*) = 0 FROM accounts WHERE owner_id IS NULL")
 //! }
 //!
+//! step "dedupe_emails" {
+//!   sql    = <<-SQL
+//!     UPDATE users SET email = NULL
+//!     WHERE id NOT IN (SELECT keep FROM (SELECT min(id) AS keep FROM users GROUP BY email) k)
+//!   SQL
+//!   before = [unique.users_email_key]   # runs just before the plan adds it
+//! }
+//!
 //! step "receipts_reissued" {
 //!   feature = receipts_v2.migrate
 //!   verify  = sql("SELECT NOT EXISTS (SELECT 1 FROM receipts WHERE version = 1)")
@@ -35,7 +43,18 @@ pub(crate) fn parse_block(block: &Block, features: &Features) -> Result<DataStep
     check_attrs(
         &block.body,
         &ctx,
-        &["description", "feature", "sql", "table", "set", "where", "batch_size", "verify", "after"],
+        &[
+            "description",
+            "feature",
+            "sql",
+            "table",
+            "set",
+            "where",
+            "batch_size",
+            "verify",
+            "after",
+            "before",
+        ],
     )?;
     if let Some(nested) = block.body.blocks().next() {
         return Err(invalid(format!("{ctx}: unexpected block `{}`", nested.identifier.as_str())));
@@ -108,8 +127,33 @@ pub(crate) fn parse_block(block: &Block, features: &Features) -> Result<DataStep
             .collect::<Result<Vec<_>>>()?,
         Some(_) => return Err(invalid(format!("{ctx}: `after` must be a list, e.g. [step.other]"))),
     };
-    Ok(DataStep { name, description, when, action, verify, after })
+    let before = match attr(&block.body, "before") {
+        None => Vec::new(),
+        Some(Expression::Array(items)) => items
+            .iter()
+            .map(|i| {
+                BEFORE_KINDS
+                    .iter()
+                    .find_map(|kind| single_ref(i, kind).map(|name| format!("{kind}.{name}")))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "{ctx}: `before` expects unique.<name>, index.<name>, check.<name> or foreign_key.<name>"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => return Err(invalid(format!("{ctx}: `before` must be a list, e.g. [unique.users_email_key]"))),
+    };
+    if !before.is_empty() && matches!(action, Action::Verify) {
+        return Err(invalid(format!(
+            "{ctx}: `before` needs something to run (`sql` or `set`); a verify-only step changes nothing"
+        )));
+    }
+    Ok(DataStep { name, description, when, action, verify, after, before })
 }
+
+/// What a step's `before` can name: the constraints and indexes whose addition it prepares for.
+pub(crate) const BEFORE_KINDS: [&str; 4] = ["unique", "index", "check", "foreign_key"];
 
 /// `sql("...")`, a string or a heredoc.
 fn sql_text(expr: &Expression) -> std::result::Result<String, String> {
@@ -173,12 +217,22 @@ fn assignments(expr: &Expression, ctx: &str) -> Result<Vec<(String, SetValue)>> 
 }
 
 /// Checks the steps against the schema they run on: `after` names declared steps without a
-/// cycle, and a `set` step due at this stage updates a table and columns that exist then. (A step
+/// cycle, `before` declared constraints, and a `set` step due at this stage updates a table and columns that exist then. (A step
 /// waiting for a later stage is checked when the environment gets there; one past its stage never
 /// runs.)
-pub(crate) fn check(schema: &Schema, features: &Features) -> Result<()> {
+pub(crate) fn check(
+    schema: &Schema,
+    features: &Features,
+    constraints: &std::collections::BTreeSet<String>,
+) -> Result<()> {
     ruin_core::steps::order(&schema.steps).map_err(invalid)?;
     for step in schema.steps.values() {
+        if let Some(unknown) = step.before.iter().find(|b| !constraints.contains(*b)) {
+            return Err(invalid(format!(
+                "step {}: `before` names {unknown}, which no table declares",
+                step.name
+            )));
+        }
         let due_here = match &step.when {
             None => true,
             Some(Trigger::Flag { enabled, .. }) => *enabled,
@@ -313,6 +367,30 @@ step "beta_only" {
         assert!(e.contains("steps a, b: their `after` lists form a cycle"), "{e}");
         let e = err("step \"s\" {\n  table = table.accounts\n  set = { nope = 1 }\n}\n");
         assert!(e.contains("column accounts.nope does not exist"), "{e}");
+    }
+
+    #[test]
+    fn before_names_constraints() {
+        let with_key = TABLES.replace(
+            "  primary_key { columns = [column.id] }\n}",
+            "  primary_key { columns = [column.id] }\n  unique \"accounts_owner_key\" { columns = [column.owner_id] }\n}",
+        );
+        let parse = |step: &str| {
+            let overrides = [("owner_split".to_string(), "expand".to_string())].into();
+            crate::parse_str_with(&format!("{with_key}\n{step}"), &overrides).map(|l| l.schema)
+        };
+        let schema =
+            parse("step \"s\" {\n  sql = \"UPDATE accounts SET owner_id = NULL\"\n  before = [unique.accounts_owner_key]\n}\n")
+                .unwrap();
+        assert_eq!(schema.steps["s"].before, ["unique.accounts_owner_key"]);
+        let e = parse("step \"s\" {\n  sql = \"x\"\n  before = [unique.nope]\n}\n").unwrap_err().to_string();
+        assert!(e.contains("`before` names unique.nope, which no table declares"), "{e}");
+        let e = parse("step \"s\" {\n  sql = \"x\"\n  before = [step.other]\n}\n").unwrap_err().to_string();
+        assert!(e.contains("`before` expects unique.<name>"), "{e}");
+        let e = parse("step \"s\" {\n  verify = \"SELECT 1\"\n  before = [unique.accounts_owner_key]\n}\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("a verify-only step changes nothing"), "{e}");
     }
 
     #[test]

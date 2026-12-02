@@ -50,6 +50,12 @@ pub struct DataStep {
     /// Steps that must have run first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// Constraints and indexes (`unique.<name>`, `index.<name>`, `check.<name>`,
+    /// `foreign_key.<name>`) the step prepares the data for: when a plan adds one of them to a
+    /// table that already exists, the step runs before the plan's schema changes rather than
+    /// after them (a dedupe before a unique key, say).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +193,9 @@ pub enum RecordStatus {
     /// Some batches committed; the next apply resumes after `last_key`.
     Running,
     Done,
+    /// Ran ahead of the schema changes, which then failed on the constraint it prepared (see
+    /// [`reopen`]): the next apply runs it again, over the rows it already changed.
+    Reopened,
 }
 
 /// Identifies what a step does: its SQL, or its table, assignments and filter. Not its
@@ -274,6 +283,9 @@ pub enum Status {
     Resume { batches: u64, rows: u64 },
     /// Interrupted, and its definition changed since: this apply starts it over.
     Restart,
+    /// Ran ahead of a constraint that then failed to go in: this apply runs it again, and what
+    /// the first run changed is still changed.
+    Rerun,
     /// A verify-only step checked by this apply, done once it holds.
     Check,
     /// A verify-only step at its stage: checked when the feature leaves it.
@@ -293,7 +305,10 @@ pub enum Status {
 impl Status {
     /// Whether this apply runs or checks the step.
     pub fn is_due(&self) -> bool {
-        matches!(self, Status::Pending | Status::Resume { .. } | Status::Restart | Status::Check)
+        matches!(
+            self,
+            Status::Pending | Status::Resume { .. } | Status::Restart | Status::Rerun | Status::Check
+        )
     }
 }
 
@@ -316,6 +331,10 @@ impl fmt::Display for Status {
                 write!(f, "interrupted after batch {batches} ({rows} rows): the next apply resumes it")
             }
             Status::Restart => f.write_str("interrupted, and changed since: the next apply starts it over"),
+            Status::Rerun => f.write_str(
+                "reopened: ran before a constraint that then failed to go in; the next apply runs it again, \
+                 over the rows its first run changed",
+            ),
             Status::Check => f.write_str("pending: the next apply checks its verify"),
             Status::AwaitingGate => {
                 f.write_str("waiting for its verify, checked when the feature leaves its stage")
@@ -343,10 +362,33 @@ pub fn statuses(
     targets: &Stages,
     recorded: &Stages,
 ) -> std::result::Result<Vec<StepState>, String> {
+    statuses_with(steps, records, targets, recorded, None)
+}
+
+/// [`statuses`], knowing which constraints and indexes (by name) the database has once the plan
+/// ran: a step whose `before` names only constraints it won't have waits for one of them (a
+/// clean-up for a key a flag keeps off must run when the key is added, not now).
+pub fn statuses_with(
+    steps: &BTreeMap<String, DataStep>,
+    records: &BTreeMap<String, StepRecord>,
+    targets: &Stages,
+    recorded: &Stages,
+    constraints: Option<&BTreeSet<String>>,
+) -> std::result::Result<Vec<StepState>, String> {
     let mut out: Vec<StepState> = Vec::new();
     for step in order(steps)? {
         let record = records.get(&step.name);
-        let status = status(step, record, targets, recorded, &out);
+        let mut status = status(step, record, targets, recorded, &out);
+        if let Some(present) = constraints
+            && !step.before.is_empty()
+            && status.is_due()
+            && !step.before.iter().any(|b| present.contains(target_name(b)))
+        {
+            status = Status::Waiting(format!(
+                "runs before {} is added; the database does not have it, and this plan does not add it",
+                step.before.join(" or ")
+            ));
+        }
         out.push(StepState {
             name: step.name.clone(),
             when: step.when.as_ref().map(ToString::to_string),
@@ -371,6 +413,7 @@ fn status(
         };
     }
     let running = record.filter(|r| r.status == RecordStatus::Running);
+    let reopened = record.is_some_and(|r| r.status == RecordStatus::Reopened);
     let mut at_stage = false;
     match &step.when {
         None => {}
@@ -392,6 +435,11 @@ fn status(
                 if have == *stage {
                     return match (&step.action, running) {
                         (Action::Verify, _) => Status::Check,
+                        _ if reopened => Status::Blocked(format!(
+                            "{feature} cannot leave {stage}: step {} ran, but the constraint it prepares failed to go \
+                             in, so it runs again. Apply at {stage} again first",
+                            step.name
+                        )),
                         (_, Some(_)) => Status::Blocked(format!(
                             "{feature} cannot leave {stage}: step {} was interrupted. Apply at {stage} again to \
                              finish it first",
@@ -425,12 +473,19 @@ fn status(
     match (&step.action, running) {
         (Action::Verify, _) if at_stage => Status::AwaitingGate,
         (Action::Verify, _) => Status::Check,
+        _ if reopened => Status::Rerun,
         (_, Some(rec)) if rec.fingerprint == fingerprint(step) => {
             Status::Resume { batches: rec.batches, rows: rec.rows }
         }
         (_, Some(_)) => Status::Restart,
         _ => Status::Pending,
     }
+}
+
+/// The constraint or index name a `before` entry names (`unique.users_email_key` →
+/// `users_email_key`).
+pub fn target_name(target: &str) -> &str {
+    target.split_once('.').map_or(target, |(_, name)| name)
 }
 
 /// Planned step operations: gate checks for the front of the plan, steps to run at its end.
@@ -445,6 +500,7 @@ pub struct Planned {
 /// Plans `desired`'s steps against the records read into `current`. Steps attached to a feature
 /// in `held_back` (its move to contract is not recorded because its drops were deferred) are
 /// deferred too, as are steps that delete data when `defer_destructive`, and steps after those.
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     current: &Schema,
     desired: &Schema,
@@ -453,8 +509,11 @@ pub fn plan(
     recorded: &Stages,
     defer_destructive: bool,
     held_back: &[String],
+    added: &BTreeSet<String>,
+    constraints: &BTreeSet<String>,
 ) -> Result<Planned> {
-    let states = statuses(&desired.steps, &current.step_records, targets, recorded).map_err(Error::Schema)?;
+    let states = statuses_with(&desired.steps, &current.step_records, targets, recorded, Some(constraints))
+        .map_err(Error::Schema)?;
     let blocked: Vec<String> = states
         .iter()
         .filter_map(|s| match &s.status {
@@ -492,7 +551,7 @@ pub fn plan(
                 completes: true,
                 description: step.description.clone(),
             }),
-            Status::Pending | Status::Resume { .. } | Status::Restart => {
+            Status::Pending | Status::Resume { .. } | Status::Restart | Status::Rerun => {
                 let deletes = match &step.action {
                     Action::Sql { sql } => deletes_data(sql),
                     _ => None,
@@ -522,12 +581,36 @@ pub fn plan(
                     out.deferred.push(Deferred::Step { name: step.name.clone(), reason });
                     continue;
                 }
-                let (key, batch_size) = batching(step, current, desired, dialect)?;
+                // Ahead of the schema changes when the plan adds a constraint it prepares for.
+                let before_ddl = step.before.iter().any(|b| added.contains(b));
+                if before_ddl
+                    && let Some(dep) = step.after.iter().find(|d| {
+                        out.runs.iter().any(|r| {
+                            matches!(r, LogicalOp::RunStep { step: s, before_ddl: false, .. } if s.name == **d)
+                        })
+                    })
+                {
+                    return Err(Error::Schema(format!(
+                        "step {}: runs before the schema changes (this plan adds {}), but it runs after step \
+                         {dep}, which runs after them. Give step {dep} the same `before`, or apply them separately",
+                        step.name,
+                        step.before.iter().filter(|b| added.contains(*b)).cloned().collect::<Vec<_>>().join(", ")
+                    )));
+                }
+                let (key, batch_size) = batching(step, current, desired, dialect, before_ddl)?;
                 let resume = match &state.status {
                     Status::Resume { batches, rows } => Some((*batches, *rows)),
                     _ => None,
                 };
-                out.runs.push(LogicalOp::RunStep { step: step.clone(), key, batch_size, resume });
+                let rerun = state.status == Status::Rerun;
+                out.runs.push(LogicalOp::RunStep {
+                    step: step.clone(),
+                    key,
+                    batch_size,
+                    resume,
+                    before_ddl,
+                    rerun,
+                });
             }
             _ => {}
         }
@@ -543,9 +626,12 @@ fn batching(
     current: &Schema,
     desired: &Schema,
     dialect: &dyn Dialect,
+    before_ddl: bool,
 ) -> Result<(Vec<KeyColumn>, Option<u32>)> {
     let Action::Set { table, batch_size, .. } = &step.action else { return Ok((Vec::new(), None)) };
-    let Some(t) = desired.tables.get(table).or_else(|| current.tables.get(table)) else {
+    // A step ahead of the schema changes walks the table as it is.
+    let (first, second) = if before_ddl { (current, desired) } else { (desired, current) };
+    let Some(t) = first.tables.get(table).or_else(|| second.tables.get(table)) else {
         return Err(Error::Schema(format!("step {}: table {table} does not exist", step.name)));
     };
     if let Some(pk) = &t.primary_key {
@@ -805,6 +891,23 @@ pub fn read_records(db: &mut dyn Database) -> Result<BTreeMap<String, StepRecord
         .collect()
 }
 
+/// Reopens a step that ran ahead of the schema changes when the constraint it prepared then
+/// failed to go in: the next apply runs it again before the constraint rather than skipping it
+/// as done. Its rows stay changed, so the step must be safe to run twice (a clean-up finds less
+/// to do the second time); plans say so (`! runs again`).
+pub fn reopen(db: &mut dyn Database, step: &str) -> Result<()> {
+    let Some(mut record) = read_records(db)?.remove(step) else { return Ok(()) };
+    record.status = RecordStatus::Reopened;
+    record.finished_at = None;
+    record.last_key = None;
+    record.rows = 0;
+    record.batches = 0;
+    db.write_meta(
+        &format!("{RECORD_PREFIX}{step}"),
+        &serde_json::to_string(&record).expect("record serializes"),
+    )
+}
+
 /// Marks a verify-only step done (its verify held at a check in this apply).
 pub fn record_checked(db: &mut dyn Database, step: &str, verify: &str) -> Result<()> {
     let now = now();
@@ -816,6 +919,7 @@ pub fn record_checked(db: &mut dyn Database, step: &str, verify: &str) -> Result
             action: Action::Verify,
             verify: Some(verify.into()),
             after: Vec::new(),
+            before: Vec::new(),
         }),
         status: RecordStatus::Done,
         started_at: now.clone(),
@@ -1048,6 +1152,7 @@ mod tests {
             action: Action::Sql { sql: format!("UPDATE t SET x = '{name}'") },
             verify: None,
             after: after.iter().map(|s| s.to_string()).collect(),
+            before: Vec::new(),
         }
     }
 

@@ -2388,3 +2388,33 @@ view "v" {
     let out = ok(&dir, &["validate"]);
     assert!(!out.contains("Note") && !out.contains("Warning"), "{out}");
 }
+
+/// `examples/enum-to-lookup` end to end: planning at off ignores the lookup table's data block
+/// (it follows its table), and expand creates and seeds the table before trying the transform
+/// that reads it, rather than refusing the plan because the check ran first.
+#[test]
+fn enum_to_lookup_example_walks_every_stage() {
+    let example =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/enum-to-lookup/schema/schema.hcl");
+    let dir = project("enum-lookup", COMMENTED_TOML, &read(example));
+    ok(&dir, &["apply", "--auto-approve"]);
+    let db = || rusqlite::Connection::open(dir.join("dev.db")).unwrap();
+    db().execute_batch("INSERT INTO orders (id, status) VALUES (1, 'paid'), (2, 'new')").unwrap();
+    let out = ok(&dir, &["feature", "advance", "status_lookup", "--auto-approve"]);
+    assert!(out.contains("Apply complete!"), "{out}");
+    ok(&dir, &["feature", "advance", "status_lookup", "--auto-approve"]);
+    let out = ok(
+        &dir,
+        &["feature", "advance", "status_lookup", "--auto-approve", "--allow-destructive=status_lookup"],
+    );
+    assert!(out.contains("Apply complete!"), "{out}");
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+    let ids: Vec<i64> = db()
+        .prepare("SELECT status_id FROM orders ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ids, [2, 1]);
+}

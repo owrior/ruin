@@ -1,0 +1,78 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+assertion_line: 106
+expression: "$crate :: enum_to_lookup_table(& mut * db)"
+---
+=== off
+#0 + create enum order_status  [status_lookup]
+      (new, paid, shipped)
+#1 + create table orders  (after #0)
+      id int not null
+      status enum.order_status not null
+
+Plan: 2 to add, 0 to change, 0 to destroy.
+=== expand
+#0 + create table statuses  [status_lookup]
+      id int not null
+      code varchar(20) not null
+#1 + row statuses[new]  [status_lookup]
+      code = "new"
+      id = 1
+#2 + row statuses[paid]  [status_lookup]
+      code = "paid"
+      id = 2
+#3 + row statuses[shipped]  [status_lookup]
+      code = "shipped"
+      id = 3
+#4 ? verify (SELECT s.id FROM statuses s WHERE s.code = CAST(orders.status AS TEXT)) evaluates for every row of orders  (after #0, #1, #2, #3)
+      before installing the trigger that fills status_id with it
+      lock: ACCESS SHARE on orders: reads and writes continue while it scans orders (time grows with the table)
+#5 ~ alter column orders.status  (after #4)  [status_lookup]
+      drop not null
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+#6 + add column orders.status_id  (after #4)  [status_lookup]
+      status_id int
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+#7 + add foreign key orders_status_fk on orders(status_id) -> statuses(id)  (after #5, #6, #0, #4)  [status_lookup]
+      existing rows validated afterwards, without blocking writes (outside the plan's transaction)
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+#8 + create sync trigger _ruin_sync_orders_status_id_ade764ec on orders  (after #6, #4)  [status_lookup]
+      writes fill status_id = (SELECT s.id FROM statuses s WHERE s.code = CAST(status AS TEXT))
+      writes to status_id fill status
+      ! may fail: orders: old-app writes fail if the transform errors on a value they write (e.g. a value that does not convert); check the expression handles every value
+      lock: SHARE ROW EXCLUSIVE on orders: writes wait, briefly
+#9 ~ backfill orders.status_id  (after #6, #0, #8, #4)  [status_lookup]
+      = (SELECT s.id FROM statuses s WHERE s.code = CAST(orders.status AS TEXT)), where status_id is null, 1000 rows at a time
+      lock: ROW EXCLUSIVE on orders: writes to those rows wait while it changes rows of orders; one batch at a time, each committed on its own
+
+Linked steps:
+  lifecycle status_lookup: off -> expand (#0, #1, #2, #3, #5, #6, #7, #8, #9)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+  add foreign key orders_status_fk on orders(status_id) -> statuses(id) (#7)
+      added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
+
+Plan: 7 to add, 2 to change, 0 to destroy.
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+=== contract
+#0 ? verify orders.status_id has no NULL rows  [status_lookup]
+      required before it is tightened
+      lock: ACCESS SHARE on orders: reads and writes continue while it scans orders (time grows with the table)
+#1 - drop sync trigger _ruin_sync_orders_status_id_ade764ec on orders  (after #0)  [status_lookup]
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+#2 ~ alter column orders.status_id  (after #1, #0)  [status_lookup]
+      set not null
+      ! may fail: orders.status_id: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait while it scans orders (time grows with the table)
+#3 - drop column orders.status  (after #1, #0)  [status_lookup]
+      ! DATA LOSS: drops column orders.status
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+#4 - drop enum order_status  (after #3)  [status_lookup]
+
+Linked steps:
+  lifecycle status_lookup: migrate -> contract (#0, #1, #2, #3, #4)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 1 to change, 3 to destroy.

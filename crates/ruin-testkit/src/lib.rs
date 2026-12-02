@@ -345,7 +345,7 @@ pub fn plan_stage_with(
 ) -> ruin_core::Result<(Plan, Schema)> {
     let overrides = [(feature.to_string(), stage.to_string())].into_iter().collect();
     let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stage}: {e}"));
-    let current = current_state(db)?;
+    let current = current_state_for(db, &loaded.schema)?;
     let recorded = read_feature_stages(db)?;
     let transitions = lifecycle::transitions(
         &recorded,
@@ -380,7 +380,8 @@ pub fn apply_stage(
     let report = apply(db, &plan)?;
 
     // Converged: replanning at the same stage (no transition, no backfill) is empty.
-    let replan = ruin_core::plan(&current_state(db)?, &desired, db.dialect(), &PlanOptions::default())?;
+    let replan =
+        ruin_core::plan(&current_state_for(db, &desired)?, &desired, db.dialect(), &PlanOptions::default())?;
     assert!(replan.is_empty(), "{stage} did not converge:\n{}", replan.logical.explain());
     assert_eq!(read_feature_stages(db)?.get(feature), Some(&stage), "stage not recorded");
     Ok((plan, report))
@@ -1955,6 +1956,267 @@ table "p" {
     assert_eq!(value(db, "SELECT count(*) FROM p WHERE id = 3 AND price = 5.5"), "1");
 }
 
+/// The enum → lookup table migration: a lifecycle feature adds a `statuses` table with its
+/// reference rows (a `data` block on a feature-created table) and replaces `orders.status` (an
+/// enum) with `orders.status_id`, a foreign key filled by looking the code up in `statuses`. At
+/// expand the plan creates and seeds the lookup table before trying the transform on every row
+/// and before backfilling; old and new app writes stay in step through migrate; contract drops
+/// the enum column and the enum. `examples/enum-to-lookup` is the same schema.
+pub fn enum_to_lookup_table(db: &mut dyn Database) -> String {
+    let schema = enum_to_lookup_schema(db);
+    let mut out = String::new();
+    let mut step = |db: &mut dyn Database, stage: Stage| -> Plan {
+        let (plan, _) =
+            apply_stage(db, &schema, "status_lookup", stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        out.push_str(&format!("=== {stage}\n{}\n", explain(&plan, db)));
+        plan
+    };
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+
+    // Off: no lookup table yet (its data block follows it), the enum column in use.
+    step(db, Stage::Off);
+    assert!(!db.has_table("statuses").unwrap());
+    db.execute_script("INSERT INTO orders (id, status) VALUES (1, 'new'), (2, 'paid')").unwrap();
+
+    // Expand: the table and its rows come before the check that tries the lookup on every row,
+    // and before the backfill that runs it.
+    let plan = step(db, Stage::Expand);
+    let created =
+        position(&plan, |op| matches!(op, LogicalOp::CreateTable { table } if table.name == "statuses"));
+    let seeded =
+        position(&plan, |op| matches!(op, LogicalOp::InsertRow { table, .. } if table == "statuses"));
+    let verified = position(&plan, |op| matches!(op, LogicalOp::VerifyEvaluates { .. }));
+    let backfilled = position(&plan, |op| matches!(op, LogicalOp::Backfill { .. }));
+    assert!(created < seeded && seeded < verified && verified < backfilled, "{}", plan.logical.explain());
+    assert_eq!(value(db, "SELECT count(*) FROM orders WHERE status_id IS NULL"), "0");
+    assert_eq!(value(db, "SELECT status_id FROM orders WHERE id = 2"), "2");
+
+    // Old app writes the enum, the new one the id: the triggers fill the other.
+    db.execute_script("INSERT INTO orders (id, status) VALUES (3, 'shipped')").unwrap();
+    db.execute_script("INSERT INTO orders (id, status_id) VALUES (4, 2)").unwrap();
+    assert_eq!(value(db, "SELECT status_id FROM orders WHERE id = 3"), "3");
+    assert_eq!(value(db, "SELECT status FROM orders WHERE id = 4"), "paid");
+
+    step(db, Stage::Migrate);
+    db.execute_script("UPDATE orders SET status_id = 3 WHERE id = 1").unwrap();
+    assert_eq!(value(db, "SELECT status FROM orders WHERE id = 1"), "shipped");
+
+    // Contract: the enum column goes, the id is required.
+    step(db, Stage::Contract);
+    assert_eq!(value(db, "SELECT count(*) FROM orders WHERE status_id = 3"), "2");
+    assert!(db.execute_script("INSERT INTO orders (id) VALUES (5)").is_err());
+    assert_eq!(value(db, "SELECT code FROM statuses WHERE id = 3"), "shipped");
+    out
+}
+
+/// `examples/enum-to-lookup`, with the casts Postgres needs to compare and convert its enum
+/// (SQLite and MySQL compare the text).
+fn enum_to_lookup_schema(db: &dyn Database) -> String {
+    let (code, status) = match db.dialect().name() {
+        "postgres" => ("CAST(s.code AS order_status)", "CAST(orders.status AS TEXT)"),
+        _ => ("s.code", "orders.status"),
+    };
+    include_str!("../../../examples/enum-to-lookup/schema/schema.hcl")
+        .replace("WHERE s.code = orders.status", &format!("WHERE s.code = {status}"))
+        .replace("SELECT s.code FROM", &format!("SELECT {code} FROM"))
+}
+
+/// The enum → lookup migration rolled back from migrate: to expand (the sync is bidirectional,
+/// so the enum column holds what the new app wrote), then to off, which drops `status_id` and
+/// the lookup table, leaving the enum column as the app left it.
+pub fn enum_to_lookup_rolls_back(db: &mut dyn Database) {
+    let schema = enum_to_lookup_schema(db);
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    let step = |db: &mut dyn Database, stage: Stage| {
+        apply_stage(db, &schema, "status_lookup", stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+    };
+    step(db, Stage::Off);
+    db.execute_script("INSERT INTO orders (id, status) VALUES (1, 'new')").unwrap();
+    step(db, Stage::Expand);
+    step(db, Stage::Migrate);
+    // The new app writes ids only.
+    db.execute_script("INSERT INTO orders (id, status_id) VALUES (2, 3)").unwrap();
+    db.execute_script("UPDATE orders SET status_id = 2 WHERE id = 1").unwrap();
+
+    step(db, Stage::Expand);
+    assert_eq!(value(db, "SELECT count(*) FROM orders WHERE status IS NULL"), "0");
+    step(db, Stage::Off);
+    assert!(!db.has_table("statuses").unwrap());
+    assert_eq!(value(db, "SELECT status FROM orders WHERE id = 1"), "paid");
+    assert_eq!(value(db, "SELECT status FROM orders WHERE id = 2"), "shipped");
+    db.execute_script("INSERT INTO orders (id, status) VALUES (3, 'new')").unwrap();
+}
+
+/// A transform reading another table runs after the plan creates that table, also without
+/// reference rows (#25), and the plan points out one reading a table that does not exist at
+/// this stage, naming the table, rather than leaving the rows to take the blame.
+pub fn transforms_wait_for_the_tables_they_read(db: &mut dyn Database) {
+    let schema = |lookup: &str| {
+        format!(
+            r#"
+feature "f" {{ lifecycle = true }}
+table "codes" {{
+  {lookup}
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  primary_key {{ columns = [column.id] }}
+}}
+table "items" {{
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "code_id" {{
+    type = int
+    replaces {{
+      column  = column.code
+      feature = f
+      using   = sql("(SELECT c.id FROM codes c WHERE c.code = items.code)")
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+        )
+    };
+    let added = schema("from { feature = f }");
+    apply_stage(db, &added, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO items (id, code) VALUES (1, 'a')").unwrap();
+
+    // Read at expand, but there only from migrate on.
+    let later = schema("from { feature = f.migrate }");
+    let (plan, _) = plan_stage(db, &later, "f", Stage::Expand).unwrap();
+    assert!(
+        plan.notes
+            .iter()
+            .any(|n| n.contains("transform reads table codes, which does not exist at this stage")),
+        "{:?}",
+        plan.notes
+    );
+
+    let (plan, _) = plan_stage(db, &added, "f", Stage::Expand).unwrap();
+    let created =
+        position(&plan, |op| matches!(op, LogicalOp::CreateTable { table } if table.name == "codes"));
+    let verified = position(&plan, |op| matches!(op, LogicalOp::VerifyEvaluates { .. }));
+    assert!(created < verified, "{}", plan.logical.explain());
+    apply(db, &plan).unwrap();
+}
+
+/// The rows of a lookup table's parents (by `ref()`) move ahead of the transform with its own.
+pub fn lookup_rows_bring_their_parents(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "groups" {
+  from { feature = f }
+  column "id" { type = int }
+  column "name" { type = varchar(20) }
+  primary_key { columns = [column.id] }
+  unique "groups_name_key" { columns = [column.name] }
+}
+data "groups" {
+  table = table.groups
+  key   = [column.name]
+  rows  = [{ id = 10, name = "open" }]
+}
+table "kinds" {
+  from { feature = f }
+  column "id" { type = int }
+  column "code" { type = varchar(20) }
+  column "group_id" { type = int }
+  primary_key { columns = [column.id] }
+  unique "kinds_code_key" { columns = [column.code] }
+  foreign_key "kinds_group_fk" {
+    columns    = [column.group_id]
+    references = [table.groups.column.id]
+  }
+}
+data "kinds" {
+  table = table.kinds
+  key   = [column.code]
+  rows  = [{ id = 1, code = "a", group_id = ref(table.groups, "open") }]
+}
+table "items" {
+  column "id" { type = int }
+  column "code" { type = varchar(20) }
+  column "kind_id" {
+    type = int
+    replaces {
+      column  = column.code
+      feature = f
+      using   = sql("(SELECT k.id FROM kinds k WHERE k.code = items.code)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO items (id, code) VALUES (1, 'a')").unwrap();
+    let (plan, _) = apply_stage(db, schema, "f", Stage::Expand).unwrap();
+    let parent = position(&plan, |op| matches!(op, LogicalOp::InsertRow { table, .. } if table == "groups"));
+    let child = position(&plan, |op| matches!(op, LogicalOp::InsertRow { table, .. } if table == "kinds"));
+    let verified = position(&plan, |op| matches!(op, LogicalOp::VerifyEvaluates { .. }));
+    assert!(parent < child && child < verified, "{}", plan.logical.explain());
+    assert_eq!(db.query_scalar("SELECT kind_id FROM items").unwrap().as_deref(), Some("1"));
+}
+
+/// Transforms reading each other's tables still plan (each waits only for what it reads), and
+/// one reading a table ruin ignores is neither refused nor noted.
+pub fn transform_lookups_across_tables(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+ignore { tables = ["legacy_codes"] }
+table "a" {
+  column "id" { type = int }
+  column "x" { type = int }
+  column "x2" {
+    type = int
+    replaces {
+      column  = column.x
+      feature = f
+      using   = sql("(SELECT max(b.id) FROM b WHERE b.y = a.x)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+table "b" {
+  column "id" { type = int }
+  column "y" { type = int }
+  column "y2" {
+    type = int
+    replaces {
+      column  = column.y
+      feature = f
+      using   = sql("(SELECT max(a.id) FROM a WHERE a.x = b.y)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+table "c" {
+  column "id" { type = int }
+  column "v" { type = varchar(20) }
+  column "v2" {
+    type = int
+    replaces {
+      column  = column.v
+      feature = f
+      using   = sql("(SELECT l.id FROM legacy_codes l WHERE l.code = c.v)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script("CREATE TABLE legacy_codes (id INT PRIMARY KEY, code VARCHAR(20))").unwrap();
+    db.execute_script("INSERT INTO legacy_codes (id, code) VALUES (7, 'q')").unwrap();
+    db.execute_script("INSERT INTO a (id, x) VALUES (1, 5)").unwrap();
+    db.execute_script("INSERT INTO b (id, y) VALUES (2, 5)").unwrap();
+    db.execute_script("INSERT INTO c (id, v) VALUES (3, 'q')").unwrap();
+    let (plan, _) = apply_stage(db, schema, "f", Stage::Expand).unwrap();
+    assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    assert_eq!(value(db, "SELECT x2 FROM a"), "2");
+    assert_eq!(value(db, "SELECT y2 FROM b"), "1");
+    assert_eq!(value(db, "SELECT v2 FROM c"), "7");
+}
+
 /// A foreign key pointing at a column that `replaces` another keeps pointing at the old column
 /// until contract (the new one is not backfilled before that), then moves to the new one.
 pub fn foreign_keys_follow_replaced_columns(db: &mut dyn Database) {
@@ -2748,6 +3010,324 @@ pub fn steps_run_once(db: &mut dyn Database) {
     let p = ruin_core::plan(&current, &purge, db.dialect(), &PlanOptions::non_destructive()).unwrap();
     assert!(p.is_empty() && p.deferred.len() == 1, "{}", p.logical.explain());
     assert_eq!(p.deferred[0].to_string(), "run step purge (deletes data: its SQL uses DELETE)");
+}
+
+/// A step with `before = [unique.x]` runs ahead of the plan's schema changes when the plan adds
+/// that key to an existing table: the duplicates are cleared and the key added in one apply. On
+/// a database where the table is new, it runs after them as usual.
+pub fn steps_run_before_constraints(db: &mut dyn Database) {
+    let table = |unique: &str| {
+        format!(
+            "table \"users\" {{\n  column \"id\" {{ type = int }}\n  column \"email\" {{ type = varchar(100) }}\n  \
+             primary_key {{ columns = [column.id] }}\n{unique}}}\n"
+        )
+    };
+    let with_key = format!(
+        "{}\nstep \"dedupe_emails\" {{\n  sql = <<-SQL\n    UPDATE users SET email = NULL\n    WHERE id NOT IN \
+         (SELECT keep FROM (SELECT min(id) AS keep FROM users GROUP BY email) k)\n  SQL\n  before = \
+         [unique.users_email_key]\n}}\n",
+        table("  unique \"users_email_key\" { columns = [column.email] }\n")
+    );
+    apply_converged(db, &load_str(&table("")), &PlanOptions::default());
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x'), (2, 'a@x'), (3, 'b@x')").unwrap();
+
+    let desired = load_str(&with_key);
+    let plan = apply_converged(db, &desired, &PlanOptions::default());
+    let run = position(&plan, |op| matches!(op, LogicalOp::RunStep { before_ddl: true, .. }));
+    let key = plan
+        .logical
+        .ops()
+        .position(|op| op.table_name() == "users" && !matches!(op, LogicalOp::RunStep { .. }));
+    assert!(key.is_some_and(|k| run < k), "{}", plan.logical.explain());
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM users WHERE email IS NULL").unwrap().as_deref(),
+        Some("1")
+    );
+    assert!(step_record(db, "dedupe_emails").is_some());
+    assert!(db.execute_script("INSERT INTO users (id, email) VALUES (4, 'b@x')").is_err());
+
+    // A new table has nothing to prepare: the step runs after it is created.
+    db.execute_script("DROP TABLE users").unwrap();
+    let key = db.dialect().quote_ident("key");
+    db.execute_script(&format!(
+        "DELETE FROM {} WHERE {key} = 'step:dedupe_emails'",
+        ruin_core::state::META_TABLE
+    ))
+    .unwrap();
+    let plan = apply_converged(db, &desired, &PlanOptions::default());
+    let last = plan.logical.nodes.last().map(|n| &n.op);
+    assert!(matches!(last, Some(LogicalOp::RunStep { before_ddl: false, .. })), "{}", plan.logical.explain());
+}
+
+/// Plans `desired` against the database (with its rows and step records) and applies it.
+fn plan_and_apply(db: &mut dyn Database, desired: &Schema) -> ruin_core::Result<Plan> {
+    let current = current_state_for(db, desired)?;
+    let plan = plan(&current, desired, db.dialect(), &PlanOptions::default())?;
+    apply(db, &plan)?;
+    Ok(plan)
+}
+
+/// The rest of `before`: a step waits while its key is switched off, runs again when the key it
+/// prepared fails to go in, and runs just before the key, after a column the same plan adds for
+/// it (SQLite, which adds both in one table rebuild, refuses instead).
+pub fn before_steps_wait_and_retry(db: &mut dyn Database) {
+    let schema = |key_on: bool, step_sql: &str| {
+        format!(
+            r#"
+feature "uniq" {{ default = {key_on} }}
+table "users" {{
+  column "id" {{ type = int }}
+  column "email" {{ type = varchar(100) }}
+  primary_key {{ columns = [column.id] }}
+  unique "users_email_key" {{
+    columns = [column.email]
+    enabled = feature.uniq
+  }}
+}}
+step "dedupe" {{
+  sql    = "{step_sql}"
+  before = [unique.users_email_key]
+}}
+"#
+        )
+    };
+    let load = |src: &str| ruin_hcl::parse_str(src).unwrap();
+    let count = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    db.execute_script("CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(100))").unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a'), (2, 'a'), (3, 'b'), (4, 'b')").unwrap();
+
+    // The key is off: the step waits instead of running now.
+    let half = "UPDATE users SET email = NULL WHERE id = 2";
+    let plan = plan_and_apply(db, &load(&schema(false, half))).unwrap();
+    assert!(matches!(step_status(&plan, "dedupe"), ruin_core::steps::Status::Waiting(_)), "{:?}", plan.steps);
+    assert!(step_record(db, "dedupe").is_none());
+
+    // The key goes on, but the step leaves a duplicate: the key fails, and the step is reopened
+    // rather than done; the next plan says it runs again.
+    assert!(plan_and_apply(db, &load(&schema(true, half))).is_err());
+    let rec = step_record(db, "dedupe").expect("recorded");
+    assert_eq!(rec.status, ruin_core::steps::RecordStatus::Reopened);
+    db.execute_script("UPDATE users SET email = 'a' WHERE id = 2").unwrap();
+    let full = "UPDATE users SET email = NULL WHERE id IN (2, 4)";
+    let current = current_state_for(db, &load(&schema(true, full))).unwrap();
+    let plan =
+        ruin_core::plan(&current, &load(&schema(true, full)), db.dialect(), &PlanOptions::default()).unwrap();
+    assert_eq!(step_status(&plan, "dedupe"), ruin_core::steps::Status::Rerun);
+    let run = position(&plan, |op| matches!(op, LogicalOp::RunStep { rerun: true, .. }));
+    assert!(
+        plan.logical.nodes[run].hazards.iter().any(|h| h.to_string().contains("runs again")),
+        "{}",
+        plan.logical.explain()
+    );
+    apply(db, &plan).unwrap();
+    assert_eq!(count(db, "SELECT count(*) FROM users WHERE email IS NULL"), "2");
+    assert_eq!(step_record(db, "dedupe").map(|r| r.status), Some(ruin_core::steps::RecordStatus::Done));
+
+    // A batched `set` step on a column the plan adds with its key: after the column, before the key.
+    let lower = r#"
+table "users" {
+  column "id" { type = int }
+  column "email" { type = varchar(100) }
+  column "email_lower" { type = varchar(100) }
+  primary_key { columns = [column.id] }
+  unique "users_email_key" { columns = [column.email] }
+  unique "users_email_lower_key" { columns = [column.email_lower] }
+}
+step "dedupe" {
+  sql    = "UPDATE users SET email = NULL WHERE id IN (2, 4)"
+  before = [unique.users_email_key]
+}
+step "fill_lower" {
+  table  = table.users
+  set    = { email_lower = sql("lower(email)") }
+  before = [unique.users_email_lower_key]
+}
+"#;
+    let result = plan_and_apply(db, &load(lower));
+    if db.dialect().name() == "sqlite" {
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("users.email_lower does not exist yet"), "{err}");
+        return;
+    }
+    let plan = result.unwrap();
+    let added = position(
+        &plan,
+        |op| matches!(op, LogicalOp::AddColumn { column, .. } if column.name == "email_lower"),
+    );
+    let run = position(
+        &plan,
+        |op| matches!(op, LogicalOp::RunStep { step, before_ddl: true, .. } if step.name == "fill_lower"),
+    );
+    let key = position(
+        &plan,
+        |op| matches!(op, LogicalOp::AddUnique { unique, .. } if unique.name == "users_email_lower_key"),
+    );
+    assert!(added < run && run < key, "{}", plan.logical.explain());
+    assert_eq!(count(db, "SELECT email_lower FROM users WHERE id = 3"), "b");
+}
+
+/// A step ahead of a constraint is reopened only when that constraint fails: a failure on
+/// another change of the plan leaves it done (running `cents * 100` twice would not be
+/// harmless). What the plan does that the constraint doesn't need goes after the step, in one
+/// transaction with the constraint where the engine has transactional DDL, so it rolls back too.
+/// A `sql` step mentioning a column the plan adds only later is pointed out.
+pub fn before_steps_keep_the_plan_together(db: &mut dyn Database) {
+    let load = |src: &str| ruin_hcl::parse_str(src).unwrap();
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    db.execute_script("CREATE TABLE p (id INT PRIMARY KEY, cents INT, sku VARCHAR(20))").unwrap();
+    db.execute_script("INSERT INTO p (id, cents, sku) VALUES (1, 5, 'x'), (2, 7, 'x')").unwrap();
+    let schema = |extra: &str| {
+        format!(
+            r#"
+table "p" {{
+  column "id" {{ type = int }}
+  column "cents" {{ type = int }}
+  column "sku" {{ type = varchar(20) }}
+  column "note" {{ type = varchar(20) }}
+  primary_key {{ columns = [column.id] }}
+  check "p_cents_min" {{ expr = "cents >= 100" }}
+  unique "p_sku_key" {{ columns = [column.sku] }}
+}}
+table "other" {{
+  column "id" {{ type = int }}
+  primary_key {{ columns = [column.id] }}
+}}
+step "to_cents" {{
+  sql    = "UPDATE p SET cents = cents * 100{extra}"
+  before = [check.p_cents_min]
+}}
+"#
+        )
+    };
+    let desired = load(&schema(""));
+    let current = current_state_for(db, &desired).unwrap();
+    let plan = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(plan.notes.iter().any(|n| n.contains("commits in parts")), "{:?}", plan.notes);
+    assert!(apply(db, &plan).is_err(), "the duplicate sku fails the key");
+    assert_eq!(step_record(db, "to_cents").map(|r| r.status), Some(ruin_core::steps::RecordStatus::Done));
+    assert_eq!(value(db, "SELECT cents FROM p WHERE id = 1"), "500");
+    if db.dialect().capabilities().transactional_ddl {
+        // `other` and `p.note` went after the step, with the key, and rolled back with it.
+        assert!(!db.has_table("other").unwrap());
+    }
+
+    db.execute_script("UPDATE p SET sku = 'y' WHERE id = 2").unwrap();
+    let plan = plan_and_apply(db, &desired).unwrap();
+    assert!(
+        !plan.logical.ops().any(|op| matches!(op, LogicalOp::RunStep { .. })),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(value(db, "SELECT cents FROM p WHERE id = 1"), "500");
+
+    // A step mentioning a column added after it is pointed out.
+    let later = schema("")
+        .replace("cents * 100", "cents")
+        .replace("step \"to_cents\"", "step \"fill\"")
+        .replace("column \"note\" {", "column \"label\" { type = varchar(20) }\n  column \"note\" {");
+    let later = later
+        .replace(
+            "check \"p_cents_min\" { expr = \"cents >= 100\" }",
+            "check \"p_label\" { expr = \"label IS NULL OR label <> ''\" }",
+        )
+        .replace("before = [check.p_cents_min]", "before = [check.p_label]")
+        .replace("UPDATE p SET cents = cents", "UPDATE p SET label = 'a'");
+    let desired = load(&later);
+    let current = current_state_for(db, &desired).unwrap();
+    let plan = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    if db.dialect().name() == "sqlite" {
+        assert!(plan.notes.iter().any(|n| n.contains("its SQL mentions p.label")), "{:?}", plan.notes);
+    }
+}
+
+/// Which keys a before-step is reopened for: a unique index named as `index.x` (MySQL adds it
+/// as a unique constraint), a composite unique key (SQLite names its columns, under a rebuild's
+/// temporary table), and a foreign key (SQLite's commit check names it by its columns).
+pub fn before_steps_name_every_kind_of_key(db: &mut dyn Database) {
+    let load = |src: &str| ruin_hcl::parse_str(src).unwrap();
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    let reopened = |db: &mut dyn Database, name: &str| {
+        step_record(db, name).map(|r| r.status) == Some(ruin_core::steps::RecordStatus::Reopened)
+    };
+    db.execute_script("CREATE TABLE u (id INT PRIMARY KEY, email VARCHAR(50))").unwrap();
+    db.execute_script("CREATE TABLE m (id INT PRIMARY KEY, a INT, b INT)").unwrap();
+    db.execute_script("CREATE TABLE parent (id INT PRIMARY KEY)").unwrap();
+    db.execute_script("CREATE TABLE child (id INT PRIMARY KEY, pid INT)").unwrap();
+    db.execute_script("INSERT INTO u (id, email) VALUES (1, 'a'), (2, 'a')").unwrap();
+    db.execute_script("INSERT INTO m (id, a, b) VALUES (1, 1, 1), (2, 1, 1), (3, 1, 1)").unwrap();
+    db.execute_script("INSERT INTO parent (id) VALUES (1)").unwrap();
+    db.execute_script("INSERT INTO child (id, pid) VALUES (1, 9), (2, 9)").unwrap();
+    let tables = r#"
+table "u" {
+  column "id" { type = int }
+  column "email" { type = varchar(50) }
+  primary_key { columns = [column.id] }
+}
+table "m" {
+  column "id" { type = int }
+  column "a" { type = int }
+  column "b" { type = int }
+  primary_key { columns = [column.id] }
+}
+table "parent" {
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+table "child" {
+  column "id" { type = int }
+  column "pid" { type = int }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let with = |table: &str, key: &str, step: &str| {
+        tables.replace(&format!("table \"{table}\" {{\n"), &format!("table \"{table}\" {{\n  {key}\n")) + step
+    };
+
+    // A unique index named as an index: the step runs ahead of it, and the index goes in.
+    let index = with(
+        "u",
+        "index \"u_email_idx\" {\n    columns = [column.email]\n    unique  = true\n  }",
+        "step \"dedupe_u\" {\n  sql    = \"UPDATE u SET email = NULL WHERE id = 2\"\n  before = [index.u_email_idx]\n}\n",
+    );
+    let plan = plan_and_apply(db, &load(&index)).unwrap();
+    assert!(
+        plan.logical.ops().any(|op| matches!(op, LogicalOp::RunStep { before_ddl: true, .. })),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(value(db, "SELECT count(*) FROM u WHERE email IS NULL"), "1");
+
+    // A composite key the step leaves one duplicate pair for: reopened.
+    let composite = with(
+        "m",
+        "unique \"m_ab_key\" { columns = [column.a, column.b] }",
+        "step \"dedupe_m\" {\n  sql    = \"UPDATE m SET b = NULL WHERE id = 2\"\n  before = [unique.m_ab_key]\n}\n",
+    );
+    assert!(plan_and_apply(db, &load(&composite)).is_err());
+    assert!(reopened(db, "dedupe_m"), "{:?}", step_record(db, "dedupe_m"));
+
+    // A foreign key the step leaves an orphan for: reopened.
+    let fk = with(
+        "child",
+        "foreign_key \"child_pid_fk\" {\n    columns    = [column.pid]\n    references = [table.parent.column.id]\n  }",
+        "step \"orphans\" {\n  sql    = \"UPDATE child SET pid = NULL WHERE id = 1\"\n  before = [foreign_key.child_pid_fk]\n}\n",
+    );
+    assert!(plan_and_apply(db, &load(&fk)).is_err());
+    assert!(reopened(db, "orphans"), "{:?}", step_record(db, "orphans"));
+
+    // With a verify, the step says itself whether its work holds: here it does, so a failing
+    // key leaves it done (the orphan is another row's).
+    db.execute_script("UPDATE child SET pid = 9 WHERE id = 1").unwrap();
+    let verified = fk.replace(
+        "step \"orphans\" {",
+        "step \"orphans_checked\" {\n  verify = \"SELECT count(*) = 0 FROM child WHERE id = 1 AND pid IS NOT NULL\"",
+    );
+    let desired = load(&verified);
+    assert!(plan_and_apply(db, &desired).is_err());
+    assert_eq!(
+        step_record(db, "orphans_checked").map(|r| r.status),
+        Some(ruin_core::steps::RecordStatus::Done)
+    );
 }
 
 const STEP_LIFECYCLE: &str = r#"
@@ -3614,6 +4194,41 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn enum_to_lookup_table() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("enum_to_lookup_table", $crate::enum_to_lookup_table(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn enum_to_lookup_rolls_back() {
+            let mut db = $db;
+            $crate::enum_to_lookup_rolls_back(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn transforms_wait_for_the_tables_they_read() {
+            let mut db = $db;
+            $crate::transforms_wait_for_the_tables_they_read(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn lookup_rows_bring_their_parents() {
+            let mut db = $db;
+            $crate::lookup_rows_bring_their_parents(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn transform_lookups_across_tables() {
+            let mut db = $db;
+            $crate::transform_lookups_across_tables(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn foreign_keys_follow_replaced_columns() {
             let mut db = $db;
             $crate::foreign_keys_follow_replaced_columns(&mut *db);
@@ -3704,6 +4319,34 @@ macro_rules! fixture_tests {
         fn steps_wait_for_a_held_back_contract() {
             let mut db = $db;
             $crate::steps_wait_for_a_held_back_contract(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn steps_run_before_constraints() {
+            let mut db = $db;
+            $crate::steps_run_before_constraints(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn before_steps_wait_and_retry() {
+            let mut db = $db;
+            $crate::before_steps_wait_and_retry(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn before_steps_keep_the_plan_together() {
+            let mut db = $db;
+            $crate::before_steps_keep_the_plan_together(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn before_steps_name_every_kind_of_key() {
+            let mut db = $db;
+            $crate::before_steps_name_every_kind_of_key(&mut *db);
         }
 
         #[test]

@@ -380,8 +380,18 @@ data "capabilities" {
 - Values compare canonically per type (`9.90` = `9.9`, `t`/`1` = true, timestamptz in UTC,
   JSON key order), so a plan after apply says "No changes". Decimals with more places than the
   column's scale are refused (they would round). `bytes` columns are not supported.
-- A data block using a column that doesn't exist at the environment's lifecycle stage is
-  refused, naming the feature and stage.
+- A data block on a table a lifecycle feature adds (`from`) or removes (`until`) follows the
+  table: absent with it (e.g. at `off`), written in the plan that creates it. So a feature can
+  introduce a seeded lookup table; don't put `enabled`/`from` on the data block.
+- A data block using a column that doesn't exist at the environment's lifecycle stage (its table
+  does) is refused, naming the feature and stage: leave the column out of the rows until then.
+- Rows a lifecycle transform reads (`using = sql("(SELECT s.id FROM statuses s WHERE s.code =
+  orders.status)")`) are written before the transform is checked and backfilled, which wait for
+  the tables they read. Qualify the replaced table's columns with its name, others with their
+  alias. Full enum → lookup table migration: `examples/enum-to-lookup` (SQLite/MySQL as written;
+  Postgres needs `CAST(orders.status AS TEXT)` / `CAST(s.code AS order_status)`). The expand check
+  only proves the lookup evaluates: seed every enum value, or a missing one shows as NULL only
+  at contract. A table a transform reads that doesn't exist at its stage is noted in the plan.
 - `ruin dump` never writes data blocks; `ruin dump --data plans` prints one from the live rows.
 - MySQL compares keys by collation (case-insensitive by default): keep declared keys distinct
   regardless of case.
@@ -410,6 +420,11 @@ step "backfill_owners" {                  # batched in-place update at a lifecyc
   after      = [step.retire_payments_request]   # otherwise steps run by name
 }
 
+step "dedupe_emails" {                    # ahead of the schema changes that add the key
+  sql    = "UPDATE users SET email = NULL WHERE id NOT IN (SELECT keep FROM (SELECT min(id) AS keep FROM users GROUP BY email) k)"
+  before = [unique.users_email_key]       # or index.x, check.x, foreign_key.x
+}
+
 step "receipts_reissued" {                # verify only: the app does the work
   feature     = receipts_v2.migrate
   verify      = sql("SELECT NOT EXISTS (SELECT 1 FROM receipts WHERE version = 1)")
@@ -421,7 +436,18 @@ step "receipts_reissued" {                # verify only: the app does the work
   apply targets S (entering it, or later while at it), **after** that apply's DDL, backfills and
   data-block rows, so expand's new columns exist. Before that the step is "waiting" (not a
   change). Pending steps are changes: `plan --detailed-exitcode` exits 2.
-- **Once:** a recorded step never runs again. Editing it afterwards prints a warning ("changed
+- **before = [unique.x]:** when the plan adds that constraint (or `index.`, `check.`,
+  `foreign_key.`) to an existing table, the step runs just before the operation adding it:
+  clean-up and constraint in one apply (a short window remains: the step commits on its own),
+  the pre-check reports it as "Checked when applied". Otherwise (new table, constraint already
+  there) it runs after the DDL, as usual. **It waits** while the database lacks all its
+  constraints and the plan adds none (key gated off by a flag or a later stage). Only what the
+  constraint needs runs before it (that part commits first); the rest goes after, with the
+  constraint. If its own constraint then fails, the step is **reopened** and runs again next
+  apply (`! runs again`), over rows it already changed: make before-steps safe to run twice.
+  A `set` step's columns must exist before the constraint (SQLite: add the column in an earlier
+  apply).
+- **Once:** a recorded step never runs again (except a reopened before-step, above). Editing it afterwards prints a warning ("changed
   after it ran ... give it a new name to run the new SQL"); to run new SQL, add a new step.
 - **verify** (one boolean; on Postgres a real boolean): checked after a `sql`/`set` step runs (false
   = apply fails, step not recorded; a `sql` step is rolled back). For a step at a lifecycle stage
@@ -558,8 +584,8 @@ table rewrite, may fail).
   `FAILS  users: unique users_email_key (email): 2 duplicated values across 5 rows`, then up to
   5 rows by primary key with the offending values (current column names). `ok` lines for those
   that hold. `apply` checks again before changing anything (saved plans too). Fix the rows (by
-  hand, or a data step applied *before* the change: steps run after the DDL of the same apply;
-  for NOT NULL use `tighten { fill }`), or change the constraint. Constraints on rows the plan
+  hand, or a data step with `before = [unique.x]`, which runs ahead of the DDL in the same
+  apply; for NOT NULL use `tighten { fill }`), or change the constraint. Constraints on rows the plan
   changes first (a column it adds, backfills or converts) are listed as "Checked when applied";
   type changes with no safe test (MySQL, Postgres < 16) as "Not pre-checked". Each check is a
   table scan: `--skip-prechecks` (plan, apply, feature set/advance) skips them; the engine still

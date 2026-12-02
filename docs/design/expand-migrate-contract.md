@@ -218,6 +218,17 @@ WHERE email_address IS NULL AND email IS NOT NULL AND id > :after AND id <= :las
   backfill again, and it picks up only the rows still NULL.
 - Backfills run after the plan's DDL, views included: a view recreated by the same plan is back
   before the (possibly long, batch-committed) backfill starts.
+- **Transforms that read other tables.** A `using` (or `backfill = sql(...)`) whose subqueries
+  read another table, a lookup, runs after that table is in its final shape and holds its
+  reference rows: the check that tries the transform on every row, and the backfill, follow the
+  plan's changes to the tables it names, and the inserts of their `data` blocks come just before
+  (see [reference data](reference-data.md#planning)). `ruin plan` runs such a check at apply
+  time, in place, rather than against the database before the plan. Only changes that affect
+  what the transform reads order it (the table created or renamed, a column it or the rows
+  mention added, renamed or retyped), so two transforms reading each other's tables still plan.
+  A transform reading a table that does not exist at the stage it runs, is not created by the
+  plan and is not ignored or otherwise outside ruin's view gets a note in the plan naming the
+  table (its check would fail at apply). See [the enum → lookup table example](#enum--lookup-table).
 - `apply` reports how many rows were backfilled, and in how many batches.
 
 ## Sync triggers
@@ -414,6 +425,57 @@ column "email_address" {
   (undeclared) old column must exist in the database whenever its table does; a plan otherwise
   stops, since the name is almost certainly a typo.
 - Other options: `sync = "bidirectional" | "forward" | "none"`, `batch_size`.
+
+**Enum → lookup table.** A feature can replace an enum column with a foreign key to a new,
+seeded lookup table; [`examples/enum-to-lookup`](../../examples/enum-to-lookup) is the whole
+schema as written for SQLite and MySQL; the `enum_to_lookup_table` test runs it through every
+stage on all three engines, with the Postgres casts below swapped in:
+
+```hcl
+table "statuses" {
+  from { feature = status_lookup }        # created at expand
+  ...
+}
+data "statuses" {                         # follows its table: absent at off
+  table = table.statuses
+  key   = [column.code]
+  rows  = [{ id = 1, code = "new" }, { id = 2, code = "paid" }, { id = 3, code = "shipped" }]
+}
+table "orders" {
+  column "status" { type = enum.order_status }   # enum order_status { until = status_lookup }
+  column "status_id" {
+    type = int
+    null = false
+    replaces {
+      column  = column.status
+      feature = status_lookup
+      using   = sql("(SELECT s.id FROM statuses s WHERE s.code = orders.status)")
+      reverse = sql("(SELECT s.code FROM statuses s WHERE s.id = orders.status_id)")
+    }
+  }
+  foreign_key "orders_status_fk" {
+    columns    = [column.status_id]
+    references = [table.statuses.column.id]
+  }
+}
+```
+
+At expand the plan creates `statuses`, inserts its rows, tries the lookup on every order, adds
+`status_id` with its triggers and backfills it, in that order. Columns of the replaced table in
+the transforms are written qualified with its name (`orders.status`); others, qualified with
+their own alias (`s.code`), are left alone. On Postgres compare and convert the enum
+explicitly: `s.code = CAST(orders.status AS TEXT)`, `CAST(s.code AS order_status)`.
+
+Caveats:
+- The check at expand only proves the lookup *evaluates* on every row; a code with no row in
+  `statuses` gives NULL there, which only the `NOT NULL` check at contract catches. Seed every
+  value the enum has (or add a verify-only step at migrate that no `status_id` is NULL).
+- On MySQL, adding the foreign key at expand copies the table (`ALGORITHM=COPY,
+  LOCK=SHARED`: writes wait while it does), so that step is not online there; the plan shows the
+  lock.
+- Where the engine commits DDL statement by statement (MySQL), a plan stopped after seeding
+  `statuses` (a failing lookup check, say) leaves the table and its rows in place while the
+  feature stays recorded at off; the next apply carries on from there.
 
 **Add `NOT NULL` to an existing column: `tighten`.**
 
