@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
+assertion_line: 106
 expression: "$crate :: lifecycle_rename(& mut * db)"
 ---
 === off
@@ -47,9 +48,12 @@ ALTER TABLE "users" ADD COLUMN "email_address" varchar(255);
 ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE ("email_address");
 
 -- #3
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
+SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" > :after AND "id" <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === migrate
 #0 ~ backfill users.email_address  [email_rename]
@@ -59,9 +63,12 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
 Plan: 0 to add, 1 to change, 0 to destroy.
 
 -- #0
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
+SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" > :after AND "id" <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === contract
 #0 ? verify users.email_address has no NULL rows  [email_rename]

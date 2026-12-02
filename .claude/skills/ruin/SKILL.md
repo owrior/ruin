@@ -726,6 +726,16 @@ column "account_id" {
 }
 ```
 
+Backfills, copies across a table move and enum value rewrites walk their table by primary key
+(SQLite: always the rowid; Postgres/MySQL without a usable key, or a MySQL ENUM key: a repeated
+`UPDATE ... LIMIT`-style statement), `batch_size` rows at a time, each batch committed on its own
+(SQLite: inside the plan's transaction). Rows still pending after a walk (written behind it) get a
+final keyless pass, which stops if a trigger keeps undoing the change; later writes are copied by
+`sync` triggers, or by the migrate catch-up without sync, and contract refuses while NULLs remain. `ruin apply
+--batch-pause 200ms` (or `batch_pause = "200ms"` under `[env.prod]` in ruin.toml, or in
+ruin.local.toml) sleeps between batches to spare replicas (no `max_lag` yet); long-running
+batches print progress to stderr.
+
 `tighten { fill }` runs as a batched backfill at expand and again as the catch-up at migrate
 (also on a `replaces` column, whose own copy has no catch-up when synced);
 rows it leaves NULL (the subquery found nothing) stay NULL, and contract refuses until they're

@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
+assertion_line: 106
 expression: "$crate :: table_merge_lifecycle(& mut * db)"
 ---
 === expand
@@ -72,9 +73,10 @@ $ruin$;
 CREATE TRIGGER "_ruin_sync_users_bio_6d23eda3" AFTER INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_bio_6d23eda3"();
 
 -- #3
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-UPDATE "users" SET "bio" = coalesce("users"."bio", (SELECT _s."bio" FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id")) WHERE "users"."id" IN (SELECT "users"."id" FROM "users" WHERE EXISTS (SELECT 1 FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id" AND (("users"."bio" IS NULL AND _s."bio" IS NOT NULL))) LIMIT 1000);
+SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
+UPDATE "users" SET "bio" = coalesce("users"."bio", (SELECT _s."bio" FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id")) WHERE EXISTS (SELECT 1 FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id" AND (("users"."bio" IS NULL AND _s."bio" IS NOT NULL))) AND "users"."id" > :after AND "users"."id" <= :last;
 
 === contract
 #0 - drop sync trigger _ruin_sync_user_profiles_bio_3b7f927a on user_profiles  [profile_merge]

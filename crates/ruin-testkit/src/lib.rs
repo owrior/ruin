@@ -483,6 +483,192 @@ pub fn backfill_runs_in_batches(db: &mut dyn Database) {
     assert_eq!(filled.as_deref(), Some("250"));
 }
 
+/// A backfill walks the table by primary key: one batch per `batch_size` rows whatever the
+/// transform skips (rows whose source is NULL are read once, not again in every batch), with the
+/// configured pause between batches that commit on their own, and progress reports.
+pub fn backfill_walks_by_key(db: &mut dyn Database) {
+    use ruin_core::batching::{self, BatchProgress};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let schema = LIFECYCLE_RENAME
+        .replace("backfill = column.email", "backfill   = column.email\n      batch_size = 100");
+    apply_stage(db, &schema, "email_rename", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id, email) \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250) \
+         SELECT i, concat('user', i, '@example.com') FROM n",
+    )
+    .unwrap();
+    // Expand relaxes NOT NULL on the old column: rows without a value to copy.
+    apply_stage(db, &schema, "email_rename", Stage::Expand).unwrap();
+    db.execute_script("UPDATE users SET email = NULL, email_address = NULL WHERE id <= 120").unwrap();
+
+    type Report = (String, u64, Option<u64>, Option<u64>, bool);
+    let seen: Rc<RefCell<Vec<Report>>> = Rc::default();
+    let sink = Rc::clone(&seen);
+    batching::set_progress(Some(Box::new(move |p: &BatchProgress<'_>| {
+        sink.borrow_mut().push((p.label.to_string(), p.changed, p.scanned, p.total, p.done));
+    })));
+    batching::set_pause(std::time::Duration::from_millis(30));
+    let started = std::time::Instant::now();
+    let result = apply_stage(db, &schema, "email_rename", Stage::Migrate);
+    let elapsed = started.elapsed();
+    batching::set_progress(None);
+    batching::set_pause(std::time::Duration::ZERO);
+    let (plan, report) = result.unwrap();
+
+    let sql = plan.physical.to_sql();
+    assert!(sql.contains("ORDER BY") && sql.contains(":last"), "{sql}");
+    // 250 rows, 100 at a time: three batches, though 120 rows have nothing to copy.
+    assert_eq!(report, ExecReport { rows: 0, batches: 3, ..ExecReport::default() });
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    let (label, changed, scanned, total, done) = seen.last().unwrap().clone();
+    assert_eq!(label, "backfill users.email_address");
+    assert_eq!((changed, scanned, done), (0, Some(250), true), "{seen:?}");
+    assert!(total.is_none_or(|t| t > 0), "{seen:?}");
+    // Two pauses between three batches, except inside SQLite's single plan transaction.
+    if db.dialect().name() != "sqlite" {
+        assert!(elapsed >= std::time::Duration::from_millis(60), "{elapsed:?}");
+    }
+    let empty = db.query_scalar("SELECT count(*) FROM users WHERE email_address IS NULL").unwrap();
+    assert_eq!(empty.as_deref(), Some("120"));
+}
+
+const COMPOSITE_KEY_BACKFILL: &str = r#"
+feature "label" { lifecycle = true }
+
+table "accounts" {
+  column "tenant" { type = varchar(50) }
+  column "id" { type = int }
+  column "name" {
+    type = varchar(50)
+    null = true
+  }
+  column "label" {
+    type = varchar(50)
+    null = true
+    from {
+      feature    = label.expand
+      backfill   = column.name
+      batch_size = 2
+    }
+  }
+  PRIMARY_KEY
+}
+"#;
+
+/// A backfill walks a composite text-and-number key (keys read back are written as literals,
+/// quotes included), and a table without a primary key falls back to the engine's row locator
+/// (or `UPDATE ... LIMIT`), still ending once nothing is left to fill.
+pub fn backfill_walks_any_key(db: &mut dyn Database) {
+    let rows = "INSERT INTO accounts (tenant, id, name) VALUES \
+                ('a', 1, 'one'), ('a', 2, NULL), ('o''b', 1, 'three'), ('o''b', 2, 'four'), ('z', 1, 'five')";
+    let keyed =
+        COMPOSITE_KEY_BACKFILL.replace("PRIMARY_KEY", "primary_key { columns = [column.tenant, column.id] }");
+    apply_stage(db, &keyed, "label", Stage::Off).unwrap();
+    db.execute_script(rows).unwrap();
+    let (plan, report) = apply_stage(db, &keyed, "label", Stage::Expand).unwrap();
+    let sql = plan.physical.to_sql();
+    assert!(sql.contains(":last"), "{sql}");
+    // MySQL gets no range scan from a row value comparison: spelled out there. SQLite walks rowid.
+    match db.dialect().name() {
+        "mysql" => {
+            assert!(sql.contains("(`tenant` > :after1 OR (`tenant` = :after1 AND `id` > :after2))"), "{sql}")
+        }
+        "postgres" => assert!(sql.contains("(\"tenant\", \"id\") > (:after1, :after2)"), "{sql}"),
+        _ => assert!(sql.contains("rowid > :after"), "{sql}"),
+    }
+    assert_eq!(report, ExecReport { rows: 4, batches: 3, ..ExecReport::default() });
+    let filled = db.query_scalar("SELECT count(*) FROM accounts WHERE label = name").unwrap();
+    assert_eq!(filled.as_deref(), Some("4"));
+
+    db.execute_script("DROP TABLE accounts").unwrap();
+    db.execute_script("DELETE FROM _ruin_meta").unwrap();
+    let unkeyed = COMPOSITE_KEY_BACKFILL.replace("PRIMARY_KEY", "");
+    apply_stage(db, &unkeyed, "label", Stage::Off).unwrap();
+    db.execute_script(rows).unwrap();
+    let (_, report) = apply_stage(db, &unkeyed, "label", Stage::Expand).unwrap();
+    assert_eq!(report.rows, 4, "{report:?}");
+    let filled = db.query_scalar("SELECT count(*) FROM accounts WHERE label = name").unwrap();
+    assert_eq!(filled.as_deref(), Some("4"));
+    let empty = db.query_scalar("SELECT count(*) FROM accounts WHERE label IS NULL").unwrap();
+    assert_eq!(empty.as_deref(), Some("1"));
+}
+
+/// Backfills walk keys of any type: binary keys (read back as hex), floating point keys and
+/// enum keys (which MySQL orders by index but compares as text, so it falls back to the keyless
+/// form there). Every row with a value to copy is filled, whatever its key.
+pub fn backfill_walks_typed_keys(db: &mut dyn Database) {
+    let engine = db.dialect().name();
+    let binary = |hex: &str| match engine {
+        "postgres" => format!("decode('{hex}', 'hex')"),
+        _ => format!("X'{hex}'"),
+    };
+    let bytes_type = if engine == "mysql" { "native(\"varbinary(4)\")" } else { "bytes" };
+    let cases: Vec<(&str, String, Vec<String>)> = vec![
+        (
+            "binary",
+            bytes_type.to_string(),
+            ["0101", "4141", "F7F7", "FFFF", "00"].iter().map(|h| binary(h)).collect(),
+        ),
+        (
+            "float",
+            "double".to_string(),
+            ["-2.25", "0.1", "1.5", "10000000000", "3.75"].map(String::from).to_vec(),
+        ),
+        ("enum", "enum.k".to_string(), ["'z'", "'a'", "'m'", "'b'", "'y'"].map(String::from).to_vec()),
+    ];
+    for (case, ty, keys) in cases {
+        let schema = format!(
+            r#"
+feature "label" {{ lifecycle = true }}
+
+enum "k" {{
+  values = ["z", "a", "m", "b", "y"]
+}}
+
+table "keyed" {{
+  column "k" {{ type = {ty} }}
+  column "id" {{ type = int }}
+  column "name" {{
+    type = varchar(50)
+    null = true
+  }}
+  column "label" {{
+    type = varchar(50)
+    null = true
+    from {{
+      feature    = label.expand
+      backfill   = column.name
+      batch_size = 2
+    }}
+  }}
+  primary_key {{ columns = [column.k, column.id] }}
+}}
+"#
+        );
+        apply_stage(db, &schema, "label", Stage::Off).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let rows: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let name = if i == 2 { "NULL".to_string() } else { format!("'n{i}'") };
+                format!("({k}, 1, {name})")
+            })
+            .collect();
+        db.execute_script(&format!("INSERT INTO keyed (k, id, name) VALUES {}", rows.join(", "))).unwrap();
+        let (_, report) =
+            apply_stage(db, &schema, "label", Stage::Expand).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(report.rows, 4, "{case}: {report:?}");
+        let filled = db.query_scalar("SELECT count(*) FROM keyed WHERE label = name").unwrap();
+        assert_eq!(filled.as_deref(), Some("4"), "{case}");
+        db.execute_script("DROP TABLE keyed").unwrap();
+        db.execute_script("DELETE FROM _ruin_meta").unwrap();
+    }
+}
+
 /// With `sync = true`, triggers keep both columns current while old and new app versions write,
 /// including updates after the backfill copied a row, and survive a table rebuild mid-migration.
 pub fn sync_keeps_both_columns_current(db: &mut dyn Database) -> String {
@@ -950,8 +1136,9 @@ pub fn table_split_lifecycle(db: &mut dyn Database) -> String {
     .unwrap();
 
     let (expand, report) = stage(db, Stage::Expand);
-    // Rows with a value are copied, two at a time; a user with nothing to move gets no row.
-    assert_eq!(report, ExecReport { rows: 3, batches: 2, ..ExecReport::default() });
+    // Rows with a value are copied, two at a time (walking users), and then the profiles walked
+    // for values to fill in (none: just inserted); a user with nothing to move gets no row.
+    assert_eq!(report, ExecReport { rows: 3, batches: 4, ..ExecReport::default() });
     assert_eq!(value(db, "SELECT count(*) FROM user_profiles").as_deref(), Some("3"));
     assert_eq!(profile(db, 2), None);
     assert_eq!(value(db, "SELECT avatar FROM user_profiles WHERE user_id = 3").as_deref(), Some("c.png"));
@@ -3821,6 +4008,27 @@ macro_rules! fixture_tests {
         fn backfill_runs_in_batches() {
             let mut db = $db;
             $crate::backfill_runs_in_batches(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn backfill_walks_by_key() {
+            let mut db = $db;
+            $crate::backfill_walks_by_key(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn backfill_walks_typed_keys() {
+            let mut db = $db;
+            $crate::backfill_walks_typed_keys(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn backfill_walks_any_key() {
+            let mut db = $db;
+            $crate::backfill_walks_any_key(&mut *db);
         }
 
         #[test]

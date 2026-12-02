@@ -30,6 +30,8 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 14 | [Splitting a NOT NULL column off a table: "dependency cycle"](#14-splitting-a-not-null-column-off-a-table-dependency-cycle) | all | medium | plan refused | fixed |
 | 15 | [A MySQL sync trigger stopped half made read as complete](#15-a-mysql-sync-trigger-stopped-half-made-read-as-complete) | MySQL | high | silent: updates no longer synced | fixed |
 | 16 | [Insert triggers turned a deliberate NULL into the default](#16-insert-triggers-turned-a-deliberate-null-into-the-default) | all | high | failed application writes during a migration | fixed (#27, before release) |
+| 17 | [Renaming a column in an expression index next to a rebuilt foreign key: "dependency cycle"](#17-renaming-a-column-in-an-expression-index-next-to-a-rebuilt-foreign-key-dependency-cycle) | MySQL | high | plan refused | open |
+| 18 | [Widening a column left its MySQL functional index at the old length (ERROR 3907)](#18-widening-a-column-left-its-mysql-functional-index-at-the-old-length-error-3907) | MySQL | medium | writes refused after the apply | open |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -305,10 +307,44 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   default and NULL inserts is rare enough that it would have surfaced in production, as
   failed writes mid-migration.
 
+### 17. Renaming a column in an expression index next to a rebuilt foreign key: "dependency cycle"
+
+- **Found**: MySQL 8.4, seed 10278784352648575954 (round 86), at 143cf22 (the #32 branch); it
+  replays the same at a7641a2 (main), so it predates the keyset batching.
+- **Shape**: table `t3025` has an expression index `i3026 ((lower(c1933)) DESC, c2536)` and a
+  foreign key `fk2535 (c2536) -> t2212(id)`, plus a view over it. One change renames `c1933`,
+  renames the table, drops another table and adds a column with a foreign key to `t2212`.
+- **What happened**: planning refused: "dependency cycle in plan involving: t3140, v3012 (drop
+  foreign key fk2535 on t3140(c2536) -> t2212 -> drop index i3026 on t3140 -> rename column
+  t3140.c1933 -> c3137 -> back to the first)". The index is dropped and recreated around the
+  rename (its expression names the column), and the foreign key it shares a column with is
+  dropped and recreated around the index (finding 3's rule), which the rename then has to
+  follow.
+- **Status**: open. Replay: `scripts/sim-server.sh mysql 8.4 -- run 10278784352648575954`.
+- **Without the simulator**: needs an expression index over a renamed column sharing a column
+  with a foreign key, in one change; a user would see the plan refused.
+
+### 18. Widening a column left its MySQL functional index at the old length (ERROR 3907)
+
+- **Found**: MySQL 8.4, seed 1396072953914043297 (round 111), at 143cf22 (the #32 branch); it
+  replays the same at a7641a2 (main).
+- **Shape**: `t168.c169 varchar(3)` with a functional index `i200 ((lower(c169)) DESC)`; later
+  rounds widen the column to `varchar(63)`, then `varchar(76)`.
+- **What happened**: MySQL keeps a functional index as a hidden generated column typed when
+  the index was created (`varchar(3)` here). `MODIFY COLUMN` widens the column but not the
+  hidden one, so after the widening every write of a value longer than 3 characters fails:
+  "ERROR 3907 (22001): Data too long for functional index 'i200'". The schema reads back as
+  converged, so ruin never repairs it.
+- **Fix (to do)**: on MySQL, a type change of a column that a functional index's expression
+  reads drops and recreates that index around the change.
+- **Status**: open. Replay: `scripts/sim-server.sh mysql 8.4 -- run 1396072953914043297`.
+- **Without the simulator**: widening a column under an expression index is ordinary; the
+  first long value the application writes afterwards fails, in production.
+
 ## Tally
 
 | Engine | Seeds run | ruin bugs |
 |---|---|---|
 | SQLite | thousands | 6 (1 limitation open, 5 fixed) |
 | Postgres 17 | 625+ | 3 (fixed) |
-| MySQL 8.4 | 836+ | 9 (fixed) |
+| MySQL 8.4 | 886+ | 11 (9 fixed, 2 open) |

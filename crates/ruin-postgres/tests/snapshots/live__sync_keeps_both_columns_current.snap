@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
+assertion_line: 106
 expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
 ---
 === expand
@@ -53,9 +54,12 @@ $ruin$;
 CREATE TRIGGER "_ruin_sync_users_email_address_ed7b8cfa" BEFORE INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_email_address_ed7b8cfa"();
 
 -- #4
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
+SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" > :after AND "id" <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === contract
 #0 - drop view user_emails  [email_rename]

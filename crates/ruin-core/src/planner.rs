@@ -16,7 +16,7 @@ use crate::schema::{Column, Schema};
 use crate::state::{ExpressionSources, expression_sources};
 use crate::version::Version;
 
-pub const PLAN_FORMAT_VERSION: u32 = 3;
+pub const PLAN_FORMAT_VERSION: u32 = 4;
 
 /// A saved plan: what to run, and the exact database state it was computed against.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -255,25 +255,23 @@ pub fn plan(
     logical
         .nodes
         .splice(0..0, LogicalPlan::from_ops(renames.into_iter().chain(value_renames).chain(rewrites)).nodes);
-    let key_of = |table: &str| {
-        desired_n
-            .tables
-            .get(table)
-            .and_then(|t| t.primary_key.as_ref())
-            .map(|pk| pk.columns.clone())
-            .unwrap_or_default()
+    let key_of = |table: &str, filled: &[&str]| {
+        crate::steps::walk_key(dialect, current_n.tables.get(table), desired_n.tables.get(table), filled)
     };
     logical.nodes.extend(
         LogicalPlan::from_ops(options.backfills.iter().map(|b| match &b.across {
             Some(link) => LogicalOp::CopyAcross {
                 link: link.clone(),
+                // Each table is walked by its primary key: the link's columns on its side.
+                from_key: if link.to_child { key_of(&link.from, &[]) } else { Vec::new() },
+                to_key: key_of(&link.to, &[]),
                 batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
             },
             None => LogicalOp::Backfill {
                 table: b.table.clone(),
                 column: b.column.clone(),
                 source: b.source.clone(),
-                key: key_of(&b.table),
+                key: key_of(&b.table, &[b.column.as_str()]),
                 batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
             },
         }))

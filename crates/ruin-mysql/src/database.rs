@@ -76,6 +76,31 @@ impl MysqlDatabase {
     }
 }
 
+/// A batched step's connection (autocommit: each batch commits on its own).
+struct Batches<'a> {
+    conn: &'a mut Conn,
+    node: ruin_core::NodeId,
+}
+
+impl Batches<'_> {
+    fn fail(&self, sql: &str) -> impl Fn(mysql::Error) -> Error + use<> {
+        let (node, sql) = (self.node, sql.to_string());
+        move |e| Error::Database(format!("{}\n  while running step #{node}: {sql}", error_text(&e)))
+    }
+}
+
+impl ruin_core::batching::BatchConn for Batches<'_> {
+    fn rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let rows: Vec<Row> = self.conn.query(sql).map_err(self.fail(sql))?;
+        Ok(rows.iter().map(|r| (0..r.len()).map(|i| r.as_ref(i).and_then(value_text)).collect()).collect())
+    }
+
+    fn exec(&mut self, sql: &str) -> Result<u64> {
+        self.conn.query_drop(sql).map_err(self.fail(sql))?;
+        Ok(self.conn.affected_rows())
+    }
+}
+
 /// `key` is reserved in MySQL, hence this driver's own (quoted) DDL.
 const META_DDL: &str = "CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL)";
 const META_UPSERT: &str = "INSERT INTO `_ruin_meta` (`key`, `value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)";
@@ -116,30 +141,13 @@ impl Database for MysqlDatabase {
             };
             match &step.kind {
                 StepKind::Exec => run_all(&mut self.conn, &step.sql).map_err(fail)?,
-                StepKind::Batched { pending } => {
-                    let count = |conn: &mut Conn, sql: &str| -> Result<u64> {
-                        let n: Option<u64> = conn.query_first(sql).map_err(fail)?;
-                        Ok(n.unwrap_or(0))
-                    };
-                    let mut progress = match pending.as_deref() {
-                        Some(sql) => Some(ruin_core::physical::Progress::new(count(&mut self.conn, sql)?)),
-                        None => None,
-                    };
-                    loop {
-                        self.conn.query_drop(&step.sql).map_err(fail)?;
-                        let changed = self.conn.affected_rows();
-                        if changed == 0 {
-                            break;
-                        }
-                        report.batches += 1;
-                        report.rows += changed;
-                        if let (Some(p), Some(sql)) = (&mut progress, pending)
-                            && p.batch(changed)
-                        {
-                            p.recount(count(&mut self.conn, sql)?, &step.sql)?;
-                        }
-                    }
-                }
+                StepKind::Batched { .. } | StepKind::Keyset { .. } => ruin_core::batching::run(
+                    &self.dialect,
+                    &mut Batches { conn: &mut self.conn, node: step.node },
+                    step,
+                    &mut report,
+                    true,
+                )?,
                 StepKind::Check { expect, message } => {
                     let row: Option<Row> = self.conn.query_first(&step.sql).map_err(fail)?;
                     let got = row.and_then(|r| r.as_ref(0).and_then(value_text)).unwrap_or_default();

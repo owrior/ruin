@@ -36,12 +36,52 @@ pub enum StepKind {
     #[default]
     Exec,
     /// A statement that changes at most a batch of rows: run it repeatedly until it changes none.
-    /// Outside a transaction (`transactional: false`), each batch commits on its own.
+    /// Outside a transaction (`transactional: false`), each batch commits on its own. The fallback
+    /// for a table with nothing to walk it by (see [`StepKind::Keyset`]).
     Batched {
+        /// What the batches do, for progress output (`backfill t.c`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
         /// A query counting the rows still to change, for [`Progress`]: a loop that keeps
         /// changing rows without the count falling (a trigger undoing each batch) is stopped.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pending: Option<String>,
+    },
+    /// A change walking `table` in key order, `limit` keys at a time (see `batching`): read the
+    /// next batch's keys (`SELECT key FROM table WHERE key > :after ORDER BY key LIMIT limit`),
+    /// then run the step's SQL (which ends in a `WHERE` condition) for the rows after the previous
+    /// batch's last key up to this batch's (`... AND range > :after AND range <= :last`; the last
+    /// batch has no upper bound). Rows the change skips are not read again in the same walk, so
+    /// the work is linear in the table's size. Outside a transaction, each batch commits on its
+    /// own.
+    Keyset {
+        /// What the batches do, for progress output (`backfill t.c`).
+        label: String,
+        /// The walked table, quoted.
+        table: String,
+        /// Its key columns, quoted, to order and compare by.
+        columns: Vec<String>,
+        /// What to select to read each key column back (`hex(k)` for a binary one).
+        reads: Vec<String>,
+        /// The same columns, to write the keys read back as literals.
+        key: Vec<crate::steps::KeyColumn>,
+        /// The key columns as the step's SQL names them (qualified when it reads more than one
+        /// table).
+        range: Vec<String>,
+        /// Compare a composite key as a row value (`(a, b) > (1, 2)`), or spelled out
+        /// (`a > 1 OR (a = 1 AND b > 2)`) where the engine only walks an index for that (MySQL).
+        row_values: bool,
+        limit: u32,
+        /// A query returning the table's (estimated) row count, for progress output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimate: Option<String>,
+        /// A query counting the rows still to change, run after the walk: rows written behind it,
+        /// or put back by a trigger, are then taken by `catch_up` (the keyless form), under the
+        /// guard against a change that never finishes ([`Progress`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catch_up: Option<String>,
     },
     /// A query that must return `expect` (as text); anything else aborts the apply with
     /// `message`. Checks run before the changes they guard.
@@ -176,6 +216,11 @@ impl PhysicalPlan {
             match &step.kind {
                 StepKind::Exec => {}
                 StepKind::Batched { .. } => out.push_str("-- (repeated until no rows change)\n"),
+                StepKind::Keyset { limit, .. } => writeln!(
+                    out,
+                    "-- (in batches of {limit} rows in key order: each batch's keys, then the change up to the last)"
+                )
+                .unwrap(),
                 StepKind::Check { expect, .. } => writeln!(out, "-- (check: must return {expect})").unwrap(),
                 StepKind::Data { note } => writeln!(out, "-- ({note})").unwrap(),
             }
@@ -187,7 +232,20 @@ impl PhysicalPlan {
                     writeln!(out, "-- lock: {lock}").unwrap();
                 }
             }
-            writeln!(out, "{};", step.sql).unwrap();
+            match &step.kind {
+                StepKind::Keyset { catch_up, .. } => {
+                    let (select, change) = crate::batching::templates(step).expect("a keyset step");
+                    writeln!(out, "{select};\n{change};").unwrap();
+                    if let Some(sql) = catch_up {
+                        writeln!(
+                            out,
+                            "-- (then, if rows are still pending: repeated until no rows change)\n{sql};"
+                        )
+                        .unwrap();
+                    }
+                }
+                _ => writeln!(out, "{};", step.sql).unwrap(),
+            }
         }
         out
     }

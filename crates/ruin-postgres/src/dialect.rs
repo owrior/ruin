@@ -505,6 +505,23 @@ impl SqlWriter for PostgresDialect {
         Some("ctid")
     }
 
+    fn hex_read(&self, expr: &str) -> String {
+        format!("encode({expr}, 'hex')")
+    }
+
+    fn hex_literal(&self, hex: &str) -> String {
+        format!("'\\x{hex}'::bytea")
+    }
+
+    /// The planner's estimate (-1, or 0, before the table is first vacuumed or analyzed).
+    fn estimate_rows(&self, table: &str) -> Option<String> {
+        // A literal, not a parameter: to_regclass takes `cstring` on older servers.
+        Some(format!(
+            "SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass({})",
+            self.quote_literal(&self.quote_ident(table))
+        ))
+    }
+
     /// Postgres needs an explicit cast when there is no implicit one (e.g. `text` → `integer`).
     fn alter_column_type(&self, table: &str, col: &Column) -> String {
         let ty = self.render_type(&col.ty);

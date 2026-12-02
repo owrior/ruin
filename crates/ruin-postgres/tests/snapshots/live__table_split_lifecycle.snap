@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
+assertion_line: 106
 expression: "$crate :: table_split_lifecycle(& mut * db)"
 ---
 === expand
@@ -78,12 +79,14 @@ $ruin$;
 CREATE TRIGGER "_ruin_sync_users_bio_569a4482" AFTER INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_bio_569a4482"();
 
 -- #3
--- (repeated until no rows change)
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-INSERT INTO "user_profiles" ("user_id", "bio", "avatar") SELECT _s."id", _s."bio", _s."avatar" FROM "users" AS _s WHERE (_s."bio" IS NOT NULL OR _s."avatar" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" AS _t WHERE _s."id" = _t."user_id") LIMIT 2;
--- (repeated until no rows change)
+SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 2;
+INSERT INTO "user_profiles" ("user_id", "bio", "avatar") SELECT _s."id", _s."bio", _s."avatar" FROM "users" AS _s WHERE (_s."bio" IS NOT NULL OR _s."avatar" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" AS _t WHERE _s."id" = _t."user_id") AND _s."id" > :after AND _s."id" <= :last;
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-UPDATE "user_profiles" SET "bio" = coalesce("user_profiles"."bio", (SELECT _s."bio" FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id")), "avatar" = coalesce("user_profiles"."avatar", (SELECT _s."avatar" FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id")) WHERE "user_profiles"."user_id" IN (SELECT "user_profiles"."user_id" FROM "user_profiles" WHERE EXISTS (SELECT 1 FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id" AND (("user_profiles"."bio" IS NULL AND _s."bio" IS NOT NULL) OR ("user_profiles"."avatar" IS NULL AND _s."avatar" IS NOT NULL))) LIMIT 2);
+SELECT "user_id" FROM "user_profiles" WHERE "user_id" > :after ORDER BY "user_id" LIMIT 2;
+UPDATE "user_profiles" SET "bio" = coalesce("user_profiles"."bio", (SELECT _s."bio" FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id")), "avatar" = coalesce("user_profiles"."avatar", (SELECT _s."avatar" FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id")) WHERE EXISTS (SELECT 1 FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id" AND (("user_profiles"."bio" IS NULL AND _s."bio" IS NOT NULL) OR ("user_profiles"."avatar" IS NULL AND _s."avatar" IS NOT NULL))) AND "user_profiles"."user_id" > :after AND "user_profiles"."user_id" <= :last;
 
 === contract
 #0 - drop sync trigger _ruin_sync_user_profiles_bio_dabb8914 on user_profiles  [profile_split]

@@ -149,9 +149,24 @@ pub struct KeyColumn {
     /// Compared with bare numbers rather than string literals.
     #[serde(default)]
     pub numeric: bool,
+    /// Binary: read back as hex (`SqlWriter::hex_read`) and written as a hex literal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hex: bool,
     /// The engine's row id (`rowid`), not a declared column: written unquoted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locator: bool,
+}
+
+/// How a key column's values read back are written into the next batch's SQL (see
+/// `SqlWriter::key_repr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRepr {
+    /// A bare number.
+    Number,
+    /// A quoted string the engine converts to the column's type.
+    Text,
+    /// Read as hex, written as a hex literal (binary columns).
+    Hex,
 }
 
 /// What `_ruin_meta` holds about a step on one database.
@@ -620,19 +635,10 @@ fn batching(
         return Err(Error::Schema(format!("step {}: table {table} does not exist", step.name)));
     };
     if let Some(pk) = &t.primary_key {
-        let key = pk
-            .columns
-            .iter()
-            .map(|c| KeyColumn {
-                name: c.clone(),
-                numeric: t.columns.get(c).is_some_and(|col| is_integer(&col.ty)),
-                locator: false,
-            })
-            .collect();
-        return Ok((key, Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
+        return Ok((key_columns(t, &pk.columns), Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
     }
     if let Some(locator) = dialect.stable_row_id() {
-        let key = vec![KeyColumn { name: locator.into(), numeric: true, locator: true }];
+        let key = vec![KeyColumn { name: locator.into(), numeric: true, hex: false, locator: true }];
         return Ok((key, Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
     }
     if batch_size.is_some() {
@@ -643,6 +649,65 @@ fn batching(
         )));
     }
     Ok((Vec::new(), None))
+}
+
+/// `columns` of `table` as a key to walk it by (see `batching`).
+pub fn key_columns(table: &crate::schema::Table, columns: &[String]) -> Vec<KeyColumn> {
+    columns
+        .iter()
+        .map(|c| KeyColumn {
+            name: c.clone(),
+            numeric: table.columns.get(c).is_some_and(|col| is_integer(&col.ty)),
+            hex: false,
+            locator: false,
+        })
+        .collect()
+}
+
+/// The key a batched change filling `filled` walks a table by: its primary key as the database
+/// has it now (`current`), whose columns hold values already, if the plan keeps those columns;
+/// else the wanted one (`desired`), if its columns exist now and do not include `filled`. Each
+/// column is written back as the type it has after the plan's DDL (which runs first). Empty:
+/// nothing to walk by, or a key column the engine cannot walk (see `SqlWriter::key_repr`); the
+/// change then falls back to `SqlWriter::walk_key`'s choice.
+pub fn walk_key<D: SqlWriter + ?Sized>(
+    dialect: &D,
+    current: Option<&crate::schema::Table>,
+    desired: Option<&crate::schema::Table>,
+    filled: &[&str],
+) -> Vec<KeyColumn> {
+    let usable = |t: &crate::schema::Table, other: Option<&crate::schema::Table>| {
+        let pk = t.primary_key.as_ref()?;
+        let ok = pk
+            .columns
+            .iter()
+            .all(|c| !filled.contains(&c.as_str()) && other.is_none_or(|o| o.columns.contains_key(c)));
+        ok.then(|| pk.columns.clone())
+    };
+    let Some(names) =
+        current.and_then(|t| usable(t, desired)).or_else(|| desired.and_then(|t| usable(t, current)))
+    else {
+        return Vec::new();
+    };
+    let typed = |c: &str| {
+        desired
+            .and_then(|t| t.columns.get(c))
+            .or_else(|| current.and_then(|t| t.columns.get(c)))
+            .map(|col| &col.ty)
+    };
+    names
+        .iter()
+        .map(|c| {
+            let repr = dialect.key_repr(typed(c)?)?;
+            Some(KeyColumn {
+                name: c.clone(),
+                numeric: repr == KeyRepr::Number,
+                hex: repr == KeyRepr::Hex,
+                locator: false,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 fn is_integer(ty: &LogicalType) -> bool {
@@ -665,19 +730,25 @@ fn key_expr<D: SqlWriter + ?Sized>(d: &D, key: &[KeyColumn]) -> String {
 
 /// A key read back from the database as a SQL value.
 pub fn key_literal<D: SqlWriter + ?Sized>(d: &D, key: &[KeyColumn], values: &[String]) -> String {
-    let lits: Vec<String> = key
-        .iter()
+    let lits = key_literals(d, key, values);
+    if lits.len() == 1 { lits[0].clone() } else { format!("({})", lits.join(", ")) }
+}
+
+/// A key read back from the database, as one SQL value per column.
+pub fn key_literals<D: SqlWriter + ?Sized>(d: &D, key: &[KeyColumn], values: &[String]) -> Vec<String> {
+    key.iter()
         .zip(values)
         .map(|(k, v)| {
             let integer = v.strip_prefix('-').unwrap_or(v);
-            if k.numeric && !integer.is_empty() && integer.bytes().all(|b| b.is_ascii_digit()) {
+            if k.hex && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                d.hex_literal(v)
+            } else if k.numeric && !integer.is_empty() && integer.bytes().all(|b| b.is_ascii_digit()) {
                 v.clone()
             } else {
                 d.quote_literal(v)
             }
         })
-        .collect();
-    if lits.len() == 1 { lits[0].clone() } else { format!("({})", lits.join(", ")) }
+        .collect()
 }
 
 fn conditions(parts: Vec<String>) -> String {
@@ -925,6 +996,7 @@ pub fn run(
                     outcome.batches = r.batches;
                     outcome.resumed_after = Some(r.batches);
                 }
+                let label = format!("step {}", step.name);
                 loop {
                     let after = last.as_ref().map(|l| key_literal(db.dialect(), key, l));
                     let select =
@@ -973,9 +1045,20 @@ pub fn run(
                     outcome.rows += changed;
                     outcome.batches += 1;
                     last = Some(end);
-                    if (found.len() as u64) < u64::from(limit) {
+                    let more = found.len() as u64 >= u64::from(limit);
+                    crate::batching::report_progress(&crate::batching::BatchProgress {
+                        label: &label,
+                        batches: outcome.batches,
+                        changed: outcome.rows,
+                        scanned: None,
+                        total: None,
+                        done: !more,
+                    });
+                    if !more {
                         break;
                     }
+                    // Each batch commits with its progress: a pause leaves room for replicas.
+                    crate::batching::sleep_between(true);
                 }
                 let (rows, batches) = (outcome.rows, outcome.batches);
                 let done = |_| record(RecordStatus::Done, rows, batches, None);
@@ -990,6 +1073,76 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Plain;
+
+    impl SqlWriter for Plain {
+        fn render_type(&self, ty: &LogicalType) -> String {
+            ty.to_string()
+        }
+    }
+
+    /// Refuses enum keys, as MySQL does.
+    struct NoEnumKeys;
+
+    impl SqlWriter for NoEnumKeys {
+        fn render_type(&self, ty: &LogicalType) -> String {
+            ty.to_string()
+        }
+        fn key_repr(&self, ty: &LogicalType) -> Option<KeyRepr> {
+            if matches!(ty, LogicalType::Enum { .. }) { None } else { Plain.key_repr(ty) }
+        }
+    }
+
+    fn table(columns: &[(&str, LogicalType)], pk: &[&str]) -> crate::schema::Table {
+        let mut t = crate::schema::Table::new("t");
+        for (name, ty) in columns {
+            t.columns.insert(name.to_string(), crate::schema::Column::new(*name, ty.clone()));
+        }
+        t.primary_key =
+            Some(crate::schema::PrimaryKey { columns: pk.iter().map(|c| c.to_string()).collect() });
+        t
+    }
+
+    fn names(key: &[KeyColumn]) -> Vec<(&str, bool, bool)> {
+        key.iter().map(|k| (k.name.as_str(), k.numeric, k.hex)).collect()
+    }
+
+    #[test]
+    fn walk_key_choice() {
+        let int = LogicalType::Int { bits: 64 };
+        let text = LogicalType::Text;
+        // The current key, typed as after the plan's DDL (int -> text in the same plan).
+        let now = table(&[("id", int.clone()), ("c", text.clone())], &["id"]);
+        let want = table(&[("id", text.clone()), ("c", text.clone())], &["id"]);
+        assert_eq!(names(&walk_key(&Plain, Some(&now), Some(&want), &["c"])), [("id", false, false)]);
+        // A key the change fills is not walked by; the current one is.
+        let moved = table(&[("id", int.clone()), ("id2", int.clone())], &["id2"]);
+        let before = table(&[("id", int.clone())], &["id"]);
+        assert_eq!(names(&walk_key(&Plain, Some(&before), Some(&moved), &["id2"])), [("id", true, false)]);
+        // The current key's columns go: the wanted one, unless it is the one being filled.
+        let now = table(&[("old", int.clone()), ("id2", int.clone())], &["old"]);
+        let want = table(&[("id2", int.clone())], &["id2"]);
+        assert_eq!(names(&walk_key(&Plain, Some(&now), Some(&want), &[])), [("id2", true, false)]);
+        assert!(walk_key(&Plain, Some(&now), Some(&want), &["id2"]).is_empty());
+        // Binary keys read back as hex; a key the engine cannot walk: none.
+        let bin = table(&[("k", LogicalType::Bytes)], &["k"]);
+        assert_eq!(names(&walk_key(&Plain, Some(&bin), Some(&bin), &[])), [("k", false, true)]);
+        let e = table(&[("k", LogicalType::Enum { name: "e".into() }), ("id", int)], &["k", "id"]);
+        assert_eq!(walk_key(&Plain, Some(&e), Some(&e), &[]).len(), 2);
+        assert!(walk_key(&NoEnumKeys, Some(&e), Some(&e), &[]).is_empty());
+    }
+
+    #[test]
+    fn key_literals_by_kind() {
+        let key = [
+            KeyColumn { name: "a".into(), numeric: true, hex: false, locator: false },
+            KeyColumn { name: "b".into(), numeric: false, hex: true, locator: false },
+            KeyColumn { name: "c".into(), numeric: false, hex: false, locator: false },
+        ];
+        let values = ["-12".to_string(), "F7FF".to_string(), "o'b".to_string()];
+        assert_eq!(key_literals(&Plain, &key, &values), ["-12", "X'F7FF'", "'o''b'"]);
+    }
 
     fn step(name: &str, after: &[&str]) -> DataStep {
         DataStep {

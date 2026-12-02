@@ -339,79 +339,67 @@ impl SqlWriter for MysqlDialect {
 
     /// MySQL can't `UPDATE ... WHERE key IN (SELECT ... FROM same table LIMIT n)`, but it can
     /// limit a single-table update directly.
-    fn backfill(
+    fn batched_update_unkeyed(
         &self,
+        label: String,
         table: &str,
-        column: &str,
-        source: &BackfillSource,
-        _key: &[String],
-        batch_size: u32,
-    ) -> Statement {
-        let value = match source {
-            BackfillSource::Column(c) => self.quote_ident(c),
-            BackfillSource::Sql(s) => format!("({s})"),
-        };
-        let col = self.quote_ident(column);
-        let t = self.quote_ident(table);
-        let pending = format!("{col} IS NULL AND {value} IS NOT NULL");
-        Statement {
-            sql: format!("UPDATE {t} SET {col} = {value} WHERE {pending} LIMIT {batch_size}"),
-            transactional: false,
-            kind: StepKind::Batched { pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")) },
-            locks: Vec::new(),
-        }
-    }
-
-    /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n` (the subqueries read the other
-    /// table, which MySQL allows).
-    fn copy_into_existing(
-        &self,
-        link: &ruin_core::TableLink,
+        set: &str,
         pending: &str,
-        matching: &str,
-        batch_size: u32,
-    ) -> String {
-        let q = |c: &str| self.quote_ident(c);
-        let (from, to) = (q(&link.from), q(&link.to));
-        let sets: Vec<String> = link
-            .columns
-            .iter()
-            .map(|(f, t)| {
-                format!(
-                    "{to}.{0} = coalesce({to}.{0}, (SELECT _s.{1} FROM {from} AS _s WHERE {matching}))",
-                    q(t),
-                    q(f)
-                )
-            })
-            .collect();
-        format!(
-            "UPDATE {to} SET {} WHERE EXISTS (SELECT 1 FROM {from} AS _s WHERE {matching} AND {pending}) LIMIT {batch_size}",
-            sets.join(", "),
-        )
-    }
-
-    /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n`.
-    fn rewrite_value(
-        &self,
-        table: &str,
-        column: &str,
-        from: &str,
-        to: &str,
-        _key: &[String],
         batch_size: u32,
     ) -> Statement {
-        let col = self.quote_ident(column);
         let t = self.quote_ident(table);
-        let pending = format!("{col} = {}", self.quote_literal(from));
         Statement {
-            sql: format!(
-                "UPDATE {t} SET {col} = {} WHERE {pending} LIMIT {batch_size}",
-                self.quote_literal(to)
-            ),
+            sql: format!("UPDATE {t} SET {set} WHERE {pending} LIMIT {batch_size}"),
             transactional: false,
-            kind: StepKind::Batched { pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")) },
+            kind: StepKind::Batched {
+                label,
+                pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")),
+            },
             locks: Vec::new(),
         }
+    }
+
+    /// `BINARY`/`VARBINARY`/`BLOB` keys are walked as hex. `ENUM` and `SET` keys are not walked:
+    /// MySQL orders them by their index but compares them with a string as text, so a walk would
+    /// skip rows. Nor are `FLOAT`/`DOUBLE` keys: a value read back as text need not compare equal
+    /// to the stored one, so the walk could stall on it.
+    fn key_repr(&self, ty: &LogicalType) -> Option<ruin_core::steps::KeyRepr> {
+        use ruin_core::steps::KeyRepr;
+        match ty {
+            LogicalType::Int { .. } => Some(KeyRepr::Number),
+            LogicalType::Bytes => Some(KeyRepr::Hex),
+            // An approximate value can read back as text MySQL does not compare equal to it.
+            LogicalType::Enum { .. } | LogicalType::Float { .. } => None,
+            LogicalType::Native(native) => {
+                let base = split_type_name(&native.to_ascii_lowercase()).0;
+                let base = base.split_whitespace().next().unwrap_or_default().to_string();
+                match lookup_alias(ALIASES, &base) {
+                    _ if base == "enum" || base == "set" => None,
+                    Some(ruin_core::types::Family::Real | ruin_core::types::Family::Double) => None,
+                    Some(ruin_core::types::Family::Bytes) => Some(KeyRepr::Hex),
+                    Some(
+                        ruin_core::types::Family::SmallInt
+                        | ruin_core::types::Family::Int
+                        | ruin_core::types::Family::BigInt,
+                    ) => Some(KeyRepr::Number),
+                    _ => Some(KeyRepr::Text),
+                }
+            }
+            _ => Some(KeyRepr::Text),
+        }
+    }
+
+    /// MySQL gets no range scan from a row value comparison: composite keys are spelled out.
+    fn row_value_ranges(&self) -> bool {
+        false
+    }
+
+    /// InnoDB's sampled row count.
+    fn estimate_rows(&self, table: &str) -> Option<String> {
+        Some(format!(
+            "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {}",
+            self.quote_literal(table)
+        ))
     }
 }
 
