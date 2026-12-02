@@ -329,27 +329,47 @@ pub type Requires = BTreeMap<String, Vec<(String, Stage)>>;
 /// Requirements `stages` does not meet, as messages: a feature past off whose required feature
 /// is short of the required stage.
 pub fn unmet_requirements(stages: &Stages, requires: &Requires) -> Vec<String> {
-    let at = |f: &str| stages.get(f).copied().unwrap_or(Stage::Off);
+    requirement_violations(&Stages::new(), stages, requires, false)
+}
+
+/// Requirements `after` does not meet that moving from `before` causes or deepens: the feature
+/// requiring moved forward, or the one required moved backward. (With `moves_only` false, every
+/// unmet requirement.) A move that leaves an existing violation as it was, or narrows it (setting
+/// the requiring feature back towards off), is not one, so a set of files that already has
+/// features out of order can still be put right.
+pub fn requirement_violations(
+    before: &Stages,
+    after: &Stages,
+    requires: &Requires,
+    moves_only: bool,
+) -> Vec<String> {
+    let at = |stages: &Stages, f: &str| stages.get(f).copied().unwrap_or(Stage::Off);
     let mut out = Vec::new();
     for (feature, needs) in requires {
-        let stage = at(feature);
+        let stage = at(after, feature);
         if stage == Stage::Off {
             continue;
         }
         for (other, needed) in needs {
-            if at(other) < *needed {
-                out.push(format!(
-                    "feature {feature} is at {stage}, but it requires {other} at {needed} or later, and {other} is \
-                     at {}: move {other} to {needed} first (or {feature} back to off)",
-                    at(other)
-                ));
+            let have = at(after, other);
+            if have >= *needed {
+                continue;
             }
+            let caused = stage > at(before, feature) || have < at(before, other);
+            if moves_only && !caused {
+                continue;
+            }
+            out.push(format!(
+                "feature {feature} would be at {stage}, but it requires {other} at {needed} or later, and {other} \
+                 would be at {have}: move {other} to {needed} first (or {feature} back to off)"
+            ));
         }
     }
     out
 }
 
-/// The requirements keeping `feature` from leaving off at `stages`, as `f.contract`.
+/// The requirements `feature` does not have met at `stages`, as `f.contract`: what keeps it at
+/// off, or, past off, what it is out of order with.
 pub fn blocked_by(feature: &str, stages: &Stages, requires: &Requires) -> Vec<String> {
     let at = |f: &str| stages.get(f).copied().unwrap_or(Stage::Off);
     requires
@@ -361,33 +381,47 @@ pub fn blocked_by(feature: &str, stages: &Stages, requires: &Requires) -> Vec<St
         .collect()
 }
 
-/// Checks each feature's move from its recorded stage to its target. Allowed: staying put, one
-/// step forward, and rolling back (from expand or migrate, to off or from migrate to expand)
-/// where the feature's sync keeps every write of the new app version where the old one reads it
-/// (see [`Stage::app_versions`]): every pair synced both ways, or an enum rename going to off.
-/// Anything else needs `allow_skip`, except on an empty database, where there is nothing to
-/// migrate or lose.
-pub fn transitions<'a>(
-    recorded: &Stages,
-    target: &'a Stages,
-    pairs: &[Pair],
-    database_empty: bool,
-    allow_skip: bool,
-) -> Result<Vec<Transition<'a>>> {
+/// Why [`transitions`] refuses a move, so callers can gate each kind with its own flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Forward by more than one stage.
+    Skip,
+    /// Backward where the feature's sync would lose the new app version's writes.
+    LossyRollback,
+    /// Backward from contract, where the old structures are gone.
+    FromContract,
+    /// The move breaks a `requires` (never overridable: put the features in order).
+    Requirement,
+}
+
+/// One refused move, with the message to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub feature: String,
+    pub kind: Refusal,
+    pub message: String,
+}
+
+/// Every reason the moves from `recorded` to `target` are refused (see [`transitions`]), before
+/// any flag allows them. The messages name `--allow-skip` as the override for the kinds it lifts.
+pub fn refusals(recorded: &Stages, target: &Stages, pairs: &[Pair], requires: &Requires) -> Vec<Refused> {
     let mut out = Vec::new();
     for (feature, &to) in target {
         let from = recorded.get(feature).copied().unwrap_or(Stage::Off);
         if from == to {
             continue;
         }
-        if to < from && !allow_skip && !database_empty {
-            if from == Stage::Contract {
-                return Err(Error::Schema(format!(
+        let refuse = |kind, message| Refused { feature: feature.clone(), kind, message };
+        if to < from && from == Stage::Contract {
+            out.push(refuse(
+                Refusal::FromContract,
+                format!(
                     "feature {feature}: cannot move backwards from contract to {to}: the old structures were \
                      removed at contract, so going back would recreate them empty. Set {feature} back to \
                      \"contract\", or pass --allow-skip to force it"
-                )));
-            }
+                ),
+            ));
+        } else if to < from {
             let lossy: Vec<&Pair> =
                 pairs.iter().filter(|p| p.feature == *feature && !p.keeps_writes(from, to)).collect();
             if !lossy.is_empty() {
@@ -399,25 +433,63 @@ pub fn transitions<'a>(
                      \"bidirectional\"), so the old structures lack them and a rollback drops them"
                 };
                 let lossy: Vec<&str> = lossy.iter().map(|p| p.what.as_str()).collect();
-                return Err(Error::Schema(format!(
-                    "feature {feature}: rolling back from {from} to {to} would lose writes: {}: {why}. A rollback \
-                     is safe when every pair is synced both ways (sync = \"bidirectional\"). Set {feature} back \
-                     to \"{from}\", or pass --allow-skip to roll back anyway",
-                    lossy.join(", ")
-                )));
+                out.push(refuse(
+                    Refusal::LossyRollback,
+                    format!(
+                        "feature {feature}: rolling back from {from} to {to} would lose writes: {}: {why}. A \
+                         rollback is safe when every pair is synced both ways (sync = \"bidirectional\"). Set \
+                         {feature} back to \"{from}\", or pass --allow-skip to roll back anyway",
+                        lossy.join(", ")
+                    ),
+                ));
             }
-        } else if to > from && from.next() != Some(to) && !allow_skip && !database_empty {
-            return Err(Error::Schema(format!(
-                "feature {feature}: cannot move from {from} to {to} in one apply. Stages advance one at a \
-                 time (off -> expand -> migrate -> contract) so each step stays compatible with the app \
-                 versions running. Pass --walk to apply each stage in turn now (as successive applies \
-                 would: each stage's backfills, data steps and checks), or --allow-skip to jump straight \
-                 to {to} (skipping the data steps of the stages in between)"
-            )));
+        } else if from.next() != Some(to) {
+            out.push(refuse(
+                Refusal::Skip,
+                format!(
+                    "feature {feature}: cannot move from {from} to {to} in one apply. Stages advance one at a \
+                     time (off -> expand -> migrate -> contract) so each step stays compatible with the app \
+                     versions running. Pass --walk to apply each stage in turn now (as successive applies \
+                     would: each stage's backfills, data steps and checks), or --allow-skip to jump straight \
+                     to {to} (skipping the data steps of the stages in between)"
+                ),
+            ));
         }
-        out.push(Transition { feature, from, to });
     }
-    Ok(out)
+    for message in requirement_violations(recorded, target, requires, true) {
+        let feature = message.split_whitespace().nth(1).unwrap_or_default().to_string();
+        out.push(Refused { feature, kind: Refusal::Requirement, message });
+    }
+    out
+}
+
+/// Checks each feature's move from its recorded stage to its target. Allowed: staying put, one
+/// step forward, and rolling back (from expand or migrate, to off or from migrate to expand)
+/// where the feature's sync keeps every write of the new app version where the old one reads it
+/// (see [`Stage::app_versions`]): every pair synced both ways, or an enum rename going to off.
+/// Skips and other rollbacks need `allow_skip`, except on an empty database, where there is
+/// nothing to migrate or lose. A move breaking a `requires` is always refused.
+pub fn transitions<'a>(
+    recorded: &Stages,
+    target: &'a Stages,
+    pairs: &[Pair],
+    requires: &Requires,
+    database_empty: bool,
+    allow_skip: bool,
+) -> Result<Vec<Transition<'a>>> {
+    let lifted = |kind: Refusal| kind != Refusal::Requirement && (allow_skip || database_empty);
+    if let Some(r) = refusals(recorded, target, pairs, requires).into_iter().find(|r| !lifted(r.kind)) {
+        return Err(Error::Schema(r.message));
+    }
+    Ok(target
+        .iter()
+        .map(|(feature, &to)| Transition {
+            feature: feature.as_str(),
+            from: recorded.get(feature).copied().unwrap_or(Stage::Off),
+            to,
+        })
+        .filter(|t| t.from != t.to)
+        .collect())
 }
 
 /// The stage targets to apply in turn to bring `recorded` to `target` one stage at a time, when
@@ -665,11 +737,22 @@ mod tests {
     #[test]
     fn one_step_at_a_time() {
         let recorded = stages(&[("f", Stage::Expand)]);
-        assert!(transitions(&recorded, &stages(&[("f", Stage::Migrate)]), &[], false, false).is_ok());
-        assert!(transitions(&recorded, &stages(&[("f", Stage::Off)]), &[], false, false).is_ok());
-        let err = transitions(&recorded, &stages(&[("f", Stage::Contract)]), &[], false, false).unwrap_err();
+        assert!(
+            transitions(&recorded, &stages(&[("f", Stage::Migrate)]), &[], &Requires::new(), false, false)
+                .is_ok()
+        );
+        assert!(
+            transitions(&recorded, &stages(&[("f", Stage::Off)]), &[], &Requires::new(), false, false)
+                .is_ok()
+        );
+        let err =
+            transitions(&recorded, &stages(&[("f", Stage::Contract)]), &[], &Requires::new(), false, false)
+                .unwrap_err();
         assert!(err.to_string().contains("cannot move from expand to contract"), "{err}");
-        assert!(transitions(&recorded, &stages(&[("f", Stage::Contract)]), &[], false, true).is_ok());
+        assert!(
+            transitions(&recorded, &stages(&[("f", Stage::Contract)]), &[], &Requires::new(), false, true)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -690,7 +773,7 @@ mod tests {
             ]
         );
         for pair in std::iter::once(&recorded).chain(&steps).collect::<Vec<_>>().windows(2) {
-            assert!(transitions(pair[0], pair[1], &[], false, false).is_ok());
+            assert!(transitions(pair[0], pair[1], &[], &Requires::new(), false, false).is_ok());
         }
         // A feature not recorded at all starts from off.
         let steps = walk(&Stages::new(), &stages(&[("f", Stage::Migrate)]), &Requires::new()).unwrap();
@@ -700,7 +783,9 @@ mod tests {
         let steps =
             walk(&recorded, &stages(&[("f", Stage::Contract), ("g", Stage::Expand)]), &Requires::new());
         assert_eq!(steps.unwrap()[0], stages(&[("f", Stage::Expand), ("g", Stage::Expand)]));
-        let err = transitions(&recorded, &stages(&[("f", Stage::Migrate)]), &[], false, false).unwrap_err();
+        let err =
+            transitions(&recorded, &stages(&[("f", Stage::Migrate)]), &[], &Requires::new(), false, false)
+                .unwrap_err();
         assert!(err.to_string().contains("--walk"), "{err}");
     }
 
@@ -715,7 +800,8 @@ mod tests {
         let none = [pair("f", PairSync::None)];
         let rewrite = [pair("f", PairSync::Rewrite)];
         let back = |from: Stage, to: Stage, pairs: &[Pair]| {
-            transitions(&stages(&[("f", from)]), &stages(&[("f", to)]), pairs, false, false).map(|_| ())
+            transitions(&stages(&[("f", from)]), &stages(&[("f", to)]), pairs, &Requires::new(), false, false)
+                .map(|_| ())
         };
         // Bidirectional sync keeps the old structures current: back from expand or migrate.
         for (from, to) in
@@ -739,8 +825,14 @@ mod tests {
         assert!(err.contains("roll back to off instead"), "{err}");
         // Forced, or on an empty database.
         let off = stages(&[("f", Stage::Off)]);
-        assert!(transitions(&stages(&[("f", Stage::Migrate)]), &off, &none, false, true).is_ok());
-        assert!(transitions(&stages(&[("f", Stage::Migrate)]), &off, &none, true, false).is_ok());
+        assert!(
+            transitions(&stages(&[("f", Stage::Migrate)]), &off, &none, &Requires::new(), false, true)
+                .is_ok()
+        );
+        assert!(
+            transitions(&stages(&[("f", Stage::Migrate)]), &off, &none, &Requires::new(), true, false)
+                .is_ok()
+        );
         // Never back from contract.
         let err = back(Stage::Contract, Stage::Migrate, &both).unwrap_err();
         assert!(err.to_string().contains("removed at contract"), "{err}");
@@ -777,6 +869,29 @@ mod tests {
         for s in &steps {
             assert!(unmet_requirements(s, &requires).is_empty());
         }
+        // Moves are refused when they break a requirement, whatever the flags; moves that leave an
+        // existing violation alone or narrow it are not, so out-of-order files can be put right.
+        let out_of_order = stages(&[("f", Stage::Expand), ("g", Stage::Expand)]);
+        let go = |target: &[(&str, Stage)], skip: bool| {
+            transitions(&out_of_order, &stages(target), &[], &requires, false, skip).map(|_| ())
+        };
+        assert!(go(&[("f", Stage::Expand), ("g", Stage::Off)], false).is_ok());
+        assert!(go(&[("f", Stage::Migrate), ("g", Stage::Expand)], false).is_ok());
+        assert!(go(&[("f", Stage::Expand), ("g", Stage::Expand)], false).is_ok());
+        let err = go(&[("f", Stage::Expand), ("g", Stage::Migrate)], true).unwrap_err().to_string();
+        assert!(err.contains("requires f at contract"), "{err}");
+        let by_migrate: Requires = [("g".to_string(), vec![("f".to_string(), Stage::Migrate)])].into();
+        let refused = refusals(
+            &stages(&[("f", Stage::Migrate), ("g", Stage::Expand)]),
+            &stages(&[("f", Stage::Expand), ("g", Stage::Expand)]),
+            &[],
+            &by_migrate,
+        );
+        assert_eq!(
+            refused.iter().map(|r| (r.feature.as_str(), r.kind)).collect::<Vec<_>>(),
+            [("g", Refusal::Requirement)]
+        );
+
         // No order gets there when the target itself does not meet them.
         let bad = stages(&[("f", Stage::Migrate), ("g", Stage::Migrate)]);
         assert_eq!(walk(&Stages::new(), &bad, &requires), None);
@@ -842,8 +957,8 @@ mod tests {
     #[test]
     fn unrecorded_features_start_off_and_empty_databases_may_skip() {
         let target = stages(&[("f", Stage::Contract)]);
-        assert!(transitions(&Stages::new(), &target, &[], false, false).is_err());
-        assert!(transitions(&Stages::new(), &target, &[], true, false).is_ok());
+        assert!(transitions(&Stages::new(), &target, &[], &Requires::new(), false, false).is_err());
+        assert!(transitions(&Stages::new(), &target, &[], &Requires::new(), true, false).is_ok());
     }
 
     #[test]

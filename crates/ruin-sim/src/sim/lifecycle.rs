@@ -372,6 +372,7 @@ impl Sim<'_> {
             &recorded,
             &loaded.stages,
             &loaded.pairs,
+            &loaded.requires,
             current.tables.is_empty(),
             false,
         )
@@ -402,8 +403,10 @@ impl Sim<'_> {
         let recorded = ruin_core::state::read_feature_stages(self.db)
             .unwrap_or_else(|e| fail(self.round, "read stages", e.to_string()));
         let target_stages = self.stages_at(target);
-        let pairs = self.load_at(&m.src, &target_stages, &m.change).pairs;
-        if lifecycle::transitions(&recorded, &target_stages, &pairs, false, false).is_ok() {
+        let loaded = self.load_at(&m.src, &target_stages, &m.change);
+        if lifecycle::transitions(&recorded, &target_stages, &loaded.pairs, &loaded.requires, false, false)
+            .is_ok()
+        {
             fail(
                 self.round,
                 "stages move one at a time",
@@ -418,14 +421,10 @@ impl Sim<'_> {
         let m = self.migration.as_ref().expect("a migration");
         let recorded = ruin_core::state::read_feature_stages(self.db)
             .unwrap_or_else(|e| fail(self.round, "read stages", e.to_string()));
-        let steps =
-            lifecycle::walk(&recorded, &self.stages_at(target), &Default::default()).unwrap_or_else(|| {
-                fail(
-                    self.round,
-                    "a walk is planned",
-                    format!("{}: {} -> {target}", m.change.describe(), m.stage),
-                )
-            });
+        let requires = self.load_at(&m.src, &self.stages_at(target), &m.change).requires;
+        let steps = lifecycle::walk(&recorded, &self.stages_at(target), &requires).unwrap_or_else(|| {
+            fail(self.round, "a walk is planned", format!("{}: {} -> {target}", m.change.describe(), m.stage))
+        });
         let feature = m.feature.clone();
         for step in steps {
             self.stage_apply(step[&feature], "walk");

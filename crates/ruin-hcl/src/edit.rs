@@ -177,22 +177,34 @@ pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result
 
 /// Removes `feature` from another feature's `requires` list (and the list, once empty).
 fn drop_requirement(body: &mut Body, feature: &str) {
-    use hcl_edit::expr::{Array, Expression};
+    use hcl_edit::expr::Expression;
     let Some(attr) = body.get_attribute("requires") else { return };
     let Expression::Array(items) = &attr.value else { return };
-    let keep: Vec<Expression> =
-        items.iter().filter(|item| !refers_to(&item.to_string(), feature)).cloned().collect();
-    if keep.len() == items.len() {
+    // Compared as parsed, so comments around an entry don't hide it.
+    let names = |item: &Expression| {
+        crate::features::requirement(&hcl::Expression::from(item.clone()), "").ok().map(|(name, _)| name)
+    };
+    let mut array = items.clone();
+    let mut i = 0;
+    while i < array.len() {
+        if names(array.get(i).expect("in range")).as_deref() != Some(feature) {
+            i += 1;
+            continue;
+        }
+        // An entry's line comes from the one after it (`a, # about b` puts the comment before
+        // b): the next entry takes the removed one's place and leading whitespace.
+        let removed = array.remove(i);
+        let prefix = removed.decor().prefix().cloned();
+        if let (Some(next), Some(prefix)) = (array.get_mut(i), prefix) {
+            next.decor_mut().set_prefix(prefix);
+        }
+    }
+    if array.len() == items.len() {
         return;
     }
-    if keep.is_empty() {
+    if array.is_empty() {
         body.remove_attribute("requires");
         return;
-    }
-    let mut array = Array::new();
-    for mut item in keep {
-        item.decor_mut().clear();
-        array.push(item);
     }
     if let Some(mut attr) = body.get_attribute_mut("requires") {
         *attr.value_mut() = Expression::Array(array);
@@ -764,7 +776,10 @@ enum "account_status" {
 feature "h" { lifecycle = true }
 feature "g" {
   lifecycle = true
-  requires  = [feature.f.contract, feature.h.migrate]
+  requires  = [
+    feature.f.contract, # the rename first
+    feature.h.migrate,  # and h's copy
+  ]
 }
 feature "k" {
   lifecycle = true
@@ -772,7 +787,10 @@ feature "k" {
 }
 "#;
         let (out, _) = finish_feature(src, "f", &FinishInputs::default()).unwrap();
-        assert!(out.contains("requires  = [feature.h.migrate]"), "{out}");
+        assert!(
+            !out.contains("feature.f.contract") && out.contains("feature.h.migrate,  # and h's copy"),
+            "{out}"
+        );
         assert!(out.contains("feature \"k\" {\n  lifecycle = true\n}"), "{out}");
         crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
     }

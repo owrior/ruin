@@ -125,6 +125,9 @@ checks, references to existing parents, now and then a bigint too big for an int
 - `ruin-sim loop --runs N [--jobs J]`: random seeds in parallel with a progress bar; failures
   print with their replay command and are appended to `ruin-sim-failures.log`.
   `--seeds-from <log>` reruns a log's seeds; `--stop-on-failure` stops at the first.
+  A seed still running after `--seed-timeout` seconds (default 300) is a failure too (a hang,
+  such as a batched step that never finishes): reported with its replay command, and the loop
+  exits without waiting for it.
 - `--url <admin url>` (or `RUIN_SIM_URL`) runs on Postgres or MySQL: each seed creates its own
   database, dropped unless the seed fails (then kept, and named in the report).
   `scripts/sim-server.sh postgres 17 -- loop --runs 100` starts the server in Docker and runs

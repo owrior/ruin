@@ -144,7 +144,7 @@ pub trait SqlWriter {
                 "UPDATE {t} SET {col} = {value} WHERE {target} IN (SELECT {cols} FROM {t} WHERE {pending} LIMIT {batch_size})"
             ),
             transactional: false,
-            kind: StepKind::Batched,
+            kind: StepKind::Batched { pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")) },
             locks: Vec::new(),
         }
     }
@@ -181,7 +181,7 @@ pub trait SqlWriter {
         } else {
             self.copy_into_parent(link, &any_value("_s", |c| &c.0), &matching("_s", &to), batch_size)
         };
-        Statement { sql, transactional: false, kind: StepKind::Batched, locks: Vec::new() }
+        Statement { sql, transactional: false, kind: StepKind::Batched { pending: None }, locks: Vec::new() }
     }
 
     /// The `UPDATE` of [`SqlWriter::copy_across`] into a parent table: batched by its key, like a
@@ -242,7 +242,7 @@ pub trait SqlWriter {
                 "UPDATE {t} SET {set} WHERE {target} IN (SELECT {cols} FROM {t} WHERE {pending} LIMIT {batch_size})"
             ),
             transactional: false,
-            kind: StepKind::Batched,
+            kind: StepKind::Batched { pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")) },
             locks: Vec::new(),
         }
     }

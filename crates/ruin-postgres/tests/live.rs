@@ -741,7 +741,7 @@ fn declared_locks_match_pg_locks() {
             match step.kind {
                 StepKind::Data { .. } => continue,
                 // Batches, and what can't run in a transaction block: run as the plan would.
-                StepKind::Batched => {
+                StepKind::Batched { .. } => {
                     db.execute(&alone).unwrap();
                     continue;
                 }

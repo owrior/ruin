@@ -357,15 +357,18 @@ configured stage against that record:
 
 A rollback (expand → off, migrate → expand, migrate → off) brings the old app version back, so it
 is safe only if every write the new version made is where the old one reads it. That depends on
-how each of the feature's *pairs* (a `replaces` or `from { backfill }` column and its source, a
-column moving to another table, an enum value and its new name) is kept in step, not on the
-stage:
+how each of the feature's *pairs* is kept in step, not on the stage. A pair is a structure the
+feature retires together with what replaces it: a `replaces` or `from { backfill }` column whose
+source the same feature removes (`until`, or derived by `replaces`), a column moving to another
+table, an enum value and its new name. A column derived from one that stays (`backfill =
+sql("lower(email)")` with `email` kept) is no pair: the old version keeps writing `email`, so a
+rollback loses nothing.
 
 | Pair synced | expand → off | migrate → expand | migrate → off |
 |---|---|---|---|
 | `"bidirectional"` | allowed | allowed | allowed |
 | `"forward"` or `"none"` | refused | refused | refused |
-| enum value rename | allowed (rows rewritten back) | refused (rows say the new value) | allowed (rows rewritten back) |
+| enum value rename | allowed (rows rewritten back) | refused (rows say the new value) | allowed (trigger dropped, then rows rewritten back) |
 
 - With `"forward"` or `"none"`, rows the new version writes from expand on exist only in the new
   structures, so even expand → off would lose them (the old column of those rows is NULL or
@@ -378,6 +381,13 @@ stage:
   and dropping it is DATA LOSS, so the rollback needs `--allow-destructive=<feature>`.
 - Back from contract is always refused (the old structures are gone), unless `--allow-skip`.
 - Data steps that ran are not undone by a rollback.
+- `ruin_core::lifecycle::refusals` says why each move is refused (`Skip`, `LossyRollback`,
+  `FromContract`, `Requirement`), so the CLI can gate each kind with its own flag;
+  `ruin features --live` uses it to say whether applying a setting rolls back or is refused.
+- Batched steps (backfills, value rewrites) guard against never finishing: once more rows have
+  changed than were pending (twice over, plus slack), the pending rows are counted again, and the
+  apply fails if their number has not fallen (a trigger undoing each batch, as the enum rename's
+  did on a rollback from migrate before it was ordered first).
 - A move is recorded even when it needs no DDL (say, rolling back a `tighten`, whose column is
   nullable until contract anyway).
 - Saved plans record the stages they were made against and go stale if those change.
@@ -461,27 +471,35 @@ feature "email_trim" {
 }
 ```
 
-- `email_trim` may leave off only once `email_rename` is at contract (or the stage named). Every
-  load checks it against the environment's stages, so `validate`, `plan`, `apply`, `feature
-  advance` and `feature set` refuse an environment that has the features out of order, naming the
-  requirement (`feature set` before it writes ruin.toml). A rollback of `email_rename` below the
-  stage while `email_trim` is past off is refused the same way.
+- `email_trim` may leave off only once `email_rename` is at contract (or the stage named). A move
+  that breaks this is refused whatever the flags: `email_trim` moving forward while
+  `email_rename` is short of the stage, or `email_rename` rolling back below it while
+  `email_trim` is past off (`plan`/`apply` against the recorded stages; `feature advance` and
+  `feature set` before they write ruin.toml).
+- Files already out of order (a `requires` added while both features were at expand, say) still
+  load: moves that leave the violation as it was or narrow it (advancing `email_rename`, setting
+  `email_trim` back to off) go ahead, so the state can be put right. `validate` reports it as an
+  error, and so does a load that fails because of it (a feature ahead of one it requires may name
+  columns the other has not added).
 - `--walk` holds a feature at its stage until the step meets its requirements: walking both to
   contract from off takes `email_rename` through expand and migrate first, then moves it to
   contract and `email_trim` to expand in one step.
-- `ruin features` marks a feature at off whose requirements are not met in an environment:
-  `off (blocked: requires email_rename.contract)`.
+- `ruin features` marks a feature whose requirements are not met in an environment: `off
+  (blocked: requires email_rename.contract)`, or past off `expand (out of order: requires
+  email_rename.contract)`.
 - `requires` names declared lifecycle features other than its own; a cycle is refused, since
   none of its features could ever start.
 
-**Two features touching one column** must be ordered by `requires` (either way, directly or
-through other features); otherwise the load is refused, naming the column and suggesting the
-declaration. Without an order, each environment could run them in either order, and one would
+**Two features touching one column** must be ordered by `requires`, the later one waiting for the
+earlier one's *contract* (directly, or through other features); otherwise the load is refused,
+naming the column and suggesting the declaration. An earlier stage is not enough: with `c
+replaces b` under g requiring only `f.expand`, g's contract would drop `b` while f's new app
+version still uses it. Without an order, each environment could run them in either order, and one would
 find the column shaped by the other's stage: a chained rename (`b replaces a` under f, `c
 replaces b` under g) with g ahead of f failed on the missing `b`.
 
-`tighten` may also sit on a column that `replaces` adds, under the same feature or (ordered)
-another one: its `fill` runs as a second backfill after the copy, for the rows whose old value is
+`tighten` may also sit on a column that `replaces` adds, under the same feature or another one
+waiting for its contract: its `fill` runs as a second backfill after the copy, for the rows whose old value is
 NULL, so the new column can be `NOT NULL` at contract although the old one was not. With
 bidirectional sync the filled value is written back to the old column too.
 

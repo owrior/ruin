@@ -138,6 +138,9 @@ pub(crate) struct Presence {
     /// `tighten` on a column `replaces` adds: its feature, its `fill` (until its contract) and
     /// batch size, a backfill after the column's own.
     pub tighten_fill: Option<(String, Option<BackfillSource>, Option<u32>)>,
+    /// The feature whose `until` (or a sibling's `replaces`) removes this element, whatever the
+    /// stage.
+    pub retired_by: Option<String>,
 }
 
 /// What a `replaces` takes over from.
@@ -257,16 +260,18 @@ impl Features {
             .collect()
     }
 
-    /// Whether `a` requires `b`, directly or through other features.
-    pub(crate) fn orders(&self, a: &str, b: &str) -> bool {
+    /// Whether `a` can leave off only once `b` is at contract: `a` requires `b.contract`, directly
+    /// or through other features (`a` requires `h` at some stage, which requires `b.contract`).
+    /// Requiring an earlier stage of `b` would let both change the same thing at once.
+    pub(crate) fn after_contract_of(&self, a: &str, b: &str) -> bool {
         let mut seen = std::collections::BTreeSet::new();
         let mut todo = vec![a];
         while let Some(f) = todo.pop() {
             if !seen.insert(f) {
                 continue;
             }
-            for (other, _) in self.decls.get(f).map(|d| d.requires.as_slice()).unwrap_or_default() {
-                if other == b {
+            for (other, stage) in self.decls.get(f).map(|d| d.requires.as_slice()).unwrap_or_default() {
+                if other == b && *stage == Stage::Contract {
                     return true;
                 }
                 todo.push(other);
@@ -636,6 +641,7 @@ impl Features {
             absent_by_lifecycle: current >= Stage::Contract,
             relax_not_null: current >= Stage::Expand,
             bound_by: vec![feature.to_string()],
+            retired_by: Some(feature.to_string()),
             ..Presence::default()
         }
     }
@@ -695,6 +701,7 @@ impl Features {
                 p.absent_by_lifecycle = enabled;
             }
             p.relax_not_null |= current >= Stage::Expand;
+            p.retired_by = Some(feature.clone());
             p.bound_by.push(feature);
         }
 
@@ -744,7 +751,7 @@ impl Features {
 }
 
 /// One entry of `requires`: `feature.f.<stage>` or `f.<stage>`; the stage defaults to contract.
-fn requirement(expr: &Expression, ctx: &str) -> Result<(String, Stage)> {
+pub(crate) fn requirement(expr: &Expression, ctx: &str) -> Result<(String, Stage)> {
     let err = || {
         invalid(format!(
             "{ctx}: each `requires` entry must be feature.<name>.<expand|migrate|contract> (e.g. feature.f.contract)"

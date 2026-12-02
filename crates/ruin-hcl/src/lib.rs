@@ -204,15 +204,28 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
             FeatureValue::Flag(_) => None,
         })
         .collect();
-    // Before the tables: a feature ahead of one it requires would fail on what that one has not
-    // added yet, with a less helpful message.
-    if let Some(unmet) = ruin_core::lifecycle::unmet_requirements(&stages, &requires).into_iter().next() {
-        return Err(invalid(unmet));
+    // Features out of the order `requires` declares are not an error here (moves into such a
+    // state are refused when planned, and `validate` reports it), so that commands can still put
+    // them right. But one ahead of a feature it requires may fail on what that one has not added
+    // yet: say why.
+    let unmet = ruin_core::lifecycle::unmet_requirements(&stages, &requires);
+    let resolved = resolve(&bodies, &features, stages, requires);
+    match (resolved, unmet.first()) {
+        (Err(e), Some(unmet)) => Err(invalid(format!("{e}\n(features are out of order here: {unmet})"))),
+        (resolved, _) => resolved,
     }
+}
 
+/// Pass 2 of [`load_sources`]: the schema elements, with the features resolved.
+fn resolve(
+    bodies: &[(&str, Body)],
+    features: &Features,
+    stages: Stages,
+    requires: Requires,
+) -> Result<Loaded> {
     // Pass 2: tables, with disabled elements left out.
     let mut parser = Parser {
-        features: &features,
+        features,
         schema: Schema::default(),
         disabled: BTreeMap::new(),
         lifecycle_absent: BTreeSet::new(),
@@ -227,12 +240,14 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         constraint_names: BTreeMap::new(),
         carried: Vec::new(),
         declared_columns: BTreeSet::new(),
-        moves: scan_moves(&bodies, &features)?,
+        moves: scan_moves(bodies, features)?,
         pairs: Vec::new(),
+        column_pairs: Vec::new(),
+        retired: BTreeSet::new(),
     };
     let mut data_sets = Vec::new();
     let mut grant_blocks = Vec::new();
-    for (file, body) in &bodies {
+    for (file, body) in bodies {
         for block in body.blocks() {
             match block.identifier.as_str() {
                 "feature" => {}
@@ -254,7 +269,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
                 "grant" => grant_blocks.push((*file, block)),
                 "step" => {
                     let step =
-                        steps::parse_block(block, &features).map_err(|e| invalid(format!("{file}: {e}")))?;
+                        steps::parse_block(block, features).map_err(|e| invalid(format!("{file}: {e}")))?;
                     if parser.schema.steps.contains_key(&step.name) {
                         return Err(invalid(format!("{file}: step `{}` declared twice", step.name)));
                     }
@@ -275,8 +290,9 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
     parser.check_disabled_references()?;
     parser.check_backfills()?;
     parser.check_data(data_sets)?;
-    steps::check(&parser.schema, &features)?;
+    steps::check(&parser.schema, features)?;
     parser.check_overlaps()?;
+    parser.settle_pairs();
 
     Ok(Loaded {
         schema: parser.schema,
@@ -380,6 +396,11 @@ struct Parser<'a> {
     moves: Vec<MoveDecl>,
     /// Every old/new pair of a lifecycle feature, at any stage (see `ruin_core::lifecycle::Pair`).
     pairs: Vec<Pair>,
+    /// Same-table column pairs, as (pair, table, source), kept in `pairs` only where the feature
+    /// retires the source (see [`Parser::settle_pairs`]).
+    column_pairs: Vec<(Pair, String, BackfillSource)>,
+    /// Columns a feature removes, as (feature, table, column), at any stage.
+    retired: BTreeSet<(String, String, String)>,
 }
 
 /// `column "new" { replaces { column = table.<from>.column.<old>, feature = f } }` on table `to`:
@@ -741,7 +762,13 @@ impl Parser<'_> {
                     BackfillSource::Column(old) => format!("{name}.{old} -> {name}.{child_name}"),
                     BackfillSource::Sql(expr) => format!("sql({expr}) -> {name}.{child_name}"),
                 };
-                self.pairs.push(Pair { feature: feature.clone(), what, sync: pair_sync(*sync) });
+                let pair = Pair { feature: feature.clone(), what, sync: pair_sync(*sync) };
+                self.column_pairs.push((pair, name.clone(), source.clone()));
+            }
+            if kind == "column"
+                && let Some(feature) = &presence.retired_by
+            {
+                self.retired.insert((feature.clone(), name.clone(), child_name.clone()));
             }
             if kind == "column"
                 && let (Some(old), Some(feature)) = (&presence.copy_of, &presence.from_feature)
@@ -856,6 +883,7 @@ impl Parser<'_> {
         }
         let presence = self.features.until_presence(feature);
         let t = table.name.clone();
+        self.retired.insert((feature.to_string(), t.clone(), old.to_string()));
         self.bind(&presence, Element::Column { table: t.clone(), column: old.to_string() });
         self.column_features.insert(format!("{t}.{old}"), presence.bound_by.clone());
         if !self.admit(&presence, format!("{t}.{old}"), &new.body) {
@@ -1412,9 +1440,31 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// Two lifecycle features touching one column must be ordered by `requires` (either way,
-    /// directly or through others): otherwise each environment could run them in either order,
-    /// and one would find the column shaped by the other's stage.
+    /// Keeps the same-table column pairs whose source the feature itself retires: only then does
+    /// the old app version depend on the source staying current. A column derived from one that
+    /// stays (`backfill = sql("lower(email)")`, `email` kept) loses nothing on a rollback.
+    fn settle_pairs(&mut self) {
+        for (pair, table, source) in std::mem::take(&mut self.column_pairs) {
+            let retired = |column: &str| {
+                self.retired.contains(&(pair.feature.clone(), table.clone(), column.to_string()))
+            };
+            let retires = match &source {
+                BackfillSource::Column(old) => retired(old),
+                BackfillSource::Sql(expr) => expr
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|word| !word.is_empty() && retired(word)),
+            };
+            if retires {
+                self.pairs.push(pair);
+            }
+        }
+    }
+
+    /// Two lifecycle features touching one column must be ordered by `requires`, the later one
+    /// waiting for the earlier one's contract (directly or through others): otherwise each
+    /// environment could run them in either order, or both at once, and one would find the column
+    /// shaped by the other's stage (the later one's contract dropping a column the earlier one's
+    /// new app version still uses, say).
     fn check_overlaps(&self) -> Result<()> {
         let mut by_column: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
         for b in &self.bindings {
@@ -1426,11 +1476,12 @@ impl Parser<'_> {
             let features: Vec<&str> = features.into_iter().collect();
             for (i, a) in features.iter().enumerate() {
                 for b in &features[i + 1..] {
-                    if !self.features.orders(a, b) && !self.features.orders(b, a) {
+                    if !self.features.after_contract_of(a, b) && !self.features.after_contract_of(b, a) {
                         return Err(invalid(format!(
-                            "table {table}, column {column}: lifecycle features {a} and {b} both change it, with no \
-                             order between them. Declare which comes first: add requires = [feature.{a}.contract] to \
-                             feature \"{b}\" (or the other way round)"
+                            "table {table}, column {column}: lifecycle features {a} and {b} both change it, and \
+                             neither waits for the other's contract. Declare which comes first: add requires = \
+                             [feature.{a}.contract] to feature \"{b}\" (or the other way round); an earlier stage \
+                             would let both change the column at once"
                         )));
                     }
                 }
@@ -1831,7 +1882,6 @@ fn check_attrs(body: &Body, ctx: &str, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// An enum's renamed values: `renamed_values = { old = "new" }` (one-shot), or
 /// How a declared sync mode keeps a pair in step.
 fn pair_sync(sync: Option<SyncMode>) -> PairSync {
     match sync {
@@ -1841,6 +1891,7 @@ fn pair_sync(sync: Option<SyncMode>) -> PairSync {
     }
 }
 
+/// An enum's renamed values: `renamed_values = { old = "new" }` (one-shot), or
 /// `rename_values { feature = f, values = { old = "new" }, batch_size = n }` (a lifecycle
 /// change). Old values are object keys, bare or quoted.
 fn enum_renames(body: &Body, ctx: &str, features: &Features) -> Result<Vec<ValueRename>> {
@@ -2882,6 +2933,47 @@ pub(crate) fn is_number_literal(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairs_count_where_the_feature_retires_the_source() {
+        let src = |sync: &str| {
+            format!(
+                r#"feature "f" {{ lifecycle = true }}
+table "users" {{
+  column "id" {{ type = int }}
+  column "email" {{ type = text }}
+  column "old_name" {{
+    type  = text
+    until = f
+  }}
+  column "email_lower" {{
+    type = text
+    from {{
+      feature  = f
+      backfill = sql("lower(email)")
+    }}
+  }}
+  column "name" {{
+    type = text
+    from {{
+      feature  = f
+      backfill = sql("upper(old_name)")
+      {sync}
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+            )
+        };
+        // email stays, so email_lower loses nothing on a rollback; old_name goes with f.
+        let loaded = parse_str_with(&src(""), &FeatureOverrides::new()).unwrap();
+        let what: Vec<&str> = loaded.pairs.iter().map(|p| p.what.as_str()).collect();
+        assert_eq!(what, ["sql(upper(old_name)) -> users.name"]);
+        assert_eq!(loaded.pairs[0].sync, PairSync::None);
+        let loaded = parse_str_with(&src("sync = \"forward\""), &FeatureOverrides::new()).unwrap();
+        assert_eq!(loaded.pairs[0].sync, PairSync::Forward);
+    }
 
     const BLOG: &str = r#"
 table "users" {

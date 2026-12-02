@@ -2079,10 +2079,14 @@ fn features_touching_one_column_need_an_order() {
     let out = ruin(&dir, &["validate"]);
     let err = stderr(&out);
     assert!(
-        err.contains("table t, column b: lifecycle features f and g both change it, with no order"),
+        err.contains("table t, column b: lifecycle features f and g both change it, and neither waits"),
         "{err}"
     );
     assert!(err.contains("requires = [feature.f.contract]"), "{err}");
+    // An earlier stage doesn't order them: g's contract would drop b while f's new app uses it.
+    let early = CHAIN.replace("feature.f.contract", "feature.f.expand");
+    let dir = project("requires-early", toml, &early);
+    assert!(stderr(&ruin(&dir, &["validate"])).contains("neither waits for the other's contract"));
 
     // Cycles and unknown names are refused.
     let cycle = CHAIN.replace(
@@ -2108,12 +2112,16 @@ fn feature_requirements_hold_per_environment() {
     assert!(out.contains("off (blocked: requires f.contract)"), "{out}");
     let out = ruin(&dir, &["feature", "advance", "g", "--auto-approve"]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("it requires f at contract or later, and f is at off"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("it requires f at contract or later, and f would be at off"),
+        "{}",
+        stderr(&out)
+    );
     assert!(!read(dir.join("ruin.toml")).contains("g ="), "ruin.toml untouched");
-    // An environment set out of order fails to load, naming the requirement.
+    // validate reports an environment set out of order, naming the requirement.
     let out = ruin(&dir, &["-e", "prod", "-F", "g=expand", "validate"]);
     assert!(
-        stderr(&out).contains("feature g is at expand, but it requires f at contract"),
+        stderr(&out).contains("feature g would be at expand, but it requires f at contract"),
         "{}",
         stderr(&out)
     );
@@ -2195,4 +2203,43 @@ table "t" {
         );
     std::fs::write(dir.join("schema/s.hcl"), other).unwrap();
     assert!(stderr(&ruin(&dir, &["validate"])).contains("lifecycle features f and h both change it"));
+}
+
+#[test]
+fn requires_added_while_out_of_order_can_be_put_right() {
+    let schema = r#"feature "f" { lifecycle = true }
+feature "g" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "x" {
+    type = text
+    from { feature = f }
+  }
+  column "y" {
+    type = text
+    from { feature = g }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n[env.dev.features]\nf = \"expand\"\ng = \"expand\"\n";
+    let dir = project("requires-late", toml, schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    // g is declared to need f's contract only now, with both at expand.
+    let ordered = schema.replace(
+        "feature \"g\" { lifecycle = true }",
+        "feature \"g\" {\n  lifecycle = true\n  requires  = [feature.f.contract]\n}",
+    );
+    std::fs::write(dir.join("schema/s.hcl"), ordered).unwrap();
+
+    // Nothing locks up: the state is shown and reported, and what doesn't make it worse runs.
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("expand (out of order: requires f.contract)"), "{out}");
+    assert!(stderr(&ruin(&dir, &["validate"])).contains("features out of order in dev"));
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+    let out = ruin(&dir, &["feature", "advance", "g", "--auto-approve"]);
+    assert!(stderr(&out).contains("requires f at contract"), "{}", stderr(&out));
+    ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    ok(&dir, &["feature", "set", "g", "off", "--auto-approve", "--allow-destructive=g"]);
+    ok(&dir, &["validate"]);
 }

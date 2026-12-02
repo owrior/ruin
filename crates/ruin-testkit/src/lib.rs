@@ -347,8 +347,14 @@ pub fn plan_stage_with(
     let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stage}: {e}"));
     let current = current_state(db)?;
     let recorded = read_feature_stages(db)?;
-    let transitions =
-        lifecycle::transitions(&recorded, &loaded.stages, &loaded.pairs, current.tables.is_empty(), false)?;
+    let transitions = lifecycle::transitions(
+        &recorded,
+        &loaded.stages,
+        &loaded.pairs,
+        &loaded.requires,
+        current.tables.is_empty(),
+        false,
+    )?;
     let options = PlanOptions {
         backfills: lifecycle::due_backfills(&transitions, &loaded.backfills).into_iter().cloned().collect(),
         verifications: lifecycle::due_verifications(&transitions, &loaded.schema, &loaded.bindings),
@@ -701,8 +707,8 @@ pub fn enum_rename_lifecycle(db: &mut dyn Database) -> String {
     out
 }
 
-/// Rolling an enum value rename back from expand to off moves rows the new app version wrote with
-/// the new value back to the old one, before the type stops admitting it.
+/// Rolling an enum value rename back to off (from expand or migrate) moves rows saying the new
+/// value back to the old one, before the type stops admitting it.
 pub fn enum_rename_rolls_back(db: &mut dyn Database) {
     let stage = |db: &mut dyn Database, s| apply_stage(db, ENUM_RENAME, "status_rename", s).unwrap().0;
     stage(db, Stage::Off);
@@ -719,6 +725,29 @@ pub fn enum_rename_rolls_back(db: &mut dyn Database) {
     let status = db.query_scalar("SELECT status FROM accounts WHERE id = 2").unwrap();
     assert_eq!(status.as_deref(), Some("active"));
     assert!(db.execute_script("INSERT INTO accounts (id, status) VALUES (3, 'enabled')").is_err());
+
+    // From migrate: every row says the new value and the trigger translates the old one. Back to
+    // expand is refused (the old version may run there and can't read the rows); back to off
+    // drops the trigger first, so the rewrite to the old value sticks.
+    stage(db, Stage::Expand);
+    stage(db, Stage::Migrate);
+    db.execute_script("INSERT INTO accounts (id, status) VALUES (3, 'active')").unwrap();
+    let err = plan_stage(db, ENUM_RENAME, "status_rename", Stage::Expand).unwrap_err().to_string();
+    assert!(err.contains("roll back to off instead"), "{err}");
+    let back = stage(db, Stage::Off);
+    let order: Vec<&str> = back
+        .logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::DropSync { .. } => Some("drop sync"),
+            LogicalOp::RewriteValues { back: true, .. } => Some("rewrite back"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["drop sync", "rewrite back"], "{}", back.logical.explain());
+    let active = db.query_scalar("SELECT count(*) FROM accounts WHERE status = 'active'").unwrap();
+    assert_eq!(active.as_deref(), Some("3"));
+    assert!(current_state(db).unwrap().syncs.is_empty());
 }
 
 /// A table split: users.bio and users.avatar move to user_profiles, keyed one to one by users'

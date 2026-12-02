@@ -727,8 +727,8 @@ What each stage does:
   Needs `--allow-destructive=email_rename` (approves only this feature's drops).
 
 Rollbacks (`ruin feature set f off`, or `expand` from migrate) follow the sync mode, not the
-stage: allowed when every pair of the feature (`replaces`/`from { backfill }` column, moved
-column) is `sync = "bidirectional"` (the default for plain-copy `replaces` and moves), refused
+stage: allowed when every pair of the feature (`replaces`/`from { backfill }` column whose source
+the same feature removes, moved column) is `sync = "bidirectional"` (the default for plain-copy `replaces` and moves), refused
 when one is `"forward"` or `"none"` (the new version's writes exist only in the new column; the
 error names the pairs, `--allow-skip` forces it). An enum value rename may roll back to off from
 expand or migrate (rows rewritten back), not migrate -> expand. Features without pairs (`tighten`,
@@ -737,10 +737,13 @@ columns on the way back still needs `--allow-destructive=<feature>`.
 
 **Feature dependencies:** `requires = [feature.f.contract]` in `feature "g"` (next to
 `lifecycle = true`; the stage defaults to contract): g may leave off only once f is there, in each environment. Load
-(validate/plan/apply/advance/set) refuses an environment with g ahead of f; `--walk` moves f
-first; `ruin features` shows `off (blocked: requires f.contract)`. Two lifecycle features
-touching the same column (a chained rename `b replaces a` under f then `c replaces b` under g, or
-a `tighten` under g on f's column) are refused unless `requires` orders them. Cycles are refused.
+A move breaking it is refused (plan/apply, `feature advance`/`set`), whatever the flags; files
+already out of order still load, so moves that don't make it worse (advance f, set g off) put it
+right, and `validate` reports it. `--walk` moves f first; `ruin features` shows `off (blocked:
+requires f.contract)` or `expand (out of order: ...)`. Two lifecycle features touching the same
+column (a chained rename `b replaces a` under f then `c replaces b` under g, or a `tighten` under
+g on f's column) are refused unless the later requires the earlier at **contract**. Cycles are
+refused.
 
 `tighten` can sit on a column `replaces` adds (same feature, or an ordered other one): its
 `fill` runs after the copy, for rows whose old value is NULL, so the new column can be NOT NULL.

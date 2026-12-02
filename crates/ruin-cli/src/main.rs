@@ -1006,6 +1006,7 @@ fn plan_options(
         &recorded,
         &desired.stages,
         &desired.pairs,
+        &desired.requires,
         current.tables.is_empty(),
         allow_skip,
     )?;
@@ -1696,6 +1697,12 @@ fn main() -> Result<()> {
             }
             print_features(&desired.features);
             print_warnings(&desired);
+            // Features out of the order `requires` declares (allowed to load, so that they can
+            // be put right, but wrong).
+            let unmet = lifecycle::unmet_requirements(&desired.stages, &desired.requires);
+            if !unmet.is_empty() {
+                bail!("features out of order in {}:\n  - {}", cli.env_name(), unmet.join("\n  - "));
+            }
             // Every lifecycle feature must be able to reach contract (e.g. views switchable).
             for (feature, value) in &desired.features {
                 if matches!(value, FeatureValue::Stage(s) if *s < Stage::Contract) {
@@ -2279,9 +2286,12 @@ struct FeatureTable {
     disposable: Vec<(String, Source)>,
     /// Only some environments are shown (`-e`): no "ready to finish" verdicts.
     partial: bool,
-    /// (feature, env index) -> the requirements keeping a feature at off from starting there
-    /// (`f.contract`).
-    blocked: BTreeMap<(String, usize), Vec<String>>,
+    /// (feature, env index) -> its stage there and its unmet requirements (`f.contract`): what
+    /// keeps it at off, or, past off, what it is out of order with.
+    blocked: BTreeMap<(String, usize), (Stage, Vec<String>)>,
+    /// With --live, (feature, env index) -> why applying the setting to the database would be
+    /// refused, by the transition rules.
+    refused: BTreeMap<(String, usize), lifecycle::Refusal>,
 }
 
 /// Rows of cells, left-aligned in columns.
@@ -2314,6 +2324,7 @@ impl FeatureTable {
         let mut local = std::collections::BTreeSet::new();
         let mut disposable = Vec::new();
         let mut blocked = BTreeMap::new();
+        let mut refused = BTreeMap::new();
         for (i, (env_name, env)) in selected().enumerate() {
             let overrides = config_feature_values(&env.effective_features(), env_name)?;
             for feature in overrides.keys() {
@@ -2331,10 +2342,10 @@ impl FeatureTable {
                 let row = rows.entry(feature.clone()).or_insert_with(|| (lifecycle, Vec::new()));
                 row.1.resize(i, *value);
                 row.1.push(*value);
-                if *value == FeatureValue::Stage(Stage::Off) {
+                if let FeatureValue::Stage(stage) = value {
                     let waits = lifecycle::blocked_by(feature, &loaded.stages, &loaded.requires);
                     if !waits.is_empty() {
-                        blocked.insert((feature.clone(), i), waits);
+                        blocked.insert((feature.clone(), i), (*stage, waits));
                     }
                 }
             }
@@ -2348,6 +2359,10 @@ impl FeatureTable {
                 });
                 match read {
                     Ok((stages, claim, rows, cells)) => {
+                        for r in lifecycle::refusals(&stages, &loaded.stages, &loaded.pairs, &loaded.requires)
+                        {
+                            refused.entry((r.feature, i)).or_insert(r.kind);
+                        }
                         recorded.push(Some(stages));
                         claims.push(Ok(claim));
                         published.push(rows);
@@ -2384,6 +2399,7 @@ impl FeatureTable {
             disposable,
             partial: only.is_some(),
             blocked,
+            refused,
         })
     }
 
@@ -2455,15 +2471,25 @@ impl FeatureTable {
                 if self.local.contains(&(feature.clone(), i)) {
                     cell.push_str(" (local)");
                 }
-                if let Some(waits) = self.blocked.get(&(feature.clone(), i)) {
-                    cell.push_str(&format!(" (blocked: requires {})", waits.join(", ")));
+                match self.blocked.get(&(feature.clone(), i)) {
+                    Some((Stage::Off, waits)) => {
+                        cell.push_str(&format!(" (blocked: requires {})", waits.join(", ")))
+                    }
+                    Some((_, waits)) => {
+                        cell.push_str(&format!(" (out of order: requires {})", waits.join(", ")))
+                    }
+                    None => {}
                 }
                 match (&self.recorded, value) {
                     (Some(recorded), _) if recorded[i].is_none() => cell.push_str(" (db unreachable)"),
                     (Some(recorded), FeatureValue::Stage(want)) => {
                         let stages = recorded[i].as_ref().expect("reachable");
                         let have = stages.get(feature).copied().unwrap_or(Stage::Off);
-                        cell.push_str(&stage_gap(*want, have));
+                        cell.push_str(&stage_gap(
+                            *want,
+                            have,
+                            self.refused.get(&(feature.clone(), i)).copied(),
+                        ));
                     }
                     (Some(_), FeatureValue::Flag(_)) => match self.published[i].get(feature) {
                         None => cell.push_str(" (db: no row yet: apply pending)"),
@@ -2749,16 +2775,21 @@ fn file_name(path: &Path) -> String {
 
 /// How a database's recorded stage differs from the configured one, for `ruin features --live`
 /// (empty when they agree).
-fn stage_gap(want: Stage, have: Stage) -> String {
+fn stage_gap(want: Stage, have: Stage, refused: Option<lifecycle::Refusal>) -> String {
+    use lifecycle::Refusal;
     use std::cmp::Ordering;
-    match have.cmp(&want) {
-        Ordering::Equal => String::new(),
-        Ordering::Less if have.next() == Some(want) => format!(" (db at {have}: apply pending)"),
-        Ordering::Less => format!(" (db at {have}: more than one stage behind)"),
-        Ordering::Greater if have == Stage::Expand && want == Stage::Off => {
-            format!(" (db at {have}: apply rolls back)")
+    match (have.cmp(&want), refused) {
+        (Ordering::Equal, _) => String::new(),
+        (_, Some(Refusal::Requirement)) => {
+            format!(" (db at {have}: apply refused: a feature it requires is behind)")
         }
-        Ordering::Greater => format!(" (db at {have}: ahead of this setting)"),
+        (Ordering::Less, Some(Refusal::Skip)) => format!(" (db at {have}: more than one stage behind)"),
+        (Ordering::Less, _) => format!(" (db at {have}: apply pending)"),
+        (Ordering::Greater, None) => format!(" (db at {have}: apply rolls back)"),
+        (Ordering::Greater, Some(Refusal::LossyRollback)) => {
+            format!(" (db at {have}: rollback refused: it would lose writes)")
+        }
+        (Ordering::Greater, Some(_)) => format!(" (db at {have}: ahead of this setting)"),
     }
 }
 
@@ -2856,7 +2887,13 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, local: bool, flags: &
     {
         let mut stages = desired.stages.clone();
         stages.insert(name.to_string(), stage);
-        if let Some(unmet) = lifecycle::unmet_requirements(&stages, &desired.requires).into_iter().next() {
+        // Only what this move breaks: one that leaves features out of order as they were, or
+        // puts them right, goes ahead.
+        if let Some(unmet) =
+            lifecycle::requirement_violations(&desired.stages, &stages, &desired.requires, true)
+                .into_iter()
+                .next()
+        {
             bail!("{unmet} (in {env})");
         }
         println!("App versions at {stage}: {}.\n", stage.app_versions());
