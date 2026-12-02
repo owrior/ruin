@@ -2915,17 +2915,23 @@ step "dedupe" {{
     assert!(matches!(step_status(&plan, "dedupe"), ruin_core::steps::Status::Waiting(_)), "{:?}", plan.steps);
     assert!(step_record(db, "dedupe").is_none());
 
-    // The key goes on, but the step leaves a duplicate: the key fails, and the step is pending
-    // again rather than done.
+    // The key goes on, but the step leaves a duplicate: the key fails, and the step is reopened
+    // rather than done; the next plan says it runs again.
     assert!(plan_and_apply(db, &load(&schema(true, half))).is_err());
     let rec = step_record(db, "dedupe").expect("recorded");
-    assert_eq!(rec.status, ruin_core::steps::RecordStatus::Running);
+    assert_eq!(rec.status, ruin_core::steps::RecordStatus::Reopened);
     db.execute_script("UPDATE users SET email = 'a' WHERE id = 2").unwrap();
     let full = "UPDATE users SET email = NULL WHERE id IN (2, 4)";
     let current = current_state_for(db, &load(&schema(true, full))).unwrap();
     let plan =
         ruin_core::plan(&current, &load(&schema(true, full)), db.dialect(), &PlanOptions::default()).unwrap();
-    assert_eq!(step_status(&plan, "dedupe"), ruin_core::steps::Status::Pending);
+    assert_eq!(step_status(&plan, "dedupe"), ruin_core::steps::Status::Rerun);
+    let run = position(&plan, |op| matches!(op, LogicalOp::RunStep { rerun: true, .. }));
+    assert!(
+        plan.logical.nodes[run].hazards.iter().any(|h| h.to_string().contains("runs again")),
+        "{}",
+        plan.logical.explain()
+    );
     apply(db, &plan).unwrap();
     assert_eq!(count(db, "SELECT count(*) FROM users WHERE email IS NULL"), "2");
     assert_eq!(step_record(db, "dedupe").map(|r| r.status), Some(ruin_core::steps::RecordStatus::Done));
@@ -2971,6 +2977,80 @@ step "fill_lower" {
     );
     assert!(added < run && run < key, "{}", plan.logical.explain());
     assert_eq!(count(db, "SELECT email_lower FROM users WHERE id = 3"), "b");
+}
+
+/// A step ahead of a constraint is reopened only when that constraint fails: a failure on
+/// another change of the plan leaves it done (running `cents * 100` twice would not be
+/// harmless). What the plan does that the constraint doesn't need goes after the step, in one
+/// transaction with the constraint where the engine has transactional DDL, so it rolls back too.
+/// A `sql` step mentioning a column the plan adds only later is pointed out.
+pub fn before_steps_keep_the_plan_together(db: &mut dyn Database) {
+    let load = |src: &str| ruin_hcl::parse_str(src).unwrap();
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    db.execute_script("CREATE TABLE p (id INT PRIMARY KEY, cents INT, sku VARCHAR(20))").unwrap();
+    db.execute_script("INSERT INTO p (id, cents, sku) VALUES (1, 5, 'x'), (2, 7, 'x')").unwrap();
+    let schema = |extra: &str| {
+        format!(
+            r#"
+table "p" {{
+  column "id" {{ type = int }}
+  column "cents" {{ type = int }}
+  column "sku" {{ type = varchar(20) }}
+  column "note" {{ type = varchar(20) }}
+  primary_key {{ columns = [column.id] }}
+  check "p_cents_min" {{ expr = "cents >= 100" }}
+  unique "p_sku_key" {{ columns = [column.sku] }}
+}}
+table "other" {{
+  column "id" {{ type = int }}
+  primary_key {{ columns = [column.id] }}
+}}
+step "to_cents" {{
+  sql    = "UPDATE p SET cents = cents * 100{extra}"
+  before = [check.p_cents_min]
+}}
+"#
+        )
+    };
+    let desired = load(&schema(""));
+    let current = current_state_for(db, &desired).unwrap();
+    let plan = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(plan.notes.iter().any(|n| n.contains("commits in parts")), "{:?}", plan.notes);
+    assert!(apply(db, &plan).is_err(), "the duplicate sku fails the key");
+    assert_eq!(step_record(db, "to_cents").map(|r| r.status), Some(ruin_core::steps::RecordStatus::Done));
+    assert_eq!(value(db, "SELECT cents FROM p WHERE id = 1"), "500");
+    if db.dialect().capabilities().transactional_ddl {
+        // `other` and `p.note` went after the step, with the key, and rolled back with it.
+        assert!(!db.has_table("other").unwrap());
+    }
+
+    db.execute_script("UPDATE p SET sku = 'y' WHERE id = 2").unwrap();
+    let plan = plan_and_apply(db, &desired).unwrap();
+    assert!(
+        !plan.logical.ops().any(|op| matches!(op, LogicalOp::RunStep { .. })),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(value(db, "SELECT cents FROM p WHERE id = 1"), "500");
+
+    // A step mentioning a column added after it is pointed out.
+    let later = schema("")
+        .replace("cents * 100", "cents")
+        .replace("step \"to_cents\"", "step \"fill\"")
+        .replace("column \"note\" {", "column \"label\" { type = varchar(20) }\n  column \"note\" {");
+    let later = later
+        .replace(
+            "check \"p_cents_min\" { expr = \"cents >= 100\" }",
+            "check \"p_label\" { expr = \"label IS NULL OR label <> ''\" }",
+        )
+        .replace("before = [check.p_cents_min]", "before = [check.p_label]")
+        .replace("UPDATE p SET cents = cents", "UPDATE p SET label = 'a'");
+    let desired = load(&later);
+    let current = current_state_for(db, &desired).unwrap();
+    let plan = ruin_core::plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    if db.dialect().name() == "sqlite" {
+        assert!(plan.notes.iter().any(|n| n.contains("its SQL mentions p.label")), "{:?}", plan.notes);
+    }
 }
 
 const STEP_LIFECYCLE: &str = r#"
@@ -3955,6 +4035,13 @@ macro_rules! fixture_tests {
         fn before_steps_wait_and_retry() {
             let mut db = $db;
             $crate::before_steps_wait_and_retry(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn before_steps_keep_the_plan_together() {
+            let mut db = $db;
+            $crate::before_steps_keep_the_plan_together(&mut *db);
         }
 
         #[test]

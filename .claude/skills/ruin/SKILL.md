@@ -441,10 +441,13 @@ step "receipts_reissued" {                # verify only: the app does the work
   clean-up and constraint in one apply (a short window remains: the step commits on its own),
   the pre-check reports it as "Checked when applied". Otherwise (new table, constraint already
   there) it runs after the DDL, as usual. **It waits** while the database lacks all its
-  constraints and the plan adds none (key gated off by a flag or a later stage). If the DDL
-  after it fails it goes back to pending and runs again next apply. A `set` step's columns must
-  exist before the constraint (SQLite: add the column in an earlier apply).
-- **Once:** a recorded step never runs again. Editing it afterwards prints a warning ("changed
+  constraints and the plan adds none (key gated off by a flag or a later stage). Only what the
+  constraint needs runs before it (that part commits first); the rest goes after, with the
+  constraint. If its own constraint then fails, the step is **reopened** and runs again next
+  apply (`! runs again`), over rows it already changed: make before-steps safe to run twice.
+  A `set` step's columns must exist before the constraint (SQLite: add the column in an earlier
+  apply).
+- **Once:** a recorded step never runs again (except a reopened before-step, above). Editing it afterwards prints a warning ("changed
   after it ran ... give it a new name to run the new SQL"); to run new SQL, add a new step.
 - **verify** (one boolean; on Postgres a real boolean): checked after a `sql`/`set` step runs (false
   = apply fails, step not recorded; a `sql` step is rolled back). For a step at a lifecycle stage

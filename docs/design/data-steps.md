@@ -91,7 +91,9 @@ step "dedupe_emails" {
 
 Each step that runs is recorded per database in `_ruin_meta` under `step:<name>`: a fingerprint
 of its definition, when it started and finished, rows changed, batches, and (while a batched
-step is in progress) the key of the last committed batch. **A recorded step never runs again.**
+step is in progress) the key of the last committed batch. **A recorded step never runs again**,
+with one exception: a step ahead of a constraint that then failed to go in is reopened and runs
+again (see [Before the schema changes](#before-the-schema-changes)).
 
 The fingerprint covers what the step does: its SQL, or its table, assignments and `where`. Not
 its description, `after`, `feature`, `batch_size` or `verify`, which can change after it ran
@@ -122,8 +124,13 @@ the database recorded, and the step's record (`ruin_core::steps::status`):
   run in this plan) waits.
 - **Before the schema changes.** A step whose `before` names a constraint or index that the
   plan adds to a table that already exists runs ahead of it: just before the operation that
-  adds it (after the columns it needs), with the plan's statements split there. Its SQL sees
-  the tables as the plan has left them up to that point. This is the dedupe-then-unique case:
+  adds it, with the plan's statements split there. Only what that operation needs (the
+  columns of the constraint, say), the checks guarding the plan and the steps it runs after
+  stay ahead of the step; everything else in the plan moves after the operation, into one
+  transaction with it where DDL is transactional (SQLite, Postgres), so a failing constraint
+  rolls the rest back too. What stays ahead commits first: the plan notes that it commits in
+  parts there, and the step's line says so. Its SQL sees the tables as the plan has left them
+  up to that point (a `sql` step mentioning a column the plan adds only later gets a note). This is the dedupe-then-unique case:
   one apply. The step commits on its own (a batched `set` batch by batch), so there is a short
   window between the clean-up and the key in which a duplicate can still arrive; the key then
   fails and the apply stops. The constraint pre-check (`ruin plan`'s "Constraint pre-checks")
@@ -134,8 +141,13 @@ the database recorded, and the step's record (`ruin_core::steps::status`):
     names and the plan adds none of them (a key gated off by `enabled`, or by a later lifecycle
     stage), the step waits rather than running and being recorded: a clean-up run long before
     its key would let duplicates back in.
-  - If the schema changes after it fail, the step goes back to pending, so the next apply runs
-    it again before them (its earlier changes stay).
+  - **Reopened when its constraint fails.** If the changes after it fail on a constraint the
+    step prepares (the engine's error names it, or for a SQLite unique key its columns), the
+    step's record becomes `reopened`, and the next apply runs it again before the constraint,
+    over the rows its first run changed: plans show `! runs again: ...`, and `ruin features
+    --live` says `pending (runs again)`. A failure anywhere else leaves it done. So **write
+    before-steps to be safe to run twice** (a clean-up that finds nothing the second time, not
+    `cents = cents * 100`).
   - A `set` step must update columns that exist at that point: on SQLite, a table rebuild that
     adds the column and the constraint in one go is refused (apply the column first).
   - It cannot be `after` a step that runs later in the same plan (an error naming both).
@@ -192,9 +204,9 @@ UPDATE "accounts" SET "owner_id" = (...) WHERE "id" > :after AND "id" <= :last A
 | each `set` batch + progress | own transaction | own transaction | own transaction |
 
 Steps run after the plan's own transaction(s) commit. A step ahead of the schema changes splits
-the plan: the statements before it commit, the step runs in its own transaction(s), then the
-rest. If the rest fails, the step's record goes back to pending (its data changes stay), and the
-next apply runs it again before retrying the changes. A failing step fails the apply and leaves
+the plan: the statements before it (what its constraint needs) commit, the step runs in its own
+transaction(s), then the rest. If the rest fails on the step's constraint, the step is reopened
+(its data changes stay) and the next apply runs it again before retrying the changes. A failing step fails the apply and leaves
 the lifecycle stages unrecorded, so the next apply makes the same move again: schema changes are
 already done, backfills only fill what is missing, finished steps are skipped, and the failed
 one runs (or resumes).

@@ -178,6 +178,9 @@ pub enum RecordStatus {
     /// Some batches committed; the next apply resumes after `last_key`.
     Running,
     Done,
+    /// Ran ahead of the schema changes, which then failed on the constraint it prepared (see
+    /// [`reopen`]): the next apply runs it again, over the rows it already changed.
+    Reopened,
 }
 
 /// Identifies what a step does: its SQL, or its table, assignments and filter. Not its
@@ -265,6 +268,9 @@ pub enum Status {
     Resume { batches: u64, rows: u64 },
     /// Interrupted, and its definition changed since: this apply starts it over.
     Restart,
+    /// Ran ahead of a constraint that then failed to go in: this apply runs it again, and what
+    /// the first run changed is still changed.
+    Rerun,
     /// A verify-only step checked by this apply, done once it holds.
     Check,
     /// A verify-only step at its stage: checked when the feature leaves it.
@@ -284,7 +290,10 @@ pub enum Status {
 impl Status {
     /// Whether this apply runs or checks the step.
     pub fn is_due(&self) -> bool {
-        matches!(self, Status::Pending | Status::Resume { .. } | Status::Restart | Status::Check)
+        matches!(
+            self,
+            Status::Pending | Status::Resume { .. } | Status::Restart | Status::Rerun | Status::Check
+        )
     }
 }
 
@@ -307,6 +316,10 @@ impl fmt::Display for Status {
                 write!(f, "interrupted after batch {batches} ({rows} rows): the next apply resumes it")
             }
             Status::Restart => f.write_str("interrupted, and changed since: the next apply starts it over"),
+            Status::Rerun => f.write_str(
+                "reopened: ran before a constraint that then failed to go in; the next apply runs it again, \
+                 over the rows its first run changed",
+            ),
             Status::Check => f.write_str("pending: the next apply checks its verify"),
             Status::AwaitingGate => {
                 f.write_str("waiting for its verify, checked when the feature leaves its stage")
@@ -385,6 +398,7 @@ fn status(
         };
     }
     let running = record.filter(|r| r.status == RecordStatus::Running);
+    let reopened = record.is_some_and(|r| r.status == RecordStatus::Reopened);
     let mut at_stage = false;
     match &step.when {
         None => {}
@@ -406,6 +420,11 @@ fn status(
                 if have == *stage {
                     return match (&step.action, running) {
                         (Action::Verify, _) => Status::Check,
+                        _ if reopened => Status::Blocked(format!(
+                            "{feature} cannot leave {stage}: step {} ran, but the constraint it prepares failed to go \
+                             in, so it runs again. Apply at {stage} again first",
+                            step.name
+                        )),
                         (_, Some(_)) => Status::Blocked(format!(
                             "{feature} cannot leave {stage}: step {} was interrupted. Apply at {stage} again to \
                              finish it first",
@@ -439,8 +458,7 @@ fn status(
     match (&step.action, running) {
         (Action::Verify, _) if at_stage => Status::AwaitingGate,
         (Action::Verify, _) => Status::Check,
-        // Reopened (see `reopen`): nothing to resume from, it runs again from the start.
-        (_, Some(rec)) if rec.last_key.is_none() && rec.batches == 0 => Status::Pending,
+        _ if reopened => Status::Rerun,
         (_, Some(rec)) if rec.fingerprint == fingerprint(step) => {
             Status::Resume { batches: rec.batches, rows: rec.rows }
         }
@@ -518,7 +536,7 @@ pub fn plan(
                 completes: true,
                 description: step.description.clone(),
             }),
-            Status::Pending | Status::Resume { .. } | Status::Restart => {
+            Status::Pending | Status::Resume { .. } | Status::Restart | Status::Rerun => {
                 let deletes = match &step.action {
                     Action::Sql { sql } => deletes_data(sql),
                     _ => None,
@@ -569,7 +587,15 @@ pub fn plan(
                     Status::Resume { batches, rows } => Some((*batches, *rows)),
                     _ => None,
                 };
-                out.runs.push(LogicalOp::RunStep { step: step.clone(), key, batch_size, resume, before_ddl });
+                let rerun = state.status == Status::Rerun;
+                out.runs.push(LogicalOp::RunStep {
+                    step: step.clone(),
+                    key,
+                    batch_size,
+                    resume,
+                    before_ddl,
+                    rerun,
+                });
             }
             _ => {}
         }
@@ -794,12 +820,13 @@ pub fn read_records(db: &mut dyn Database) -> Result<BTreeMap<String, StepRecord
         .collect()
 }
 
-/// Puts a step that ran ahead of the schema changes back to pending (keeping what it did): the
-/// changes it prepared failed, so the next apply runs it again before them rather than skipping
-/// it as done. Its rows stay changed; a clean-up step finds less to do the second time.
+/// Reopens a step that ran ahead of the schema changes when the constraint it prepared then
+/// failed to go in: the next apply runs it again before the constraint rather than skipping it
+/// as done. Its rows stay changed, so the step must be safe to run twice (a clean-up finds less
+/// to do the second time); plans say so (`! runs again`).
 pub fn reopen(db: &mut dyn Database, step: &str) -> Result<()> {
     let Some(mut record) = read_records(db)?.remove(step) else { return Ok(()) };
-    record.status = RecordStatus::Running;
+    record.status = RecordStatus::Reopened;
     record.finished_at = None;
     record.last_key = None;
     record.rows = 0;

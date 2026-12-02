@@ -395,6 +395,13 @@ pub fn plan(
                 step.name
             )));
         };
+        // Only what that operation needs (and the checks guarding the plan, and the steps this
+        // one runs after) stays ahead of the step; everything else moves after the operation, so
+        // the part of the plan before the step, which commits on its own, is as small as it can be.
+        let at = keep_only_prerequisites(&mut logical, at, |n| match &n.op {
+            LogicalOp::RunStep { step: s, .. } => step.after.contains(&s.name),
+            op => is_check(op),
+        });
         // The step must still come after the steps its `after` names.
         if let Some(late_dep) = logical.nodes[at..].iter().find_map(|n| match &n.op {
             LogicalOp::RunStep { step: s, .. } if step.after.contains(&s.name) => Some(s.name.clone()),
@@ -407,7 +414,13 @@ pub fn plan(
                 logical.nodes[at].op.headline()
             )));
         }
-        check_step_before(step, &logical, at, &current_n)?;
+        notes.extend(check_step_before(step, &logical, at, &current_n)?);
+        notes.push(format!(
+            "step {} runs just before `{}`: what the plan does before it commits first, so the plan \
+             commits in parts there",
+            step.name,
+            logical.nodes[at].op.headline()
+        ));
         let mut deps: Vec<usize> = logical.nodes[..at]
             .iter()
             .enumerate()
@@ -451,6 +464,13 @@ pub fn plan(
     }
     for node in &mut logical.nodes {
         node.hazards = dialect.hazards(&node.op);
+        if let LogicalOp::RunStep { rerun: true, .. } = &node.op {
+            node.hazards.push(Hazard::WritesData(
+                "runs again: it ran before a constraint that then failed to go in, and that run's changes \
+                 were kept"
+                    .into(),
+            ));
+        }
         node.feature = label(&node.op, &options.bindings)
             .or_else(|| crate::enum_renames::label_dropped_sync(&node.op, &desired_n));
     }
@@ -507,6 +527,59 @@ pub fn plan(
     })
 }
 
+/// Whether an operation only checks the database.
+fn is_check(op: &LogicalOp) -> bool {
+    matches!(
+        op,
+        LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } | LogicalOp::VerifyStep { .. }
+    )
+}
+
+/// Moves every node before `at` that the node at `at` does not (transitively) depend on, and
+/// that `root` does not pick (with what those depend on), to just after it, keeping the order
+/// within each group and renumbering dependencies. Returns the node's new index.
+fn keep_only_prerequisites(
+    logical: &mut LogicalPlan,
+    at: usize,
+    root: impl Fn(&crate::logical::Node) -> bool,
+) -> usize {
+    let mut keep = vec![false; logical.nodes.len()];
+    let mut stack: Vec<usize> = (0..at).filter(|&i| root(&logical.nodes[i])).collect();
+    stack.push(at);
+    while let Some(i) = stack.pop() {
+        if keep[i] {
+            continue;
+        }
+        keep[i] = true;
+        stack.extend(logical.nodes[i].deps.iter().copied().filter(|&d| !keep[d]));
+    }
+    let order: Vec<usize> = (0..=at)
+        .filter(|&i| keep[i])
+        .chain((0..at).filter(|&i| !keep[i]))
+        .chain(at + 1..logical.nodes.len())
+        .collect();
+    let new_at = order.iter().position(|&i| i == at).expect("the node stays");
+    let position: Vec<usize> = {
+        let mut p = vec![0; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            p[old] = new;
+        }
+        p
+    };
+    let mut slots: Vec<Option<crate::logical::Node>> =
+        std::mem::take(&mut logical.nodes).into_iter().map(Some).collect();
+    logical.nodes = order
+        .iter()
+        .map(|&i| {
+            let mut node = slots[i].take().expect("each node once");
+            node.deps = node.deps.iter().map(|&d| position[d]).collect();
+            node.deps.sort_unstable();
+            node
+        })
+        .collect();
+    new_at
+}
+
 /// Every constraint and index name a schema declares, for steps' `before`.
 fn constraint_names(schema: &Schema) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
@@ -528,8 +601,37 @@ fn check_step_before(
     logical: &LogicalPlan,
     at: usize,
     current: &Schema,
-) -> Result<()> {
-    let crate::steps::Action::Set { table, set, .. } = &step.action else { return Ok(()) };
+) -> Result<Option<String>> {
+    // SQL is not parsed: a column it mentions that only that operation or a later one adds is
+    // pointed out.
+    if let crate::steps::Action::Sql { sql } = &step.action {
+        let later: Vec<String> = logical.nodes[at..]
+            .iter()
+            .flat_map(|n| match &n.op {
+                LogicalOp::AddColumn { table, column } => vec![format!("{table}.{}", column.name)],
+                LogicalOp::RebuildTable { from, to } => to
+                    .columns
+                    .keys()
+                    .filter(|c| !from.columns.contains_key(*c))
+                    .map(|c| format!("{}.{c}", to.name))
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .filter(|tc| {
+                crate::optimizer::mentions_identifier(sql, tc.split_once('.').map_or(tc, |(_, c)| c))
+            })
+            .collect();
+        return Ok((!later.is_empty()).then(|| {
+            format!(
+                "step {}: its SQL mentions {}, which the plan adds only with or after `{}`, where the step runs; \
+                 if it reads that column it fails. Apply the column first, then the constraint with the step",
+                step.name,
+                later.join(", "),
+                logical.nodes[at].op.headline()
+            )
+        }));
+    }
+    let crate::steps::Action::Set { table, set, .. } = &step.action else { return Ok(None) };
     let added_before = |column: &str| {
         logical.nodes[..at].iter().any(|n| match &n.op {
             LogicalOp::AddColumn { table: t, column: c } => t == table && c.name == column,
@@ -547,7 +649,7 @@ fn check_step_before(
             logical.nodes[at].op.headline()
         )));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The constraints and indexes the plan adds to tables that already exist, as a step's `before`

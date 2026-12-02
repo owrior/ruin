@@ -442,9 +442,10 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
         db.write_meta(VALUE_RENAMES_KEY, &json)?;
     }
     let mut report = ExecReport::default();
-    // Steps run ahead of the schema changes so far: if a later part fails, they go back to
-    // pending, so the next apply runs them again before the changes they prepare.
-    let mut ran_early: Vec<&str> = Vec::new();
+    // Steps run ahead of the schema changes so far: if a later part fails on the constraint a
+    // step prepares, the step is reopened, so the next apply runs it again before it. A failure
+    // anywhere else leaves it done: it did its job, and running it twice may not be harmless.
+    let mut ran_early: Vec<&crate::steps::DataStep> = Vec::new();
     for (part, then) in &parts {
         let result = (|| -> Result<()> {
             if !part.steps.is_empty() {
@@ -459,13 +460,16 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
             Ok(())
         })();
         if let Err(e) = result {
-            for name in &ran_early {
-                crate::steps::reopen(db, name)?;
+            let message = e.to_string();
+            for step in ran_early.iter().filter(|s| fails_on_prepared(&message, s, plan)) {
+                // The original error is what matters; a reopen that fails too (the connection is
+                // gone) leaves the step done, as without this.
+                let _ = crate::steps::reopen(db, &step.name);
             }
             return Err(e);
         }
         if let Some(LogicalOp::RunStep { step, .. }) = then {
-            ran_early.push(&step.name);
+            ran_early.push(step);
         }
     }
     if started {
@@ -492,6 +496,41 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     let stages = serde_json::to_string(&plan.feature_stages).expect("stages serialize");
     crate::features::write(db, &late, &stages)?;
     Ok(report)
+}
+
+/// Whether an apply error is the failure of a constraint `step` prepares (its `before`): the
+/// engine's message names it (`check constraint "p_cents_min"`, `Duplicate entry ... for key
+/// 'users.users_email_key'`), or, for a unique key on SQLite, its columns (`UNIQUE constraint
+/// failed: users.email`).
+fn fails_on_prepared(message: &str, step: &crate::steps::DataStep, plan: &Plan) -> bool {
+    use crate::logical::LogicalOp;
+    // The engine's own words, not the statement the drivers append (which may name every
+    // constraint of a rebuilt table).
+    let engine = message.split("\n  while running").next().unwrap_or(message);
+    let lower = engine.to_lowercase();
+    step.before.iter().any(|target| {
+        let name = crate::steps::target_name(target);
+        if lower.contains(&name.to_lowercase()) {
+            return true;
+        }
+        // The columns of a unique key or index by that name, as `table.column`.
+        plan.logical.ops().any(|op| {
+            let (table, columns): (&str, Vec<String>) = match op {
+                LogicalOp::AddUnique { table, unique } if unique.name == name => {
+                    (table, unique.columns.clone())
+                }
+                LogicalOp::CreateIndex { table, index, .. } if index.name == name => (table, index.columns()),
+                LogicalOp::RebuildTable { to, .. } => match (to.uniques.get(name), to.indexes.get(name)) {
+                    (Some(u), _) => (&to.name, u.columns.clone()),
+                    (None, Some(i)) => (&to.name, i.columns()),
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            let listed: Vec<String> = columns.iter().map(|c| format!("{table}.{c}").to_lowercase()).collect();
+            !listed.is_empty() && lower.contains(&listed.join(", "))
+        })
+    })
 }
 
 #[cfg(test)]

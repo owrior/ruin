@@ -280,6 +280,10 @@ pub enum LogicalOp {
         /// constraint the step prepares the data for).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         before_ddl: bool,
+        /// Runs again: it ran ahead of a constraint that then failed to go in (see
+        /// `steps::reopen`), and what that run changed is still changed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rerun: bool,
     },
     /// Abort unless a step's `verify` holds: a lifecycle feature leaving the stage the step is
     /// attached to (`gate`), or a verify-only step due now. `completes`: a verify-only step not
@@ -856,10 +860,13 @@ impl LogicalOp {
                     .collect(),
             ),
             LogicalOp::DeleteRow { table, key } => (format!("row {}", row_label(table, key)), Vec::new()),
-            LogicalOp::RunStep { step, key, batch_size, resume, before_ddl } => {
+            LogicalOp::RunStep { step, key, batch_size, resume, before_ddl, .. } => {
                 let mut lines: Vec<String> = step.description.iter().map(|d| format!("# {d}")).collect();
                 if *before_ddl {
-                    lines.push(format!("before the schema changes: prepares {}", step.before.join(", ")));
+                    lines.push(format!(
+                        "runs just before {} is added (the plan commits in parts here)",
+                        step.before.join(", ")
+                    ));
                 }
                 match &step.action {
                     Action::Sql { sql } => lines.extend(sql.trim().lines().map(|l| l.trim_end().to_string())),

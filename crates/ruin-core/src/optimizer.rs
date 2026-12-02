@@ -264,7 +264,7 @@ fn check_triggers_survive(from: &Table, to: &Table, renamed: &BTreeSet<String>) 
 
 /// Whether `sql` mentions `ident` as an identifier (bare, `"quoted"`, `` `quoted` `` or
 /// `[quoted]`; case-insensitive), outside string literals. Errs towards yes.
-fn mentions_identifier(sql: &str, ident: &str) -> bool {
+pub(crate) fn mentions_identifier(sql: &str, ident: &str) -> bool {
     let mut chars = sql.char_indices().peekable();
     while let Some((start, c)) = chars.next() {
         let token = match c {
