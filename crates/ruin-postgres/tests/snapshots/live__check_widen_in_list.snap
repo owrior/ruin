@@ -6,12 +6,12 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (check_widen_in_list))
       priority = 1 OR priority = 2 -> priority IN (1, 2, 3)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #1 ~ widen check orders_status_known on orders
       status IN ('new', 'paid') -> status IN ('new', 'paid', 'shipped')
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   widen check orders_priority_known on orders (#0)

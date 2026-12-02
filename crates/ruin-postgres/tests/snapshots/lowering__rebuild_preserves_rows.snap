@@ -5,14 +5,12 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
 #0 ~ alter column posts.user_id
       set not null
       ! may fail: posts.user_id: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it scans posts (time grows with the table)
 #1 ~ alter column posts.title
       set not null
       default none -> 'untitled'
       ! may fail: posts.title: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it scans posts (time grows with the table)
 #2 - drop column posts.legacy
       ! DATA LOSS: drops column posts.legacy
       lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
@@ -20,51 +18,26 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
-  alter column posts.user_id (#0)
-      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
-  alter column posts.title (#1)
-      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
   add foreign key posts_user_fk on posts(user_id) -> users(id) (#3)
       added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 1 to add, 2 to change, 1 to destroy.
 
+Locks held until their transaction commits:
+  #0-#3 share a transaction: SHARE ROW EXCLUSIVE on users (from #3; writes wait) is held while #0 scans posts and #1 scans posts
+
 -- #0
--- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-ALTER TABLE "posts" DROP CONSTRAINT IF EXISTS "posts_user_id__ruin_not_null";
--- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-ALTER TABLE "posts" ADD CONSTRAINT "posts_user_id__ruin_not_null" CHECK ("user_id" IS NOT NULL) NOT VALID;
--- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
-DO $ruin$ BEGIN ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_user_id__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "posts" DROP CONSTRAINT "posts_user_id__ruin_not_null"; END $ruin$;
--- (check: must return 1)
--- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass AND conname = 'posts_user_id__ruin_not_null';
--- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly; no scan: the validated check proves it
+-- lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it scans posts (time grows with the table)
 ALTER TABLE "posts" ALTER COLUMN "user_id" SET NOT NULL;
--- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-ALTER TABLE "posts" DROP CONSTRAINT "posts_user_id__ruin_not_null";
 
 -- #1
 -- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
 ALTER TABLE "posts" ALTER COLUMN "title" SET DEFAULT 'untitled';
--- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-ALTER TABLE "posts" DROP CONSTRAINT IF EXISTS "posts_title__ruin_not_null";
--- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-ALTER TABLE "posts" ADD CONSTRAINT "posts_title__ruin_not_null" CHECK ("title" IS NOT NULL) NOT VALID;
--- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
-DO $ruin$ BEGIN ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_title__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "posts" DROP CONSTRAINT "posts_title__ruin_not_null"; END $ruin$;
--- (check: must return 1)
--- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass AND conname = 'posts_title__ruin_not_null';
--- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly; no scan: the validated check proves it
+-- lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it scans posts (time grows with the table)
 ALTER TABLE "posts" ALTER COLUMN "title" SET NOT NULL;
--- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-ALTER TABLE "posts" DROP CONSTRAINT "posts_title__ruin_not_null";
 
 -- #2
 -- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
@@ -77,7 +50,7 @@ ALTER TABLE "posts" DROP CONSTRAINT IF EXISTS "posts_user_fk";
 -- lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
 ALTER TABLE "posts" ADD CONSTRAINT "posts_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id") NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 -- lock: ROW SHARE on users: reads and writes continue while it scans posts (time grows with the table)
 DO $ruin$ BEGIN ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_user_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "posts" DROP CONSTRAINT "posts_user_fk"; END $ruin$;
 -- (check: must return 1)

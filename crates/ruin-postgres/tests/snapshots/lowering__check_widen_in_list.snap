@@ -6,12 +6,12 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
       priority = 1 OR priority = 2 -> priority IN (1, 2, 3)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #1 ~ widen check orders_status_known on orders
       status IN ('new', 'paid') -> status IN ('new', 'paid', 'shipped')
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   widen check orders_priority_known on orders (#0)
@@ -27,7 +27,7 @@ ALTER TABLE "orders" DROP CONSTRAINT IF EXISTS "orders_priority_known__ruin_new"
 -- lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
 ALTER TABLE "orders" ADD CONSTRAINT "orders_priority_known__ruin_new" CHECK (priority IN (1, 2, 3)) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_priority_known__ruin_new"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "orders" DROP CONSTRAINT "orders_priority_known__ruin_new"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
@@ -43,7 +43,7 @@ ALTER TABLE "orders" DROP CONSTRAINT IF EXISTS "orders_status_known__ruin_new";
 -- lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
 ALTER TABLE "orders" ADD CONSTRAINT "orders_status_known__ruin_new" CHECK (status IN ('new', 'paid', 'shipped')) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_status_known__ruin_new"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "orders" DROP CONSTRAINT "orders_status_known__ruin_new"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)

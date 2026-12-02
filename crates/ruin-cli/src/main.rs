@@ -1372,7 +1372,7 @@ fn print_plan(plan: &Plan, dialect: &dyn Dialect) {
     } else {
         let verbose = VERBOSE.load(std::sync::atomic::Ordering::Relaxed);
         println!("ruin will perform the following actions:\n");
-        println!("{}\n", plan.explain(dialect.capabilities().transactional_ddl));
+        println!("{}\n", plan.explain(dialect.capabilities()));
         if let Some(note) =
             dialect.lock_note().filter(|_| plan.physical.steps.iter().any(|s| !s.locks.is_empty()))
         {

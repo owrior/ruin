@@ -10,19 +10,19 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check balance_non_negative
       lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #2 + add check credit_non_negative on accounts  (after #0)
       credit >= 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check credit_non_negative
       lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #3 + add check kind_known on accounts  (after #0)
       kind IN ('a', 'b')
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check kind_known
       lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   add check balance_non_negative on accounts (#1)
@@ -44,7 +44,7 @@ ALTER TABLE "accounts" DROP CONSTRAINT IF EXISTS "balance_non_negative";
 -- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" ADD CONSTRAINT "balance_non_negative" CHECK (balance >= 0) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "accounts" VALIDATE CONSTRAINT "balance_non_negative"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "accounts" DROP CONSTRAINT "balance_non_negative"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
@@ -56,7 +56,7 @@ ALTER TABLE "accounts" DROP CONSTRAINT IF EXISTS "credit_non_negative";
 -- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" ADD CONSTRAINT "credit_non_negative" CHECK (credit >= 0) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "accounts" VALIDATE CONSTRAINT "credit_non_negative"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "accounts" DROP CONSTRAINT "credit_non_negative"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
@@ -68,7 +68,7 @@ ALTER TABLE "accounts" DROP CONSTRAINT IF EXISTS "kind_known";
 -- lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
 ALTER TABLE "accounts" ADD CONSTRAINT "kind_known" CHECK (kind IN ('a', 'b')) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "accounts" VALIDATE CONSTRAINT "kind_known"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "accounts" DROP CONSTRAINT "kind_known"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)

@@ -22,12 +22,12 @@ expression: "$crate :: replaces_carries_constraints(& mut * db)"
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows violate check email_address_has_at
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #5 + add foreign key users_email_address_fk on users(email_address) -> allowed(addr)  (after #0, #1)  [er]
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
       lock: SHARE ROW EXCLUSIVE on allowed: writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #6 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #1)  [er]
       writes to email fill email_address
       writes to email_address fill email
@@ -70,8 +70,7 @@ Plan: 6 to add, 2 to change, 0 to destroy.
 #7 ~ alter column users.email_address  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
 #8 - drop column users.email  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       ! DATA LOSS: drops column users.email
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
@@ -79,16 +78,18 @@ Plan: 6 to add, 2 to change, 0 to destroy.
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on invites: reads and writes wait, briefly
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on invites: reads and writes continue while it scans invites (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on invites: reads and writes continue while it scans invites (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   lifecycle er: migrate -> contract (#0, #1, #2, #3, #4, #5, #6, #7, #8, #9)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
   replace foreign key invites_user_fk on invites (#1, #9)
       its definition changed: a foreign key can't be altered, so it is dropped and added again
-  alter column users.email_address (#7)
-      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
   add foreign key invites_user_fk on invites(user_email) -> users(email_address) (#9)
       added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 0 to add, 1 to change, 1 to replace, 6 to destroy.
+
+Locks held until their transaction commits:
+  #0-#3 share a transaction: ACCESS EXCLUSIVE on invites (from #1; reads and writes wait), ACCESS EXCLUSIVE on users (from #1; reads and writes wait) and ACCESS EXCLUSIVE on allowed (from #3; reads and writes wait) are held while #0 scans users
+  #5-#9 share a transaction: ACCESS EXCLUSIVE on invites (from #9; reads and writes wait) is held while #7 scans users

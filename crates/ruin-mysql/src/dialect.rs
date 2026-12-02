@@ -466,6 +466,7 @@ impl Dialect for MysqlDialect {
             rename_rewrites_checks: false,
             rename_constraint: false,
             validate_constraints_separately: false,
+            locks_up_front: false,
             roles: true,
             grants_follow_objects: false,
         }

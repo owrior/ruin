@@ -28,6 +28,7 @@ pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
         Box::new(RecreateForeignKeysAroundKeyChanges),
         Box::new(ValidateConstraintsSeparately),
         Box::new(BreakForeignKeyCycles),
+        Box::new(KeepTransactionsWhole),
         Box::new(DependencyOrder),
     ]
 }
@@ -335,6 +336,33 @@ impl OptimizerRule for ConcurrentIndexes {
                 && !reshaped.contains(table.as_str())
             {
                 *concurrently = true;
+            }
+        }
+        Ok(LogicalPlan::from_ops(ops))
+    }
+}
+
+/// Unique constraints and primary keys stay in the plan's transaction (no concurrent build first)
+/// when the plan removes something (see [`LogicalOp::removes_something`]): a foreign key dropped
+/// around a key change, say, would otherwise be committed gone before the build, and stay gone if
+/// it failed. Runs after the rules that add such removals.
+pub struct KeepTransactionsWhole;
+
+impl OptimizerRule for KeepTransactionsWhole {
+    fn name(&self) -> &'static str {
+        "keep_transactions_whole"
+    }
+
+    fn apply(&self, plan: LogicalPlan, _ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        if !plan.nodes.iter().any(|n| n.op.removes_something()) {
+            return Ok(plan);
+        }
+        let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
+        for op in &mut ops {
+            if let LogicalOp::AddUnique { concurrently, .. } | LogicalOp::SetPrimaryKey { concurrently, .. } =
+                op
+            {
+                *concurrently = false;
             }
         }
         Ok(LogicalPlan::from_ops(ops))

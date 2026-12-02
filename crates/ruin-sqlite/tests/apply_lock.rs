@@ -92,24 +92,30 @@ fn the_lock_nests() {
     assert_eq!(db.query_scalar("PRAGMA foreign_keys").unwrap().as_deref(), Some("1"));
 }
 
-/// Under the lock `foreign_keys` is off for the plan's table rebuilds; a data step's SQL that
-/// breaks a key still fails, as it would with enforcement on, and its unit is rolled back.
+/// The write lock (and `foreign_keys = OFF`, which table rebuilds need) covers the schema
+/// changes only: data steps run after it, with foreign keys enforced and their actions firing.
 #[test]
-fn data_steps_still_keep_foreign_keys() {
+fn data_steps_run_with_foreign_keys() {
     let file = temp_file("fk");
     let mut db = SqliteDatabase::open(&file.0).unwrap();
     db.execute_script("PRAGMA foreign_keys = ON").unwrap();
     let tables = "table \"p\" {\n  column \"id\" { type = int }\n  primary_key { columns = [column.id] }\n}\n\
                   table \"c\" {\n  column \"id\" { type = int }\n  column \"p_id\" { type = int }\n  \
-                  foreign_key \"c_p_fk\" {\n    columns    = [column.p_id]\n    references = [table.p.column.id]\n  \
-                  }\n  primary_key { columns = [column.id] }\n}\n";
+                  foreign_key \"c_p_fk\" {\n    columns    = [column.p_id]\n    references = [table.p.column.id]\n    \
+                  on_delete  = cascade\n  }\n  primary_key { columns = [column.id] }\n}\n";
     apply_converged(&mut db, &ruin_hcl::parse_str(tables).unwrap(), &PlanOptions::default());
-    let with_step = |sql: &str| {
-        ruin_hcl::parse_str(&format!("{tables}step \"orphan\" {{\n  sql = \"{sql}\"\n}}\n")).unwrap()
+    db.execute_script("INSERT INTO p VALUES (1), (2); INSERT INTO c VALUES (1, 1), (2, 2)").unwrap();
+    let with_step = |name: &str, sql: &str| {
+        ruin_hcl::parse_str(&format!("{tables}step \"{name}\" {{\n  sql = \"{sql}\"\n}}\n")).unwrap()
     };
-    let desired = with_step("INSERT INTO c (id, p_id) VALUES (1, 42)");
-    let p = plan(&current_state(&mut db).unwrap(), &desired, db.dialect(), &PlanOptions::default()).unwrap();
-    let err = ruin_core::state::apply(&mut db, &p).unwrap_err().to_string();
-    assert!(err.contains("FOREIGN KEY"), "{err}");
-    assert_eq!(db.query_scalar("SELECT count(*) FROM c").unwrap().as_deref(), Some("0"));
+    let apply = |db: &mut SqliteDatabase, desired: &ruin_core::Schema| {
+        let p = plan(&current_state(db).unwrap(), desired, db.dialect(), &PlanOptions::default()).unwrap();
+        ruin_core::state::apply(db, &p)
+    };
+    let err = apply(&mut db, &with_step("orphan", "INSERT INTO c (id, p_id) VALUES (3, 42)")).unwrap_err();
+    assert!(err.to_string().contains("FOREIGN KEY"), "{err}");
+    assert_eq!(db.query_scalar("SELECT count(*) FROM c").unwrap().as_deref(), Some("2"));
+    // ON DELETE CASCADE fires.
+    apply(&mut db, &with_step("retire", "DELETE FROM p WHERE id = 1")).unwrap();
+    assert_eq!(db.query_scalar("SELECT group_concat(id) FROM c").unwrap().as_deref(), Some("2"));
 }

@@ -66,17 +66,50 @@ pub(crate) fn pg_err(e: postgres::Error) -> Error {
     }
 }
 
+/// A failed statement of step `node`, classified: waiting for a lock longer than `lock_timeout`
+/// or anything else.
+fn step_error(e: postgres::Error, node: ruin_core::NodeId, sql: &str) -> StepError {
+    let timed_out = e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE);
+    let Error::Database(msg) = pg_err(e) else { unreachable!() };
+    let e = Error::Database(format!("{msg}\n  while running step #{node}: {sql}"));
+    if timed_out { StepError::LockTimeout(e) } else { StepError::Other(e) }
+}
+
+/// One statement taking, in plan order, every table lock `steps` declare on tables that exist
+/// when the transaction starts (a table the plan renames is locked under its old name; one it
+/// creates doesn't exist yet). Views are left to their statements: `LOCK TABLE` on a view locks
+/// the tables it reads too. `None` when they declare none.
+fn up_front_locks(d: &PostgresDialect, steps: &[Step]) -> Option<String> {
+    use ruin_core::sql::SqlWriter;
+    let mut taken: Vec<(&str, &str)> = Vec::new();
+    for lock in steps.iter().flat_map(|s| &s.locks).filter(|l| !l.database) {
+        if !taken.contains(&(lock.table.as_str(), lock.mode.as_str())) {
+            taken.push((&lock.table, &lock.mode));
+        }
+    }
+    if taken.is_empty() {
+        return None;
+    }
+    let body: String = taken
+        .iter()
+        .map(|(table, mode)| {
+            let t = d.quote_ident(table);
+            format!(
+                " IF EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass({}) AND relkind IN ('r', 'p')) THEN \
+                 LOCK TABLE {t} IN {mode} MODE; END IF;",
+                d.quote_literal(&t)
+            )
+        })
+        .collect();
+    Some(format!("DO $ruin$ BEGIN{body} END $ruin$"))
+}
+
 fn run_step(
     client: &mut impl GenericClient,
     step: &Step,
     report: &mut ExecReport,
 ) -> std::result::Result<(), StepError> {
-    let fail = |e: postgres::Error| {
-        let timed_out = e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE);
-        let Error::Database(msg) = pg_err(e) else { unreachable!() };
-        let e = Error::Database(format!("{msg}\n  while running step #{}: {}", step.node, step.sql));
-        if timed_out { StepError::LockTimeout(e) } else { StepError::Other(e) }
-    };
+    let fail = |e: postgres::Error| step_error(e, step.node, &step.sql);
     match &step.kind {
         StepKind::Exec => client.batch_execute(&step.sql).map_err(fail),
         StepKind::Batched => loop {
@@ -136,16 +169,25 @@ impl PostgresDatabase {
     }
 
     /// Runs `steps` once: in one transaction if they are transactional (then there may be any
-    /// number), else the one step on its own. Under the lock timeout (see [`LockTimeout::bounds`]),
-    /// all of a transaction's statements, or a step outside one that takes a lock that makes
-    /// others wait. What a step outside a transaction changed is committed even when it fails
-    /// (the batches a backfill finished), so its rows count either way.
+    /// number), else the one step on its own.
+    ///
+    /// A transaction first takes every table lock its statements declare (see
+    /// [`up_front_locks`]) under `lock_timeout`, then runs its statements with no timeout: a
+    /// timeout can only strike before anything has been done, so trying again never repeats a
+    /// long statement (a rewrite holding `ACCESS EXCLUSIVE` once per attempt). A step outside a
+    /// transaction runs under the timeout if its lock makes others wait (see
+    /// [`LockTimeout::bounds`]), else with none. The timeout is always set, so a role's or
+    /// database's own `lock_timeout` doesn't apply instead. What a step outside a transaction
+    /// changed is committed even when it fails (the batches a backfill finished), so its rows
+    /// count either way.
     fn run_unit(&mut self, steps: &[Step], report: &mut ExecReport) -> std::result::Result<(), StepError> {
         let ms = self.lock_timeout.timeout.as_millis();
         if steps[0].transactional {
             let mut tx = self.client.transaction().map_err(pg_err)?;
-            if ms > 0 {
-                tx.batch_execute(&format!("SET LOCAL lock_timeout = '{ms}ms'")).map_err(pg_err)?;
+            tx.batch_execute(&format!("SET LOCAL lock_timeout = '{ms}ms'")).map_err(pg_err)?;
+            if let Some(sql) = up_front_locks(&self.dialect, steps) {
+                tx.batch_execute(&sql).map_err(|e| step_error(e, steps[0].node, &sql))?;
+                tx.batch_execute("SET LOCAL lock_timeout = 0").map_err(pg_err)?;
             }
             let mut unit = ExecReport::default();
             for step in steps {
@@ -156,14 +198,10 @@ impl PostgresDatabase {
             report.batches += unit.batches;
             return Ok(());
         }
-        let bounded = ms > 0 && LockTimeout::bounds(&steps[0]);
-        if bounded {
-            self.client.batch_execute(&format!("SET lock_timeout = '{ms}ms'")).map_err(pg_err)?;
-        }
+        let ms = if LockTimeout::bounds(&steps[0]) { ms } else { 0 };
+        self.client.batch_execute(&format!("SET lock_timeout = '{ms}ms'")).map_err(pg_err)?;
         let result = run_step(&mut self.client, &steps[0], report);
-        if bounded {
-            self.client.batch_execute("RESET lock_timeout").map_err(pg_err)?;
-        }
+        self.client.batch_execute("RESET lock_timeout").map_err(pg_err)?;
         result
     }
 
@@ -253,7 +291,12 @@ impl Database for PostgresDatabase {
             eprintln!(
                 "ruin: another ruin apply is running on this schema; waiting for it to finish (pg_advisory_lock)"
             );
-            self.client.batch_execute(&format!("SELECT pg_advisory_lock({APPLY_LOCK})")).map_err(pg_err)?;
+            // As long as it takes, whatever the role's or database's own lock_timeout.
+            self.client
+                .batch_execute(&format!(
+                    "SET lock_timeout = 0; SELECT pg_advisory_lock({APPLY_LOCK}); RESET lock_timeout"
+                ))
+                .map_err(pg_err)?;
         }
         Ok(())
     }

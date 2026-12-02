@@ -19,6 +19,9 @@ Linked steps:
 Plan: 0 to add, 2 to change, 0 to destroy.
 
 -- #0
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'codes__ruin_pkey' AND c.relnamespace = current_schema()::regnamespace AND i.indrelid <> '"codes"'::regclass;
 -- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "codes__ruin_pkey";
 -- (runs outside transaction)

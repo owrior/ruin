@@ -249,10 +249,12 @@ pub fn add_schema_locks(
 /// Locks held longer than their own statement takes, because a transaction keeps them until it
 /// commits: in each run of statements sharing a transaction, the blocking locks earlier
 /// operations took stay held through later long ones (a scan, index build, rewrite or batch of
-/// rows), unless the long one takes as strong a lock on the same target itself. One line per
-/// such transaction. Only for engines whose DDL is transactional (`transactional_ddl`);
-/// elsewhere each statement commits on its own.
-pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool) -> Vec<String> {
+/// rows), unless the long one takes as strong a lock on the same target itself. With
+/// `up_front` (apply takes a transaction's locks before its first statement) later operations'
+/// locks are held through earlier long ones too. One line per such transaction. Only for
+/// engines whose DDL is transactional (`transactional_ddl`); elsewhere each statement commits
+/// on its own.
+pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool, up_front: bool) -> Vec<String> {
     if !transactional_ddl {
         return Vec::new();
     }
@@ -267,7 +269,7 @@ pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool) -> Vec<Str
         }
         let end = (start..steps.len()).find(|&i| !steps[i].transactional).unwrap_or(steps.len());
         let segment = &steps[start..end];
-        if let Some(line) = segment_line(segment) {
+        if let Some(line) = segment_line(segment, up_front) {
             out.push(line);
         }
         start = end;
@@ -275,7 +277,7 @@ pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool) -> Vec<Str
     out
 }
 
-fn segment_line(segment: &[&Step]) -> Option<String> {
+fn segment_line(segment: &[&Step], up_front: bool) -> Option<String> {
     // The longest thing each operation in the transaction does, in plan order.
     let mut long: Vec<(NodeId, &Lock)> = Vec::new();
     for step in segment {
@@ -288,9 +290,10 @@ fn segment_line(segment: &[&Step]) -> Option<String> {
         }
     }
     let last_long = long.last()?.0;
-    // Locks that make others wait, taken by earlier operations: strongest per target.
+    // Locks that make others wait, taken by earlier operations (any, up front): strongest per
+    // target.
     let mut held: Vec<(&Lock, NodeId)> = Vec::new();
-    for step in segment.iter().filter(|s| s.node < last_long) {
+    for step in segment.iter().filter(|s| up_front || s.node < last_long) {
         for lock in step.locks.iter().filter(|l| l.blocks != Blocks::Nothing && l.duration != Duration::Rows)
         {
             match held.iter_mut().find(|(h, _)| h.object() == lock.object()) {
@@ -302,7 +305,7 @@ fn segment_line(segment: &[&Step]) -> Option<String> {
     }
     // A long operation that locks the same target at least as strongly itself extends nothing.
     let extends = |node: NodeId, held: &Lock, taken: NodeId| {
-        node > taken
+        (node > taken || (up_front && node != taken))
             && !segment
                 .iter()
                 .filter(|s| s.node == node)
@@ -404,13 +407,41 @@ mod tests {
             ],
         };
         assert_eq!(
-            held_through(&plan, true),
+            held_through(&plan, true, false),
             vec![
                 "#0-#1 share a transaction: ACCESS EXCLUSIVE on users (from #0; reads and writes wait) is held while \
                  #1 scans orders"
                     .to_string()
             ]
         );
-        assert!(held_through(&plan, false).is_empty());
+        assert!(held_through(&plan, false, false).is_empty());
+    }
+
+    #[test]
+    fn locks_taken_up_front_are_held_through_earlier_scans() {
+        let plan = PhysicalPlan {
+            dialect: "postgres".into(),
+            steps: vec![
+                step(
+                    0,
+                    true,
+                    vec![Lock::table("a", "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, Duration::Rewrite)],
+                ),
+                step(
+                    1,
+                    true,
+                    vec![Lock::table("b", "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, Duration::Brief)],
+                ),
+            ],
+        };
+        assert!(held_through(&plan, true, false).is_empty());
+        assert_eq!(
+            held_through(&plan, true, true),
+            vec![
+                "#0-#1 share a transaction: ACCESS EXCLUSIVE on b (from #1; reads and writes wait) is held while #0 \
+                 rewrites a"
+                    .to_string()
+            ]
+        );
     }
 }

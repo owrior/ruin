@@ -15,7 +15,7 @@ fn run(name: &str) {
     let dialect = PostgresDialect::default();
     let plan = plan(&from, &to, &dialect, &PlanOptions::default()).unwrap();
     // In full, as `ruin plan -v` shows it: each statement with the locks it takes.
-    let explained = plan.explain(ruin_core::Dialect::capabilities(&dialect).transactional_ddl);
+    let explained = plan.explain(ruin_core::Dialect::capabilities(&dialect));
     insta::assert_snapshot!(name, format!("{explained}\n\n{}", plan.physical.to_sql_with_locks()));
 }
 
@@ -242,7 +242,7 @@ fn roles_and_grants() {
     let (current, desired) = ruin_testkit::roles_lowering_case();
     let dialect = PostgresDialect::default();
     let plan = plan(&current, &desired, &dialect, &PlanOptions::default()).unwrap();
-    let explained = plan.explain(ruin_core::Dialect::capabilities(&dialect).transactional_ddl);
+    let explained = plan.explain(ruin_core::Dialect::capabilities(&dialect));
     insta::assert_snapshot!(
         "roles_and_grants",
         format!("{explained}\n\n{}", plan.physical.to_sql_with_locks())

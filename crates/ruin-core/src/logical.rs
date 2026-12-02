@@ -480,6 +480,30 @@ impl LogicalOp {
         cols.into_iter().filter_map(enum_name).collect()
     }
 
+    /// Takes something away that the plan's transaction would otherwise put back, or lose,
+    /// atomically: a drop (of a view or key recreated later, or of data), a rebuild, an enum
+    /// recreated. A plan with one is not split for a step outside its transaction (a concurrent
+    /// build, a validation) that it could do without: committing the removal first would leave
+    /// it in place, recreated items missing or integrity unchecked meanwhile, and for good if
+    /// the later step fails.
+    pub fn removes_something(&self) -> bool {
+        matches!(
+            self,
+            LogicalOp::DropTable { .. }
+                | LogicalOp::DropColumn { .. }
+                | LogicalOp::DropIndex { .. }
+                | LogicalOp::DropForeignKey { .. }
+                | LogicalOp::DropUnique { .. }
+                | LogicalOp::DropCheck { .. }
+                | LogicalOp::DropEnum { .. }
+                | LogicalOp::RecreateEnum { .. }
+                | LogicalOp::DropView { .. }
+                | LogicalOp::DropVirtualTable { .. }
+                | LogicalOp::DropSync { .. }
+                | LogicalOp::RebuildTable { .. }
+        )
+    }
+
     pub fn table_name(&self) -> &str {
         match self {
             LogicalOp::CreateTable { table } | LogicalOp::DropTable { table } => &table.name,

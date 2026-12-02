@@ -243,7 +243,7 @@ pub fn find(plan: &LogicalPlan, dialect: &dyn Dialect, recorded: &Stages, target
         if taken.contains(&i) {
             continue;
         }
-        if let Some(why) = dialect.explain_lowering(op) {
+        if let Some(why) = dialect.explain_lowering_in(op, plan) {
             groups.push(Group { title: op.headline(), why, nodes: vec![i] });
         }
     }

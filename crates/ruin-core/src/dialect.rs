@@ -29,6 +29,10 @@ pub struct Capabilities {
     /// Check and foreign key constraints can be added without checking existing rows and
     /// validated afterwards without blocking writes (Postgres `NOT VALID` + `VALIDATE`).
     pub validate_constraints_separately: bool,
+    /// Apply takes each transaction's table locks before its first statement (Postgres, to bound
+    /// the waits with `lock_timeout` before anything is done): a later statement's lock is held
+    /// through earlier ones too.
+    pub locks_up_front: bool,
     /// Roles and table privileges (`role` and `grant` blocks). Without them (SQLite) those blocks
     /// are left out of plans, with a note.
     pub roles: bool,
@@ -190,6 +194,12 @@ pub trait Dialect: SqlWriter {
         None
     }
 
+    /// [`Dialect::explain_lowering`] for `op` as part of `plan`, for dialects whose lowering of
+    /// one operation depends on the rest of the plan (see [`Dialect::lower`]).
+    fn explain_lowering_in(&self, op: &LogicalOp, _plan: &LogicalPlan) -> Option<String> {
+        self.explain_lowering(op)
+    }
+
     /// Statements for one operation. Override to handle dialect-only operations (e.g. table
     /// rebuilds) and delegate the rest to [`lower_standard`].
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
@@ -199,27 +209,32 @@ pub trait Dialect: SqlWriter {
     /// Lowers an optimized, ordered logical plan to concrete statements. Locks on tables and
     /// views from the point the plan creates them are dropped: nothing else uses them yet.
     fn lower(&self, plan: &LogicalPlan) -> Result<PhysicalPlan> {
-        let mut created: Vec<&str> = Vec::new();
-        let mut steps = Vec::new();
-        for (id, node) in plan.nodes.iter().enumerate() {
-            match &node.op {
-                LogicalOp::CreateTable { table } => created.push(&table.name),
-                LogicalOp::CreateView { view } => created.push(&view.name),
-                _ => {}
-            }
-            for mut stmt in self.lower_op(&node.op)? {
-                stmt.locks.retain(|l| !created.contains(&l.table.as_str()));
-                steps.push(Step {
-                    node: id,
-                    sql: stmt.sql,
-                    transactional: stmt.transactional,
-                    kind: stmt.kind,
-                    locks: stmt.locks,
-                });
-            }
-        }
-        Ok(PhysicalPlan { dialect: self.name().into(), steps })
+        lower_plan(self, plan)
     }
+}
+
+/// [`Dialect::lower`]'s default, for dialects that override it to look at the whole plan first.
+pub fn lower_plan<D: Dialect + ?Sized>(d: &D, plan: &LogicalPlan) -> Result<PhysicalPlan> {
+    let mut created: Vec<&str> = Vec::new();
+    let mut steps = Vec::new();
+    for (id, node) in plan.nodes.iter().enumerate() {
+        match &node.op {
+            LogicalOp::CreateTable { table } => created.push(&table.name),
+            LogicalOp::CreateView { view } => created.push(&view.name),
+            _ => {}
+        }
+        for mut stmt in d.lower_op(&node.op)? {
+            stmt.locks.retain(|l| !created.contains(&l.table.as_str()));
+            steps.push(Step {
+                node: id,
+                sql: stmt.sql,
+                transactional: stmt.transactional,
+                kind: stmt.kind,
+                locks: stmt.locks,
+            });
+        }
+    }
+    Ok(PhysicalPlan { dialect: d.name().into(), steps })
 }
 
 /// The lock that keeps two applies to one database apart (see `docs/design/lock-safety.md`).
@@ -231,7 +246,8 @@ pub struct ApplyLock {
     pub on: &'static str,
     /// Held from before the plan is made until the apply ends, so a second apply plans against
     /// what the first left. Otherwise (SQLite, whose lock holds the application's writes too) it
-    /// is held only while the apply runs, which first checks the database is still as planned.
+    /// is held only while the apply changes the schema (after checking the database is still as
+    /// planned); data steps run after it is released.
     pub whole_apply: bool,
     /// What the application's statements wait for while it is held (another apply always waits).
     pub blocks: crate::locks::Blocks,
@@ -242,7 +258,7 @@ impl std::fmt::Display for ApplyLock {
         let when = if self.whole_apply {
             "from before the plan is made until the apply ends"
         } else {
-            "while the apply runs, after checking the database is still as planned"
+            "while the apply changes the schema (data steps run after), once it has checked the database is still as planned"
         };
         let app = match self.blocks {
             crate::locks::Blocks::Nothing => "the application's reads and writes continue",

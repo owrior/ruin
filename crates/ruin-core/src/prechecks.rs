@@ -969,6 +969,7 @@ mod tests {
                 rename_rewrites_checks: true,
                 rename_constraint: true,
                 validate_constraints_separately: false,
+                locks_up_front: false,
                 roles: false,
                 grants_follow_objects: true,
             }

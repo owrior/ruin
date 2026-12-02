@@ -6,18 +6,18 @@ expression: "$crate :: non_destructive_defers_drops(& mut * db)"
       set not null
       ! may fail: posts.user_id: fails if any row is NULL
       lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #1 ~ alter column posts.title
       set not null
       default none -> 'untitled'
       ! may fail: posts.title: fails if any row is NULL
       lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #2 + add foreign key posts_user_fk on posts(user_id) -> users(id)  (after #0, #1)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   alter column posts.user_id (#0)

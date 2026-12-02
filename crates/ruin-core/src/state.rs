@@ -402,11 +402,21 @@ pub(crate) fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<Str
 /// failing data step leaves the stages unrecorded, so the next apply makes the same move again
 /// (re-running its backfills, which only fill what is still missing) and resumes the step.
 pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
+    // Where the lock holds the application's writes (SQLite), data steps run after it is
+    // released, unit by unit as always, letting writes in between and keeping what they finished
+    // through a crash.
+    let whole = db.dialect().apply_lock().is_none_or(|l| l.whole_apply);
     db.lock_apply()?;
-    let result = verify_unchanged(db, plan).and_then(|()| apply_locked(db, plan));
+    let mut result = verify_unchanged(db, plan).and_then(|()| apply_schema(db, plan));
+    if whole {
+        result = result.and_then(|report| apply_steps(db, plan, report));
+    }
     let unlocked = db.unlock_apply();
-    let report = result?;
+    let mut report = result?;
     unlocked?;
+    if !whole {
+        report = apply_steps(db, plan, report)?;
+    }
     Ok(report)
 }
 
@@ -417,8 +427,8 @@ fn verify_unchanged(db: &mut dyn Database, plan: &Plan) -> Result<()> {
     plan.verify_against(&current)
 }
 
-fn apply_locked(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
-    use crate::logical::LogicalOp;
+/// Everything but data steps and the final records: the DDL and what records it.
+fn apply_schema(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     let schema_steps = crate::physical::PhysicalPlan {
         dialect: plan.physical.dialect.clone(),
         steps: plan
@@ -431,7 +441,7 @@ fn apply_locked(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     };
     // Flags turning off and lifecycle features moving back are published first: apps stop using
     // what the DDL removes before it goes.
-    let (early, late): (Vec<_>, Vec<_>) = plan.feature_changes.iter().partition(|c| c.before_ddl());
+    let early: Vec<_> = plan.feature_changes.iter().filter(|c| c.before_ddl()).collect();
     if !early.is_empty() {
         // The stage record is rewritten as it is: the stages move only at the end.
         let stages = serde_json::to_string(&read_feature_stages(db)?).expect("stages serialize");
@@ -447,7 +457,7 @@ fn apply_locked(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
         let json = serde_json::to_string(&renames).expect("renames serialize");
         db.write_meta(VALUE_RENAMES_KEY, &json)?;
     }
-    let mut report = db.execute(&schema_steps)?;
+    let report = db.execute(&schema_steps)?;
     if started {
         db.write_meta(VALUE_RENAMES_KEY, "[]")?;
     }
@@ -456,6 +466,13 @@ fn apply_locked(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     let json = serde_json::to_string(&meta).expect("meta serializes");
     db.write_meta(EXPRESSIONS_KEY, &json)?;
     crate::roles::record(db, &plan.logical)?;
+    Ok(report)
+}
+
+/// Data steps, then the stages reached and the feature values apps read.
+fn apply_steps(db: &mut dyn Database, plan: &Plan, mut report: ExecReport) -> Result<ExecReport> {
+    use crate::logical::LogicalOp;
+    let late: Vec<_> = plan.feature_changes.iter().filter(|c| !c.before_ddl()).collect();
     for node in &plan.logical.nodes {
         match &node.op {
             // Its check ran (and held) with the rest of the plan.

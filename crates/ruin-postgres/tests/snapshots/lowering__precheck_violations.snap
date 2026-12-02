@@ -6,7 +6,7 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
       set not null
       ! may fail: users.email: fails if any row is NULL
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #1 + add unique users_email_key on users (email)  (after #0)
       its index built concurrently first, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows have duplicate (email)
@@ -16,19 +16,19 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #3 + add check users_age_non_negative on users  (after #0)
       age >= 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows violate check users_age_non_negative
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #4 + add check users_id_positive on users  (after #0)
       id > 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows violate check users_id_positive
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   alter column users.email (#0)
@@ -50,7 +50,7 @@ ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_email__ruin_not_null";
 -- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 ALTER TABLE "users" ADD CONSTRAINT "users_email__ruin_not_null" CHECK ("email" IS NOT NULL) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_email__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_email__ruin_not_null"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
@@ -61,6 +61,9 @@ ALTER TABLE "users" ALTER COLUMN "email" SET NOT NULL;
 ALTER TABLE "users" DROP CONSTRAINT "users_email__ruin_not_null";
 
 -- #1
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_key' AND c.relnamespace = current_schema()::regnamespace AND i.indrelid <> '"users"'::regclass;
 -- (runs outside transaction)
 -- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue; waits for transactions already using the table
 DROP INDEX CONCURRENTLY IF EXISTS "users_email_key";
@@ -77,7 +80,7 @@ ALTER TABLE "orders" DROP CONSTRAINT IF EXISTS "orders_user_fk";
 -- lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
 ALTER TABLE "orders" ADD CONSTRAINT "orders_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id") NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 -- lock: ROW SHARE on users: reads and writes continue while it scans orders (time grows with the table)
 DO $ruin$ BEGIN ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_user_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "orders" DROP CONSTRAINT "orders_user_fk"; END $ruin$;
 -- (check: must return 1)
@@ -90,7 +93,7 @@ ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_age_non_negative";
 -- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 ALTER TABLE "users" ADD CONSTRAINT "users_age_non_negative" CHECK (age >= 0) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_age_non_negative"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_age_non_negative"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
@@ -102,7 +105,7 @@ ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_id_positive";
 -- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 ALTER TABLE "users" ADD CONSTRAINT "users_id_positive" CHECK (id > 0) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_id_positive"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_id_positive"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)

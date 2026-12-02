@@ -78,6 +78,9 @@ const FEATURES: FeatureTable<Feature> = FeatureTable(&[
 #[derive(Debug, Clone, Copy)]
 pub struct PostgresDialect {
     version: Version,
+    /// Lowering a plan that removes something first (see `LogicalOp::removes_something`): no
+    /// statement is moved out of the plan's transaction that could stay in it.
+    whole_transactions: bool,
 }
 
 impl PostgresDialect {
@@ -262,7 +265,7 @@ impl PostgresDialect {
                 minimum: MIN_VERSION.to_string(),
             });
         }
-        Ok(PostgresDialect { version })
+        Ok(PostgresDialect { version, whole_transactions: false })
     }
 
     fn supports(&self, feature: Feature) -> bool {
@@ -304,7 +307,10 @@ impl PostgresDialect {
             ],
             None => vec![exclusive(table, Duration::Brief)],
         };
-        let mut validate = vec![Lock::table(table, SHARE_UPDATE_EXCLUSIVE, Blocks::Nothing, Duration::Scan)];
+        let mut validate = vec![
+            Lock::table(table, SHARE_UPDATE_EXCLUSIVE, Blocks::Nothing, Duration::Scan)
+                .with_note("if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly"),
+        ];
         if let Some(parent) = references {
             validate.push(Lock::table(parent, "ROW SHARE", Blocks::Nothing, Duration::Scan).during(table));
         }
@@ -333,16 +339,41 @@ impl PostgresDialect {
     fn build_unique_index(&self, table: &str, name: &str, columns: &[String]) -> Vec<Statement> {
         let index = ruin_core::schema::Index::on_columns(name, columns.to_vec(), true);
         let create = LogicalOp::CreateIndex { table: table.into(), index, concurrently: true };
-        self.lower_op(&create).expect("a concurrent build lowers")
+        // Index names are the schema's: the leftover dropped by name must be this table's.
+        let elsewhere = Statement {
+            sql: format!(
+                "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+                 WHERE c.relname = {} AND c.relnamespace = current_schema()::regnamespace \
+                 AND i.indrelid <> {}::regclass",
+                self.quote_literal(name),
+                self.quote_literal(&self.quote_ident(table))
+            ),
+            transactional: false,
+            kind: StepKind::Check {
+                expect: "0".into(),
+                message: format!(
+                    "{table}: an index named {name} exists on another table; rename one of them"
+                ),
+            },
+            locks: Vec::new(),
+        };
+        std::iter::once(elsewhere).chain(self.lower_op(&create).expect("a concurrent build lowers")).collect()
+    }
+
+    /// This dialect, lowering `plan` (see `whole_transactions`).
+    fn for_plan(&self, plan: &ruin_core::LogicalPlan) -> Self {
+        PostgresDialect { whole_transactions: plan.nodes.iter().any(|n| n.op.removes_something()), ..*self }
     }
 
     /// Whether making a column NOT NULL goes through a validated check (see
     /// [`PostgresDialect::set_not_null_via_check`]): from 12, when nothing else about the column
-    /// changes but its default (`tighten`, a `replaces` contract). A type change keeps the plain
-    /// `SET NOT NULL` in its transaction: views over the column are dropped and recreated around
-    /// it, and the validation, outside the transaction, would leave them missing meanwhile.
+    /// changes but its default (`tighten`, a `replaces` contract), and the plan removes nothing
+    /// first. Otherwise the plain `SET NOT NULL` stays in the plan's transaction: the validation,
+    /// outside it, would commit a dropped view (recreated later) or key gone before it, and for
+    /// good if it failed.
     fn not_null_via_check(&self, from: &Column, to: &Column) -> bool {
-        from.nullable
+        !self.whole_transactions
+            && from.nullable
             && !to.nullable
             && self.supports(Feature::NotNullFromCheck)
             && *from == Column { nullable: true, default: from.default.clone(), ..to.clone() }
@@ -441,7 +472,7 @@ impl PostgresDialect {
 
 impl Default for PostgresDialect {
     fn default() -> Self {
-        PostgresDialect { version: LATEST_VERSION }
+        PostgresDialect { version: LATEST_VERSION, whole_transactions: false }
     }
 }
 
@@ -545,6 +576,7 @@ impl Dialect for PostgresDialect {
             rename_rewrites_checks: true,
             rename_constraint: true,
             validate_constraints_separately: true,
+            locks_up_front: true,
             roles: true,
             grants_follow_objects: true,
         }
@@ -614,6 +646,15 @@ impl Dialect for PostgresDialect {
 
     fn supports_in_place(&self, op: &LogicalOp, _current: &Schema) -> bool {
         !matches!(op, LogicalOp::RebuildTable { .. })
+    }
+
+    /// As the default, knowing whether the plan removes anything (see `whole_transactions`).
+    fn lower(&self, plan: &ruin_core::LogicalPlan) -> Result<ruin_core::PhysicalPlan> {
+        ruin_core::dialect::lower_plan(&self.for_plan(plan), plan)
+    }
+
+    fn explain_lowering_in(&self, op: &LogicalOp, plan: &ruin_core::LogicalPlan) -> Option<String> {
+        self.for_plan(plan).explain_lowering(op)
     }
 
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
@@ -1013,8 +1054,9 @@ impl Dialect for PostgresDialect {
         Some(
             "A lock that makes reads or writes wait first waits for the transactions already using the table, and \
              the table's other queries queue behind it meanwhile: a long transaction can stall a table even for a \
-             brief change. ruin apply bounds each such wait with lock_timeout (2s, --lock-timeout), then rolls back, \
-             lets the queue through and tries again after a pause (5 times, --lock-retries).",
+             brief change. ruin apply takes each transaction's locks first, each wait bounded by lock_timeout \
+             (--lock-timeout, 2s by default); one that times out rolls back before anything is done, lets the queue \
+             through and is tried again after a pause (--lock-retries, 5 by default).",
         )
     }
 

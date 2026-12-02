@@ -13,13 +13,13 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (check_replace_express
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: items: fails if existing rows violate the new check items_price_sane
       lock: ACCESS EXCLUSIVE on items: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #3 + add check items_qty_positive on items  (after #1, #0)
       qty >= 1
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: items: fails if existing rows violate check items_qty_positive
       lock: ACCESS EXCLUSIVE on items: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   replace check items_qty_positive on items (#0, #3)

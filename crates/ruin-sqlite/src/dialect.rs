@@ -281,6 +281,7 @@ impl Dialect for SqliteDialect {
             rename_rewrites_checks: true,
             rename_constraint: false,
             validate_constraints_separately: false,
+            locks_up_front: false,
             roles: false,
             grants_follow_objects: false,
         }

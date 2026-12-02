@@ -37,6 +37,9 @@ ALTER TABLE "users" ALTER COLUMN "email" DROP NOT NULL;
 ALTER TABLE "users" ADD COLUMN "email_address" varchar(255);
 
 -- #2
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_address_key' AND c.relnamespace = current_schema()::regnamespace AND i.indrelid <> '"users"'::regclass;
 -- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "users_email_address_key";
 -- (runs outside transaction)
@@ -77,8 +80,7 @@ UPDATE "users" SET "email_address" = "email" WHERE "id" IN (SELECT "id" FROM "us
 #4 ~ alter column users.email_address  (after #2, #3, #0, #1)  [email_rename]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
 #5 - drop column users.email  (after #2, #3, #0, #1)  [email_rename]
       ! DATA LOSS: drops column users.email
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
@@ -90,13 +92,11 @@ Linked steps:
       its query changed: dropped and created again
   lifecycle email_rename: migrate -> contract (#0, #1, #2, #3, #4, #5, #6)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
-  alter column users.email_address (#4)
-      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
 
 Plan: 0 to add, 1 to change, 1 to replace, 3 to destroy.
 
 Locks held until their transaction commits:
-  #0-#4 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) is held while #1 scans users
+  #0-#6 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) and ACCESS EXCLUSIVE on users (from #2; reads and writes wait) are held while #1 scans users and #4 scans users
 
 -- #0
 DROP VIEW "user_emails";
@@ -113,15 +113,7 @@ DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_321cb93e" ON "users";
 DROP FUNCTION IF EXISTS "_ruin_sync_users_email_address_321cb93e"();
 
 -- #4
-ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_email_address__ruin_not_null";
-ALTER TABLE "users" ADD CONSTRAINT "users_email_address__ruin_not_null" CHECK ("email_address" IS NOT NULL) NOT VALID;
--- (runs outside transaction)
-DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_email_address__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null"; END $ruin$;
--- (check: must return 1)
--- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_email_address__ruin_not_null';
 ALTER TABLE "users" ALTER COLUMN "email_address" SET NOT NULL;
-ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null";
 
 -- #5
 ALTER TABLE "users" DROP COLUMN "email";
