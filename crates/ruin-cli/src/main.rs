@@ -800,6 +800,11 @@ fn print_steps(plan: &Plan) {
                 "Warning: step {} changed since an interrupted run; it starts over from the first batch.",
                 state.name
             )),
+            Status::Rerun => warnings.push(format!(
+                "Warning: step {} runs again: it ran before a constraint that then failed to go in, and what that \
+                 run changed is still changed.",
+                state.name
+            )),
             _ => {}
         }
     }
@@ -1525,9 +1530,17 @@ fn print_plan(plan: &Plan, dialect: &dyn Dialect) {
 /// them with the offending rows (and know when this plan fills the column first).
 fn failed_checks(db: &mut dyn Database, plan: &Plan, prechecked: bool) -> Result<Vec<String>> {
     let mut failures = Vec::new();
+    // Checks after the plan's first change describe the database the changes before them make
+    // (a transform reading a lookup table the plan creates and fills): apply runs them in place.
+    let first_change = plan
+        .logical
+        .nodes
+        .iter()
+        .position(|n| !checks_start_state(Some(&n.op), false))
+        .unwrap_or(plan.logical.nodes.len());
     for step in &plan.physical.steps {
         let op = plan.logical.nodes.get(step.node).map(|n| &n.op);
-        if !checks_start_state(op, prechecked) {
+        if step.node > first_change || !checks_start_state(op, prechecked) {
             continue;
         }
         if let StepKind::Check { expect, message } = &step.kind {
@@ -2722,6 +2735,7 @@ impl FeatureTable {
                 Status::Pending => "due".to_string(),
                 Status::Resume { batches, .. } => format!("interrupted after batch {batches}"),
                 Status::Restart => "pending (restarts)".to_string(),
+                Status::Rerun => "pending (runs again)".to_string(),
                 Status::Check | Status::AwaitingGate => match (db.as_deref_mut(), verify) {
                     (Some(db), Some(v)) => match db.query_scalar(&steps::verify_query(&v)) {
                         Ok(Some(one)) if one == "1" => "verify holds".to_string(),

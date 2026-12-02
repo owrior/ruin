@@ -279,6 +279,32 @@ pub fn plan(
         }))
         .nodes,
     );
+    // A transform reading another table (a lookup) needs it to exist by now: created in this
+    // plan (the optimizer orders the transform after it) or already there, managed or not. A
+    // name found nowhere (a typo, a table from a later stage, or something ruin can't see: a
+    // catalog table, `dual`) is pointed out, not refused.
+    let mut notes = Vec::new();
+    for b in &options.backfills {
+        let crate::lifecycle::BackfillSource::Sql(expr) = &b.source else { continue };
+        let known = |s: &Schema, t: &str| {
+            s.tables.keys().chain(s.views.keys()).any(|name| name.eq_ignore_ascii_case(t))
+                || s.unmanaged.iter().any(|u| u.table.is_none() && u.name.eq_ignore_ascii_case(t))
+                || s.ignore.matches(crate::ignore::ObjectKind::Table, t)
+                || s.ignore.matches(crate::ignore::ObjectKind::View, t)
+        };
+        for missing in crate::views::expression_tables(expr)
+            .into_iter()
+            .filter(|t| !known(&desired_n, t) && !known(&current_n, t) && !known(current, t))
+        {
+            notes.push(format!(
+                "feature {}: {}.{}'s transform reads table {missing}, which does not exist at this stage and \
+                 this plan does not create it; unless the database has it outside ruin's view, its check fails \
+                 at apply. Declare {missing} so it exists by the stage that runs the transform (e.g. `from {{ \
+                 feature = {} }}` on table {missing})",
+                b.feature, b.table, b.column, b.feature
+            ));
+        }
+    }
     // A transform a sync trigger computes is tried on every existing row first: if it fails on
     // some value, the plan stops before the trigger exists (which would fail the old app's
     // writes of such values).
@@ -313,7 +339,6 @@ pub fn plan(
     let mut logical = optimize(logical, &ctx)?;
     crate::ignore::check_plan(&logical, &current_n.unmanaged)?;
     // Roles and privileges once the tables and views are in place.
-    let mut notes = Vec::new();
     if dialect.capabilities().roles {
         let roles = crate::roles::plan(
             &current_n,
@@ -340,9 +365,10 @@ pub fn plan(
             dialect.name()
         ));
     }
-    // Rows go in once the schema is in its final shape (see `data::diff` for their own order).
+    // Rows go in once the schema is in its final shape (see `data::diff` for their own order),
+    // or, those a transform reads (a lookup table's), just before it.
     let (row_ops, row_deferred) = crate::data::diff(&current.rows, desired, options.defer_destructive)?;
-    logical.nodes.extend(LogicalPlan::from_ops(row_ops).nodes);
+    place_rows(&mut logical, row_ops, desired)?;
     deferred.extend(row_deferred);
     // Data steps run last, once everything else is in place; their gates are checked first.
     let steps = crate::steps::plan(
@@ -353,8 +379,68 @@ pub fn plan(
         &options.recorded_stages,
         options.defer_destructive,
         &held_back,
+        &added_to_existing_tables(&logical, &current_n).into_keys().collect(),
+        &constraint_names(&desired_n),
     )?;
-    for op in steps.runs {
+    // A step ahead of the schema changes goes just before the first operation adding a
+    // constraint it prepares for (after the columns that constraint needs), in step order.
+    let (early, late): (Vec<LogicalOp>, Vec<LogicalOp>) =
+        steps.runs.into_iter().partition(|op| matches!(op, LogicalOp::RunStep { before_ddl: true, .. }));
+    for op in early {
+        let LogicalOp::RunStep { step, .. } = &op else { continue };
+        let added = added_to_existing_tables(&logical, &current_n);
+        let Some(at) = step.before.iter().filter_map(|b| added.get(b)).copied().min() else {
+            return Err(Error::Schema(format!(
+                "internal: step {} has no constraint to run before",
+                step.name
+            )));
+        };
+        // Only what that operation needs (and the checks guarding the plan, and the steps this
+        // one runs after) stays ahead of the step; everything else moves after the operation, so
+        // the part of the plan before the step, which commits on its own, is as small as it can be.
+        let at = keep_only_prerequisites(&mut logical, at, |n| match &n.op {
+            LogicalOp::RunStep { step: s, .. } => step.after.contains(&s.name),
+            op => is_check(op),
+        });
+        // The step must still come after the steps its `after` names.
+        if let Some(late_dep) = logical.nodes[at..].iter().find_map(|n| match &n.op {
+            LogicalOp::RunStep { step: s, .. } if step.after.contains(&s.name) => Some(s.name.clone()),
+            _ => None,
+        }) {
+            return Err(Error::Schema(format!(
+                "step {}: runs before `{}`, but it runs after step {late_dep}, which comes later in this plan. \
+                 Give step {late_dep} the same `before`, or apply them separately",
+                step.name,
+                logical.nodes[at].op.headline()
+            )));
+        }
+        notes.extend(check_step_before(step, &logical, at, &current_n)?);
+        notes.push(format!(
+            "step {} runs just before `{}`: what the plan does before it commits first, so the plan \
+             commits in parts there",
+            step.name,
+            logical.nodes[at].op.headline()
+        ));
+        let mut deps: Vec<usize> = logical.nodes[..at]
+            .iter()
+            .enumerate()
+            .filter(
+                |(_, n)| matches!(&n.op, LogicalOp::RunStep { step: s, .. } if step.after.contains(&s.name)),
+            )
+            .map(|(i, _)| i)
+            .collect();
+        // And after what the operation it precedes waits for (the columns of its constraint).
+        deps.extend(logical.nodes[at].deps.iter().copied());
+        deps.sort_unstable();
+        deps.dedup();
+        for node in &mut logical.nodes {
+            node.deps.iter_mut().filter(|d| **d >= at).for_each(|d| *d += 1);
+        }
+        logical.nodes.insert(at, crate::logical::Node { op, deps, hazards: Vec::new(), feature: None });
+        logical.nodes[at + 1].deps.push(at);
+        logical.nodes[at + 1].deps.sort_unstable();
+    }
+    for op in late {
         // A step runs after the steps its `after` names that run in this plan too.
         let deps = match &op {
             LogicalOp::RunStep { step, .. } => logical
@@ -378,6 +464,13 @@ pub fn plan(
     }
     for node in &mut logical.nodes {
         node.hazards = dialect.hazards(&node.op);
+        if let LogicalOp::RunStep { rerun: true, .. } = &node.op {
+            node.hazards.push(Hazard::WritesData(
+                "runs again: it ran before a constraint that then failed to go in, and that run's changes \
+                 were kept"
+                    .into(),
+            ));
+        }
         node.feature = label(&node.op, &options.bindings)
             .or_else(|| crate::enum_renames::label_dropped_sync(&node.op, &desired_n));
     }
@@ -432,6 +525,290 @@ pub fn plan(
         steps: steps.states,
         notes,
     })
+}
+
+/// Whether an operation only checks the database.
+fn is_check(op: &LogicalOp) -> bool {
+    matches!(
+        op,
+        LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } | LogicalOp::VerifyStep { .. }
+    )
+}
+
+/// Moves every node before `at` that the node at `at` does not (transitively) depend on, and
+/// that `root` does not pick (with what those depend on), to just after it, keeping the order
+/// within each group and renumbering dependencies. Returns the node's new index.
+fn keep_only_prerequisites(
+    logical: &mut LogicalPlan,
+    at: usize,
+    root: impl Fn(&crate::logical::Node) -> bool,
+) -> usize {
+    let mut keep = vec![false; logical.nodes.len()];
+    let mut stack: Vec<usize> = (0..at).filter(|&i| root(&logical.nodes[i])).collect();
+    stack.push(at);
+    while let Some(i) = stack.pop() {
+        if keep[i] {
+            continue;
+        }
+        keep[i] = true;
+        stack.extend(logical.nodes[i].deps.iter().copied().filter(|&d| !keep[d]));
+    }
+    let order: Vec<usize> = (0..=at)
+        .filter(|&i| keep[i])
+        .chain((0..at).filter(|&i| !keep[i]))
+        .chain(at + 1..logical.nodes.len())
+        .collect();
+    let new_at = order.iter().position(|&i| i == at).expect("the node stays");
+    let position: Vec<usize> = {
+        let mut p = vec![0; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            p[old] = new;
+        }
+        p
+    };
+    let mut slots: Vec<Option<crate::logical::Node>> =
+        std::mem::take(&mut logical.nodes).into_iter().map(Some).collect();
+    logical.nodes = order
+        .iter()
+        .map(|&i| {
+            let mut node = slots[i].take().expect("each node once");
+            node.deps = node.deps.iter().map(|&d| position[d]).collect();
+            node.deps.sort_unstable();
+            node
+        })
+        .collect();
+    new_at
+}
+
+/// Every constraint and index name a schema declares, for steps' `before`.
+fn constraint_names(schema: &Schema) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for t in schema.tables.values() {
+        out.extend(t.uniques.keys().cloned());
+        out.extend(t.indexes.keys().cloned());
+        out.extend(t.checks.keys().cloned());
+        out.extend(t.foreign_keys.iter().map(|f| f.display_name(&t.name)));
+    }
+    out
+}
+
+/// Refuses a step placed at `at` (ahead of the operation adding the constraint it prepares
+/// for) whose `set` updates a column that does not exist yet there: one neither in the database
+/// nor added by an earlier operation (on SQLite, a table rebuild adds the column and the
+/// constraint in one go).
+fn check_step_before(
+    step: &crate::steps::DataStep,
+    logical: &LogicalPlan,
+    at: usize,
+    current: &Schema,
+) -> Result<Option<String>> {
+    // SQL is not parsed: a column it mentions that only that operation or a later one adds is
+    // pointed out.
+    if let crate::steps::Action::Sql { sql } = &step.action {
+        let later: Vec<String> = logical.nodes[at..]
+            .iter()
+            .flat_map(|n| match &n.op {
+                LogicalOp::AddColumn { table, column } => vec![format!("{table}.{}", column.name)],
+                LogicalOp::RebuildTable { from, to } => to
+                    .columns
+                    .keys()
+                    .filter(|c| !from.columns.contains_key(*c))
+                    .map(|c| format!("{}.{c}", to.name))
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .filter(|tc| {
+                crate::optimizer::mentions_identifier(sql, tc.split_once('.').map_or(tc, |(_, c)| c))
+            })
+            .collect();
+        return Ok((!later.is_empty()).then(|| {
+            format!(
+                "step {}: its SQL mentions {}, which the plan adds only with or after `{}`, where the step runs; \
+                 if it reads that column it fails. Apply the column first, then the constraint with the step",
+                step.name,
+                later.join(", "),
+                logical.nodes[at].op.headline()
+            )
+        }));
+    }
+    let crate::steps::Action::Set { table, set, .. } = &step.action else { return Ok(None) };
+    let added_before = |column: &str| {
+        logical.nodes[..at].iter().any(|n| match &n.op {
+            LogicalOp::AddColumn { table: t, column: c } => t == table && c.name == column,
+            LogicalOp::RenameColumn { table: t, to, .. } => t == table && to == column,
+            LogicalOp::RebuildTable { to, .. } => to.name == *table && to.columns.contains_key(column),
+            _ => false,
+        })
+    };
+    let exists = |column: &str| current.tables.get(table).is_some_and(|t| t.columns.contains_key(column));
+    if let Some((column, _)) = set.iter().find(|(c, _)| !exists(c) && !added_before(c)) {
+        return Err(Error::Schema(format!(
+            "step {}: runs before `{}`, where {table}.{column} does not exist yet (the same change adds it). \
+             Apply the column first, then the constraint with the step",
+            step.name,
+            logical.nodes[at].op.headline()
+        )));
+    }
+    Ok(None)
+}
+
+/// The constraints and indexes the plan adds to tables that already exist, as a step's `before`
+/// names them (`unique.<name>`, `index.<name>`, `check.<name>`, `foreign_key.<name>`), each with
+/// the first operation adding it.
+fn added_to_existing_tables(
+    logical: &LogicalPlan,
+    current: &Schema,
+) -> std::collections::BTreeMap<String, usize> {
+    use std::collections::BTreeSet;
+    let mut out = std::collections::BTreeMap::new();
+    for (i, op) in logical.ops().enumerate() {
+        if !current.tables.contains_key(op.table_name()) {
+            continue;
+        }
+        let mut names: Vec<String> = Vec::new();
+        // A unique key may be lowered as a unique constraint or a unique index (MySQL adds a
+        // unique `index` as a constraint): a step may name it either way.
+        let unique = |n: &str| [format!("unique.{n}"), format!("index.{n}")];
+        match op {
+            LogicalOp::AddUnique { unique: u, .. } => names.extend(unique(&u.name)),
+            LogicalOp::CreateIndex { index, .. } if index.unique => names.extend(unique(&index.name)),
+            LogicalOp::CreateIndex { index, .. } => names.push(format!("index.{}", index.name)),
+            LogicalOp::AddCheck { check, .. } | LogicalOp::ReplaceCheck { to: check, .. } => {
+                names.push(format!("check.{}", check.name))
+            }
+            LogicalOp::AddForeignKey { table, fk, .. } => {
+                names.push(format!("foreign_key.{}", fk.display_name(table)))
+            }
+            LogicalOp::RebuildTable { from, to } => {
+                let new = |kind: &str, names: BTreeSet<String>, old: BTreeSet<String>| -> Vec<String> {
+                    names.difference(&old).map(|n| format!("{kind}.{n}")).collect()
+                };
+                let new_uniques = new(
+                    "unique",
+                    to.uniques.keys().cloned().collect(),
+                    from.uniques.keys().cloned().collect(),
+                );
+                let new_indexes = new(
+                    "index",
+                    to.indexes.keys().cloned().collect(),
+                    from.indexes.keys().cloned().collect(),
+                );
+                for n in &new_uniques {
+                    names.push(n.replacen("unique.", "index.", 1));
+                }
+                for n in &new_indexes {
+                    let name = n.trim_start_matches("index.");
+                    if to.indexes.get(name).is_some_and(|i| i.unique) {
+                        names.push(format!("unique.{name}"));
+                    }
+                }
+                names.extend(new_uniques);
+                names.extend(new_indexes);
+                names.extend(new(
+                    "check",
+                    to.checks
+                        .iter()
+                        .filter(|(n, c)| from.checks.get(*n) != Some(c))
+                        .map(|(n, _)| n.clone())
+                        .collect(),
+                    BTreeSet::new(),
+                ));
+                let fks = |t: &crate::schema::Table| -> BTreeSet<String> {
+                    t.foreign_keys.iter().map(|f| f.display_name(&t.name)).collect()
+                };
+                names.extend(new("foreign_key", fks(to), fks(from)));
+            }
+            _ => {}
+        }
+        for name in names {
+            out.entry(name).or_insert(i);
+        }
+    }
+    out
+}
+
+/// Places the plan's reference row operations (in `data::diff` order): after everything else,
+/// except the rows a transform reads (a lookup table's, and the rows of the tables those rows
+/// need first), which go just before the first operation reading them, the check that tries
+/// the transform on every row or the backfill that runs it. The optimizer already put that
+/// operation after every change to the tables it reads; the parents' tables are checked here.
+fn place_rows(logical: &mut LogicalPlan, mut rows: Vec<LogicalOp>, desired: &Schema) -> Result<()> {
+    let mut i = 0;
+    while i < logical.nodes.len() && !rows.is_empty() {
+        let read = crate::optimizer::tables_read(&logical.nodes[i].op);
+        // The data tables read, and the data tables their rows need first.
+        let mut needed: Vec<String> =
+            desired.data.keys().filter(|t| read.iter().any(|r| r.eq_ignore_ascii_case(t))).cloned().collect();
+        let mut k = 0;
+        while k < needed.len() {
+            for parent in crate::data::parents(desired, &desired.data[&needed[k]]) {
+                if !needed.contains(&parent) {
+                    needed.push(parent);
+                }
+            }
+            k += 1;
+        }
+        let (early, rest): (Vec<LogicalOp>, Vec<LogicalOp>) = rows.into_iter().partition(|op| {
+            matches!(op, LogicalOp::InsertRow { .. } | LogicalOp::UpdateRow { .. })
+                && needed.iter().any(|t| t == op.table_name())
+        });
+        rows = rest;
+        if early.is_empty() {
+            i += 1;
+            continue;
+        }
+        // The rows' tables must not change after them in a way the rows depend on: renamed, or
+        // a column they write added, renamed, retyped or rebuilt.
+        let reader = logical.nodes[i].op.headline();
+        let writes = |table: &str, column: &str| {
+            early.iter().any(|r| {
+                r.table_name() == table
+                    && match r {
+                        LogicalOp::InsertRow { key, values, .. } => {
+                            key.iter().chain(values).any(|(c, _)| c == column)
+                        }
+                        LogicalOp::UpdateRow { key, set, .. } => {
+                            key.iter().chain(set).any(|(c, _)| c == column)
+                        }
+                        _ => false,
+                    }
+            })
+        };
+        for later in &logical.nodes[i..] {
+            let table = later.op.table_name();
+            if !early.iter().any(|r| r.table_name() == table) {
+                continue;
+            }
+            let conflict = match &later.op {
+                LogicalOp::CreateTable { .. } | LogicalOp::RenameTable { .. } => true,
+                LogicalOp::AddColumn { column, .. } => writes(table, &column.name),
+                LogicalOp::AlterColumn { to, .. } => writes(table, &to.name),
+                LogicalOp::RenameColumn { to, .. } => writes(table, to),
+                LogicalOp::RebuildTable { from, to } => to
+                    .columns
+                    .values()
+                    .any(|c| writes(table, &c.name) && from.columns.get(&c.name) != Some(c)),
+                _ => false,
+            };
+            if conflict {
+                return Err(Error::Schema(format!(
+                    "cannot order this plan: `{reader}` reads the reference rows of {table}, which must be written \
+                     first, but `{}` changes that table after it. Apply the change to {table} on its own first",
+                    later.op.headline(),
+                )));
+            }
+        }
+        let count = early.len();
+        for node in &mut logical.nodes {
+            node.deps.iter_mut().filter(|d| **d >= i).for_each(|d| *d += count);
+        }
+        logical.nodes.splice(i..i, LogicalPlan::from_ops(early).nodes);
+        logical.nodes[i + count].deps.extend(i..i + count);
+        logical.nodes[i + count].deps.sort_unstable();
+        i += count + 1;
+    }
+    logical.nodes.extend(LogicalPlan::from_ops(rows).nodes);
+    Ok(())
 }
 
 /// Lifecycle features moving to contract whose drops (the old structures) were deferred.

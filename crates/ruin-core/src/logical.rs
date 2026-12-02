@@ -264,7 +264,7 @@ pub enum LogicalOp {
         key: Cells,
     },
     /// Run a data step and record it (see `steps`). Runs after the rest of the plan has
-    /// committed, from `state::apply`.
+    /// committed (or, `before_ddl`, before its schema changes), from `state::apply`.
     RunStep {
         step: DataStep,
         /// The key a `set` step batches by (primary key or row id); empty for one statement.
@@ -276,6 +276,14 @@ pub enum LogicalOp {
         /// An interrupted run this one resumes: (batches, rows) committed so far.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<(u64, u64)>,
+        /// Runs before the plan's schema changes, not after (`before`: the plan adds a
+        /// constraint the step prepares the data for).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        before_ddl: bool,
+        /// Runs again: it ran ahead of a constraint that then failed to go in (see
+        /// `steps::reopen`), and what that run changed is still changed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rerun: bool,
     },
     /// Abort unless a step's `verify` holds: a lifecycle feature leaving the stage the step is
     /// attached to (`gate`), or a verify-only step due now. `completes`: a verify-only step not
@@ -852,8 +860,14 @@ impl LogicalOp {
                     .collect(),
             ),
             LogicalOp::DeleteRow { table, key } => (format!("row {}", row_label(table, key)), Vec::new()),
-            LogicalOp::RunStep { step, key, batch_size, resume } => {
+            LogicalOp::RunStep { step, key, batch_size, resume, before_ddl, .. } => {
                 let mut lines: Vec<String> = step.description.iter().map(|d| format!("# {d}")).collect();
+                if *before_ddl {
+                    lines.push(format!(
+                        "runs just before {} is added (the plan commits in parts here)",
+                        step.before.join(", ")
+                    ));
+                }
                 match &step.action {
                     Action::Sql { sql } => lines.extend(sql.trim().lines().map(|l| l.trim_end().to_string())),
                     Action::Set { table, set, filter, .. } => {

@@ -39,6 +39,75 @@ pub fn referenced_relations(sql: &str) -> BTreeSet<String> {
     BTreeSet::new()
 }
 
+/// Tables an expression's subqueries read (`(SELECT s.id FROM statuses s ...)` reads `statuses`),
+/// named without a schema (ruin manages one), other than its own CTEs and table functions.
+/// Unparseable expressions yield none.
+pub fn expression_tables(expr: &str) -> BTreeSet<String> {
+    #[derive(Default)]
+    struct Tables {
+        named: BTreeSet<String>,
+        ctes: BTreeSet<String>,
+    }
+    impl Visitor for Tables {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            for cte in query.with.iter().flat_map(|w| &w.cte_tables) {
+                self.ctes.insert(cte.alias.name.value.clone());
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, args: None, .. } = factor
+                && let [part] = name.0.as_slice()
+                && let Some(ident) = part.as_ident()
+            {
+                self.named.insert(ident.value.clone());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let dialects: [&dyn ParserDialect; 4] =
+        [&GenericDialect {}, &PostgreSqlDialect {}, &SQLiteDialect {}, &MySqlDialect {}];
+    for dialect in dialects {
+        let Ok(parsed) = Parser::new(dialect).try_with_sql(expr).and_then(|mut p| p.parse_expr()) else {
+            continue;
+        };
+        let mut tables = Tables::default();
+        let _ = parsed.visit(&mut tables);
+        return tables.named.into_iter().filter(|t| !tables.ctes.contains(t)).collect();
+    }
+    BTreeSet::new()
+}
+
+/// Columns of `table` an expression mentions: unqualified, or qualified with the table's name
+/// (`orders.status`), not with another table or alias (`s.code` in a lookup subquery).
+/// Unparseable expressions yield none.
+pub fn referenced_columns_of(expr: &str, table: &str) -> BTreeSet<String> {
+    let dialects: [&dyn ParserDialect; 3] = [&GenericDialect {}, &PostgreSqlDialect {}, &SQLiteDialect {}];
+    for dialect in dialects {
+        let Ok(parsed) = Parser::new(dialect).try_with_sql(expr).and_then(|mut p| p.parse_expr()) else {
+            continue;
+        };
+        let mut names = BTreeSet::new();
+        let _ = visit_expressions(&parsed, |e: &Expr| {
+            match e {
+                Expr::Identifier(ident) => {
+                    names.insert(ident.value.clone());
+                }
+                Expr::CompoundIdentifier(parts)
+                    if parts.len() >= 2 && parts[parts.len() - 2].value.eq_ignore_ascii_case(table) =>
+                {
+                    names.insert(parts[parts.len() - 1].value.clone());
+                }
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        return names;
+    }
+    BTreeSet::new()
+}
+
 /// Column names an expression mentions (unqualified), e.g. for a check constraint. Unparseable
 /// expressions yield none.
 pub fn referenced_columns(expr: &str) -> BTreeSet<String> {
@@ -541,6 +610,24 @@ pub fn resolve_dependencies(schema: &mut Schema) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_of_a_table_skip_other_qualifiers() {
+        let cols = |e: &str| referenced_columns_of(e, "orders").into_iter().collect::<Vec<_>>();
+        assert_eq!(cols("(SELECT s.id FROM statuses s WHERE s.code = orders.status)"), ["status"]);
+        assert_eq!(cols("price * 100"), ["price"]);
+    }
+
+    #[test]
+    fn expressions_name_the_tables_they_read() {
+        let tables = |e: &str| expression_tables(e).into_iter().collect::<Vec<_>>();
+        assert_eq!(tables("(SELECT s.id FROM statuses s WHERE s.code = orders.status)"), ["statuses"]);
+        assert_eq!(tables("ROUND(p.price * 100)"), Vec::<String>::new());
+        assert_eq!(
+            tables("(WITH c AS (SELECT code FROM codes) SELECT count(*) FROM c, generate_series(1, 2))"),
+            ["codes"]
+        );
+    }
 
     #[test]
     fn finds_relations_in_joins_subqueries_and_ctes() {

@@ -1,0 +1,73 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+assertion_line: 12
+expression: "$crate :: enum_to_lookup_table(& mut * db)"
+---
+=== off
+#0 + create table orders
+      id int not null
+      status enum.order_status not null
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+=== expand
+#0 + create table statuses  [status_lookup]
+      id int not null
+      code varchar(20) not null
+#1 + row statuses[new]  [status_lookup]
+      code = "new"
+      id = 1
+#2 + row statuses[paid]  [status_lookup]
+      code = "paid"
+      id = 2
+#3 + row statuses[shipped]  [status_lookup]
+      code = "shipped"
+      id = 3
+#4 ? verify (SELECT s.id FROM statuses s WHERE s.code = orders.status) evaluates for every row of orders  (after #0, #1, #2, #3)
+      before installing the trigger that fills status_id with it
+      lock: write lock on the database: writes wait while it scans orders (time grows with the table)
+#5 ± rebuild table orders  (after #0, #4)  [status_lookup]
+      ~ status: drop not null
+      + status_id int
+      + foreign key (status_id) -> statuses(id)
+      ! table rewrite: orders is recreated and its rows copied
+      ! may fail: orders: fails if existing rows violate foreign key (status_id) -> statuses
+      lock: write lock on the database: writes wait while it rewrites orders (time grows with the table)
+#6 + create sync trigger _ruin_sync_orders_status_id_7cefa8ae on orders  (after #5, #4)  [status_lookup]
+      writes fill status_id = (SELECT s.id FROM statuses s WHERE s.code = status)
+      writes to status_id fill status
+      ! may fail: orders: old-app writes fail if the transform errors on a value they write (e.g. a value that does not convert); check the expression handles every value
+#7 ~ backfill orders.status_id  (after #5, #0, #6, #4)  [status_lookup]
+      = (SELECT s.id FROM statuses s WHERE s.code = orders.status), where status_id is null, 1000 rows at a time
+      lock: write lock on the database: writes wait while it changes rows of orders
+
+Linked steps:
+  lifecycle status_lookup: off -> expand (#0, #1, #2, #3, #5, #6, #7)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+  rebuild table orders (#5)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 5 to add, 2 to change, 0 to destroy.
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+=== contract
+#0 ? verify orders.status_id has no NULL rows  [status_lookup]
+      required before it is tightened
+      lock: write lock on the database: writes wait while it scans orders (time grows with the table)
+#1 - drop sync trigger _ruin_sync_orders_status_id_7cefa8ae on orders  (after #0)  [status_lookup]
+#2 ± rebuild table orders  (after #1, #0)  [status_lookup]
+      ~ status_id: set not null
+      - status
+      - check orders_status_enum_d75ec760
+      ! table rewrite: orders is recreated and its rows copied
+      ! DATA LOSS: drops column orders.status
+      ! may fail: orders.status_id: fails if any row is NULL
+      lock: write lock on the database: writes wait while it rewrites orders (time grows with the table)
+
+Linked steps:
+  lifecycle status_lookup: migrate -> contract (#0, #1, #2)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+  rebuild table orders (#2)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 0 to add, 1 to change, 1 to destroy.

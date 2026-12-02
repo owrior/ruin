@@ -558,6 +558,49 @@ data "caps" {
     }
 
     #[test]
+    fn data_blocks_follow_a_table_a_lifecycle_feature_adds() {
+        let schema = r#"
+feature "lookup" { lifecycle = true }
+table "statuses" {
+  from { feature = lookup }
+  column "id" { type = int }
+  column "code" { type = varchar(20) }
+  primary_key { columns = [column.id] }
+  unique "statuses_code_key" { columns = [column.code] }
+}
+data "statuses" {
+  table = table.statuses
+  key   = [column.code]
+  rows  = [{ id = 1, code = "new" }]
+}
+"#;
+        let at = |stage: &str| {
+            let overrides = [("lookup".to_string(), stage.to_string())].into_iter().collect();
+            crate::parse_str_with(schema, &overrides).unwrap().schema
+        };
+        // Absent with its table at off; managed from expand.
+        assert!(at("off").data.is_empty());
+        let expand = at("expand");
+        assert_eq!(expand.data["statuses"].rows.len(), 1);
+        expand.validate().unwrap();
+        // Still checked while absent: one block per table, declared columns.
+        let twice = format!(
+            "{schema}{}",
+            schema[schema.find("data ").unwrap()..].replace("data \"statuses\"", "data \"more\"")
+        );
+        let overrides = [("lookup".to_string(), "off".to_string())].into_iter().collect();
+        let err = crate::parse_str_with(&twice, &overrides).unwrap_err().to_string();
+        assert!(err.contains("already has data block"), "{err}");
+        let typo = schema.replace("{ id = 1, code", "{ id = 1, kode");
+        let err = crate::parse_str_with(&typo, &overrides).unwrap_err().to_string();
+        assert!(err.contains("table statuses has no column kode"), "{err}");
+        // And gone again with a table removed at contract.
+        let until = schema.replace("from { feature = lookup }", "until = lookup");
+        let overrides = [("lookup".to_string(), "contract".to_string())].into_iter().collect();
+        assert!(crate::parse_str_with(&until, &overrides).unwrap().schema.data.is_empty());
+    }
+
+    #[test]
     fn one_data_block_per_table() {
         let twice = format!("{PLANS}{}", PLANS.replace("data \"plans\"", "data \"more_plans\""));
         let err = with(&twice).unwrap_err().to_string();

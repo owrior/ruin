@@ -428,6 +428,17 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
         }
     }
 
+    // Constraints a data step running ahead of the schema changes prepares the rows for (a
+    // dedupe before a unique key), by name: checked when applied, after the step.
+    let mut prepared: BTreeMap<&str, &str> = BTreeMap::new();
+    for op in logical.ops() {
+        if let LogicalOp::RunStep { step, before_ddl: true, .. } = op {
+            for target in &step.before {
+                prepared.insert(target.as_str(), step.name.as_str());
+            }
+        }
+    }
+
     let mut out: Vec<Precheck> = Vec::new();
     let ctx = Ctx { dialect, names: &names, changed: &changed, current, sample };
     for op in logical.ops() {
@@ -437,7 +448,20 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
                 continue;
             }
             let Some(candidate) = past_rewrites(candidate, &table, &rewritten, dialect) else { continue };
-            let check = ctx.precheck(&table, have, candidate, &enums_changed);
+            // As a step's `before` names it: a unique key may be a constraint or a unique index.
+            let targets: Vec<String> = match &candidate {
+                Candidate::Unique { label, .. } => match label.split_whitespace().nth(1) {
+                    Some(n) => vec![format!("unique.{n}"), format!("index.{n}")],
+                    None => Vec::new(),
+                },
+                Candidate::Check(check) => vec![format!("check.{}", check.name)],
+                Candidate::ForeignKey(fk) => vec![format!("foreign_key.{}", fk.display_name(&table))],
+                _ => Vec::new(),
+            };
+            let mut check = ctx.precheck(&table, have, candidate, &enums_changed);
+            if let Some(step) = targets.iter().find_map(|t| prepared.get(t.as_str())) {
+                check.how = How::AtApply(format!("step {step} prepares the rows first"));
+            }
             if !out.iter().any(|c| c.table == check.table && c.constraint == check.constraint) {
                 out.push(check);
             }
