@@ -666,8 +666,12 @@ fn added_to_existing_tables(
             continue;
         }
         let mut names: Vec<String> = Vec::new();
+        // A unique key may be lowered as a unique constraint or a unique index (MySQL adds a
+        // unique `index` as a constraint): a step may name it either way.
+        let unique = |n: &str| [format!("unique.{n}"), format!("index.{n}")];
         match op {
-            LogicalOp::AddUnique { unique, .. } => names.push(format!("unique.{}", unique.name)),
+            LogicalOp::AddUnique { unique: u, .. } => names.extend(unique(&u.name)),
+            LogicalOp::CreateIndex { index, .. } if index.unique => names.extend(unique(&index.name)),
             LogicalOp::CreateIndex { index, .. } => names.push(format!("index.{}", index.name)),
             LogicalOp::AddCheck { check, .. } | LogicalOp::ReplaceCheck { to: check, .. } => {
                 names.push(format!("check.{}", check.name))
@@ -679,16 +683,27 @@ fn added_to_existing_tables(
                 let new = |kind: &str, names: BTreeSet<String>, old: BTreeSet<String>| -> Vec<String> {
                     names.difference(&old).map(|n| format!("{kind}.{n}")).collect()
                 };
-                names.extend(new(
+                let new_uniques = new(
                     "unique",
                     to.uniques.keys().cloned().collect(),
                     from.uniques.keys().cloned().collect(),
-                ));
-                names.extend(new(
+                );
+                let new_indexes = new(
                     "index",
                     to.indexes.keys().cloned().collect(),
                     from.indexes.keys().cloned().collect(),
-                ));
+                );
+                for n in &new_uniques {
+                    names.push(n.replacen("unique.", "index.", 1));
+                }
+                for n in &new_indexes {
+                    let name = n.trim_start_matches("index.");
+                    if to.indexes.get(name).is_some_and(|i| i.unique) {
+                        names.push(format!("unique.{name}"));
+                    }
+                }
+                names.extend(new_uniques);
+                names.extend(new_indexes);
                 names.extend(new(
                     "check",
                     to.checks

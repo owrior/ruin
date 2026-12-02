@@ -461,7 +461,19 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
         })();
         if let Err(e) = result {
             let message = e.to_string();
-            for step in ran_early.iter().filter(|s| fails_on_prepared(&message, s, plan)) {
+            // A step with a `verify` says itself whether its work still holds; otherwise the
+            // error has to name the constraint it prepares.
+            let reopen: Vec<&&crate::steps::DataStep> = ran_early
+                .iter()
+                .filter(|s| match &s.verify {
+                    Some(v) => match db.query_scalar(&crate::steps::verify_query(v)) {
+                        Ok(got) => got.as_deref() != Some("1"),
+                        Err(_) => fails_on_prepared(&message, s, plan),
+                    },
+                    None => fails_on_prepared(&message, s, plan),
+                })
+                .collect();
+            for step in reopen {
                 // The original error is what matters; a reopen that fails too (the connection is
                 // gone) leaves the step done, as without this.
                 let _ = crate::steps::reopen(db, &step.name);
@@ -499,37 +511,74 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
 }
 
 /// Whether an apply error is the failure of a constraint `step` prepares (its `before`): the
-/// engine's message names it (`check constraint "p_cents_min"`, `Duplicate entry ... for key
-/// 'users.users_email_key'`), or, for a unique key on SQLite, its columns (`UNIQUE constraint
-/// failed: users.email`).
+/// engine's message names it as a whole word (`check constraint "p_cents_min"`, `Duplicate
+/// entry ... for key 'users.users_email_key'`), or lists exactly its columns (a SQLite unique
+/// key: `UNIQUE constraint failed: users.a, users.b`, also under a rebuild's temporary
+/// `_ruin_new_` name), or names its foreign key as `table(columns) -> parent` (SQLite's check
+/// at commit).
 fn fails_on_prepared(message: &str, step: &crate::steps::DataStep, plan: &Plan) -> bool {
     use crate::logical::LogicalOp;
     // The engine's own words, not the statement the drivers append (which may name every
     // constraint of a rebuilt table).
-    let engine = message.split("\n  while running").next().unwrap_or(message);
-    let lower = engine.to_lowercase();
+    let engine = message.split("\n  while running").next().unwrap_or(message).to_lowercase();
+    // Every `table.column` the message mentions, the table without a rebuild's prefix.
+    let pairs: std::collections::BTreeSet<(String, String)> = engine
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .filter_map(|word| word.split_once('.'))
+        .filter(|(t, c)| !t.is_empty() && !c.is_empty() && !c.contains('.'))
+        .map(|(t, c)| (t.trim_start_matches("_ruin_new_").to_string(), c.to_string()))
+        .collect();
     step.before.iter().any(|target| {
         let name = crate::steps::target_name(target);
-        if lower.contains(&name.to_lowercase()) {
+        if contains_word(&engine, &name.to_lowercase()) {
             return true;
         }
-        // The columns of a unique key or index by that name, as `table.column`.
         plan.logical.ops().any(|op| {
-            let (table, columns): (&str, Vec<String>) = match op {
-                LogicalOp::AddUnique { table, unique } if unique.name == name => {
-                    (table, unique.columns.clone())
-                }
-                LogicalOp::CreateIndex { table, index, .. } if index.name == name => (table, index.columns()),
-                LogicalOp::RebuildTable { to, .. } => match (to.uniques.get(name), to.indexes.get(name)) {
-                    (Some(u), _) => (&to.name, u.columns.clone()),
-                    (None, Some(i)) => (&to.name, i.columns()),
-                    _ => return false,
-                },
-                _ => return false,
+            // A unique key by that name: its columns, all of them and nothing else, on its table.
+            let unique = |table: &str, columns: Vec<String>| {
+                let ours: std::collections::BTreeSet<(String, String)> =
+                    columns.iter().map(|c| (table.to_lowercase(), c.to_lowercase())).collect();
+                let theirs: std::collections::BTreeSet<(String, String)> =
+                    pairs.iter().filter(|(t, _)| *t == table.to_lowercase()).cloned().collect();
+                !ours.is_empty() && ours == theirs
             };
-            let listed: Vec<String> = columns.iter().map(|c| format!("{table}.{c}").to_lowercase()).collect();
-            !listed.is_empty() && lower.contains(&listed.join(", "))
+            // A foreign key by that name, as SQLite's commit check names it.
+            let foreign_key = |table: &str, fk: &crate::schema::ForeignKey| {
+                fk.display_name(table) == name
+                    && engine.contains(
+                        &format!("{table}({}) -> {}", fk.columns.join(", "), fk.ref_table).to_lowercase(),
+                    )
+            };
+            match op {
+                LogicalOp::AddUnique { table, unique: u } if u.name == name => {
+                    unique(table, u.columns.clone())
+                }
+                LogicalOp::CreateIndex { table, index, .. } if index.name == name => {
+                    unique(table, index.columns())
+                }
+                LogicalOp::AddForeignKey { table, fk, .. } => foreign_key(table, fk),
+                LogicalOp::RebuildTable { to, .. } => {
+                    let by_key = match (to.uniques.get(name), to.indexes.get(name)) {
+                        (Some(u), _) => unique(&to.name, u.columns.clone()),
+                        (None, Some(i)) => unique(&to.name, i.columns()),
+                        _ => false,
+                    };
+                    by_key || to.foreign_keys.iter().any(|fk| foreign_key(&to.name, fk))
+                }
+                _ => false,
+            }
         })
+    })
+}
+
+/// Whether `word` occurs in `text` on its own: not inside a longer identifier (`users_email`
+/// in `users_email_lower_key`).
+fn contains_word(text: &str, word: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + word.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
     })
 }
 
@@ -544,6 +593,13 @@ mod tests {
         let mut table = Table::new("t");
         table.columns.insert("code".to_string(), col);
         Schema { tables: BTreeMap::from([("t".to_string(), table)]), ..Default::default() }
+    }
+
+    #[test]
+    fn words_are_whole_identifiers() {
+        assert!(contains_word("key 'users.users_email_key'", "users_email_key"));
+        assert!(!contains_word("key 'users.users_email_lower_key'", "users_email"));
+        assert!(contains_word("check constraint \"c\" of relation", "c"));
     }
 
     #[test]

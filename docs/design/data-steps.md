@@ -142,8 +142,13 @@ the database recorded, and the step's record (`ruin_core::steps::status`):
     stage), the step waits rather than running and being recorded: a clean-up run long before
     its key would let duplicates back in.
   - **Reopened when its constraint fails.** If the changes after it fail on a constraint the
-    step prepares (the engine's error names it, or for a SQLite unique key its columns), the
-    step's record becomes `reopened`, and the next apply runs it again before the constraint,
+    step prepares, the step's record becomes `reopened`. Which failures count: with a `verify`,
+    the step decides (checked right after the failure: reopened when it no longer holds, done
+    when it does); without one, the engine's error must name the constraint as a whole word,
+    or list exactly the columns of a unique key (SQLite, also under a rebuild's temporary
+    table), or name the foreign key as `table(columns) -> parent` (SQLite's commit check). Without
+    a verify, a constraint failing for other reasons (a lock timeout, a deadlock, a lost connection) leaves
+    the step done. The next apply runs it again before the constraint,
     over the rows its first run changed: plans show `! runs again: ...`, and `ruin features
     --live` says `pending (runs again)`. A failure anywhere else leaves it done. So **write
     before-steps to be safe to run twice** (a clean-up that finds nothing the second time, not

@@ -172,8 +172,32 @@ impl Database for SqliteDatabase {
                 .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
                 .map_err(db_err)?;
             if violations > 0 {
+                // Which keys, as `table(columns) -> parent`, so the error says what failed.
+                let keys: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT DISTINCT c.\"table\", c.parent, \
+                             (SELECT group_concat(l.\"from\", ', ') FROM \
+                              (SELECT \"from\" FROM pragma_foreign_key_list(c.\"table\") \
+                               WHERE id = c.fkid ORDER BY seq) l) \
+                             FROM pragma_foreign_key_check c ORDER BY 1, 2, 3",
+                        )
+                        .map_err(db_err)?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok(format!(
+                                "{}({}) -> {}",
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                                r.get::<_, String>(1)?
+                            ))
+                        })
+                        .map_err(db_err)?;
+                    rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
+                };
                 return Err(Error::Database(format!(
-                    "plan would leave {violations} foreign key violation(s); rolled back"
+                    "plan would leave {violations} foreign key violation(s) in {}; rolled back",
+                    keys.join(", ")
                 )));
             }
             tx.commit().map_err(db_err)?;

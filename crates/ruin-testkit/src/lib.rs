@@ -3053,6 +3053,96 @@ step "to_cents" {{
     }
 }
 
+/// Which keys a before-step is reopened for: a unique index named as `index.x` (MySQL adds it
+/// as a unique constraint), a composite unique key (SQLite names its columns, under a rebuild's
+/// temporary table), and a foreign key (SQLite's commit check names it by its columns).
+pub fn before_steps_name_every_kind_of_key(db: &mut dyn Database) {
+    let load = |src: &str| ruin_hcl::parse_str(src).unwrap();
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    let reopened = |db: &mut dyn Database, name: &str| {
+        step_record(db, name).map(|r| r.status) == Some(ruin_core::steps::RecordStatus::Reopened)
+    };
+    db.execute_script("CREATE TABLE u (id INT PRIMARY KEY, email VARCHAR(50))").unwrap();
+    db.execute_script("CREATE TABLE m (id INT PRIMARY KEY, a INT, b INT)").unwrap();
+    db.execute_script("CREATE TABLE parent (id INT PRIMARY KEY)").unwrap();
+    db.execute_script("CREATE TABLE child (id INT PRIMARY KEY, pid INT)").unwrap();
+    db.execute_script("INSERT INTO u (id, email) VALUES (1, 'a'), (2, 'a')").unwrap();
+    db.execute_script("INSERT INTO m (id, a, b) VALUES (1, 1, 1), (2, 1, 1), (3, 1, 1)").unwrap();
+    db.execute_script("INSERT INTO parent (id) VALUES (1)").unwrap();
+    db.execute_script("INSERT INTO child (id, pid) VALUES (1, 9), (2, 9)").unwrap();
+    let tables = r#"
+table "u" {
+  column "id" { type = int }
+  column "email" { type = varchar(50) }
+  primary_key { columns = [column.id] }
+}
+table "m" {
+  column "id" { type = int }
+  column "a" { type = int }
+  column "b" { type = int }
+  primary_key { columns = [column.id] }
+}
+table "parent" {
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+table "child" {
+  column "id" { type = int }
+  column "pid" { type = int }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let with = |table: &str, key: &str, step: &str| {
+        tables.replace(&format!("table \"{table}\" {{\n"), &format!("table \"{table}\" {{\n  {key}\n")) + step
+    };
+
+    // A unique index named as an index: the step runs ahead of it, and the index goes in.
+    let index = with(
+        "u",
+        "index \"u_email_idx\" {\n    columns = [column.email]\n    unique  = true\n  }",
+        "step \"dedupe_u\" {\n  sql    = \"UPDATE u SET email = NULL WHERE id = 2\"\n  before = [index.u_email_idx]\n}\n",
+    );
+    let plan = plan_and_apply(db, &load(&index)).unwrap();
+    assert!(
+        plan.logical.ops().any(|op| matches!(op, LogicalOp::RunStep { before_ddl: true, .. })),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(value(db, "SELECT count(*) FROM u WHERE email IS NULL"), "1");
+
+    // A composite key the step leaves one duplicate pair for: reopened.
+    let composite = with(
+        "m",
+        "unique \"m_ab_key\" { columns = [column.a, column.b] }",
+        "step \"dedupe_m\" {\n  sql    = \"UPDATE m SET b = NULL WHERE id = 2\"\n  before = [unique.m_ab_key]\n}\n",
+    );
+    assert!(plan_and_apply(db, &load(&composite)).is_err());
+    assert!(reopened(db, "dedupe_m"), "{:?}", step_record(db, "dedupe_m"));
+
+    // A foreign key the step leaves an orphan for: reopened.
+    let fk = with(
+        "child",
+        "foreign_key \"child_pid_fk\" {\n    columns    = [column.pid]\n    references = [table.parent.column.id]\n  }",
+        "step \"orphans\" {\n  sql    = \"UPDATE child SET pid = NULL WHERE id = 1\"\n  before = [foreign_key.child_pid_fk]\n}\n",
+    );
+    assert!(plan_and_apply(db, &load(&fk)).is_err());
+    assert!(reopened(db, "orphans"), "{:?}", step_record(db, "orphans"));
+
+    // With a verify, the step says itself whether its work holds: here it does, so a failing
+    // key leaves it done (the orphan is another row's).
+    db.execute_script("UPDATE child SET pid = 9 WHERE id = 1").unwrap();
+    let verified = fk.replace(
+        "step \"orphans\" {",
+        "step \"orphans_checked\" {\n  verify = \"SELECT count(*) = 0 FROM child WHERE id = 1 AND pid IS NOT NULL\"",
+    );
+    let desired = load(&verified);
+    assert!(plan_and_apply(db, &desired).is_err());
+    assert_eq!(
+        step_record(db, "orphans_checked").map(|r| r.status),
+        Some(ruin_core::steps::RecordStatus::Done)
+    );
+}
+
 const STEP_LIFECYCLE: &str = r#"
 feature "owners" { lifecycle = true }
 
@@ -4042,6 +4132,13 @@ macro_rules! fixture_tests {
         fn before_steps_keep_the_plan_together() {
             let mut db = $db;
             $crate::before_steps_keep_the_plan_together(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn before_steps_name_every_kind_of_key() {
+            let mut db = $db;
+            $crate::before_steps_name_every_kind_of_key(&mut *db);
         }
 
         #[test]
