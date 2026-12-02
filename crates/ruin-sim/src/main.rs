@@ -68,6 +68,10 @@ enum Command {
         /// replay command, report), for tools that file issues.
         #[arg(long)]
         report: Option<PathBuf>,
+        /// A seed still running after this many seconds counts as a failure (a hang): it is
+        /// reported with its replay command, and the loop exits without waiting for it.
+        #[arg(long, default_value_t = 300)]
+        seed_timeout: u64,
     },
 }
 
@@ -117,7 +121,17 @@ fn main() {
             }
             worst
         }
-        Command::Loop { runs, events_max, jobs, failures, stop_on_failure, seeds_from, minutes, report } => {
+        Command::Loop {
+            runs,
+            events_max,
+            jobs,
+            failures,
+            stop_on_failure,
+            seeds_from,
+            minutes,
+            report,
+            seed_timeout,
+        } => {
             let seeds = match seeds_from {
                 Some(path) => match std::fs::read_to_string(&path) {
                     Ok(text) => Some(logged_seeds(&text)),
@@ -130,7 +144,16 @@ fn main() {
             };
             let budget = minutes.map(|m| Duration::from_secs_f64(m.max(0.0) * 60.0));
             let runs = runs.unwrap_or(if budget.is_some() { u64::MAX } else { 1000 });
-            let opts = LoopOptions { runs, events_max, jobs, log: failures, stop_on_failure, budget, report };
+            let opts = LoopOptions {
+                runs,
+                events_max,
+                jobs,
+                log: failures,
+                stop_on_failure,
+                budget,
+                report,
+                seed_timeout: Duration::from_secs(seed_timeout.max(1)),
+            };
             run_loop(&target, seeds, &opts)
         }
     };
@@ -193,6 +216,7 @@ struct LoopOptions {
     stop_on_failure: bool,
     budget: Option<Duration>,
     report: Option<PathBuf>,
+    seed_timeout: Duration,
 }
 
 /// A failure as one JSON line, for `--report`.
@@ -233,9 +257,20 @@ fn json_str(s: &str) -> String {
     out
 }
 
+/// A worker's current seed and when it started, if any.
+type Running = Option<(u64, Instant)>;
+
 fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32 {
-    let LoopOptions { runs, events_max, jobs, ref log, stop_on_failure, budget, report: ref report_path } =
-        *opts;
+    let LoopOptions {
+        runs,
+        events_max,
+        jobs,
+        ref log,
+        stop_on_failure,
+        budget,
+        report: ref report_path,
+        seed_timeout,
+    } = *opts;
     let threads = THREADS.load(Ordering::Relaxed);
     let jobs =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1);
@@ -276,10 +311,12 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
         log.display()
     );
 
+    // The seed each worker is running, and since when: the watchdog's view.
+    let running: Arc<Mutex<Vec<Running>>> = Arc::new(Mutex::new(vec![None; jobs]));
     let workers: Vec<_> = (0..jobs)
-        .map(|_| {
-            let (seeds, next, progress, failures) =
-                (seeds.clone(), next.clone(), progress.clone(), failures.clone());
+        .map(|w| {
+            let (seeds, next, progress, failures, running) =
+                (seeds.clone(), next.clone(), progress.clone(), failures.clone(), running.clone());
             let target = target.clone();
             std::thread::spawn(move || {
                 loop {
@@ -290,8 +327,10 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(seed) = seed_at(&seeds, i) else { break };
                     let t = Instant::now();
+                    running.lock().unwrap()[w] = Some((seed, t));
                     let (outcome, kept) =
                         run_seed(&target, &Options { seed, events_max, verbose: false, threads }, |_| {});
+                    running.lock().unwrap()[w] = None;
                     if let Outcome::Passed(s) = &outcome {
                         progress.rounds.fetch_add(s.rounds, Ordering::Relaxed);
                         progress.during.fetch_add(s.concurrent_writes, Ordering::Relaxed);
@@ -315,8 +354,32 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
     let mut report_file =
         report_path.as_ref().and_then(|r| std::fs::OpenOptions::new().create(true).append(true).open(r).ok());
     let mut last_plain = Instant::now();
+    // Workers whose seed hung: reported, and no longer waited for.
+    let mut hung = vec![false; jobs];
     loop {
-        let finished = workers.iter().all(|w| w.is_finished());
+        for (w, slot) in running.lock().unwrap().iter().enumerate() {
+            if let Some((seed, since)) = slot
+                && !hung[w]
+                && since.elapsed() >= seed_timeout
+            {
+                hung[w] = true;
+                let outcome = Outcome::Crashed(format!(
+                    "hung: still running after {}s (watchdog, --seed-timeout); a stage that never finishes, \
+                     such as a batched step undone by a trigger",
+                    seed_timeout.as_secs()
+                ));
+                let text = report(*seed, events_max, &outcome, None, since.elapsed());
+                let json = json_failure(target, *seed, events_max, &outcome, &text);
+                progress.failed.fetch_add(1, Ordering::Relaxed);
+                progress.done.fetch_add(1, Ordering::Relaxed);
+                failures.lock().unwrap().push((*seed, text, json));
+                // The hung seed keeps its worker; the others go on (the process exits past it).
+                if stop_on_failure {
+                    progress.stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let finished = workers.iter().zip(&hung).all(|(w, hung)| *hung || w.is_finished());
         // Failures print above the progress line and go to the log as they come in.
         let new: Vec<(u64, String, String)> = std::mem::take(&mut *failures.lock().unwrap());
         for (seed, text, json) in &new {
@@ -351,8 +414,10 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    for w in workers {
-        let _ = w.join();
+    for (w, hung) in workers.into_iter().zip(&hung) {
+        if !hung {
+            let _ = w.join();
+        }
     }
     if tty {
         eprintln!();

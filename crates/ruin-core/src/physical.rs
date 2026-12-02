@@ -37,13 +37,58 @@ pub enum StepKind {
     Exec,
     /// A statement that changes at most a batch of rows: run it repeatedly until it changes none.
     /// Outside a transaction (`transactional: false`), each batch commits on its own.
-    Batched,
+    Batched {
+        /// A query counting the rows still to change, for [`Progress`]: a loop that keeps
+        /// changing rows without the count falling (a trigger undoing each batch) is stopped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<String>,
+    },
     /// A query that must return `expect` (as text); anything else aborts the apply with
     /// `message`. Checks run before the changes they guard.
     Check { expect: String, message: String },
     /// Part of a data step: shown in the plan, run by `state::apply` (see `steps::run`) after the
     /// rest of the plan, never by `Database::execute`. `note` says how it runs.
     Data { note: String },
+}
+
+/// Guards a [`StepKind::Batched`] loop against running forever: every batch should take rows out
+/// of the pending set, so once more rows have changed than were pending (twice over, plus slack
+/// for rows written meanwhile), the pending count is read again, and the loop fails if it has
+/// not fallen since the last count. Costs one count per that many rows, not one per batch.
+#[derive(Debug, Clone)]
+pub struct Progress {
+    pending: u64,
+    changed: u64,
+    limit: u64,
+}
+
+impl Progress {
+    const SLACK: u64 = 1000;
+
+    /// Starts from the count of pending rows before the first batch.
+    pub fn new(pending: u64) -> Self {
+        Progress { pending, changed: 0, limit: 2 * pending + Self::SLACK }
+    }
+
+    /// After a batch that changed `rows`: whether the pending rows should be counted again.
+    pub fn batch(&mut self, rows: u64) -> bool {
+        self.changed += rows;
+        self.changed > self.limit
+    }
+
+    /// The pending rows counted again: an error if their number has not fallen.
+    pub fn recount(&mut self, pending: u64, sql: &str) -> crate::Result<()> {
+        if pending >= self.pending {
+            return Err(crate::Error::Database(format!(
+                "a batched step has changed {} rows, yet {pending} rows are still pending ({} when last counted): \
+                 something undoes each batch (a trigger?), so it would never finish. Stopped: {sql}",
+                self.changed, self.pending
+            )));
+        }
+        self.pending = pending;
+        self.limit = self.changed + 2 * pending + Self::SLACK;
+        Ok(())
+    }
 }
 
 /// One statement produced when lowering a logical operation.
@@ -130,7 +175,7 @@ impl PhysicalPlan {
             }
             match &step.kind {
                 StepKind::Exec => {}
-                StepKind::Batched => out.push_str("-- (repeated until no rows change)\n"),
+                StepKind::Batched { .. } => out.push_str("-- (repeated until no rows change)\n"),
                 StepKind::Check { expect, .. } => writeln!(out, "-- (check: must return {expect})").unwrap(),
                 StepKind::Data { note } => writeln!(out, "-- ({note})").unwrap(),
             }
@@ -145,5 +190,37 @@ impl PhysicalPlan {
             writeln!(out, "{};", step.sql).unwrap();
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::Progress;
+
+    #[test]
+    fn a_loop_whose_pending_count_does_not_fall_is_stopped() {
+        let mut p = Progress::new(10);
+        let mut checks = 0;
+        let mut result = Ok(());
+        for _ in 0..1000 {
+            if p.batch(10) {
+                checks += 1;
+                result = p.recount(10, "UPDATE t");
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
+        assert!(result.unwrap_err().to_string().contains("undoes each batch"));
+        assert_eq!(checks, 1);
+        // Falling counts go on, re-checked rarely.
+        let mut p = Progress::new(5000);
+        let mut pending = 5000u64;
+        while pending > 0 {
+            pending -= 100;
+            if p.batch(100) {
+                p.recount(pending, "UPDATE t").unwrap();
+            }
+        }
     }
 }

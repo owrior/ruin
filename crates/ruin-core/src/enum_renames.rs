@@ -120,6 +120,7 @@ pub fn rewrites(
                 let has = |v: &String| now.as_ref().is_none_or(|n| n.contains(v));
                 let mut pairs = Vec::new();
                 let mut renames: Vec<&ValueRename> = Vec::new();
+                let mut back = false;
                 for r in &want.renamed_values {
                     let (wants_from, wants_to) = (want.values.contains(&r.from), want.values.contains(&r.to));
                     let pair = if has(&r.from) && renames_to(want, r) {
@@ -134,6 +135,7 @@ pub fn rewrites(
                         }
                         Some((r.from.clone(), r.to.clone()))
                     } else if r.feature.is_some() && has(&r.to) && !wants_to && wants_from {
+                        back = true;
                         Some((r.to.clone(), r.from.clone()))
                     } else if r.feature.as_deref().is_some_and(entering_migrate)
                         && wants_from
@@ -163,6 +165,7 @@ pub fn rewrites(
                     key: table.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default(),
                     batch_size: renames.iter().find_map(|r| r.batch_size).unwrap_or(DEFAULT_BATCH_SIZE),
                     feature: renames.iter().find_map(|r| r.feature.clone()),
+                    back,
                 });
             }
         }

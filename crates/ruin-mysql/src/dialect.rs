@@ -352,13 +352,12 @@ impl SqlWriter for MysqlDialect {
             BackfillSource::Sql(s) => format!("({s})"),
         };
         let col = self.quote_ident(column);
+        let t = self.quote_ident(table);
+        let pending = format!("{col} IS NULL AND {value} IS NOT NULL");
         Statement {
-            sql: format!(
-                "UPDATE {} SET {col} = {value} WHERE {col} IS NULL AND {value} IS NOT NULL LIMIT {batch_size}",
-                self.quote_ident(table)
-            ),
+            sql: format!("UPDATE {t} SET {col} = {value} WHERE {pending} LIMIT {batch_size}"),
             transactional: false,
-            kind: StepKind::Batched,
+            kind: StepKind::Batched { pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")) },
             locks: Vec::new(),
         }
     }
@@ -402,15 +401,15 @@ impl SqlWriter for MysqlDialect {
         batch_size: u32,
     ) -> Statement {
         let col = self.quote_ident(column);
+        let t = self.quote_ident(table);
+        let pending = format!("{col} = {}", self.quote_literal(from));
         Statement {
             sql: format!(
-                "UPDATE {} SET {col} = {} WHERE {col} = {} LIMIT {batch_size}",
-                self.quote_ident(table),
-                self.quote_literal(to),
-                self.quote_literal(from)
+                "UPDATE {t} SET {col} = {} WHERE {pending} LIMIT {batch_size}",
+                self.quote_literal(to)
             ),
             transactional: false,
-            kind: StepKind::Batched,
+            kind: StepKind::Batched { pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")) },
             locks: Vec::new(),
         }
     }
