@@ -1,43 +1,36 @@
-# Table-level `replaces`
+# Table-level `replaces`: renaming a table with both app versions live
 
 Issue #28. A proposal for review: nothing here is built yet. Where it describes current
-behaviour, it says so. The SQL it relies on was checked on Postgres 17, MySQL 8.4 and SQLite
-3.53 (see [Verification](#verification)).
+behaviour, it says so. This doc covers the **rename mode**, the first slice. Rebuilding a table
+(key changes, `int` -> `bigint`, partitioning) is in [Table copy](table-copy.md), a later
+slice. The SQL was checked on Postgres 17, MySQL 8.4 and SQLite 3.53 (see
+[Verification](#verification)).
 
 ## Problem
 
 None of these can be done today with old and new app versions live:
 
-- **Renaming a table.** Only the instant `renamed_from` exists: whichever app version expects the
-  other name breaks the moment it runs.
+- **Renaming a table.** Only the instant `renamed_from` exists, so whichever app version expects
+  the other name breaks the moment it runs.
 - **Changing a primary key.** `primary_key` takes no `from`/`until`, and `replaces` on a key
   column fails with "primary key references unknown column".
-- **Widening an `int` key to `bigint`.** In place, this rewrites the table under an exclusive
+- **Widening an `int` key to `bigint`.** Done in place, it rewrites the table under an exclusive
   lock on Postgres and MySQL.
 - **Converting a table to a partitioned one** (once partitions are modelled).
 
-The README promises "compatibility views"; today that means view switching only.
+The README promises "compatibility views"; today that means only view switching. This doc
+solves the first problem. [Table copy](table-copy.md) covers the others.
 
 ## Scope
 
-Two modes of one block:
-
-- **`rename`** (the default): the table gets its new name at expand, and a *compatibility view*
-  under the old name serves the old app version until contract. This is cheap, takes an
-  instant lock, and is the first slice to build.
-- **`copy`**: a *shadow table* with the new storage shape, filled by a batched copy and kept in
-  step by triggers. It is swapped in under the table's name at contract, in the style of gh-ost,
-  pg-osc and pt-online-schema-change. It covers key changes, key type widening and (later)
-  partitioning.
+**Rename mode:** at expand the table gets its new name, and a *compatibility view* under the old
+name serves the old app version until contract. It is cheap and takes an instant lock.
 
 Out of scope, by decision:
 
 - **A rename and a rebuild in one feature.** Rename in one feature and copy in another. Doing
-  both at once would need the compatibility view to sit over a shadow that only appears at
+  both at once would need the compatibility view to sit over a shadow table that only appears at
   contract.
-- **Column changes through `copy`.** Copy mode changes storage, not the columns the app sees:
-  the same names, with types that may only widen. Adding, renaming or transforming columns stays
-  with column-level `replaces`/`from`, which handle the app side (backfill, sync, verification).
 - **Moving a table to another schema or database.**
 
 ## Syntax
@@ -57,49 +50,21 @@ table "accounts" {
 }
 ```
 
-```hcl
-feature "widen_user_id" { lifecycle = true }
-
-table "users" {
-  replaces {
-    table      = table.users      # copy mode: the table itself
-    feature    = widen_user_id
-    mode       = "copy"
-    batch_size = 5000             # default 1000, as for backfills
-    before {                      # what differs at the earlier stages
-      column "id" { type = integer }
-    }
-  }
-  column "id"    { type = bigint }
-  column "email" { type = text }
-  primary_key { columns = [column.id] }
-}
-```
-
 As everywhere else, the files show the final shape.
 
-- **Rename.** The old name only appears in `replaces`. References elsewhere (foreign keys,
+- **References.** The old name appears only in `replaces`. References elsewhere (foreign keys,
   grants, data blocks, views) name the new table. ruin maps them back to the old name for the
-  stage before expand, as `renamed_from` already does (`renames.rs`, `rename_table`). The old
-  table must not be declared. It must exist whenever the new one does not, or the plan stops
-  (as for a derived old column, a missing one is almost certainly a typo).
-- **Copy.** `table` must name the table itself: copy keeps the name. Naming another table is
-  refused ("rename in its own feature with mode = \"rename\""). `before` holds the earlier
-  stages' version of whatever differs, as full re-declarations: `column` blocks (same names, a
-  type the new one widens), `primary_key`, `unique`, `index` and, later, partitioning. A copy
-  with no `before`, or one whose `before` changes nothing, is refused: there is nothing to copy
-  for. `before` is the same word #36 proposes for views written differently before a feature
-  ([view switching](view-switching.md)). In both places it means "this element as it was until
-  the feature's contract".
-- `mode` is explicit, not inferred from the names, so the plan never guesses between a cheap
-  rename and a table copy.
-- One table-level `replaces` per table. A table cannot be replaced twice. An old name cannot be
-  replaced by two tables. `renamed_from` and `replaces` on one table are refused, since they say
-  the same thing two ways.
+  stage before expand, as `renamed_from` already does (`renames.rs`, `rename_table`).
+- **The old table** must not be declared. It must exist whenever the new one does not, or the plan
+  stops: as with a derived old column, a missing one is almost certainly a typo.
+- **`mode` is explicit**, not inferred from the names, so a plan never guesses between a cheap
+  rename and a table copy. `"copy"` (or a separate `rebuild` block, an open question) is
+  specified in [Table copy](table-copy.md).
+- **One table-level `replaces` per table.** A table cannot be replaced twice, and an old name
+  cannot be replaced by two tables. `renamed_from` and `replaces` on one table are refused, since
+  they say the same thing two ways.
 
-## Rename mode
-
-### Stages
+## Stages
 
 | stage | table | old name | rows |
 |---|---|---|---|
@@ -108,45 +73,55 @@ As everywhere else, the files show the final shape.
 | migrate | as expand | as expand | |
 | contract | as expand | gone (view dropped) | |
 
-Nothing is copied or backfilled, so migrate changes nothing. It is kept for a uniform stage
-model, and so that `feature advance` reads the same for every feature. Rolling back expand -> off
-drops the view and renames the table back. Contract drops only a view, so it loses no data. It
-still needs `--allow-destructive=<feature>`, because whatever still reads the old name stops
-working.
+- **Migrate changes nothing,** since nothing is copied or backfilled. It is kept so every feature
+  has the same stages and `feature advance` reads the same.
+- **Rolling back expand -> off** drops the view and renames the table back.
+- **Contract drops only a view,** so it loses no data. It is still gated, because whatever reads
+  the old name stops working. Whether the gate says DATA LOSS or "breaks readers" is an open
+  question.
 
-The view lists **every column the table has at the current stage**, in table order:
-`SELECT id, email FROM accounts`. It is not `*`, since engines differ on what `*` means later
-([view switching](view-switching.md#select-)). Columns other features add show up in the view
-too; the old app ignores them, as it would on the table. When another feature changes the
-table's columns, the view changes with them (see [Other features](#other-lifecycle-features-on-the-same-table)).
+**The view's columns.** The view lists **every column the table has at the current stage**, in
+table order: `SELECT id, email FROM accounts`. It is not `*`, because engines differ on what `*`
+means later ([view switching](view-switching.md#select-)). Columns that other features add show
+up in the view too, and the old app ignores them, as it would on the table.
 
-### Per engine
+## Per engine
 
-**Postgres.** Expand is one transaction:
+### Postgres
+
+Expand is one transaction:
 
 ```sql
 SET LOCAL lock_timeout = '2s';
 ALTER TABLE users RENAME TO accounts;
 CREATE VIEW users AS SELECT id, email, name FROM accounts;
-GRANT SELECT, INSERT, UPDATE, DELETE ON users TO app_old;   -- one per privilege on the table
+GRANT SELECT, INSERT, UPDATE, DELETE ON users TO app_old;     -- copied table privileges
+GRANT SELECT (email) ON users TO reporting;                   -- copied column privileges
 COMMENT ON VIEW users IS 'ruin: compatibility view for accounts (feature rename_users)';
 ```
 
-A single-table view of plain columns is automatically updatable. Inserts get the base table's
-defaults and identity. `RETURNING`, row counts and `ON CONFLICT` behave as on the table. A
-writer running server-side prepared `INSERT ... RETURNING` on four connections throughout the
-transaction saw no errors: plans re-resolve `users` to the view after the commit. Locks:
-`AccessExclusiveLock` on the table, held for the instant the transaction takes. Contract is
-`DROP VIEW users` (`AccessExclusiveLock` on the view only).
+- **Writes.** A single-table view of plain columns is automatically updatable. Inserts get the
+  base table's defaults and identity. `RETURNING`, row counts and `ON CONFLICT` behave as on the
+  table.
+- **No downtime.** A writer running server-side prepared `INSERT ... RETURNING` on four
+  connections throughout the transaction saw no errors: its plans re-resolve `users` to the view
+  after the commit.
+- **Locks.** `AccessExclusiveLock` on the table, held for the instant the transaction takes.
+- **Contract** is `DROP VIEW users`, which takes `AccessExclusiveLock` on the view only.
 
-**MySQL.** DDL auto-commits, so `RENAME TABLE` followed by `CREATE VIEW` leaves a gap with no
-`users`. Writers saw it: 4 to 5 `ERROR 1146 (Table 't.users' doesn't exist)` per run. `CREATE
-VIEW` is also refused under `LOCK TABLES` (`ERROR 1192`). `RENAME TABLE` is atomic across all its
-pairs and renames views too, so the view is created first, against an empty placeholder that
-already carries the new name, and swapped in with the table in one statement:
+### MySQL
+
+**The problem.** DDL auto-commits, so `RENAME TABLE` followed by `CREATE VIEW` leaves a gap with
+no `users`. Writers saw it: 4 to 5 `ERROR 1146 (Table 't.users' doesn't exist)` per run. `CREATE
+VIEW` is also refused under `LOCK TABLES` (`ERROR 1192`).
+
+**The fix.** `RENAME TABLE` is atomic across all its pairs, and it renames views too. So ruin
+creates the view first, against an empty placeholder table that already has the new name, then
+swaps the view and the table in with one statement:
 
 ```sql
 CREATE TABLE accounts LIKE users;                                -- empty placeholder, metadata only
+ALTER TABLE accounts COMMENT = 'ruin placeholder: rename_users';
 CREATE ALGORITHM = MERGE SQL SECURITY DEFINER
   VIEW _ruin_compat_users AS SELECT id, email, name FROM accounts;
 RENAME TABLE accounts TO _ruin_placeholder_accounts,
@@ -156,15 +131,47 @@ DROP TABLE _ruin_placeholder_accounts;
 ```
 
 A view names its tables by name, so after the swap it reads the real `accounts`. With the same
-writers, this had zero errors. Through the view, `LAST_INSERT_ID()`, `ROW_COUNT()` and `INSERT
-... ON DUPLICATE KEY UPDATE` behave as on the table. `ALGORITHM = MERGE` keeps it updatable.
-`SQL SECURITY DEFINER` (the default) runs it with the privileges of the user ruin connects as.
-Contract is `DROP VIEW users`. Rollback is the same trick in reverse: `RENAME TABLE users TO
-_ruin_drop_users, accounts TO users; DROP VIEW _ruin_drop_users` (verified). The plan takes a
-metadata lock on both names. `lock_wait_timeout` bounds the wait, as the swap below does.
+writers running, this had zero errors.
 
-**SQLite.** Views are read-only ("cannot modify users because it is a view"), so writes go
-through `INSTEAD OF` triggers. Expand runs in the plan's transaction:
+- **Writes.** Through the view, `LAST_INSERT_ID()`, `ROW_COUNT()` and `INSERT ... ON DUPLICATE
+  KEY UPDATE` behave as on the table. `ALGORITHM = MERGE` keeps it updatable.
+- **Privileges.** `SQL SECURITY DEFINER` (the default) runs the view with the privileges of the
+  user ruin connects as.
+- **Locks.** The plan takes a metadata lock on both names, and `lock_wait_timeout` bounds the
+  wait.
+- **Contract** is `DROP VIEW users`.
+
+**Rollback** is the same trick in reverse (verified):
+
+```sql
+CREATE OR REPLACE VIEW user_emails AS SELECT id, email FROM users;   -- 1. views rewritten at expand point back
+RENAME TABLE users TO _ruin_drop_users, accounts TO users;            -- 2. the view out, the table in
+DROP VIEW _ruin_drop_users;                                          -- 3.
+```
+
+Step 1 comes first: until the swap, `users` is the compatibility view, so those views keep
+working. After it, `users` is the table again.
+
+**Crash recovery.** Every statement auto-commits on its own. Before each step ruin writes the
+step it is about to take to `_ruin_meta`, under the feature. The next plan recognises each
+in-between state and finishes the move, or undoes it if the target stage is now off:
+
+| Interrupted after | What introspection finds | Next plan |
+|---|---|---|
+| `CREATE TABLE accounts LIKE` (or its `COMMENT`) | an empty `accounts`, shaped like `users`, with the placeholder comment (or the progress record) | Carries on from the view. A non-empty `accounts`, or one without the marks, is never taken for a placeholder: the plan stops, naming it. |
+| `CREATE VIEW _ruin_compat_users` | that view | Carries on with the `RENAME`. |
+| the `RENAME` | `accounts` (the table), `users` (the view), `_ruin_placeholder_accounts` | Drops the placeholder, then rewrites dependent views. |
+| some dependent views rewritten | the others still reading `users` (through the view, so still working) | Rewrites the rest (`CREATE OR REPLACE`, idempotent). |
+| a rollback's `RENAME` | `users` (the table), `_ruin_drop_users` (a view) | Drops the leftover view. |
+
+Recognition always needs both a name ruin reserves (`_ruin_compat_*`, `_ruin_placeholder_*`,
+`_ruin_drop_*`) or the placeholder's marks, **and** the feature's progress record. Something that
+matches only one of the two is reported, not touched.
+
+### SQLite
+
+Views are read-only ("cannot modify users because it is a view"), so writes go through `INSTEAD
+OF` triggers. Expand runs in the plan's transaction:
 
 ```sql
 ALTER TABLE users RENAME TO accounts;
@@ -180,452 +187,275 @@ CREATE TRIGGER _ruin_compat_users_del INSTEAD OF DELETE ON users BEGIN
 END;
 ```
 
-Writing through those triggers is noticeably weaker than writing to a table, and the plan says
-so on SQLite:
+A table without a primary key is refused on SQLite: a trigger on a view has no `OLD.rowid`, so
+updates and deletes could not find their row. Most SQLite deployments run one app version per
+file, and the instant `renamed_from` remains for those.
 
-| Through the view | Result (verified) |
-|---|---|
-| `changes()` / the driver's row count after `INSERT`, `UPDATE`, `DELETE` | **0**: changes made by triggers don't count. ORMs that check row counts (optimistic locking) will report a stale row. |
-| `last_insert_rowid()` / `cursor.lastrowid` | Not set by the insert (stays at the connection's previous value). |
-| `INSERT ... RETURNING id` | Returns `NULL`. |
-| `INSERT ... ON CONFLICT DO UPDATE` | Refused: "cannot UPSERT a view". |
-| `INSERT OR REPLACE` | Works: the outer statement's conflict policy applies inside the trigger. |
-| An omitted column with a default | `NEW.col` is `NULL`. A trigger cannot tell "omitted" from "explicit NULL". ruin writes `coalesce(NEW.col, <default>)` for `NOT NULL` columns with a default, which is exact except that an explicit `NULL` gets the default instead of an error. A nullable column with a default gets `NULL`, and the plan warns about each one. |
-| Constraint errors | Raised as on the table, naming `accounts`. |
+## Limits of the view
 
-A table without a primary key is refused on SQLite: `OLD.rowid` is not available in a trigger
-on a view, so updates and deletes could not find their row. Because of these limits, rename
-mode on SQLite is for apps that only read through the old name, or that tolerate the list
-above. Most SQLite deployments run one app version per file anyway. The alternative, an instant
-`renamed_from`, remains.
+Writing through the view is not identical to writing to the table. The plan lists the limits
+for the engine in the expand step:
 
-### What the rename does to everything else
+| Through the view | Postgres | MySQL | SQLite |
+|---|---|---|---|
+| Insert defaults, generated ids | As on the table | As on the table | `NEW.col` is `NULL` for an omitted column, because a trigger cannot tell "omitted" from "explicit NULL". ruin writes `coalesce(NEW.col, <default>)` for `NOT NULL` columns with a default; that is exact, except that an explicit `NULL` gets the default instead of an error. A nullable column with a default gets `NULL`, and the plan names each one. |
+| Row count after `INSERT`/`UPDATE`/`DELETE` | As on the table | As on the table | **0**: changes made by triggers don't count. ORMs that check row counts (optimistic locking) will report a stale row. |
+| The inserted id | `RETURNING` works | `LAST_INSERT_ID()` works | `last_insert_rowid()` is not set; `RETURNING` gives `NULL` |
+| Upsert | `ON CONFLICT DO UPDATE` works | `ON DUPLICATE KEY UPDATE` works | "cannot UPSERT a view"; `INSERT OR REPLACE` works |
+| Bulk load | `COPY users FROM ...` fails: "cannot copy to view" (use `INSERT`, or `COPY accounts`) | `LOAD DATA` works | (no bulk load) |
+| `TRUNCATE users` | Fails: "\"users\" is not a table" | Fails: `ERROR 1146` (no such table) | (no `TRUNCATE`) |
+| Constraint errors | Name `accounts` | Name `accounts` | Name `accounts` |
+| Row-level security | The view runs as its owner (below) | (none) | (none) |
+
+All entries were verified. Whether SQLite
+should ship with these limits as warnings, or allow rename mode only for tables the old app
+version only reads, is an open question.
+
+## What the rename does to everything else
 
 | | Postgres | MySQL 8.4 | SQLite |
 |---|---|---|---|
-| Foreign keys referencing the table | Follow it (they hold the table's OID). | Follow it: the data dictionary updates `REFERENCED_TABLE_NAME` (verified). | Follow it: `RENAME` rewrites the referencing `CREATE TABLE` text (verified; `legacy_alter_table` must be off, the default). |
-| Views reading the table | Follow it (OID). The stored definition reads `FROM accounts`. | **Don't**: the text still says `users`, which now resolves to the compatibility view. They keep working, but they would break at contract, so the expand plan rewrites them against `accounts` (`CREATE OR REPLACE VIEW`, atomic on MySQL, keeps grants). | Follow it: the text is rewritten (verified). |
+| Foreign keys referencing the table | Follow it (they hold the table's OID). | Follow it: the data dictionary updates `REFERENCED_TABLE_NAME` (verified). | Follow it: `RENAME` rewrites the referencing `CREATE TABLE` text (verified; needs `legacy_alter_table` off, the default). |
+| Views reading the table | Follow it (OID). The stored definition reads `FROM accounts`. | **Don't**: the text still says `users`, which now resolves to the compatibility view. They keep working but would break at contract, so the expand plan rewrites them against `accounts` (`CREATE OR REPLACE VIEW`: atomic on MySQL, keeps grants). | Follow it: the text is rewritten (verified). |
 | Triggers on the table | Follow it. | Follow it. | Follow it (verified, text rewritten). |
-| Privileges on the table | Follow it (OID). The view gets **a copy of all of them**, managed or not, in the same transaction, so the old app's role keeps its access. | **Stay on the name** (`mysql.tables_priv`): they now apply to the view, which is exactly what the old app needs (verified: a role granted only on `users` read and wrote through the view). The new name has none. The plan grants the declared ones and warns about roles ruin doesn't manage that hold privileges on the old name only. | (none) |
+| ruin's sync triggers | See [Sync triggers](#sync-triggers). | See below. | See below. |
+| Table privileges | Follow it (OID). The view gets **a copy of all of them**, managed or not, table-level (`relacl`) and column-level (`attacl`), in the same transaction, so the old app's role keeps its access. | **Stay on the name** (`mysql.tables_priv`, `columns_priv`), so they now apply to the view, which is exactly what the old app needs (verified: a role granted only on `users` read and wrote through the view). The new name has none. The plan grants the declared ones, and warns about roles ruin doesn't manage that hold privileges on the old name only. | (none) |
 | Index, constraint and sequence names | Unchanged (`users_pkey`, `users_id_seq`). | Unchanged. | Unchanged. |
-| ruin's sync triggers (`_ruin_sync_users_...`) | Follow it, but their name and hash embed the table name, so ruin drops and recreates them in the same transaction. | Same, outside a transaction: drop, then create. The same gap exists today for any changed sync trigger. | Same, in the transaction. |
 
-Index and constraint names are compared as declared. If the final-shape files name them after
-the new table (`accounts_pkey`), expand renames them too: Postgres `ALTER INDEX ... RENAME` /
-`RENAME CONSTRAINT` (instant), MySQL `RENAME INDEX` (instant), and on SQLite a drop and create of
-the index, inside the transaction. If the files don't name them, nothing changes. A serial
-sequence keeps its old name, which ruin doesn't model.
+- **Index and constraint names** are compared as declared. If the final-shape files name them
+  after the new table (`accounts_pkey`), expand renames them too: Postgres `ALTER INDEX ...
+  RENAME` / `RENAME CONSTRAINT` (instant), MySQL `RENAME INDEX` (instant), and on SQLite a drop
+  and create of the index, inside the transaction. If the files don't name them, nothing changes.
+  A serial sequence keeps its old name; ruin doesn't model sequence names.
+- **The view runs with its owner's rights** (Postgres `security_invoker` off, MySQL `SQL SECURITY
+  DEFINER`). Without that, the old app's role would also need privileges on `accounts`: with
+  `security_invoker = true`, a role holding grants only on the view got `permission denied for
+  table accounts` (verified).
+- **Row-level security.** Because the view runs as its owner, row-level security policies on the
+  table check the owner, not the caller. The plan refuses rename mode on a Postgres table with RLS
+  enabled, and points at the policies.
 
-The view always runs with its owner's rights (Postgres `security_invoker` off, MySQL `SQL
-SECURITY DEFINER`). Without that, the old app's role would need privileges on `accounts` as
-well. With `security_invoker = true`, a role holding grants only on the view got `permission
-denied for table accounts` (verified). The flip side is that row-level security policies on the
-table apply to the view's owner, not the caller. The plan refuses rename mode on a Postgres
-table with RLS enabled and points at the policies.
+### Sync triggers
 
-### The view in ruin's model
+**The problem.** ruin's sync triggers (column `replaces`, enum value renames, table moves) are
+named `_ruin_sync_<table>_<column>_<hash>`, and the hash covers the table name too
+(`lifecycle::sync_name`, `rewrite_sync_name`, `link_sync_name`). After a rename, every trigger on
+the table differs from what the desired schema expects, and the plan would drop and recreate it.
+
+- **On Postgres and SQLite** that happens in the expand transaction, so nothing is lost.
+- **On MySQL** it is a gap: two auto-committed statements, with writes in between not synced.
+  Before #46 the migrate catch-up refilled that gap for column copies. #46 (open) removes the
+  catch-up for synced copies, because it can only overwrite a `NULL` the new version wrote on
+  purpose. Writes in the gap would then be **permanently missing** from the other column.
+
+**Decision: keep the triggers through the rename.** Triggers follow a renamed table on every
+engine, and a column sync's body names no tables: Postgres and MySQL set `NEW.<col>`, and
+SQLite's `UPDATE <table>` is rewritten by `RENAME`. So:
+
+- the table name leaves the sync hash: it hashes the column, source, reverse, rules version and
+  default, and not the table;
+- introspection matches sync triggers by the table they are on, plus the column and hash, and
+  ignores the `<table>` part of the name, which keeps the old name after a rename until the
+  definition next changes.
+
+This is a prerequisite of slice 1. It changes every sync trigger's name once, as #46's own
+rules-version bump does, so it is best landed with or right after #46. Until it lands, ruin
+refuses a MySQL rename while any column feature on the table is at expand or migrate, with the
+reason.
+
+Cross-table move triggers name the other table in their body. Moves are refused alongside a
+rename anyway (see [Table splits and merges](#table-splits-and-merges)).
+
+## The view in ruin's model
 
 The compatibility view is **derived, not declared**. At expand and migrate, the desired schema
-gains a view named after the old table, flagged as a compatibility view of `accounts` for
+gains a view named after the old table, flagged as the compatibility view of `accounts` for
 `rename_users`. On SQLite it also gains the three triggers. Normal diffing then creates, keeps,
 changes and drops them, so:
 
-- `ruin plan` at migrate shows no changes when the view matches.
-- A column added to `accounts` by another feature changes the view (`CREATE OR REPLACE VIEW` on
-  Postgres and MySQL when columns are only appended; a drop and create in the transaction on
-  SQLite).
-- Introspection recognises the view by name and definition against the desired one, so an
-  undeclared view named `users` is never mistaken for it. Postgres also gets the `COMMENT`.
-  MySQL views have no comments, so `_ruin_meta` records which compatibility views exist,
-  next to the feature's stage.
-- An `ignore` rule matching the old name is refused while the feature is in flight.
-- Declared views stay declared: a user view named after the old table is a conflict, refused
+- **`ruin plan` at migrate** shows no changes when the view matches.
+- **When the table's columns change** under another feature, the view is replaced by #39's
+  `ReplaceView` rule: existing columns unchanged (names, types, collations) and columns appended
+  → `CREATE OR REPLACE VIEW`; anything else → drop and create, restoring the view's privileges,
+  column privileges included. A compatibility view has no dependents of its own: Postgres views
+  follow the OID to `accounts`, and MySQL's are rewritten at expand. On SQLite it is always drop
+  and create in the transaction, triggers included.
+- **Introspection** recognises the view by its name plus its definition matching the desired
+  one, so an undeclared view named `users` is never mistaken for it. Postgres also gets the
+  `COMMENT`. MySQL views have no comments, so `_ruin_meta` records which compatibility views
+  exist, next to the feature's stage.
+- **`ignore`:** a rule matching the old name is refused while the feature is in flight.
+- **Declared views stay declared.** A user view named after the old table is a conflict, refused
   when loading.
 
-## Copy mode
-
-### What it covers
-
-- The primary key changes (columns, order), and unique constraints and indexes change with it.
-- Column types widen (`integer` -> `bigint`, `varchar(50)` -> `varchar(100)`), as classified by
-  `casts.rs`. Narrowing or converting is refused: that is a column-level `replaces` with
-  `using`.
-- Later: the table becomes partitioned. Postgres allows foreign keys referencing a partitioned
-  table from 12; MySQL partitioned tables cannot have foreign keys at all, so there it is refused
-  while any foreign key involves the table.
-
-Refused up front, with the reason:
-
-- The old table has no primary key. Batches and trigger matching need one.
-- Another lifecycle feature is in flight on the table (a column `replaces`, `tighten`, a split
-  or merge). The shadow would have to follow their stages.
-- On MySQL, a type change on a column that foreign keys reference, or that is a foreign key.
-  MySQL requires both sides to have the same type and refuses `INT` referencing `BIGINT`
-  (`ERROR 3780`), even with `foreign_key_checks = 0` (verified). A parent and its children
-  cannot be widened one at a time with the key in place. (Postgres accepts `integer` referencing
-  `bigint`, verified, so there the children can be widened later.)
-- On Postgres, objects that a swap would not carry and ruin doesn't model: RLS policies,
-  triggers ruin doesn't manage, publication membership. They are listed with the refusal.
-
-### Stages
-
-| stage | `users` | shadow `_ruin_copy_users` | triggers | rows |
-|---|---|---|---|---|
-| off | as `before` | absent | | |
-| expand | as `before` | created in the new shape | forward triggers on `users` | copied in batches |
-| migrate | as expand | as expand | in place | verified (`VerifyCopied`) |
-| contract | swapped: the shadow becomes `users`, the old one is dropped | | dropped | |
-
-The app sees the new shape only from contract, and only through types widening. Deploy the
-app version that handles the new types (64-bit ids) before contract. Rolling back expand -> off
-drops the triggers and the shadow. That loses nothing, since the shadow is derived, so it is not
-gated as destructive. Contract drops the old table, which is gated like any drop
-(`--allow-destructive=<feature>`), and `--apply-non-destructive` defers the whole swap: the
-feature stays at migrate, with the triggers still running.
-
-The plan shows the table's size (`pg_total_relation_size`, `data_length + index_length`). The
-copy needs that much disk again, plus WAL or binlog for every row.
-
-### The shadow
-
-Created with the new shape and these differences:
-
-- **Temporary names for anything named per schema.** On Postgres, index names and
-  index-backed constraints (`_ruin_copy_users_pkey`). On MySQL, foreign key names. These are
-  renamed at the swap. Postgres foreign key and check names are per table and keep their names.
-- **No foreign keys that reference the table itself.** A self-reference (`manager_id ->
-  users.id`) would make a trigger's write fail whenever it names a row the copy has not reached
-  yet. It is added at the swap (Postgres `NOT VALID`, then validated).
-- **Foreign keys to other tables, as declared.** They check what the old table already checked.
-  On MySQL they also matter for correctness: cascaded actions do not fire triggers there, so the
-  shadow needs its own `ON DELETE CASCADE` to follow a parent's delete.
-- **A unique index on the old key**, when the key changes, unless the new shape already has one.
-  The triggers find rows by the old key. It is dropped after the swap unless declared.
-
-### Triggers
-
-One forward trigger per event, `old -> shadow`. Nothing writes the shadow except ruin, so there
-is no reverse direction. The triggers are named `_ruin_copy_<table>_<hash>`, so introspection
-finds them by prefix, like sync triggers.
-
-- **Postgres:** `AFTER INSERT OR UPDATE OR DELETE` running a plpgsql function. A delete
-  deletes by the old key. An insert or update upserts (`INSERT ... ON CONFLICT (<old key>) DO
-  UPDATE`), and an update that changes the key deletes the old key first (verified).
-- **MySQL:** `AFTER INSERT`/`UPDATE`/`DELETE`, upserting with `INSERT ... ON DUPLICATE KEY
-  UPDATE`. Not `REPLACE`: that is a delete and an insert, and once foreign keys point at the
-  shadow (below), its delete would cascade to the children. Error 1442 does not apply, since the
-  trigger writes another table.
-
-### Batched copy
-
-Batches walk the old key in order. Each locks the rows it reads in share mode, so a concurrent
-delete cannot be undone by a copy that read the row before the delete committed. The deleting
-transaction's trigger deletes from the shadow; a batch that had already read the row would
-otherwise insert it again afterwards:
-
-```sql
--- Postgres
-WITH src AS (SELECT id, email FROM users WHERE id > $1 ORDER BY id LIMIT 1000 FOR SHARE)
-INSERT INTO _ruin_copy_users (id, email) SELECT id, email FROM src ON CONFLICT DO NOTHING;
--- MySQL
-INSERT INTO _ruin_copy_users (id, email)
-SELECT id, email FROM users WHERE id > ? ORDER BY id LIMIT 1000 FOR SHARE
-ON DUPLICATE KEY UPDATE id = _ruin_copy_users.id;
-```
-
-On both engines a batch blocked behind an uncommitted delete, then skipped the row once the
-delete committed (verified). `DO NOTHING` / the no-op update keep whatever a trigger already
-wrote, which is newer. MySQL's `INSERT IGNORE` (pt-osc's choice) is avoided, because it also
-turns conversion errors into warnings. Each batch commits on its own, and an interrupted copy
-resumes from the shadow's highest key, as backfills do.
-
-`VerifyCopied` (migrate, and again at the start of contract outside the lock) compares the two
-tables in key ranges of `batch_size`, both ways (`NOT EXISTS` on the key, and `IS DISTINCT FROM`
-on each column). It must find nothing. The triggers write both tables in the writer's
-transaction, so a single statement's snapshot sees them consistent.
-
-### The swap and its lock
-
-**Postgres**, one transaction (verified; held for 11 ms on a 5,000-row table with four writers
-running):
-
-```sql
-SET LOCAL lock_timeout = '2s';
-LOCK TABLE users, _ruin_copy_users IN ACCESS EXCLUSIVE MODE;
-DROP TRIGGER _ruin_copy_users_... ON users;
-ALTER TABLE users RENAME TO _ruin_old_users;
-ALTER INDEX users_pkey RENAME TO _ruin_old_users_pkey;                    -- frees the names
-ALTER TABLE _ruin_copy_users RENAME TO users;
-ALTER INDEX _ruin_copy_users_pkey RENAME TO users_pkey;
-SELECT setval(pg_get_serial_sequence('users', 'id'), (SELECT max(id) FROM users));
-ALTER TABLE orders DROP CONSTRAINT orders_user_id_fkey;                  -- per referencing key
-ALTER TABLE orders ADD CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id)
-  REFERENCES users (id) ON DELETE CASCADE NOT VALID;
-DROP VIEW user_emails; CREATE VIEW user_emails AS ...; GRANT ...;          -- per dependent view
-GRANT ... ON users TO ...;                                                 -- the old table's ACL, copied
--- after commit:
-ALTER TABLE orders VALIDATE CONSTRAINT orders_user_id_fkey;               -- SHARE UPDATE EXCLUSIVE
-DROP TABLE _ruin_old_users;                                                -- destructive, gated
-```
-
-- **Locks:** `AccessExclusiveLock` on `users`, the shadow, each referencing table (for `DROP
-  CONSTRAINT`) and each dependent view (observed in `pg_locks`). They are held only for the
-  catalog changes. Nothing in the transaction scans rows: `max(id)` uses the key's index, and the
-  foreign keys are `NOT VALID`. On `lock_timeout` the transaction rolls back and the swap is
-  retried with backoff (default 5 tries), then the apply fails. The state is still consistent
-  (triggers running), so the next apply tries again. The plan declares these locks, checked by
-  `declared_locks_match_pg_locks`.
-- **Dependent views** bind to the old table's OID, so they must be recreated. `CREATE OR
-  REPLACE` refuses a changed column type ("cannot change data type of view column", verified),
-  so a view exposing a widened column is dropped and created, with its grants, in the
-  transaction. Other views use `CREATE OR REPLACE`.
-- **Privileges** belong to the object, so the shadow has none. The old table's ACL is copied
-  verbatim, unmanaged grantees included, and so is its owner if that is not ruin's user.
-- **Identity and serial:** the shadow's sequence was never used (every row came with its id),
-  so it is moved past the maximum under the lock. The shadow's sequence keeps its
-  `_ruin_copy_...` name.
-- **Prepared statements:** a server-side prepared statement whose *result* includes a column
-  whose type changed fails once per connection after the swap: `cached plan must not change
-  result type` (seen on every writer running `INSERT ... RETURNING id` through the int -> bigint
-  swap). Most drivers re-prepare on that error, but not all. The plan warns when the swap
-  changes a column type.
-- `ANALYZE _ruin_copy_users` runs before the swap, so the first plans against the new table have
-  statistics.
-
-**MySQL** (verified):
-
-```sql
-SET SESSION lock_wait_timeout = 2;
-SET SESSION foreign_key_checks = 0;
--- re-point each referencing key at the shadow first: metadata only with checks off
-ALTER TABLE orders DROP FOREIGN KEY orders_user_fk, ALGORITHM = INPLACE, LOCK = NONE;
-ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id)
-  REFERENCES _ruin_copy_users (id) ON DELETE CASCADE, ALGORITHM = INPLACE, LOCK = NONE;
-SET SESSION foreign_key_checks = 1;
-RENAME TABLE users TO _ruin_old_users, _ruin_copy_users TO users;           -- atomic
-DROP TRIGGER _ruin_copy_users_ins; ...
-DROP TABLE _ruin_old_users;                                                -- destructive, gated
--- then rename the shadow's own foreign keys to their declared names (drop + add, checks off)
-```
-
-- **Re-pointing comes first** because foreign keys follow a renamed table on MySQL 8 whatever
-  `foreign_key_checks` says (verified: after the swap they referenced `_ruin_old_users`, and an
-  insert into `orders` for a row created after the swap failed with `ERROR 1452`). Pointing them
-  at the shadow before the swap is safe: the triggers write the shadow in the same transaction
-  as the old table, so the shadow already holds every row a child can name. A delete through
-  the old table cascades through the shadow (verified). The `RENAME` then carries them to
-  `users`.
-- A drop and add of the same name in one `ALTER` is refused (`ERROR 1826: Duplicate foreign
-  key constraint name`), so they are two statements. Between them the child is unchecked for a
-  moment. That is a known gap; MySQL cannot rename a foreign key.
-- **Lock:** `RENAME TABLE` takes exclusive metadata locks on both tables. A long transaction on
-  `users` makes it wait, and everything queues behind it, so `lock_wait_timeout` is short and the
-  swap is retried as on Postgres. If it gives up after re-pointing, the children reference the
-  shadow, which the triggers keep current, so the next apply only retries the `RENAME`.
-- **Views** name tables by name, so after the swap they read the new `users`. Nothing to do.
-- **Privileges** stay on the name: nothing to do.
-- **`AUTO_INCREMENT`** on the shadow has already moved past every id the triggers inserted
-  (verified: the next insert after the swap continued from the old maximum).
-
-**SQLite.** A copy here is the table rebuild ruin already does (create, copy, drop, rename,
-with `PRAGMA foreign_keys` off around it), **at contract**. Expand and migrate do nothing.
-SQLite has one writer and runs each plan in one transaction, so a shadow filled at expand would
-hold the same write lock for the same copy, only earlier, and the triggers would buy nothing.
-Foreign keys name tables by text, so they need no re-pointing. The stages stay, so the files and
-`feature advance` read the same on every engine.
-
-## Re-pointing foreign keys
-
-| | rename | copy |
-|---|---|---|
-| Postgres | Nothing: keys follow the OID. | In the swap transaction: drop and add `NOT VALID`, validate after commit. |
-| MySQL | Nothing: keys follow the rename. | Before the swap, with checks off: drop and add against the shadow. The rename carries them over. |
-| SQLite | Nothing: `RENAME` rewrites them. | Nothing: the rebuild keeps the name. |
-
-The files already say `references = [table.accounts.column.id]`. For the stages before expand,
-ruin maps the reference back to the old name, as it maps any reference to a renamed table today.
-The column-level carry-over (`retarget_foreign_key`) is not involved: keys keep their columns,
-and only the table they point at changes underneath them. For copy mode, the keys on the
-referencing side are declared already. ruin emits the re-pointing steps from the list of keys
-that reference the table at contract, so a key added by a feature in the same apply is included.
+**Wording with #39.** #39 describes the compatibility view as having "`before` semantics". It is
+never in the files, so this doc calls it a *derived view* instead: one ruin generates for an
+earlier stage's shape, diffed like any view, with no `before` block. The wording should match
+in both docs. Proposed: "derived views" for anything ruin generates, and "`before`" only for the
+block a user writes.
 
 ## Interactions
 
-### Views (#36)
+### Views (#36 / #39)
 
-The [view switching](view-switching.md) design is in progress separately. This design relies on
-it and adds one derivation to its table:
+The [view switching](view-switching.md) design (#36, PR #39) is in progress separately. This
+design relies on it and adds one derivation to its table:
 
 | The feature | A final-shape view reads the new table; before it exists, use |
 |---|---|
-| Table-level `replaces`, rename | the old table's name, with the reference's alias kept (`FROM users AS accounts` for an unaliased `FROM accounts`) |
-| Table-level `replaces`, copy | nothing: the name doesn't change. A widened column needs `CAST(... AS <old type>)` until contract, as with `using` |
+| Table-level `replaces`, rename | the old table's name, keeping the reference's alias (`FROM users AS accounts` for an unaliased `FROM accounts`) |
 
-- The compatibility view is a *derived view* in #36's sense: generated, never in the files, and
-  written with `CREATE OR REPLACE` where its columns only grow.
-- With #36's `CREATE OR REPLACE` on MySQL, the dependent-view rewrite at expand (above) has no
+- **On MySQL,** with #39's `CREATE OR REPLACE`, the expand-time rewrite of dependent views has no
   gap.
-- Old-form views (written against `users`) work at every stage without help on Postgres and
-  SQLite, since the engines rewrite them. On MySQL, ruin rewrites them at expand. `feature
-  finish` rewrites the files (`FROM users` -> `FROM accounts`) using #36's span-splicing.
+- **Old-form views** (written against `users`) work at every stage without help on Postgres and
+  SQLite, since the engines rewrite them; on MySQL, ruin rewrites them at expand. `feature finish`
+  rewrites the files (`FROM users` -> `FROM accounts`) with #39's span splicing.
 
 ### Table splits and merges
 
 [Table split and merge](table-split-merge.md) moves columns between two tables keyed one to one.
-A move and a table-level `replaces` on the same table in flight at once are refused, in either
-order:
+A move and a rename of either table, in flight at the same time, are refused in either order:
 
-- Rename: the move's cross-table triggers name the other table, and the move's key is found by a
-  foreign key whose target the rename changes underneath it. Both could be made to work, but
-  nobody needs both in one rollout.
-- Copy: the shadow would have to follow the moved columns' stages.
+- the move's cross-table triggers name the other table in their bodies;
+- the move finds its key through a foreign key whose target the rename changes underneath it.
 
-Rename first (or after); the move's `replaces` then names the new table.
+Both could be made to work, but nobody needs both in one rollout. Rename first or after; the
+move's `replaces` then names the new table.
 
 ### Roles and grants
 
-[Roles and grants](roles-and-grants.md) keeps `grant` blocks in final shape:
-`on = [table.accounts]`. At stages before expand they map to the old name (`rename_table` already
-does this for grants). On top of that:
+[Roles and grants](roles-and-grants.md) keeps `grant` blocks in final shape: `on =
+[table.accounts]`. At stages before expand they map to the old name (`rename_table` already does
+this for grants). On top of that:
 
-- **The compatibility view's privileges are derived, not managed.** On Postgres they are copied
-  from the table at expand. The roles diff treats them like the view itself: owned by the
-  feature, never revoked as undeclared, dropped with the view. On MySQL they are the old name's
-  existing rows, which the diff must not revoke while the view exists. After contract they are
-  ordinary leftovers on a name that is gone, which the existing logic revokes for managed roles.
-- **MySQL's new name starts empty.** The expand plan grants declared privileges on `accounts`.
-  It warns, by name, about unmanaged roles holding privileges on `users` that `accounts` won't
-  have: the new app version may connect as one of them.
-- **Copy mode on Postgres** copies the ACL at the swap (above), unmanaged grantees included, so a
-  hand-made read-only role keeps reading. `Capabilities::grants_follow_objects` is the switch, as
-  it is for renames today.
+- **The compatibility view's privileges are derived, not managed.**
+  - On Postgres they are copied from the table at expand, table- and column-level. The roles
+    diff treats them like the view itself: owned by the feature, never revoked as undeclared,
+    dropped with the view.
+  - On MySQL they are the old name's existing rows, which the diff must not revoke while the
+    view exists. After contract they are ordinary leftovers on a name that is gone, which the
+    existing logic revokes for managed roles.
+- **MySQL's new name starts empty.** The expand plan grants the declared privileges on
+  `accounts`, and warns, by name, about unmanaged roles holding privileges on `users` that
+  `accounts` won't have: the new app version may connect as one of them.
 
 ### Other lifecycle features on the same table
 
-- **Rename mode** combines with column-level features (in this feature or others): they act on
-  the table under whichever name it has at the stage, and the compatibility view lists the
-  columns at the stage. A feature reaching contract that drops a column first recreates the view
-  without it: Postgres refuses `DROP COLUMN` under a dependent view, and a MySQL view would fail
-  on read (`ERROR 1356`).
-- **Copy mode** refuses them while either is in flight (above).
-- **Data blocks and steps:** data blocks name the final table and are mapped like grants. A
-  `step` is SQL the user writes, so it must use whatever name the stage has. Steps attached to
-  this feature run at expand at the earliest, when the new name exists.
+- **Column-level features** combine with a rename, in this feature or in others. They act on the
+  table under whichever name it has at the stage, and the compatibility view lists the columns
+  at that stage. Sync triggers are kept through the rename ([Sync triggers](#sync-triggers)). A
+  feature that drops a column at its contract first replaces the compatibility view without that
+  column: Postgres refuses `DROP COLUMN` under a dependent view, and a MySQL view would fail on
+  read (`ERROR 1356`).
+- **A table copy** on the same table is refused while either is in flight.
+- **Data blocks** name the final table and are mapped like grants.
+- **Steps.** A `step` is SQL the user writes, so it must use whatever name the table has at the
+  stage. Steps attached to this feature run at expand at the earliest, when the new name exists.
 
 ## `feature finish`
 
-- **Rename:** deletes the `replaces` block and rewrites old-form views. Nothing else names the
+- Deletes the `replaces` block and rewrites old-form views. Nothing else in the files names the
   old table.
-- **Copy:** deletes the `replaces` block, `before` included.
-- Both: the feature block, `ruin.toml` entries and attached steps, as for every feature. After
-  finish, `ruin plan` shows no changes. A compatibility view left by a database that never
-  reached contract is not "declared" any more, so it would appear as an undeclared view to drop.
-  That is why finish refuses unless every environment is at contract.
+- Deletes the feature block, its `ruin.toml` entries and attached steps, as for every feature.
+- Afterwards, `ruin plan` shows no changes.
+- Refuses unless every environment is at contract. A compatibility view left in a database
+  that never reached contract would no longer be derived, so it would look like an undeclared
+  view to drop.
 
 ## E5: versioned view schemas
 
 E5 (in [expand-migrate-contract.md](expand-migrate-contract.md)) gives each app version a schema
 of views showing its own shape, chosen with `search_path`. Rename mode is **E5 for one table and
-one version, placed in the app's own schema under the old name**. It needs no `search_path`, so
-it works for apps that don't know about ruin.
+one version, placed in the app's own schema under the old name**. It needs no `search_path`, so it
+works for apps that don't know about ruin.
 
 What rename mode builds, and E5 reuses:
 
-- generating a view for an earlier stage's shape of a table, kept in the desired schema and
-  diffed like any view;
-- writing through it (Postgres and MySQL natively, SQLite with `INSTEAD OF` triggers), including
-  the limits listed above, which E5 inherits;
-- copying privileges onto generated views, and keeping the roles diff off them;
-- recognising generated views on introspection.
+- generating a view of an earlier stage's shape of a table, kept in the desired schema and diffed
+  like any view;
+- writing through it (Postgres and MySQL natively, SQLite with `INSTEAD OF` triggers), with the
+  limits listed above, which E5 inherits;
+- copying privileges onto generated views, column-level included, and keeping the roles diff off
+  them;
+- recognising generated views on introspection, and recovering from a half-done MySQL sequence.
 
-What E5 adds on top: a schema per version (`ruin_v_<feature>_<stage>`), a view per table in it,
-column-level derivations inside those views (#36's derivations, applied to the version's table
-views instead of the user's views), and apps connecting with a `search_path`. That last step is
-Postgres-only and changes how apps connect. MySQL could approximate it with a database of views,
-since views may read across databases. The generator should take the target schema as a
-parameter from the start, so E5 is an extension rather than a rewrite. #36 recommends ranking E5
-higher with rename mode as its first step; this design agrees with that order and doesn't build
-E5 itself.
+What E5 adds on top:
+
+- a schema per version (`ruin_v_<feature>_<stage>`), with a view per table in it;
+- column-level derivations inside those views (#39's derivations, applied to the version's table
+  views rather than the user's views);
+- apps connecting with a `search_path`. That is Postgres-only and changes how apps connect.
+  MySQL could approximate it with a database of views, since views may read across databases.
+
+The view generator should take the target schema as a parameter from the start, so E5 extends it
+rather than rewriting it. #36 recommends ranking E5 higher, with rename mode as its first step.
+This design agrees with that order and doesn't build E5 itself.
 
 ## Plan output
 
 ```
 ~ rename table users -> accounts                         [rename_users]  lock: users (ACCESS EXCLUSIVE, instant)
 + compatibility view users -> accounts (written through) [rename_users]
+  ! through users: TRUNCATE fails, and on postgres COPY FROM too (use accounts)
   ! sqlite: writes through users report 0 changed rows; RETURNING and last_insert_rowid() don't work; UPSERT is refused
 ```
 
-```
-+ shadow table _ruin_copy_users (id bigint, ...)          [widen_user_id]  ~ 2.1 GB to copy
-+ copy triggers on users -> _ruin_copy_users              [widen_user_id]
-~ copy users -> _ruin_copy_users (batches of 5000)        [widen_user_id]
-```
+## Implementation (slice 1)
 
-```
-~ swap _ruin_copy_users in as users                       [widen_user_id]  lock: users, orders, user_emails (ACCESS EXCLUSIVE, catalog only, lock_timeout 2s)
-  ! users.id changes type: server-side prepared statements returning it fail once per connection
-- drop table _ruin_old_users                              [widen_user_id]  DATA LOSS (gated)
-```
+1. **Sync trigger naming:** the table name leaves the hash, and introspection matches by table,
+   column and hash. This lands with or after #46.
+2. **HCL:** table-level `replaces`, validation, and mapping the old name back for stages before
+   expand (reusing `renames.rs`).
+3. **Desired schema:** the derived compatibility view (plus SQLite `INSTEAD OF` triggers), and
+   recognising it on introspection (`_ruin_meta` on MySQL).
+4. **MySQL lowering:**
+   - the placeholder swap for expand, and the reverse for rollback, with views pointed back first;
+   - the `_ruin_meta` progress record, and resuming from each state in the crash-recovery table.
+5. **Privileges:** copy them onto the view on Postgres (`relacl` and `attacl`), and exempt
+   derived privileges from the roles diff on both engines.
+6. **Plan output:** the limits warnings for each engine.
+7. **`feature finish`.**
+8. **Tests:**
+   - fixtures on all three engines;
+   - the declared-locks test;
+   - a `ruin-sim` scenario with writers through both names;
+   - a MySQL test that kills the apply after each step and checks the next plan resumes.
 
-## Implementation slices
-
-1. **Rename mode** (the issue's first deliverable):
-   - HCL: table-level `replaces`, validation, mapping the old name back for stages before
-     expand (reusing `renames.rs`).
-   - Desired schema: the derived compatibility view, plus SQLite `INSTEAD OF` triggers, and their
-     recognition on introspection (`_ruin_meta` on MySQL).
-   - A MySQL lowering for the placeholder swap, for both expand and rollback.
-   - Copying privileges onto the view on Postgres; a roles-diff exemption on both engines.
-   - `feature finish`.
-   - Fixtures on all three engines, the declared-locks test, and a `ruin-sim` scenario with
-     writers through both names.
-2. **Copy mode**, Postgres and MySQL: the shadow, triggers, `CopyTable` batches, `VerifyCopied`,
-   the swap with retries, and re-pointing. SQLite: map to the existing rebuild at contract.
-3. **Partitioning**, once partitions are modelled.
-
-README: once slice 1 ships, "compatibility views" means what it says.
+Once it ships, the README's "compatibility views" means what it says.
 
 ## Verification
 
-Run in Docker against `postgres:17` and `mysql:8.4`, and SQLite 3.53 through Python. The
-scripts were throwaway and are not committed. Concurrency checks used four writer connections
-looping on `INSERT` throughout the DDL.
+Run in Docker against `postgres:17` and `mysql:8.4`, and on SQLite 3.53 through Python. The
+scripts were throwaway and are not committed. The concurrency checks used four writer
+connections looping on `INSERT` throughout the DDL.
 
 | Check | Postgres 17 | MySQL 8.4 | SQLite 3.53 |
 |---|---|---|---|
 | Foreign keys referencing a renamed table | Follow it | Follow it | Follow it (text rewritten) |
 | Views reading a renamed table | Follow it (definition shows the new name) | Keep the old name in their text | Text rewritten |
 | Privileges after a rename | Follow the table | Stay on the old name, and apply to a view created under it | (n/a) |
-| Rename + view under the old name, with writers running | 0 errors in one transaction, with server-side prepared statements | Two statements: 4–5 `ERROR 1146` per run. Placeholder swap: 0 errors. | One transaction |
+| A column-level grant | In `pg_attribute.attacl`; `relacl` stays NULL | Stays on the old name and applies to the view | (n/a) |
+| Rename and view under the old name, with writers running | 0 errors in one transaction, with server-side prepared statements | Two statements: 4–5 `ERROR 1146` per run. Placeholder swap: 0 errors. | One transaction |
 | `CREATE VIEW` under `LOCK TABLES` | (n/a) | `ERROR 1192` | (n/a) |
 | Rollback swap (`RENAME TABLE view TO x, table TO name`) | (n/a) | Works | (n/a) |
 | Writing through the view: insert defaults, `RETURNING`/`LAST_INSERT_ID`, row counts | All as on the table | All as on the table | Row count 0, last row id stale, `RETURNING` gives `NULL` |
 | Upsert through the view | `ON CONFLICT DO UPDATE` works | `ON DUPLICATE KEY UPDATE` works | "cannot UPSERT a view"; `INSERT OR REPLACE` works |
-| View owner's rights | Grants on the view suffice; with `security_invoker` the base table needs them too | Grants on the view suffice (`SQL SECURITY DEFINER`) | (n/a) |
-| Locks for rename + view | `AccessExclusiveLock` on the table, both names | (metadata locks) | (transaction) |
-| Batched copy with `FOR SHARE` vs an uncommitted delete | Blocks, then skips the row | Blocks, then skips the row | (n/a) |
-| Foreign keys after a table swap (`RENAME TABLE a TO old, b TO a`) | (OID: stay on the old table) | Follow the old table, with checks on or off; inserts then fail with `ERROR 1452` | (n/a) |
-| Re-pointing a key at the shadow before the swap | (n/a) | Works; delete cascades through the shadow; the swap carries the key to the new name | (n/a) |
-| Same-named foreign key dropped and added in one `ALTER` | (works) | `ERROR 1826` | (n/a) |
-| `INT` column referencing a `BIGINT` key | Allowed | `ERROR 3780`, even with checks off | (no types) |
-| Postgres swap transaction | Held 11 ms; writers saw `cached plan must not change result type` for `RETURNING` the widened `id` | (n/a) | (n/a) |
-| `CREATE OR REPLACE VIEW` after widening a column it exposes | "cannot change data type of view column" | (allowed, per #36) | (n/a) |
-| `AUTO_INCREMENT` after the swap | (sequence moved by `setval`) | Continues past the copied maximum | (n/a) |
+| Bulk load into the view | `COPY ... FROM`: "cannot copy to view" | `LOAD DATA`: works | (n/a) |
+| `TRUNCATE` the view | "is not a table" | `ERROR 1146` | (n/a) |
+| The view owner's rights | Grants on the view suffice; with `security_invoker` the base table needs them too | Grants on the view suffice (`SQL SECURITY DEFINER`) | (n/a) |
+| Locks for rename and view | `AccessExclusiveLock` on the table, both names | (metadata locks) | (transaction) |
 
-## Open questions
+## Open questions for the owner
 
-- **Spelling of copy mode.** `replaces { table = table.users, mode = "copy" }` inside `table
-  "users"` names the table twice. An alternative is a separate `rebuild { feature, before }`
-  block, with `replaces` kept for renames. This design follows the issue's spelling. Which reads
-  better?
-- **Contract for rename mode needs `--allow-destructive`** although no data is lost, only a name
-  whose readers break. Should the gate say "breaks readers of `users`" instead of reusing DATA
-  LOSS (as revokes carry a non-data-loss hazard)?
-- **Should copy mode keep `_ruin_old_users`** for a while after the swap, as a manual escape
-  hatch, instead of dropping it in the same apply? It would be stale (there is no reverse sync),
-  so it is only good for forensics.
-- **SQLite rename mode** has real limits on writes. Ship it with the warnings, or allow it only
-  for tables the old app reads?
-- **MySQL foreign keys with types that differ** (a key widened with children in place). Is it
-  worth a coordinated multi-table copy (children's columns and the parent's key swapped in one
-  `RENAME TABLE`), or is refusing enough?
+- **Copy-mode spelling.** `replaces { mode = "copy" }` names the table twice, inside its own
+  block; a separate `rebuild { feature, before }` doesn't. The review leans towards `rebuild`.
+  (See [Table copy](table-copy.md).)
+- **The rename contract's gate.** It loses no data, but whatever reads `users` breaks. Reuse
+  DATA LOSS with `--allow-destructive=<feature>`, or a separate "breaks readers" hazard, as
+  revokes carry a non-data-loss hazard today?
+- **SQLite rename mode.** Ship it with the warnings above, or allow it only for tables the old app
+  version only reads?
+- **Keep `_ruin_old_*` after a copy swap,** as a stale escape hatch, or drop it in the same
+  apply? (Table copy.)
+- **MySQL foreign keys between differing types.** Refuse, or a coordinated multi-table copy?
+  (Table copy.)
