@@ -3,18 +3,33 @@ source: crates/ruin-postgres/tests/lowering.rs
 expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + add unique users_email_key on users (email)
+      its index built concurrently first, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows have duplicate (email)
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it builds an index on users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #1 + create table invites  (after #0)
       id int not null
       inviter_email varchar(255)
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
 
+Linked steps:
+  add unique users_email_key on users (email) (#0)
+      its unique index is built CONCURRENTLY, outside a transaction (an INVALID one left by a failed build is dropped first), then becomes the constraint with ADD CONSTRAINT ... USING INDEX, a catalog change
+
 Plan: 2 to add, 0 to change, 0 to destroy.
 
 -- #0
--- lock: ACCESS EXCLUSIVE on users: reads and writes wait while it builds an index on users (time grows with the table)
-ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE ("email");
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_key' AND c.relnamespace = current_schema()::regnamespace AND i.indrelid <> '"users"'::regclass;
+-- (runs outside transaction)
+-- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue; waits for transactions already using the table
+DROP INDEX CONCURRENTLY IF EXISTS "users_email_key";
+-- (runs outside transaction)
+-- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
+CREATE UNIQUE INDEX CONCURRENTLY "users_email_key" ON "users" ("email");
+-- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE USING INDEX "users_email_key";
 
 -- #1
 -- lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly

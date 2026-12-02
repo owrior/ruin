@@ -28,6 +28,7 @@ pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
         Box::new(RecreateForeignKeysAroundKeyChanges),
         Box::new(ValidateConstraintsSeparately),
         Box::new(BreakForeignKeyCycles),
+        Box::new(KeepTransactionsWhole),
         Box::new(DependencyOrder),
     ]
 }
@@ -298,8 +299,10 @@ pub(crate) fn mentions_identifier(sql: &str, ident: &str) -> bool {
     false
 }
 
-/// On engines that can, builds and drops indexes on existing tables without blocking writes.
-/// Tables created, rebuilt or dropped in the same plan gain nothing from it.
+/// On engines that can, builds and drops indexes on existing tables without blocking writes,
+/// and builds the indexes of unique constraints and primary keys added there the same way before
+/// making them the constraint. Tables created, rebuilt or dropped in the same plan gain nothing
+/// from it.
 pub struct ConcurrentIndexes;
 
 impl OptimizerRule for ConcurrentIndexes {
@@ -326,7 +329,9 @@ impl OptimizerRule for ConcurrentIndexes {
             .collect();
         for op in &mut ops {
             if let LogicalOp::CreateIndex { table, concurrently, .. }
-            | LogicalOp::DropIndex { table, concurrently, .. } = op
+            | LogicalOp::DropIndex { table, concurrently, .. }
+            | LogicalOp::AddUnique { table, concurrently, .. }
+            | LogicalOp::SetPrimaryKey { table, concurrently, to: Some(_), .. } = op
                 && ctx.current.tables.contains_key(table.as_str())
                 && !reshaped.contains(table.as_str())
             {
@@ -334,6 +339,26 @@ impl OptimizerRule for ConcurrentIndexes {
             }
         }
         Ok(LogicalPlan::from_ops(ops))
+    }
+}
+
+/// Unique constraints and primary keys stay in the plan's transaction (no concurrent build first)
+/// when the plan takes something away for a while (see
+/// [`LogicalPlan::keeps_transactions_whole`]): a foreign key dropped
+/// around a key change, say, would otherwise be committed gone before the build, and stay gone if
+/// it failed. Runs after the rules that add such removals; the planner applies it again once
+/// data steps that run ahead of the schema changes are placed (see
+/// [`LogicalPlan::keeps_transactions_whole`]).
+pub struct KeepTransactionsWhole;
+
+impl OptimizerRule for KeepTransactionsWhole {
+    fn name(&self) -> &'static str {
+        "keep_transactions_whole"
+    }
+
+    fn apply(&self, mut plan: LogicalPlan, _ctx: &OptContext<'_>) -> Result<LogicalPlan> {
+        plan.keep_transactions_whole();
+        Ok(plan)
     }
 }
 
@@ -1372,12 +1397,12 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (DropIndex { index: old, .. }, CreateIndex { index: new, .. }) => old.name == new.name,
         // A column leaving the primary key changes once it has left: engines refuse NULLs in a
         // key column, and MySQL a TEXT one.
-        (SetPrimaryKey { table: a, from: Some(old), to: new }, AlterColumn { table: b, to: col, .. })
+        (SetPrimaryKey { table: a, from: Some(old), to: new, .. }, AlterColumn { table: b, to: col, .. })
             if a == b && leaves_key(old, new.as_ref(), &col.name) =>
         {
             true
         }
-        (AlterColumn { table: b, to: col, .. }, SetPrimaryKey { table: a, from: Some(old), to: new })
+        (AlterColumn { table: b, to: col, .. }, SetPrimaryKey { table: a, from: Some(old), to: new, .. })
             if a == b && leaves_key(old, new.as_ref(), &col.name) =>
         {
             false

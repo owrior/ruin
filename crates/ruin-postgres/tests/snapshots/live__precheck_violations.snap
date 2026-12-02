@@ -5,29 +5,36 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (precheck_violations))
 #0 ~ alter column users.email
       set not null
       ! may fail: users.email: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #1 + add unique users_email_key on users (email)  (after #0)
+      its index built concurrently first, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows have duplicate (email)
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it builds an index on users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #2 + add foreign key orders_user_fk on orders(user_id) -> users(id)  (after #0, #1)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #3 + add check users_age_non_negative on users  (after #0)
       age >= 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows violate check users_age_non_negative
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #4 + add check users_id_positive on users  (after #0)
       id > 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: users: fails if existing rows violate check users_id_positive
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
+  alter column users.email (#0)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
+  add unique users_email_key on users (email) (#1)
+      its unique index is built CONCURRENTLY, outside a transaction (an INVALID one left by a failed build is dropped first), then becomes the constraint with ADD CONSTRAINT ... USING INDEX, a catalog change
   add foreign key orders_user_fk on orders(user_id) -> users(id) (#2)
       added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
   add check users_age_non_negative on users (#3)
@@ -38,10 +45,25 @@ Linked steps:
 Plan: 4 to add, 1 to change, 0 to destroy.
 
 -- #0
+ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_email__ruin_not_null";
+ALTER TABLE "users" ADD CONSTRAINT "users_email__ruin_not_null" CHECK ("email" IS NOT NULL) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_email__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_email__ruin_not_null"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_email__ruin_not_null';
 ALTER TABLE "users" ALTER COLUMN "email" SET NOT NULL;
+ALTER TABLE "users" DROP CONSTRAINT "users_email__ruin_not_null";
 
 -- #1
-ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE ("email");
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_key' AND c.relnamespace = current_schema()::regnamespace AND i.indrelid <> '"users"'::regclass;
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "users_email_key";
+-- (runs outside transaction)
+CREATE UNIQUE INDEX CONCURRENTLY "users_email_key" ON "users" ("email");
+ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE USING INDEX "users_email_key";
 
 -- #2
 ALTER TABLE "orders" DROP CONSTRAINT IF EXISTS "orders_user_fk";

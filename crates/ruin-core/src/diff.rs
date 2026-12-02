@@ -168,6 +168,7 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
             table: table.clone(),
             from: have.primary_key.clone(),
             to: want.primary_key.clone(),
+            concurrently: false,
         });
     }
 
@@ -205,10 +206,18 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
 
     for unique in want.uniques.values() {
         match have.uniques.get(&unique.name) {
-            None => ops.push(LogicalOp::AddUnique { table: table.clone(), unique: unique.clone() }),
+            None => ops.push(LogicalOp::AddUnique {
+                table: table.clone(),
+                unique: unique.clone(),
+                concurrently: false,
+            }),
             Some(old) if old.columns != unique.columns => {
                 ops.push(LogicalOp::DropUnique { table: table.clone(), unique: old.clone() });
-                ops.push(LogicalOp::AddUnique { table: table.clone(), unique: unique.clone() });
+                ops.push(LogicalOp::AddUnique {
+                    table: table.clone(),
+                    unique: unique.clone(),
+                    concurrently: false,
+                });
             }
             Some(_) => {}
         }

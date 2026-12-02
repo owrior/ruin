@@ -138,8 +138,11 @@ clean against it.
 - **Roles and grants.**
 - **Personal dev databases** per checkout (`ruin.local.toml`), and guards against applying to the
   wrong database.
-- Postgres specifics: concurrent index builds, `NOT VALID` constraints validated without blocking
-  writes. MySQL: single-statement check replacement, warnings that its DDL isn't transactional.
+- Postgres specifics: concurrent index builds (unique constraints and primary keys too), `NOT
+  VALID` constraints and NOT NULL validated without blocking writes, `lock_timeout` with retries
+  so a long transaction can't stall a table behind ruin. MySQL: single-statement check
+  replacement, warnings that its DDL isn't transactional. On every engine an apply lock keeps two
+  applies apart.
 
 See [`examples/`](examples) for runnable projects, including a column rename done both the long
 way and with the shorthand, and a soft-delete rollout.

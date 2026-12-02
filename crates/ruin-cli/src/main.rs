@@ -236,6 +236,15 @@ struct ApplyFlags {
     /// before applying (each is a scan of its table; the engine still checks them).
     #[arg(long)]
     skip_prechecks: bool,
+    /// Postgres: the longest a statement that makes reads or writes wait may wait for its lock
+    /// (`lock_timeout`), meanwhile queueing the table's other queries behind it: `2s` (the
+    /// default), `500ms`, or `0` to wait as long as it takes.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    lock_timeout: Option<std::time::Duration>,
+    /// Postgres: how many times a statement (or its transaction) that waited longer than
+    /// --lock-timeout runs again, after a pause of 1s, 2s, 4s... (default 5).
+    #[arg(long, value_name = "N")]
+    lock_retries: Option<u32>,
     /// Pause between batches of backfills, copies, enum value rewrites and data steps
     /// (`250ms`, `2s`), to leave room for replicas and other writers. Overrides the
     /// environment's `batch_pause` in ruin.toml.
@@ -246,9 +255,12 @@ struct ApplyFlags {
     plan_only: bool,
 }
 
-/// `250ms`, `2s`, `1m`.
+/// `250ms`, `2s`, `1m`, or a bare `0`.
 fn parse_duration(s: &str) -> std::result::Result<std::time::Duration, String> {
     let s = s.trim();
+    if s == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (n, unit) = s.split_at(split);
     let n: u64 = n.parse().map_err(|_| format!("`{s}`: expected a number and a unit, like 250ms or 2s"))?;
@@ -297,6 +309,17 @@ fn progress_sink() -> Box<dyn FnMut(&ruin_core::batching::BatchProgress<'_>)> {
         ));
         eprintln!("{line}");
     })
+}
+
+impl ApplyFlags {
+    /// The lock timeout policy these flags ask for, the defaults filling in the rest.
+    fn lock_timeout(&self) -> ruin_core::locks::LockTimeout {
+        let default = ruin_core::locks::LockTimeout::default();
+        ruin_core::locks::LockTimeout {
+            timeout: self.lock_timeout.unwrap_or(default.timeout),
+            retries: self.lock_retries.unwrap_or(default.retries),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -1584,7 +1607,7 @@ fn print_plan(plan: &Plan, dialect: &dyn Dialect) {
     } else {
         let verbose = VERBOSE.load(std::sync::atomic::Ordering::Relaxed);
         println!("ruin will perform the following actions:\n");
-        println!("{}\n", plan.explain(dialect.capabilities().transactional_ddl));
+        println!("{}\n", plan.explain(dialect.capabilities()));
         if let Some(note) =
             dialect.lock_note().filter(|_| plan.physical.steps.iter().any(|s| !s.locks.is_empty()))
         {
@@ -2097,6 +2120,13 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         Some(path) => registry::is_missing(&url)? && planned_from_nothing(path)?,
     };
     let mut db = if creates { connect_or_create(&url)? } else { connect(&url)? };
+    db.set_lock_timeout(flags.lock_timeout());
+    // Where the apply lock may be held while a person confirms (it holds only other applies),
+    // it is taken before the database is read, so a second apply plans against what the first
+    // left; released when the connection closes. Elsewhere `state::apply` takes it.
+    if !flags.plan_only && db.dialect().apply_lock().is_some_and(|l| l.whole_apply) {
+        db.lock_apply()?;
+    }
     ruin_core::batching::set_pause(cli.batch_pause(flags)?);
     ruin_core::batching::set_progress(Some(progress_sink()));
     let mut current = state::current_state(db.as_mut())?;
@@ -2227,6 +2257,9 @@ impl Run<'_> {
         print_migrations(plan, &self.env_flag, source, last);
         print_steps(plan);
         print_plan(plan, db.dialect());
+        if let Some(lock) = db.dialect().apply_lock().filter(|_| !plan.is_empty()) {
+            println!("\nApply lock: {lock}.");
+        }
         print_feature_changes(plan);
         print_atomicity(db.dialect(), plan);
         let hazard = identity.other_checkout_hazard(plan);
@@ -2339,6 +2372,13 @@ impl Run<'_> {
                 plan.logical.ops().any(|op| matches!(op, ruin_core::LogicalOp::RewriteValues { .. }));
             let what = if rewrites { "Backfilled or rewrote" } else { "Backfilled" };
             println!("{what} {} row(s) in {} batch(es).", report.rows, report.batches);
+        }
+        if report.lock_retries > 0 {
+            println!(
+                "Waited longer than the lock timeout {} time(s), each time letting the table's queries through \
+                 and trying again.",
+                report.lock_retries
+            );
         }
         for step in &report.steps {
             let batches =

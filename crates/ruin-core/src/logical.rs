@@ -65,6 +65,11 @@ pub enum LogicalOp {
         table: String,
         from: Option<PrimaryKey>,
         to: Option<PrimaryKey>,
+        /// Build the new key's index without blocking writes, then make it the key (Postgres
+        /// `CREATE UNIQUE INDEX CONCURRENTLY` + `ADD PRIMARY KEY USING INDEX`). Set by the
+        /// optimizer, as for `CreateIndex`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        concurrently: bool,
     },
     CreateIndex {
         table: String,
@@ -102,6 +107,9 @@ pub enum LogicalOp {
     AddUnique {
         table: String,
         unique: Unique,
+        /// As for `SetPrimaryKey` (`ADD CONSTRAINT ... UNIQUE USING INDEX`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        concurrently: bool,
     },
     DropUnique {
         table: String,
@@ -449,7 +457,9 @@ impl LogicalOp {
             LogicalOp::CreateVirtualTable { vt } => Some((true, format!("virtual table {}", vt.name))),
             LogicalOp::DropVirtualTable { vt } => Some((false, format!("virtual table {}", vt.name))),
             LogicalOp::AddCheck { table, check, .. } => Some((true, format!("check {table}.{}", check.name))),
-            LogicalOp::AddUnique { table, unique } => Some((true, format!("unique {table}.{}", unique.name))),
+            LogicalOp::AddUnique { table, unique, .. } => {
+                Some((true, format!("unique {table}.{}", unique.name)))
+            }
             LogicalOp::DropUnique { table, unique } => {
                 Some((false, format!("unique {table}.{}", unique.name)))
             }
@@ -486,6 +496,36 @@ impl LogicalOp {
             _ => Vec::new(),
         };
         cols.into_iter().filter_map(enum_name).collect()
+    }
+
+    /// What this operation takes away for a while: the object a later operation of the same
+    /// plan puts back under the same name (a view recreated, a key re-added around a key change,
+    /// a check, unique constraint, index or sync trigger replaced), as (kind, table, name).
+    fn dropped(&self) -> Option<(&'static str, &str, String)> {
+        match self {
+            LogicalOp::DropView { view } => Some(("view", "", view.name.clone())),
+            LogicalOp::DropForeignKey { table, fk } => Some(("foreign key", table, fk.display_name(table))),
+            LogicalOp::DropCheck { table, check } => Some(("check", table, check.name.clone())),
+            LogicalOp::DropUnique { table, unique } => Some(("unique", table, unique.name.clone())),
+            LogicalOp::DropIndex { table, index, .. } => Some(("index", table, index.name.clone())),
+            LogicalOp::DropSync { sync } => Some(("sync", &sync.table, sync.name.clone())),
+            _ => None,
+        }
+    }
+
+    /// What this operation puts in place, in [`LogicalOp::dropped`]'s terms.
+    fn added(&self) -> Option<(&'static str, &str, String)> {
+        match self {
+            LogicalOp::CreateView { view } => Some(("view", "", view.name.clone())),
+            LogicalOp::AddForeignKey { table, fk, .. } => {
+                Some(("foreign key", table, fk.display_name(table)))
+            }
+            LogicalOp::AddCheck { table, check, .. } => Some(("check", table, check.name.clone())),
+            LogicalOp::AddUnique { table, unique, .. } => Some(("unique", table, unique.name.clone())),
+            LogicalOp::CreateIndex { table, index, .. } => Some(("index", table, index.name.clone())),
+            LogicalOp::CreateSync { sync } => Some(("sync", &sync.table, sync.name.clone())),
+            _ => None,
+        }
     }
 
     pub fn table_name(&self) -> &str {
@@ -652,7 +692,7 @@ impl LogicalOp {
                 })],
                 Action::Verify => Vec::new(),
             },
-            LogicalOp::AddUnique { table, unique } => vec![Hazard::MayFail(format!(
+            LogicalOp::AddUnique { table, unique, .. } => vec![Hazard::MayFail(format!(
                 "{table}: fails if existing rows have duplicate ({})",
                 unique.columns.join(", ")
             ))],
@@ -1077,9 +1117,10 @@ impl LogicalOp {
                 let verb = if *widening { "widen" } else { "replace" };
                 (format!("{verb} check {} on {table}", to.name), lines)
             }
-            LogicalOp::AddUnique { table, unique } => {
-                (format!("add unique {} on {table} ({})", unique.name, unique.columns.join(", ")), Vec::new())
-            }
+            LogicalOp::AddUnique { table, unique, concurrently } => (
+                format!("add unique {} on {table} ({})", unique.name, unique.columns.join(", ")),
+                if *concurrently { vec![INDEX_BUILT_CONCURRENTLY.into()] } else { Vec::new() },
+            ),
             LogicalOp::DropUnique { table, unique } => {
                 (format!("drop unique {} on {table}", unique.name), Vec::new())
             }
@@ -1098,8 +1139,12 @@ impl LogicalOp {
             LogicalOp::AlterColumn { table, from, to } => {
                 (format!("alter column {table}.{}", to.name), column_changes(from, to))
             }
-            LogicalOp::SetPrimaryKey { table, from, to } => {
-                (format!("set primary key on {table}"), vec![format!("{} -> {}", pk_text(from), pk_text(to))])
+            LogicalOp::SetPrimaryKey { table, from, to, concurrently } => {
+                let mut lines = vec![format!("{} -> {}", pk_text(from), pk_text(to))];
+                if *concurrently {
+                    lines.push(INDEX_BUILT_CONCURRENTLY.into());
+                }
+                (format!("set primary key on {table}"), lines)
             }
             LogicalOp::CreateIndex { table, index, concurrently } => (
                 format!(
@@ -1206,6 +1251,10 @@ impl LogicalOp {
 const VALIDATED_SEPARATELY: &str =
     "existing rows validated afterwards, without blocking writes (outside the plan's transaction)";
 
+/// Plan detail for unique constraints and primary keys made from an index built concurrently.
+const INDEX_BUILT_CONCURRENTLY: &str =
+    "its index built concurrently first, without blocking writes (outside the plan's transaction)";
+
 fn login_line(login: bool) -> String {
     if login { "login (no password: set one outside ruin)".into() } else { "no login".into() }
 }
@@ -1274,6 +1323,39 @@ fn pk_text(pk: &Option<PrimaryKey>) -> String {
 }
 
 impl LogicalPlan {
+    /// Whether nothing may be moved out of the plan's transactions that could stay in them (a
+    /// unique constraint's or key's concurrent build, NOT NULL's validation): committing early
+    /// would leave something the plan only takes away for a while missing meanwhile, and for
+    /// good if the later step failed. That is: something dropped and put back under the same
+    /// name (a view recreated, a foreign key re-added around a key change, a replaced check,
+    /// unique constraint, index or sync trigger), a table rebuilt, an enum recreated, or a data
+    /// step run ahead of a constraint (what follows it must roll back with the constraint). A
+    /// plain drop is the end state: committing it early loses nothing.
+    pub fn keeps_transactions_whole(&self) -> bool {
+        let added: Vec<_> = self.nodes.iter().filter_map(|n| n.op.added()).collect();
+        self.nodes.iter().any(|n| match &n.op {
+            LogicalOp::RebuildTable { .. }
+            | LogicalOp::RecreateEnum { .. }
+            | LogicalOp::RunStep { before_ddl: true, .. } => true,
+            op => op.dropped().is_some_and(|d| added.contains(&d)),
+        })
+    }
+
+    /// Keeps unique constraints and keys in the plan's transactions where
+    /// [`LogicalPlan::keeps_transactions_whole`] says so.
+    pub fn keep_transactions_whole(&mut self) {
+        if !self.keeps_transactions_whole() {
+            return;
+        }
+        for node in &mut self.nodes {
+            if let LogicalOp::AddUnique { concurrently, .. } | LogicalOp::SetPrimaryKey { concurrently, .. } =
+                &mut node.op
+            {
+                *concurrently = false;
+            }
+        }
+    }
+
     pub fn from_ops(ops: impl IntoIterator<Item = LogicalOp>) -> Self {
         LogicalPlan {
             nodes: ops

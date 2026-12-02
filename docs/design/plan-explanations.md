@@ -101,7 +101,7 @@ Locks and groups are data, not text processing of the output:
 | `rename foreign key` (MySQL) | drop and add | no `RENAME CONSTRAINT` |
 | `replace index/unique` | drop and create | its definition changed |
 | `lifecycle F: A -> B` | every operation labelled with F (two or more) | per stage: expand adds beside and syncs, migrate copies rows, contract removes and tightens, a backward move rolls back |
-| one operation (dialect's reason) | Postgres: replaced check via `__ruin_new`, `NOT VALID` + `VALIDATE`, concurrent index (with leftover cleanup), enum recreate, type change with a typed default; MySQL: one-statement check replacement, foreign key drop with its index | `Dialect::explain_lowering` |
+| one operation (dialect's reason) | Postgres: replaced check via `__ruin_new`, `NOT VALID` + `VALIDATE`, NOT NULL via a validated check, concurrent index (with leftover cleanup), unique constraint or primary key from a concurrent index, enum recreate, type change with a typed default; MySQL: one-statement check replacement, foreign key drop with its index | `Dialect::explain_lowering` |
 
 ## Locks per engine
 
@@ -124,8 +124,8 @@ EXCLUSIVE). Checked against `pg_locks` on 18 while writing this, and by the live
 | ADD COLUMN with a default calling an unknown function | ACCESS EXCLUSIVE | brief, "rewrites the table instead if the default is volatile" |
 | DROP COLUMN, RENAME, SET/DROP DEFAULT, DROP NOT NULL, DROP CONSTRAINT, RENAME CONSTRAINT, DROP INDEX, DROP VIEW (on the view) | ACCESS EXCLUSIVE | brief |
 | ALTER TYPE | ACCESS EXCLUSIVE | brief when binary coercible (longer varchar, varchar to text), else rewrite |
-| SET NOT NULL | ACCESS EXCLUSIVE | scan (ruin doesn't add the `CHECK (c IS NOT NULL) NOT VALID` + `VALIDATE` that lets 12+ skip it; see the roadmap) |
-| ADD PRIMARY KEY / UNIQUE | ACCESS EXCLUSIVE | index build |
+| SET NOT NULL | ACCESS EXCLUSIVE | scan; on 12+ (nothing else about the column changing) ruin adds `CHECK (c IS NOT NULL) NOT VALID`, validates it, and `SET NOT NULL` is brief (see [lock-safety.md](lock-safety.md)) |
+| ADD PRIMARY KEY / UNIQUE | ACCESS EXCLUSIVE | index build (new tables); on existing tables `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT ... USING INDEX`, brief |
 | ADD CHECK (new table or no NOT VALID) | ACCESS EXCLUSIVE | scan |
 | ADD CHECK ... NOT VALID / VALIDATE | ACCESS EXCLUSIVE brief / SHARE UPDATE EXCLUSIVE scan (reads and writes continue) |
 | ADD FOREIGN KEY ... NOT VALID / VALIDATE | SHARE ROW EXCLUSIVE on both, brief / SHARE UPDATE EXCLUSIVE scan, ROW SHARE on the parent |
@@ -139,9 +139,10 @@ EXCLUSIVE). Checked against `pg_locks` on 18 while writing this, and by the live
 
 ruin already builds indexes on existing tables `CONCURRENTLY` (since M4), so `CREATE INDEX`'s
 SHARE lock only shows for tables the plan rebuilds; nothing to add there. Unique constraints and
-primary keys could be built the same way (`CREATE UNIQUE INDEX CONCURRENTLY` then `ADD
-CONSTRAINT ... USING INDEX`); that needs its own failure handling (an INVALID index after a
-duplicate), so it is on the roadmap rather than in this change.
+primary keys are built the same way since issue #31 (`CREATE UNIQUE INDEX CONCURRENTLY` then
+`ADD CONSTRAINT ... USING INDEX`), as is NOT NULL (a validated check first); apply bounds each
+wait for a blocking lock with `lock_timeout` and retries, and every plan names the apply lock
+that keeps two applies apart. See [lock-safety.md](lock-safety.md).
 
 ### MySQL 8
 

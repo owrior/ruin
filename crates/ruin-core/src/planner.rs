@@ -438,6 +438,9 @@ pub fn plan(
         logical.nodes[at + 1].deps.push(at);
         logical.nodes[at + 1].deps.sort_unstable();
     }
+    // A step ahead of a constraint keeps the constraint, and what follows the step, in one
+    // transaction.
+    logical.keep_transactions_whole();
     for op in late {
         // A step runs after the steps its `after` names that run in this plan too.
         let deps = match &op {
@@ -955,11 +958,11 @@ pub fn fingerprint(schema: &Schema) -> String {
 
 impl Plan {
     /// The operations as `ruin plan` shows them: each with what its statements lock, then the
-    /// linked steps and the summary, then (`transactional_ddl` engines) where a transaction holds
-    /// locks through a later long statement.
-    pub fn explain(&self, transactional_ddl: bool) -> String {
+    /// linked steps and the summary, then (engines with transactional DDL) where a transaction
+    /// holds locks through a long statement of another operation.
+    pub fn explain(&self, caps: crate::dialect::Capabilities) -> String {
         let mut out = self.logical.explain_with(Some(&self.physical));
-        let held = crate::locks::held_through(&self.physical, transactional_ddl);
+        let held = crate::locks::held_through(&self.physical, caps.transactional_ddl, caps.locks_up_front);
         if !held.is_empty() {
             out.push_str("\n\nLocks held until their transaction commits:");
             for line in held {

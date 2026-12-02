@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
-assertion_line: 106
 expression: "$crate :: enum_to_lookup_table(& mut * db)"
 ---
 === off
@@ -36,7 +35,7 @@ Plan: 2 to add, 0 to change, 0 to destroy.
 #7 + add foreign key orders_status_fk on orders(status_id) -> statuses(id)  (after #5, #6, #0, #4)  [status_lookup]
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #8 + create sync trigger _ruin_sync_orders_status_id_ade764ec on orders  (after #6, #4)  [status_lookup]
       writes fill status_id = (SELECT s.id FROM statuses s WHERE s.code = CAST(status AS TEXT))
       writes to status_id fill status
@@ -65,7 +64,8 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 #2 ~ alter column orders.status_id  (after #1, #0)  [status_lookup]
       set not null
       ! may fail: orders.status_id: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on orders: reads and writes wait while it scans orders (time grows with the table)
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #3 - drop column orders.status  (after #1, #0)  [status_lookup]
       ! DATA LOSS: drops column orders.status
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
@@ -74,5 +74,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 Linked steps:
   lifecycle status_lookup: migrate -> contract (#0, #1, #2, #3, #4)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
+  alter column orders.status_id (#2)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
 
 Plan: 0 to add, 1 to change, 3 to destroy.

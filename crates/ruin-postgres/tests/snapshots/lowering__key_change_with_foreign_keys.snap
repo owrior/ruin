@@ -25,7 +25,7 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on r: reads and writes wait, briefly
       lock: SHARE ROW EXCLUSIVE on t: writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on r: reads and writes continue while it scans r (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on r: reads and writes continue while it scans r (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   recreate foreign key r_t_fk on r (#0, #1, #4, #5)
@@ -70,7 +70,7 @@ ALTER TABLE "r" DROP CONSTRAINT IF EXISTS "r_t_fk";
 -- lock: SHARE ROW EXCLUSIVE on t: writes wait, briefly
 ALTER TABLE "r" ADD CONSTRAINT "r_t_fk" FOREIGN KEY ("a") REFERENCES "t" ("a") NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on r: reads and writes continue while it scans r (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on r: reads and writes continue while it scans r (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 -- lock: ROW SHARE on t: reads and writes continue while it scans r (time grows with the table)
 DO $ruin$ BEGIN ALTER TABLE "r" VALIDATE CONSTRAINT "r_t_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "r" DROP CONSTRAINT "r_t_fk"; END $ruin$;
 -- (check: must return 1)

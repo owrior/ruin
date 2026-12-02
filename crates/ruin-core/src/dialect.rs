@@ -29,6 +29,10 @@ pub struct Capabilities {
     /// Check and foreign key constraints can be added without checking existing rows and
     /// validated afterwards without blocking writes (Postgres `NOT VALID` + `VALIDATE`).
     pub validate_constraints_separately: bool,
+    /// Apply takes each transaction's table locks before its first statement (Postgres, to bound
+    /// the waits with `lock_timeout` before anything is done): a later statement's lock is held
+    /// through earlier ones too.
+    pub locks_up_front: bool,
     /// Roles and table privileges (`role` and `grant` blocks). Without them (SQLite) those blocks
     /// are left out of plans, with a note.
     pub roles: bool,
@@ -178,10 +182,22 @@ pub trait Dialect: SqlWriter {
         None
     }
 
+    /// How this engine keeps two applies to one database apart (see [`Database::lock_apply`]),
+    /// shown under the plan `ruin apply` runs.
+    fn apply_lock(&self) -> Option<ApplyLock> {
+        None
+    }
+
     /// Why this engine runs `op` as the statements it does, when they need explaining (a check
     /// added under a temporary name and swapped in, say). Shown with the plan's linked steps.
     fn explain_lowering(&self, _op: &LogicalOp) -> Option<String> {
         None
+    }
+
+    /// [`Dialect::explain_lowering`] for `op` as part of `plan`, for dialects whose lowering of
+    /// one operation depends on the rest of the plan (see [`Dialect::lower`]).
+    fn explain_lowering_in(&self, op: &LogicalOp, _plan: &LogicalPlan) -> Option<String> {
+        self.explain_lowering(op)
     }
 
     /// Statements for one operation. Override to handle dialect-only operations (e.g. table
@@ -193,26 +209,63 @@ pub trait Dialect: SqlWriter {
     /// Lowers an optimized, ordered logical plan to concrete statements. Locks on tables and
     /// views from the point the plan creates them are dropped: nothing else uses them yet.
     fn lower(&self, plan: &LogicalPlan) -> Result<PhysicalPlan> {
-        let mut created: Vec<&str> = Vec::new();
-        let mut steps = Vec::new();
-        for (id, node) in plan.nodes.iter().enumerate() {
-            match &node.op {
-                LogicalOp::CreateTable { table } => created.push(&table.name),
-                LogicalOp::CreateView { view } => created.push(&view.name),
-                _ => {}
-            }
-            for mut stmt in self.lower_op(&node.op)? {
-                stmt.locks.retain(|l| !created.contains(&l.table.as_str()));
-                steps.push(Step {
-                    node: id,
-                    sql: stmt.sql,
-                    transactional: stmt.transactional,
-                    kind: stmt.kind,
-                    locks: stmt.locks,
-                });
-            }
+        lower_plan(self, plan)
+    }
+}
+
+/// [`Dialect::lower`]'s default, for dialects that override it to look at the whole plan first.
+pub fn lower_plan<D: Dialect + ?Sized>(d: &D, plan: &LogicalPlan) -> Result<PhysicalPlan> {
+    let mut created: Vec<&str> = Vec::new();
+    let mut steps = Vec::new();
+    for (id, node) in plan.nodes.iter().enumerate() {
+        match &node.op {
+            LogicalOp::CreateTable { table } => created.push(&table.name),
+            LogicalOp::CreateView { view } => created.push(&view.name),
+            _ => {}
         }
-        Ok(PhysicalPlan { dialect: self.name().into(), steps })
+        for mut stmt in d.lower_op(&node.op)? {
+            stmt.locks.retain(|l| !created.contains(&l.table.as_str()));
+            steps.push(Step {
+                node: id,
+                sql: stmt.sql,
+                transactional: stmt.transactional,
+                kind: stmt.kind,
+                locks: stmt.locks,
+            });
+        }
+    }
+    Ok(PhysicalPlan { dialect: d.name().into(), steps })
+}
+
+/// The lock that keeps two applies to one database apart (see `docs/design/lock-safety.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyLock {
+    /// The engine's name for it: `pg_advisory_lock`, `GET_LOCK`, `write lock`.
+    pub mode: &'static str,
+    /// What it covers: `this schema`, `this database`.
+    pub on: &'static str,
+    /// Held from before the plan is made until the apply ends, so a second apply plans against
+    /// what the first left. Otherwise (SQLite, whose lock holds the application's writes too) it
+    /// is held only while the apply changes the schema (after checking the database is still as
+    /// planned); data steps run after it is released.
+    pub whole_apply: bool,
+    /// What the application's statements wait for while it is held (another apply always waits).
+    pub blocks: crate::locks::Blocks,
+}
+
+impl std::fmt::Display for ApplyLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let when = if self.whole_apply {
+            "from before the plan is made until the apply ends"
+        } else {
+            "while the apply changes the schema (data steps run after), once it has checked the database is still as planned"
+        };
+        let app = match self.blocks {
+            crate::locks::Blocks::Nothing => "the application's reads and writes continue",
+            crate::locks::Blocks::Writes => "the application's writes wait, reads continue",
+            crate::locks::Blocks::ReadsAndWrites => "the application's reads and writes wait",
+        };
+        write!(f, "{} on {}, {when}: another ruin apply waits; {app}", self.mode, self.on)
     }
 }
 
@@ -232,6 +285,22 @@ pub trait Database {
     /// Runs a plan's steps in order, honouring each step's kind (batched steps repeat until they
     /// change no rows; checks abort if their query returns something unexpected).
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport>;
+
+    /// How [`Database::execute`] bounds lock waits from now on, where the engine queues other
+    /// sessions behind a waiting lock request (Postgres). Elsewhere it does nothing.
+    fn set_lock_timeout(&mut self, _policy: crate::locks::LockTimeout) {}
+
+    /// Takes the apply lock (see [`Dialect::apply_lock`]), waiting while another apply holds it
+    /// (saying so on stderr). Taken again by the same connection, it is held until released as
+    /// many times; closing the connection releases it.
+    fn lock_apply(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Releases the apply lock once (see [`Database::lock_apply`]).
+    fn unlock_apply(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Runs raw SQL outside any plan (data fixes, test seeding).
     fn execute_script(&mut self, sql: &str) -> Result<()>;

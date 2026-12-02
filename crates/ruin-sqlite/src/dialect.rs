@@ -299,6 +299,7 @@ impl Dialect for SqliteDialect {
             rename_rewrites_checks: true,
             rename_constraint: false,
             validate_constraints_separately: false,
+            locks_up_front: false,
             roles: false,
             grants_follow_objects: false,
         }
@@ -451,6 +452,16 @@ impl Dialect for SqliteDialect {
             ),
             _ => None,
         }
+    }
+
+    /// The write lock, for the whole apply (see `SqliteDatabase::lock_apply`).
+    fn apply_lock(&self) -> Option<ruin_core::dialect::ApplyLock> {
+        Some(ruin_core::dialect::ApplyLock {
+            mode: "write lock",
+            on: "the database",
+            whole_apply: false,
+            blocks: Blocks::Writes,
+        })
     }
 
     fn lock_note(&self) -> Option<&'static str> {

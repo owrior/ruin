@@ -396,7 +396,44 @@ pub(crate) fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<Str
 /// happened; the next plan may show cosmetic default changes, and applying them re-records. A
 /// failing data step leaves the stages unrecorded, so the next apply makes the same move again
 /// (re-running its backfills, which only fill what is still missing) and resumes the step.
+///
+/// All of it under the apply lock (see [`Database::lock_apply`]), so two applies never
+/// interleave, and only once the database is checked to be still as the plan was made from
+/// (`Error::StalePlan` otherwise): another apply may have run between planning and taking the
+/// lock, where the lock is not held from before planning (SQLite), or for plans made elsewhere.
 pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
+    // Where the lock holds the application's writes (SQLite), data steps after the schema
+    // changes run once it is released, unit by unit as always, letting writes in between and
+    // keeping what they finished through a crash.
+    let whole = db.dialect().apply_lock().is_none_or(|l| l.whole_apply);
+    db.lock_apply()?;
+    let mut result = verify_unchanged(db, plan).and_then(|()| apply_schema(db, plan, whole));
+    if whole {
+        result = result.and_then(|report| apply_steps(db, plan, report));
+    }
+    let unlocked = db.unlock_apply();
+    let mut report = result?;
+    unlocked?;
+    if !whole {
+        report = apply_steps(db, plan, report)?;
+    }
+    Ok(report)
+}
+
+/// Fails if the database is not the one `plan` was made from (see [`Plan::verify_against`]).
+fn verify_unchanged(db: &mut dyn Database, plan: &Plan) -> Result<()> {
+    let mut current = current_state(db)?;
+    current.rows = crate::data::read(db, &plan.data_reads)?;
+    plan.verify_against(&current)
+}
+
+/// The schema changes, with the data steps that run ahead of them, and what records them. Where
+/// the apply lock isn't held for the whole apply (`whole`: SQLite, whose lock holds the
+/// application's writes, and whose `foreign_keys` is off while it is held, as table rebuilds
+/// need), it is released around each such step, so the step runs as any data step does: foreign
+/// keys enforced, their `ON DELETE` actions firing. The parts before it have committed (each
+/// checked for foreign key violations), as they do on every engine.
+fn apply_schema(db: &mut dyn Database, plan: &Plan, whole: bool) -> Result<ExecReport> {
     use crate::logical::LogicalOp;
     // The plan's statements, cut where a data step runs ahead of the schema changes (see
     // `steps`): each part is executed, then the step that follows it.
@@ -425,7 +462,7 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     parts.push((part, None));
     // Flags turning off and lifecycle features moving back are published first: apps stop using
     // what the DDL removes before it goes.
-    let (early, late): (Vec<_>, Vec<_>) = plan.feature_changes.iter().partition(|c| c.before_ddl());
+    let early: Vec<_> = plan.feature_changes.iter().filter(|c| c.before_ddl()).collect();
     if !early.is_empty() {
         // The stage record is rewritten as it is: the stages move only at the end.
         let stages = serde_json::to_string(&read_feature_stages(db)?).expect("stages serialize");
@@ -452,10 +489,18 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
                 let done = db.execute(part)?;
                 report.rows += done.rows;
                 report.batches += done.batches;
+                report.lock_retries += done.lock_retries;
                 report.steps.extend(done.steps);
             }
             if let Some(LogicalOp::RunStep { step, key, batch_size, .. }) = then {
-                report.steps.push(crate::steps::run(db, step, key, *batch_size)?);
+                if !whole {
+                    db.unlock_apply()?;
+                }
+                let ran = crate::steps::run(db, step, key, *batch_size);
+                if !whole {
+                    db.lock_apply()?;
+                }
+                report.steps.push(ran?);
             }
             Ok(())
         })();
@@ -492,6 +537,13 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     let json = serde_json::to_string(&meta).expect("meta serializes");
     db.write_meta(EXPRESSIONS_KEY, &json)?;
     crate::roles::record(db, &plan.logical)?;
+    Ok(report)
+}
+
+/// Data steps after the schema changes, then the stages reached and the feature values apps read.
+fn apply_steps(db: &mut dyn Database, plan: &Plan, mut report: ExecReport) -> Result<ExecReport> {
+    use crate::logical::LogicalOp;
+    let late: Vec<_> = plan.feature_changes.iter().filter(|c| !c.before_ddl()).collect();
     for node in &plan.logical.nodes {
         match &node.op {
             // Its check ran (and held) with the rest of the plan.
@@ -550,7 +602,7 @@ fn fails_on_prepared(message: &str, step: &crate::steps::DataStep, plan: &Plan) 
                     )
             };
             match op {
-                LogicalOp::AddUnique { table, unique: u } if u.name == name => {
+                LogicalOp::AddUnique { table, unique: u, .. } if u.name == name => {
                     unique(table, u.columns.clone())
                 }
                 LogicalOp::CreateIndex { table, index, .. } if index.name == name => {

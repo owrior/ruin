@@ -14,7 +14,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (self_foreign_key_swap
 #4 + add foreign key nodes_owner_fk on nodes(owner_id) -> nodes(id)  (after #0, #3, #2)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on nodes: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on nodes: reads and writes continue while it scans nodes (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on nodes: reads and writes continue while it scans nodes (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   add foreign key nodes_owner_fk on nodes(owner_id) -> nodes(id) (#4)

@@ -1,0 +1,208 @@
+# Lock safety: lock_timeout with retry, scan-free NOT NULL and unique, and an apply lock
+
+Issue #31, from the design review of 2026-12-01. ruin's pitch is zero-downtime changes, and
+plans already said what each statement locks ([plan-explanations.md](plan-explanations.md)),
+but four things still let one apply stall a table or race another:
+
+1. A Postgres statement that waits for `ACCESS EXCLUSIVE` behind a long transaction queues
+   every later query on the table behind it, for as long as that transaction lasts. Plans said
+   so in a note; apply did nothing about it.
+2. Every `tighten` and `replaces` contract made a column NOT NULL with a plain `SET NOT NULL`:
+   a scan under `ACCESS EXCLUSIVE`.
+3. Unique constraints and primary keys added to existing tables built their index under
+   `ACCESS EXCLUSIVE`.
+4. Nothing kept two applies apart: two CI jobs could interleave their statements. Saved-plan
+   fingerprints catch a database that changed before an apply starts, not during it, and a
+   `--walk` (one plan per stage, each made after the last is applied) has no saved plan at all.
+
+## 1. `lock_timeout` with retry (Postgres)
+
+Every transaction of a plan runs under `lock_timeout`. Just before its first statement that
+holds others up (`LockTimeout::holds_up`: a rewrite, scan or index build under a lock that
+blocks reads or writes) it takes, in one statement, the table locks of that statement and of
+every one after it (`LOCK TABLE t IN <mode> MODE` for each table that exists then: a renamed
+table under its old name; views are left to their statements, since locking a view locks what
+it reads). A wait longer than the timeout fails with `55P03 lock_not_available`; the driver
+rolls back, which lets the queued queries through, pauses (1s, 2s, 4s, ... at most 30s), and
+runs the transaction again, up to the retry count. Giving up fails the apply with the server's
+message plus how many attempts were made and what to do (find the long transaction in
+`pg_stat_activity`, or raise the limits).
+
+Two reviews shaped this. Bounding every statement as it came rewrote a table once per attempt
+when a later statement timed out (`ACCESS EXCLUSIVE` held through each rewrite). Taking every
+lock before the first statement instead held a `tighten` contract's `ACCESS EXCLUSIVE` through
+its NOT NULL verification scan, which lets writes through. Taking them just before the first
+statement that holds others up does neither: a scan that lets writes through still runs before
+the locks of what follows it, and a timeout can only strike before a long statement under a
+blocking lock. One after it means a lock no statement declares: rare, and still bounded.
+
+A statement outside a transaction runs under the timeout when its lock makes reads or writes
+wait for more than the rows it changes (`LockTimeout::bounds`), else with none. The timeout is
+always set (to 0 too), so a role's or database's own `lock_timeout` doesn't apply instead.
+
+*Cost:* a later statement's lock is held from the first statement that holds others up. Plans
+say so: with `Capabilities::locks_up_front`, "Locks held until their transaction commits" counts
+later operations' locks held through long statements from that point.
+
+- Defaults: `--lock-timeout 2s`, `--lock-retries 5` (`--lock-timeout 0` waits as long as it
+  takes, as before). The flags are on `apply` and on the `feature` commands that apply.
+- Statements that let reads and writes through wait as long as it takes: `CREATE INDEX
+  CONCURRENTLY` and `VALIDATE CONSTRAINT` queue nobody while they wait (their `SHARE UPDATE
+  EXCLUSIVE` conflicts only with other schema changes and `VACUUM`), and both can wait a long
+  time for old transactions by design. Batched backfills and data steps take row locks only,
+  which queue only writers of the same rows. A retry there would also be harder: a timed-out
+  concurrent build leaves an INVALID index behind.
+- What is retried is a commit unit (a transaction, or one statement outside one): units before
+  it stay committed, as they would after any failure. Each retry is
+  printed on stderr as it happens, and counted in `ExecReport::lock_retries` ("Waited longer
+  than the lock timeout N time(s)" after the apply).
+- Plans show it in the Postgres lock note, under the locks: "ruin apply takes each transaction's
+  locks first, each wait bounded by lock_timeout (--lock-timeout, 2s by default); one that times
+  out rolls back before anything is done, lets the queue through and is tried again after a
+  pause (--lock-retries, 5 by default)".
+- The validation of a `NOT VALID` constraint drops it again under `ACCESS EXCLUSIVE` when rows
+  fail; that drop is declared as a note on the validation's lock (it can't be declared as a lock:
+  it is not taken when the validation passes) and is not bounded.
+- The apply lock (below) is waited for with `lock_timeout = 0`.
+- Not for MySQL (yet): `lock_wait_timeout` bounds metadata lock waits the same way, but
+  MySQL's DDL commits statement by statement and some statements are not safe to run twice
+  after a partial failure; a separate change.
+
+## 2. NOT NULL without a scan under `ACCESS EXCLUSIVE` (Postgres 12+)
+
+From 12, `SET NOT NULL` skips its scan when a validated `CHECK (c IS NOT NULL)` proves it.
+`AlterColumn` making a column NOT NULL, when nothing else about the column changes but its
+default (which is what `tighten` and a `replaces` contract do), lowers to:
+
+```sql
+ALTER TABLE t DROP CONSTRAINT IF EXISTS t_c__ruin_not_null;                  -- leftover, see below
+ALTER TABLE t ADD CONSTRAINT t_c__ruin_not_null CHECK (c IS NOT NULL) NOT VALID;  -- brief
+DO $ruin$ BEGIN ALTER TABLE t VALIDATE CONSTRAINT t_c__ruin_not_null;         -- outside the transaction:
+  EXCEPTION WHEN check_violation ... THEN ALTER TABLE t DROP CONSTRAINT ...; END $ruin$;  -- SHARE UPDATE EXCLUSIVE scan
+SELECT count(*) FROM pg_constraint WHERE ... = 1                              -- else fail: "t.c holds NULLs"
+ALTER TABLE t ALTER COLUMN c SET NOT NULL;                                    -- brief: no scan
+ALTER TABLE t DROP CONSTRAINT t_c__ruin_not_null;                             -- brief
+```
+
+This is the existing `add_validated_separately` (checks and foreign keys on existing tables,
+see the enum value renames section of the roadmap) plus the last two statements, which share a
+transaction. It stays one `SET NOT NULL` (scan) in the plan's transaction before 12, when the
+type changes too, and when the plan keeps its transactions whole
+(`LogicalPlan::keeps_transactions_whole`): it takes something away only for a while (a view
+dropped and recreated, a foreign key dropped and re-added around a key change, a replaced check,
+unique constraint, index or sync trigger), rebuilds a table, recreates an enum, or runs a data
+step ahead of a constraint. The validation runs outside the transaction, so it would commit the
+removal first, and a failed validation would leave the view or key gone; what follows a data
+step ahead of a constraint must roll back with the constraint. A plain drop (the old column at a
+`replaces` contract) is the end state: committing it early loses nothing, so it doesn't count. The
+Postgres dialect lowers a plan knowing this (`Dialect::lower` overridden,
+`explain_lowering_in`); the planner applies the rule again once data steps that run ahead of a
+constraint are placed, since the optimizer runs before.
+
+- NULLs (pre-checks skipped, or written since): the validation drops the check again and the
+  apply fails with "t.c holds NULLs, so it was not made NOT NULL". The check is gone; what ran
+  before the validation in the plan (nothing it removed, see above) stays applied.
+- Stopped after the validation (crash, cancel): a validated `t_c__ruin_not_null` shows as a
+  check the schema doesn't declare; drops run first in every plan, so the next apply drops it,
+  then adds it again. A `NOT VALID` leftover is read as absent and dropped by the `IF EXISTS`.
+- *Trade-off*, as for every validated constraint and concurrent index: the plan is no longer
+  one transaction. What ran before the validation stays applied if it fails.
+
+## 3. Unique constraints and primary keys from a concurrent index (Postgres)
+
+The `ConcurrentIndexes` optimizer rule now also sets `concurrently` on `AddUnique` and on
+`SetPrimaryKey` with a new key, for existing tables not created, rebuilt or dropped in the same
+plan (both new fields default to false and are skipped in saved plans, so older plans read as
+before). `KeepTransactionsWhole`, after the rules that add foreign keys dropped around key
+changes, clears it again when the plan removes anything, for the reason above: a review found a
+key change committing `DROP CONSTRAINT r_t_fk` alone before the builds, letting orphans in, and
+the key gone for good when the apply then failed. Postgres lowers them to:
+
+```sql
+-- unique t_a_key
+SELECT count(*) FROM pg_index ... -- must be 0: no index of that name on another table
+DROP INDEX CONCURRENTLY IF EXISTS t_a_key;              -- an INVALID leftover of a failed build
+CREATE UNIQUE INDEX CONCURRENTLY t_a_key ON t (a);       -- SHARE UPDATE EXCLUSIVE build
+ALTER TABLE t ADD CONSTRAINT t_a_key UNIQUE USING INDEX t_a_key;   -- ACCESS EXCLUSIVE, brief
+
+-- primary key (a) -> (a, b)
+DROP INDEX CONCURRENTLY IF EXISTS t__ruin_pkey;
+CREATE UNIQUE INDEX CONCURRENTLY t__ruin_pkey ON t (a, b);
+DO $ruin$ ... DROP CONSTRAINT <the old key's name> ... $ruin$;            -- one transaction:
+ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY USING INDEX t__ruin_pkey;  -- renames the index
+```
+
+- The new key's index is built beside the old key under ruin's own name, so the table has a key
+  until the transaction that swaps them. The key gets Postgres' default name (`<table>_pkey`,
+  hashed like ruin's other generated names when too long); ruin looks the name up rather than
+  assume it, as before.
+- `USING INDEX` with a primary key sets NOT NULL on its columns (a scan) if they aren't already;
+  key columns are NOT NULL in ruin's schema, and the optimizer puts column changes before key
+  changes, so they are by then.
+- Duplicates (pre-checks skipped): the build fails and leaves an INVALID index, which
+  introspection ignores and the next apply drops first. Stopped after a build: a valid leftover
+  shows as a unique index the schema doesn't declare and is dropped first (drops lead every
+  plan), then built again.
+- Linked steps explain it ("its unique index is built CONCURRENTLY ..."), and the operation's
+  detail line says "its index built concurrently first, without blocking writes".
+
+## 4. An apply lock on every engine
+
+`Database::lock_apply` / `unlock_apply` (reentrant: taken twice, released twice; closing the
+connection releases it), described by `Dialect::apply_lock` and shown under the plan `ruin apply` runs:
+
+| Engine | Lock | Held | Application |
+|---|---|---|---|
+| Postgres | `pg_advisory_lock(1920298350, hashtext(current_schema()))` (session level; advisory locks are per database already) | from before planning to the end of the apply | reads and writes continue |
+| MySQL | `GET_LOCK(CONCAT('ruin_apply:', MD5(DATABASE())), -1)` | from before planning to the end of the apply | reads and writes continue |
+| SQLite | the write lock (`BEGIN IMMEDIATE`) | while `state::apply` runs | writes wait, reads continue |
+
+- `state::apply` takes the lock and, under it, checks the database is still the one the plan was
+  made from (the saved-plan fingerprint check, `Error::StalePlan`) before running anything.
+  That covers every caller: `ruin apply`, `feature set/advance`, each step of a walk, saved
+  plans, the simulator and tests.
+- `ruin apply` takes the lock as soon as it connects where holding it costs the application
+  nothing (Postgres, MySQL): the second of two concurrent applies waits (saying so on stderr),
+  then plans against what the first left, instead of failing as stale. That includes the
+  confirmation prompt: another apply waits for a person, which is the point. `--plan-only` and
+  `ruin plan` take no lock.
+- SQLite's lock holds the application's writes too, so it is not held across planning or a
+  prompt, only while the apply changes the schema: a second apply waits, then is refused as
+  stale and plans again. The plan's transaction becomes a savepoint in the lock's, and
+  `PRAGMA foreign_keys` is turned off before it begins (table rebuilds need it off, and it
+  can't change inside a transaction), then restored. Data steps and the final records run after
+  the lock is released, unit by unit as before: with foreign keys enforced and their actions
+  (`ON DELETE CASCADE`) firing, application writes let in between, and progress kept through a
+  crash. A first version held the lock through them; a review found cascades no longer fired.
+  Data steps that run ahead of a constraint (`before`, see [data-steps.md](data-steps.md)) run
+  between parts of the schema change: the lock is released around each (each part before it
+  has committed, checked for foreign key violations), so it too runs with foreign keys enforced
+  and their `ON DELETE` actions firing, and is taken again after it.
+  *Gap:* a second apply planned after the first's schema change commits (or while a step ahead of
+  a constraint runs) can take the lock while
+  the first's data steps run; it is checked against the database as it then is (data step
+  records included) like any other.
+- Waiting: Postgres and MySQL first try without waiting (`pg_try_advisory_lock`, `GET_LOCK(...,
+  0)`) and print "another ruin apply is running ...; waiting" before waiting indefinitely;
+  SQLite retries `BEGIN IMMEDIATE` past its busy timeout, printing once.
+- Connection poolers in transaction mode (PgBouncer) don't keep session-level advisory locks;
+  ruin should connect directly, as it already must for `CREATE INDEX CONCURRENTLY`.
+
+## Testing
+
+- Lowering snapshots for every fixture on Postgres (`tests/lowering.rs`, live snapshots),
+  `declared_locks_match_pg_locks` (every new statement's declared locks against `pg_locks`).
+- Postgres live: `lock_timeout_retries_then_succeeds` (a reader holds the table; with no retries
+  the apply fails saying why; with retries it succeeds once the reader commits, and a query
+  issued meanwhile is not stuck behind ruin's request), `apply_waits_for_the_apply_lock`
+  (waits, nests, refuses a stale plan), `not_null_through_a_validated_check` (NULLs fail and
+  leave nothing; a validated leftover is dropped), `unique_and_primary_key_from_concurrent_indexes`
+  (duplicates fail and recover; the key keeps `t_pkey`; leftover indexes are dropped).
+- Postgres live, after review: `not_null_stays_in_a_plan_that_drops_a_view` (NULLs fail the
+  apply, the view stays), `a_transaction_times_out_before_it_rewrites` (the timeout strikes on the
+  up-front `LOCK TABLE`); the `key_change_with_foreign_keys` snapshot is one transaction again.
+- MySQL live: `apply_waits_for_the_apply_lock`. SQLite: `tests/apply_lock.rs` (waits for another
+  writer, refuses a stale plan, nests, data steps keep foreign keys and their cascades).
+- `ruin-sim` crash injection on Postgres 17 (`scripts/sim-server.sh postgres 17 -- loop
+  --minutes 10`) stops applies between every commit unit of these plans; see
+  [`../sim-findings.md`](../sim-findings.md).

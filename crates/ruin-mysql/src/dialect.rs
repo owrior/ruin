@@ -456,6 +456,7 @@ impl Dialect for MysqlDialect {
             rename_rewrites_checks: false,
             rename_constraint: false,
             validate_constraints_separately: false,
+            locks_up_front: false,
             roles: true,
             grants_follow_objects: false,
         }
@@ -900,6 +901,15 @@ impl Dialect for MysqlDialect {
         ]
     }
 
+    fn apply_lock(&self) -> Option<ruin_core::dialect::ApplyLock> {
+        Some(ruin_core::dialect::ApplyLock {
+            mode: "GET_LOCK",
+            on: "this database",
+            whole_apply: true,
+            blocks: Blocks::Nothing,
+        })
+    }
+
     fn lock_note(&self) -> Option<&'static str> {
         Some(
             "Every ALTER TABLE, even an INSTANT one, takes the table's metadata lock exclusively at its start and \
@@ -928,7 +938,7 @@ impl Dialect for MysqlDialect {
         match op {
             // One statement: dropping a primary key alone copies the table, while dropping it and
             // adding another together rebuilds it in place, letting writes through.
-            LogicalOp::SetPrimaryKey { table, from: Some(_), to: Some(pk) } => Ok(vec![
+            LogicalOp::SetPrimaryKey { table, from: Some(_), to: Some(pk), .. } => Ok(vec![
                 Statement::from(format!(
                     "ALTER TABLE {} DROP PRIMARY KEY, ADD PRIMARY KEY ({})",
                     self.quote_ident(table),
@@ -1420,7 +1430,12 @@ table "c" {{
         let pk = |cols: &[&str]| {
             Some(ruin_core::PrimaryKey { columns: cols.iter().map(|c| c.to_string()).collect() })
         };
-        let op = LogicalOp::SetPrimaryKey { table: "t".into(), from: pk(&["a"]), to: pk(&["a", "b"]) };
+        let op = LogicalOp::SetPrimaryKey {
+            table: "t".into(),
+            from: pk(&["a"]),
+            to: pk(&["a", "b"]),
+            concurrently: false,
+        };
         let stmts = MysqlDialect::default().lower_op(&op).unwrap();
         assert_eq!(stmts.len(), 1);
         assert_eq!(stmts[0].sql, "ALTER TABLE `t` DROP PRIMARY KEY, ADD PRIMARY KEY (`a`, `b`)");

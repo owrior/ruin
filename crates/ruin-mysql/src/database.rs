@@ -103,6 +103,9 @@ impl ruin_core::batching::BatchConn for Batches<'_> {
 
 /// `key` is reserved in MySQL, hence this driver's own (quoted) DDL.
 const META_DDL: &str = "CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL)";
+/// The apply lock's name (see `Database::lock_apply`): `GET_LOCK` names are server-wide, so it
+/// names the database (hashed: names are at most 64 characters).
+const APPLY_LOCK: &str = "CONCAT('ruin_apply:', MD5(DATABASE()))";
 const META_UPSERT: &str = "INSERT INTO `_ruin_meta` (`key`, `value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)";
 
 impl Database for MysqlDatabase {
@@ -163,6 +166,29 @@ impl Database for MysqlDatabase {
 
     fn execute_script(&mut self, sql: &str) -> Result<()> {
         run_all(&mut self.conn, sql).map_err(my_err)
+    }
+
+    /// `GET_LOCK` on a name for this database: other sessions wait for it, nothing else does.
+    fn lock_apply(&mut self) -> Result<()> {
+        let mut get = |timeout: i64| -> Result<bool> {
+            let got: Option<Option<i64>> =
+                self.conn.query_first(format!("SELECT GET_LOCK({APPLY_LOCK}, {timeout})")).map_err(my_err)?;
+            match got.flatten() {
+                Some(got) => Ok(got == 1),
+                None => Err(Error::Database("GET_LOCK failed taking the apply lock".into())),
+            }
+        };
+        if get(0)? {
+            return Ok(());
+        }
+        eprintln!(
+            "ruin: another ruin apply is running on this database; waiting for it to finish (GET_LOCK)"
+        );
+        if get(-1)? { Ok(()) } else { Err(Error::Database("GET_LOCK gave up taking the apply lock".into())) }
+    }
+
+    fn unlock_apply(&mut self) -> Result<()> {
+        self.conn.query_drop(format!("DO RELEASE_LOCK({APPLY_LOCK})")).map_err(my_err)
     }
 
     fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {

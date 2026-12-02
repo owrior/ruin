@@ -152,6 +152,50 @@ impl fmt::Display for Lock {
     }
 }
 
+/// How an apply bounds each wait for a lock that makes other sessions wait, on engines whose
+/// waiting lock request queues everyone else behind it (Postgres: `lock_timeout`), and how often
+/// it tries again after giving up (see `docs/design/lock-safety.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockTimeout {
+    /// The longest one wait lasts; zero waits as long as it takes (no timeout).
+    pub timeout: std::time::Duration,
+    /// How many times a statement (or the transaction it belongs to) that timed out runs again.
+    pub retries: u32,
+}
+
+impl Default for LockTimeout {
+    fn default() -> Self {
+        LockTimeout { timeout: std::time::Duration::from_secs(2), retries: 5 }
+    }
+}
+
+impl LockTimeout {
+    /// The pause before attempt `attempt` (1 for the first retry): 1s, 2s, 4s, ..., at most 30s,
+    /// so the transaction in the way can finish while the table serves its queries.
+    pub fn backoff(&self, attempt: u32) -> std::time::Duration {
+        std::time::Duration::from_secs(1u64 << attempt.saturating_sub(1).min(5))
+            .min(std::time::Duration::from_secs(30))
+    }
+
+    /// Whether `step` runs under the timeout: it takes a lock that makes reads or writes wait for
+    /// more than the rows it changes. A lock that lets them through (`CREATE INDEX CONCURRENTLY`,
+    /// `VALIDATE CONSTRAINT`) queues nobody behind it while it waits, so it waits as long as it
+    /// takes.
+    pub fn bounds(step: &Step) -> bool {
+        step.locks.iter().any(|l| l.blocks != Blocks::Nothing && l.duration != Duration::Rows)
+    }
+
+    /// Whether `step` makes others wait for longer than a moment (a rewrite, a scan or an index
+    /// build under a lock that blocks reads or writes). In a transaction the locks of it and of
+    /// every statement after it are taken just before it (see `Capabilities::locks_up_front`):
+    /// a timeout after it would run it again, multiplying the wait.
+    pub fn holds_up(step: &Step) -> bool {
+        step.locks
+            .iter()
+            .any(|l| l.blocks != Blocks::Nothing && l.duration.is_long() && l.duration != Duration::Rows)
+    }
+}
+
 /// The locks of one operation's statements, for a one-line-per-lock summary: one per lock mode
 /// and target, with the longest duration any of the statements holds it for, leaving out what
 /// another of them already says (a lock on the same target that lets no more through and is held
@@ -215,10 +259,13 @@ pub fn add_schema_locks(
 /// Locks held longer than their own statement takes, because a transaction keeps them until it
 /// commits: in each run of statements sharing a transaction, the blocking locks earlier
 /// operations took stay held through later long ones (a scan, index build, rewrite or batch of
-/// rows), unless the long one takes as strong a lock on the same target itself. One line per
-/// such transaction. Only for engines whose DDL is transactional (`transactional_ddl`);
-/// elsewhere each statement commits on its own.
-pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool) -> Vec<String> {
+/// rows), unless the long one takes as strong a lock on the same target itself. With
+/// `up_front` (apply takes the locks of a transaction's statements from its first that holds
+/// others up, see [`LockTimeout::holds_up`], just before that one) later operations' locks are
+/// held through long ones from that point too. One line per such transaction. Only for
+/// engines whose DDL is transactional (`transactional_ddl`); elsewhere each statement commits
+/// on its own.
+pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool, up_front: bool) -> Vec<String> {
     if !transactional_ddl {
         return Vec::new();
     }
@@ -233,7 +280,7 @@ pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool) -> Vec<Str
         }
         let end = (start..steps.len()).find(|&i| !steps[i].transactional).unwrap_or(steps.len());
         let segment = &steps[start..end];
-        if let Some(line) = segment_line(segment) {
+        if let Some(line) = segment_line(segment, up_front) {
             out.push(line);
         }
         start = end;
@@ -241,7 +288,10 @@ pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool) -> Vec<Str
     out
 }
 
-fn segment_line(segment: &[&Step]) -> Option<String> {
+fn segment_line(segment: &[&Step], up_front: bool) -> Option<String> {
+    // Where locks are taken ahead (see `held_through`): from the first statement holding others up.
+    let ahead_from =
+        if up_front { segment.iter().find(|s| LockTimeout::holds_up(s)).map(|s| s.node) } else { None };
     // The longest thing each operation in the transaction does, in plan order.
     let mut long: Vec<(NodeId, &Lock)> = Vec::new();
     for step in segment {
@@ -254,9 +304,10 @@ fn segment_line(segment: &[&Step]) -> Option<String> {
         }
     }
     let last_long = long.last()?.0;
-    // Locks that make others wait, taken by earlier operations: strongest per target.
+    // Locks that make others wait, taken by earlier operations (any, up front): strongest per
+    // target.
     let mut held: Vec<(&Lock, NodeId)> = Vec::new();
-    for step in segment.iter().filter(|s| s.node < last_long) {
+    for step in segment.iter().filter(|s| up_front || s.node < last_long) {
         for lock in step.locks.iter().filter(|l| l.blocks != Blocks::Nothing && l.duration != Duration::Rows)
         {
             match held.iter_mut().find(|(h, _)| h.object() == lock.object()) {
@@ -268,7 +319,7 @@ fn segment_line(segment: &[&Step]) -> Option<String> {
     }
     // A long operation that locks the same target at least as strongly itself extends nothing.
     let extends = |node: NodeId, held: &Lock, taken: NodeId| {
-        node > taken
+        (node > taken || ahead_from.is_some_and(|k| taken > k && node >= k && node != taken))
             && !segment
                 .iter()
                 .filter(|s| s.node == node)
@@ -370,13 +421,55 @@ mod tests {
             ],
         };
         assert_eq!(
-            held_through(&plan, true),
+            held_through(&plan, true, false),
             vec![
                 "#0-#1 share a transaction: ACCESS EXCLUSIVE on users (from #0; reads and writes wait) is held while \
                  #1 scans orders"
                     .to_string()
             ]
         );
-        assert!(held_through(&plan, false).is_empty());
+        assert!(held_through(&plan, false, false).is_empty());
+    }
+
+    #[test]
+    fn locks_taken_up_front_are_held_through_earlier_scans() {
+        let plan = PhysicalPlan {
+            dialect: "postgres".into(),
+            steps: vec![
+                step(
+                    0,
+                    true,
+                    vec![Lock::table("a", "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, Duration::Rewrite)],
+                ),
+                step(
+                    1,
+                    true,
+                    vec![Lock::table("b", "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, Duration::Brief)],
+                ),
+            ],
+        };
+        assert!(held_through(&plan, true, false).is_empty());
+        assert_eq!(
+            held_through(&plan, true, true),
+            vec![
+                "#0-#1 share a transaction: ACCESS EXCLUSIVE on b (from #1; reads and writes wait) is held while #0 \
+                 rewrites a"
+                    .to_string()
+            ]
+        );
+        // A scan that lets writes through (a NOT NULL verification) goes first, on its own:
+        // what comes after it is locked after it.
+        let plan = PhysicalPlan {
+            dialect: "postgres".into(),
+            steps: vec![
+                step(0, true, vec![Lock::table("p", "ACCESS SHARE", Blocks::Nothing, Duration::Scan)]),
+                step(
+                    1,
+                    true,
+                    vec![Lock::table("p", "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, Duration::Brief)],
+                ),
+            ],
+        };
+        assert!(held_through(&plan, true, true).is_empty());
     }
 }

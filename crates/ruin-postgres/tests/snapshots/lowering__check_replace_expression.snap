@@ -13,13 +13,13 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: items: fails if existing rows violate the new check items_price_sane
       lock: ACCESS EXCLUSIVE on items: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #3 + add check items_qty_positive on items  (after #1, #0)
       qty >= 1
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: items: fails if existing rows violate check items_qty_positive
       lock: ACCESS EXCLUSIVE on items: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   replace check items_qty_positive on items (#0, #3)
@@ -45,7 +45,7 @@ ALTER TABLE "items" DROP CONSTRAINT IF EXISTS "items_price_sane__ruin_new";
 -- lock: ACCESS EXCLUSIVE on items: reads and writes wait, briefly
 ALTER TABLE "items" ADD CONSTRAINT "items_price_sane__ruin_new" CHECK (price >= 0 AND price < 1000000) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "items" VALIDATE CONSTRAINT "items_price_sane__ruin_new"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "items" DROP CONSTRAINT "items_price_sane__ruin_new"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
@@ -61,7 +61,7 @@ ALTER TABLE "items" DROP CONSTRAINT IF EXISTS "items_qty_positive";
 -- lock: ACCESS EXCLUSIVE on items: reads and writes wait, briefly
 ALTER TABLE "items" ADD CONSTRAINT "items_qty_positive" CHECK (qty >= 1) NOT VALID;
 -- (runs outside transaction)
--- lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table)
+-- lock: SHARE UPDATE EXCLUSIVE on items: reads and writes continue while it scans items (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 DO $ruin$ BEGIN ALTER TABLE "items" VALIDATE CONSTRAINT "items_qty_positive"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "items" DROP CONSTRAINT "items_qty_positive"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)

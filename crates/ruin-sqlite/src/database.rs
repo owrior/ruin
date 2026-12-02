@@ -13,6 +13,11 @@ use crate::introspect::introspect;
 pub struct SqliteDatabase {
     conn: Connection,
     dialect: SqliteDialect,
+    /// How many times the apply lock is taken (see `lock_apply`): while it is, the connection
+    /// is in a write transaction, which the plan's own transactions nest in as savepoints.
+    apply_locks: u32,
+    /// `PRAGMA foreign_keys` before the apply lock was taken, restored when it is released.
+    foreign_keys: bool,
 }
 
 fn db_err(e: rusqlite::Error) -> Error {
@@ -116,7 +121,12 @@ impl SqliteDatabase {
         let reported: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0)).map_err(db_err)?;
         let version = Version::parse(&reported)
             .ok_or_else(|| Error::Database(format!("unrecognised sqlite version `{reported}`")))?;
-        Ok(SqliteDatabase { conn, dialect: SqliteDialect::new(version)? })
+        Ok(SqliteDatabase {
+            conn,
+            dialect: SqliteDialect::new(version)?,
+            apply_locks: 0,
+            foreign_keys: false,
+        })
     }
 
     pub fn connection(&self) -> &Connection {
@@ -146,7 +156,8 @@ impl Database for SqliteDatabase {
     /// Runs the whole plan in one transaction with foreign key enforcement suspended, as SQLite's
     /// table-rebuild procedure requires, then verifies referential integrity before committing.
     /// Batched steps also run inside the plan's transaction: SQLite has a single writer either
-    /// way, and table rebuilds need the whole plan in one transaction.
+    /// way, and table rebuilds need the whole plan in one transaction. Under the apply lock the
+    /// transaction is a savepoint in the lock's (`foreign_keys` was turned off before it began).
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport> {
         let fk_enabled: bool =
             self.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).map_err(db_err)?;
@@ -154,7 +165,7 @@ impl Database for SqliteDatabase {
         self.conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(db_err)?;
 
         let result = (|| {
-            let tx = self.conn.transaction().map_err(db_err)?;
+            let tx = self.conn.savepoint().map_err(db_err)?;
             let mut report = ExecReport::default();
             for step in &plan.steps {
                 let fail = |e: rusqlite::Error| {
@@ -227,6 +238,66 @@ impl Database for SqliteDatabase {
         self.conn.execute_batch(sql).map_err(db_err)
     }
 
+    /// SQLite's write lock (`BEGIN IMMEDIATE`), held in a transaction the apply's own commit
+    /// units nest in as savepoints, committed when the lock is released: other connections'
+    /// writes wait (reads continue), and so does another apply. `foreign_keys` is turned off
+    /// first, as table rebuilds need, which can only be done outside a transaction.
+    fn lock_apply(&mut self) -> Result<()> {
+        if self.apply_locks == 0 {
+            let foreign_keys: bool =
+                self.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).map_err(db_err)?;
+            self.conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(db_err)?;
+            let mut said = false;
+            loop {
+                match self.conn.execute_batch("BEGIN IMMEDIATE") {
+                    Ok(()) => break,
+                    Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                        if !said {
+                            eprintln!(
+                                "ruin: another connection is writing to this database (another ruin apply?); \
+                                 waiting for it to finish (write lock)"
+                            );
+                            said = true;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    Err(e) => {
+                        let _ = self.conn.execute_batch(if foreign_keys {
+                            "PRAGMA foreign_keys = ON"
+                        } else {
+                            "PRAGMA foreign_keys = OFF"
+                        });
+                        return Err(db_err(e));
+                    }
+                }
+            }
+            self.foreign_keys = foreign_keys;
+        }
+        self.apply_locks += 1;
+        Ok(())
+    }
+
+    fn unlock_apply(&mut self) -> Result<()> {
+        match self.apply_locks {
+            0 => Ok(()),
+            1 => {
+                self.apply_locks = 0;
+                let committed = self.conn.execute_batch("COMMIT").map_err(db_err);
+                if committed.is_err() {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                let restore =
+                    if self.foreign_keys { "PRAGMA foreign_keys = ON" } else { "PRAGMA foreign_keys = OFF" };
+                self.conn.execute_batch(restore).map_err(db_err)?;
+                committed
+            }
+            _ => {
+                self.apply_locks -= 1;
+                Ok(())
+            }
+        }
+    }
+
     fn has_table(&mut self, name: &str) -> Result<bool> {
         self.conn
             .query_row(
@@ -281,7 +352,7 @@ impl Database for SqliteDatabase {
 
     fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64> {
         self.conn.execute_batch(state::META_DDL).map_err(db_err)?;
-        let tx = self.conn.transaction().map_err(db_err)?;
+        let tx = self.conn.savepoint().map_err(db_err)?;
         let fail = |sql: &str| {
             let sql = sql.to_string();
             move |e: rusqlite::Error| Error::Database(format!("{e}\n  while running: {sql}"))

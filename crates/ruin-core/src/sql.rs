@@ -763,14 +763,24 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             }
             out
         }
-        LogicalOp::SetPrimaryKey { table, from, to } => {
+        LogicalOp::SetPrimaryKey { table, from, to, .. } => {
             let mut out = Vec::new();
             if from.is_some() {
-                let change = LogicalOp::SetPrimaryKey { table: table.clone(), from: from.clone(), to: None };
+                let change = LogicalOp::SetPrimaryKey {
+                    table: table.clone(),
+                    from: from.clone(),
+                    to: None,
+                    concurrently: false,
+                };
                 out.push((d.drop_primary_key(table), Some(change)));
             }
             if let Some(pk) = to {
-                let change = LogicalOp::SetPrimaryKey { table: table.clone(), from: None, to: to.clone() };
+                let change = LogicalOp::SetPrimaryKey {
+                    table: table.clone(),
+                    from: None,
+                    to: to.clone(),
+                    concurrently: false,
+                };
                 out.push((d.add_primary_key(table, &pk.columns), Some(change)));
             }
             out
@@ -788,7 +798,7 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             ),
             None,
         )],
-        LogicalOp::AddUnique { table, unique } => vec![(d.add_unique(table, unique), None)],
+        LogicalOp::AddUnique { table, unique, .. } => vec![(d.add_unique(table, unique), None)],
         LogicalOp::DropUnique { table, unique } => vec![(d.drop_unique(table, unique), None)],
         LogicalOp::AddCheck { table, check, .. } => vec![(d.add_check(table, check), None)],
         // Engines that can do better (one statement, or the new check in place first) override it.

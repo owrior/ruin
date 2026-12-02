@@ -109,7 +109,7 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 | Command | Does |
 |---|---|
 | `ruin plan [-v] [-o plan.json] [--non-destructive] [--walk \| --allow-skip] [--allow-backward] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL), ending with whether the database is behind the files or has objects they don't; optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
-| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--walk \| --allow-skip] [--allow-backward] [--skip-prechecks] [--no-state]` | Apply. Refuses data loss unless told how to handle it (or the env is `disposable`). A saved plan refuses to run if the database changed since. Re-runs the constraint pre-checks first (each step of a walk). `--no-state` removes ruin's own tables afterwards, for a database built from scratch and shipped (refused with lifecycle features or data steps). |
+| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--walk \| --allow-skip] [--allow-backward] [--skip-prechecks] [--lock-timeout 2s] [--lock-retries 5] [--no-state]` | Apply. Refuses data loss unless told how to handle it (or the env is `disposable`). A saved plan refuses to run if the database changed since. Holds an apply lock (Postgres advisory lock, MySQL `GET_LOCK`: from before planning, so a second apply waits and plans after; SQLite write lock: while the schema changes, a stale plan is refused; data steps, including those run ahead of a constraint with `before`, run outside it with foreign keys and `ON DELETE` actions working, so on SQLite a second apply can start while the first's data steps run). Postgres: statements whose lock makes reads or writes wait run under `lock_timeout` and are retried after a pause (`--lock-timeout 0` waits as long as it takes). Re-runs the constraint pre-checks first (each step of a walk). `--no-state` removes ruin's own tables afterwards, for a database built from scratch and shipped (refused with lifecycle features or data steps). |
 | `ruin init --from-db URL [--project P] [--dir D] [--table GLOB]... [--exclude GLOB]... [--split table\|prefix\|none] [--force]` | Adopt an existing database: write `ruin.toml` (password as `${VAR}`) and split schema files with an `ignore` block, then check they plan clean (exit 0, else 2). Read-only. See "Adopting an existing database". |
 | `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
 | `ruin dump --data TABLE` | Print a `data` block holding TABLE's current rows (keyed by its primary key, else first unique key), to adopt reference data. Repeatable. |
@@ -538,7 +538,10 @@ table rewrite, may fail).
   a `-- lock:` comment above each SQL statement. Saved plans carry them; `apply` works them out
   again. Before applying to a busy table, look for `reads and writes wait while ...` and
   `writes wait while ...`: on MySQL adding a foreign key or check, or changing a type, copies
-  the table with writes blocked; on Postgres `SET NOT NULL` scans under `ACCESS EXCLUSIVE`.
+  the table with writes blocked; on Postgres a type change that isn't binary coercible rewrites
+  under `ACCESS EXCLUSIVE` (NOT NULL, unique constraints and primary keys on existing tables go
+  through a validated check or a concurrent index instead, only briefly blocking). `ruin apply`
+  also shows an `Apply lock:` line: what keeps two applies to the database apart.
 - **Linked steps.** Operations that belong together are listed under the plan with their
   numbers and why: a rebuild with the views recreated around it, a drop and re-add (a check around
   a MySQL rename, a foreign key around a key or type change, a renamed MySQL foreign key), a

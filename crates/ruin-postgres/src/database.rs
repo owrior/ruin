@@ -1,4 +1,6 @@
+use postgres::error::SqlState;
 use postgres::{Client, GenericClient, SimpleQueryMessage};
+use ruin_core::locks::LockTimeout;
 use ruin_core::{
     Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema, Step, StepKind, Version, state,
     steps::StepUnit,
@@ -10,6 +12,32 @@ use crate::introspect::introspect;
 pub struct PostgresDatabase {
     client: Client,
     dialect: PostgresDialect,
+    lock_timeout: LockTimeout,
+}
+
+/// The apply lock's keys (see `Database::lock_apply`): ruin's own class (`ruin` in ASCII) and the
+/// schema the connection works in.
+const APPLY_LOCK: &str = "1920298350, hashtext(current_schema())";
+
+/// Why a run of steps failed: waiting for a lock longer than `lock_timeout` (worth trying again)
+/// or anything else.
+enum StepError {
+    LockTimeout(Error),
+    Other(Error),
+}
+
+impl From<Error> for StepError {
+    fn from(e: Error) -> Self {
+        StepError::Other(e)
+    }
+}
+
+impl StepError {
+    fn into_error(self) -> Error {
+        match self {
+            StepError::LockTimeout(e) | StepError::Other(e) => e,
+        }
+    }
 }
 
 /// Postgres errors render as a bare "db error"; surface the server's message, detail and hint.
@@ -38,10 +66,50 @@ pub(crate) fn pg_err(e: postgres::Error) -> Error {
     }
 }
 
+/// A failed statement of step `node`, classified: waiting for a lock longer than `lock_timeout`
+/// or anything else.
+fn step_error(e: postgres::Error, node: ruin_core::NodeId, sql: &str) -> StepError {
+    let timed_out = e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE);
+    let Error::Database(msg) = pg_err(e) else { unreachable!() };
+    let e = Error::Database(format!("{msg}\n  while running step #{node}: {sql}"));
+    if timed_out { StepError::LockTimeout(e) } else { StepError::Other(e) }
+}
+
+/// One statement taking, in plan order, every table lock `steps` declare on tables that exist
+/// when the transaction starts (a table the plan renames is locked under its old name; one it
+/// creates doesn't exist yet). Views are left to their statements: `LOCK TABLE` on a view locks
+/// the tables it reads too. `None` when they declare none.
+fn up_front_locks(d: &PostgresDialect, steps: &[Step]) -> Option<String> {
+    use ruin_core::sql::SqlWriter;
+    let mut taken: Vec<(&str, &str)> = Vec::new();
+    for lock in steps.iter().flat_map(|s| &s.locks).filter(|l| !l.database) {
+        if !taken.contains(&(lock.table.as_str(), lock.mode.as_str())) {
+            taken.push((&lock.table, &lock.mode));
+        }
+    }
+    if taken.is_empty() {
+        return None;
+    }
+    let body: String = taken
+        .iter()
+        .map(|(table, mode)| {
+            let t = d.quote_ident(table);
+            format!(
+                " IF EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass({}) AND relkind IN ('r', 'p')) THEN \
+                 LOCK TABLE {t} IN {mode} MODE; END IF;",
+                d.quote_literal(&t)
+            )
+        })
+        .collect();
+    Some(format!("DO $ruin$ BEGIN{body} END $ruin$"))
+}
+
 /// A batched step's connection: the client, or the plan's transaction.
 struct Batches<'a, C> {
     client: &'a mut C,
     node: ruin_core::NodeId,
+    /// A statement waited longer than `lock_timeout` (see [`StepError`]).
+    timed_out: bool,
 }
 
 fn batch_fail(node: ruin_core::NodeId, sql: &str) -> impl Fn(postgres::Error) -> Error + use<> {
@@ -59,7 +127,10 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
         Ok(self
             .client
             .simple_query(sql)
-            .map_err(fail)?
+            .map_err(|e| {
+                self.timed_out |= e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE);
+                fail(e)
+            })?
             .into_iter()
             .filter_map(|m| match m {
                 SimpleQueryMessage::Row(row) => {
@@ -73,7 +144,10 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
     fn exec(&mut self, sql: &str) -> Result<u64> {
         let fail = batch_fail(self.node, sql);
         // Outside a transaction each execution commits on its own.
-        self.client.execute(sql, &[]).map_err(fail)
+        self.client.execute(sql, &[]).map_err(|e| {
+            self.timed_out |= e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE);
+            fail(e)
+        })
     }
 }
 
@@ -82,16 +156,15 @@ fn run_step(
     dialect: &dyn Dialect,
     step: &Step,
     report: &mut ExecReport,
-) -> Result<()> {
-    let fail = |e: postgres::Error| {
-        let Error::Database(msg) = pg_err(e) else { unreachable!() };
-        Error::Database(format!("{msg}\n  while running step #{}: {}", step.node, step.sql))
-    };
+) -> std::result::Result<(), StepError> {
+    let fail = |e: postgres::Error| step_error(e, step.node, &step.sql);
     match &step.kind {
         StepKind::Exec => client.batch_execute(&step.sql).map_err(fail),
         StepKind::Batched { .. } | StepKind::Keyset { .. } => {
             let pause = !step.transactional;
-            ruin_core::batching::run(dialect, &mut Batches { client, node: step.node }, step, report, pause)
+            let mut conn = Batches { client, node: step.node, timed_out: false };
+            ruin_core::batching::run(dialect, &mut conn, step, report, pause)
+                .map_err(|e| if conn.timed_out { StepError::LockTimeout(e) } else { StepError::Other(e) })
         }
         StepKind::Check { expect, message } => {
             let got = client
@@ -106,10 +179,10 @@ fn run_step(
             if got == *expect {
                 Ok(())
             } else {
-                Err(Error::Database(format!("{message} (check returned {got})")))
+                Err(Error::Database(format!("{message} (check returned {got})")).into())
             }
         }
-        StepKind::Data { .. } => Err(ruin_core::steps::data_step_error(step.node)),
+        StepKind::Data { .. } => Err(ruin_core::steps::data_step_error(step.node).into()),
     }
 }
 
@@ -133,7 +206,52 @@ impl PostgresDatabase {
         let reported: String = client.query_one("SHOW server_version", &[]).map_err(pg_err)?.get(0);
         let version = Version::parse(&reported)
             .ok_or_else(|| Error::Database(format!("unrecognised postgres version `{reported}`")))?;
-        Ok(PostgresDatabase { client, dialect: PostgresDialect::new(version)? })
+        Ok(PostgresDatabase {
+            client,
+            dialect: PostgresDialect::new(version)?,
+            lock_timeout: LockTimeout::default(),
+        })
+    }
+
+    /// Runs `steps` once: in one transaction if they are transactional (then there may be any
+    /// number), else the one step on its own.
+    ///
+    /// The whole transaction runs under `lock_timeout`. Just before its first statement that
+    /// holds others up (see [`LockTimeout::holds_up`]: a rewrite, scan or build under a lock that
+    /// blocks reads or writes) it takes the table locks of that statement and every one after it
+    /// (see [`up_front_locks`]): a timeout can then only strike before that statement, so trying
+    /// again never repeats it, while a scan that lets writes through (a NOT NULL verification)
+    /// still runs before the locks of what follows it are taken. A timeout after it means a lock
+    /// no statement declares: rare, and still bounded. A step outside a transaction runs under
+    /// the timeout if its lock makes others wait (see [`LockTimeout::bounds`]), else with none.
+    /// The timeout is always set, so a role's or database's own `lock_timeout` doesn't apply
+    /// instead. What a step outside a transaction changed is committed even when it fails (the
+    /// batches a backfill finished), so its rows count either way.
+    fn run_unit(&mut self, steps: &[Step], report: &mut ExecReport) -> std::result::Result<(), StepError> {
+        let ms = self.lock_timeout.timeout.as_millis();
+        if steps[0].transactional {
+            let mut tx = self.client.transaction().map_err(pg_err)?;
+            tx.batch_execute(&format!("SET LOCAL lock_timeout = '{ms}ms'")).map_err(pg_err)?;
+            let ahead = steps.iter().position(LockTimeout::holds_up);
+            let mut unit = ExecReport::default();
+            for (i, step) in steps.iter().enumerate() {
+                if Some(i) == ahead
+                    && let Some(sql) = up_front_locks(&self.dialect, &steps[i..])
+                {
+                    tx.batch_execute(&sql).map_err(|e| step_error(e, step.node, &sql))?;
+                }
+                run_step(&mut tx, &self.dialect, step, &mut unit)?;
+            }
+            tx.commit().map_err(pg_err)?;
+            report.rows += unit.rows;
+            report.batches += unit.batches;
+            return Ok(());
+        }
+        let ms = if LockTimeout::bounds(&steps[0]) { ms } else { 0 };
+        self.client.batch_execute(&format!("SET lock_timeout = '{ms}ms'")).map_err(pg_err)?;
+        let result = run_step(&mut self.client, &self.dialect, &steps[0], report);
+        self.client.batch_execute("RESET lock_timeout").map_err(pg_err)?;
+        result
     }
 
     pub fn client(&mut self) -> &mut Client {
@@ -157,22 +275,83 @@ impl Database for PostgresDatabase {
     /// Runs consecutive transactional steps in one transaction each run; a non-transactional
     /// step (e.g. `CREATE INDEX CONCURRENTLY`, or a batched backfill whose batches commit one at a
     /// time) commits what came before and runs on its own.
+    ///
+    /// A wait for a lock longer than the lock timeout (see [`Database::set_lock_timeout`]) rolls
+    /// the transaction back (or stops the step), so the queries queued behind the request run;
+    /// after a pause it runs again, up to the policy's retries.
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport> {
         let mut report = ExecReport::default();
-        let mut steps = plan.steps.iter().peekable();
-        while let Some(step) = steps.next() {
-            if !step.transactional {
-                run_step(&mut self.client, &self.dialect, step, &mut report)?;
-                continue;
+        let mut start = 0;
+        while start < plan.steps.len() {
+            let end = if plan.steps[start].transactional {
+                (start..plan.steps.len()).find(|&i| !plan.steps[i].transactional).unwrap_or(plan.steps.len())
+            } else {
+                start + 1
+            };
+            let unit = &plan.steps[start..end];
+            let mut attempt = 0;
+            loop {
+                match self.run_unit(unit, &mut report) {
+                    Ok(()) => break,
+                    Err(StepError::LockTimeout(_)) if attempt < self.lock_timeout.retries => {
+                        attempt += 1;
+                        report.lock_retries += 1;
+                        let pause = self.lock_timeout.backoff(attempt);
+                        eprintln!(
+                            "ruin: step #{} waited longer than lock_timeout ({}ms) for a lock; trying again in {}s \
+                             (retry {attempt} of {})",
+                            unit[0].node,
+                            self.lock_timeout.timeout.as_millis(),
+                            pause.as_secs(),
+                            self.lock_timeout.retries
+                        );
+                        std::thread::sleep(pause);
+                    }
+                    Err(StepError::LockTimeout(Error::Database(msg))) => {
+                        return Err(Error::Database(format!(
+                            "{msg}\n  gave up after {} attempt(s), each waiting at most lock_timeout ({}ms): a \
+                             long transaction holds a lock this step needs (see pg_stat_activity). Apply again \
+                             once it ends, or raise --lock-timeout / --lock-retries",
+                            attempt + 1,
+                            self.lock_timeout.timeout.as_millis()
+                        )));
+                    }
+                    Err(e) => return Err(e.into_error()),
+                }
             }
-            let mut tx = self.client.transaction().map_err(pg_err)?;
-            run_step(&mut tx, &self.dialect, step, &mut report)?;
-            while let Some(next) = steps.next_if(|s| s.transactional) {
-                run_step(&mut tx, &self.dialect, next, &mut report)?;
-            }
-            tx.commit().map_err(pg_err)?;
+            start = end;
         }
         Ok(report)
+    }
+
+    fn set_lock_timeout(&mut self, policy: LockTimeout) {
+        self.lock_timeout = policy;
+    }
+
+    /// A session-level advisory lock on this schema (advisory locks belong to the database already):
+    /// other sessions taking it wait, nothing else does.
+    fn lock_apply(&mut self) -> Result<()> {
+        let got: bool = self
+            .client
+            .query_one(&format!("SELECT pg_try_advisory_lock({APPLY_LOCK})"), &[])
+            .map_err(pg_err)?
+            .get(0);
+        if !got {
+            eprintln!(
+                "ruin: another ruin apply is running on this schema; waiting for it to finish (pg_advisory_lock)"
+            );
+            // As long as it takes, whatever the role's or database's own lock_timeout.
+            self.client
+                .batch_execute(&format!(
+                    "SET lock_timeout = 0; SELECT pg_advisory_lock({APPLY_LOCK}); RESET lock_timeout"
+                ))
+                .map_err(pg_err)?;
+        }
+        Ok(())
+    }
+
+    fn unlock_apply(&mut self) -> Result<()> {
+        self.client.batch_execute(&format!("SELECT pg_advisory_unlock({APPLY_LOCK})")).map_err(pg_err)
     }
 
     fn execute_script(&mut self, sql: &str) -> Result<()> {

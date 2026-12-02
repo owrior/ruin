@@ -5,30 +5,52 @@ expression: "$crate :: non_destructive_defers_drops(& mut * db)"
 #0 ~ alter column posts.user_id
       set not null
       ! may fail: posts.user_id: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it scans posts (time grows with the table)
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #1 ~ alter column posts.title
       set not null
       default none -> 'untitled'
       ! may fail: posts.title: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on posts: reads and writes wait while it scans posts (time grows with the table)
+      lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #2 + add foreign key posts_user_fk on posts(user_id) -> users(id)  (after #0, #1)
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on posts: reads and writes continue while it scans posts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
+  alter column posts.user_id (#0)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
+  alter column posts.title (#1)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
   add foreign key posts_user_fk on posts(user_id) -> users(id) (#2)
       added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 1 to add, 2 to change, 0 to destroy.
 
 -- #0
+ALTER TABLE "posts" DROP CONSTRAINT IF EXISTS "posts_user_id__ruin_not_null";
+ALTER TABLE "posts" ADD CONSTRAINT "posts_user_id__ruin_not_null" CHECK ("user_id" IS NOT NULL) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_user_id__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "posts" DROP CONSTRAINT "posts_user_id__ruin_not_null"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass AND conname = 'posts_user_id__ruin_not_null';
 ALTER TABLE "posts" ALTER COLUMN "user_id" SET NOT NULL;
+ALTER TABLE "posts" DROP CONSTRAINT "posts_user_id__ruin_not_null";
 
 -- #1
 ALTER TABLE "posts" ALTER COLUMN "title" SET DEFAULT 'untitled';
+ALTER TABLE "posts" DROP CONSTRAINT IF EXISTS "posts_title__ruin_not_null";
+ALTER TABLE "posts" ADD CONSTRAINT "posts_title__ruin_not_null" CHECK ("title" IS NOT NULL) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_title__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "posts" DROP CONSTRAINT "posts_title__ruin_not_null"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass AND conname = 'posts_title__ruin_not_null';
 ALTER TABLE "posts" ALTER COLUMN "title" SET NOT NULL;
+ALTER TABLE "posts" DROP CONSTRAINT "posts_title__ruin_not_null";
 
 -- #2
 ALTER TABLE "posts" DROP CONSTRAINT IF EXISTS "posts_user_fk";

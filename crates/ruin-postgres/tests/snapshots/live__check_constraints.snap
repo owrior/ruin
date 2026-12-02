@@ -10,19 +10,19 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (check_constraints))"
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check balance_non_negative
       lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #2 + add check credit_non_negative on accounts  (after #0)
       credit >= 0
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check credit_non_negative
       lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #3 + add check kind_known on accounts  (after #0)
       kind IN ('a', 'b')
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       ! may fail: accounts: fails if existing rows violate check kind_known
       lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
-      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table)
+      lock: SHARE UPDATE EXCLUSIVE on accounts: reads and writes continue while it scans accounts (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 
 Linked steps:
   add check balance_non_negative on accounts (#1)

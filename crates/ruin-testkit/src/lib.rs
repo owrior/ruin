@@ -124,7 +124,7 @@ fn snapshot(plan: &Plan, db: &dyn Database) -> String {
 
 /// The operations of a plan as `ruin plan` shows them.
 fn explain(plan: &Plan, db: &dyn Database) -> String {
-    plan.explain(db.dialect().capabilities().transactional_ddl)
+    plan.explain(db.dialect().capabilities())
 }
 
 /// Runs one fixture and returns its plan as snapshot text.

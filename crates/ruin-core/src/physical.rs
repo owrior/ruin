@@ -180,6 +180,9 @@ pub struct ExecReport {
     pub batches: u64,
     /// Data steps run (see `steps`), in order.
     pub steps: Vec<crate::steps::StepOutcome>,
+    /// Statements or transactions run again after waiting longer than the lock timeout for a
+    /// lock (see `locks::LockTimeout`).
+    pub lock_retries: u64,
 }
 
 impl PhysicalPlan {

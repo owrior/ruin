@@ -37,6 +37,16 @@ impl Database for TempDb {
         self.db.execute_script(sql)
     }
 
+    fn set_lock_timeout(&mut self, policy: ruin_core::locks::LockTimeout) {
+        self.db.set_lock_timeout(policy)
+    }
+    fn lock_apply(&mut self) -> Result<()> {
+        self.db.lock_apply()
+    }
+    fn unlock_apply(&mut self) -> Result<()> {
+        self.db.unlock_apply()
+    }
+
     fn query_scalar(&mut self, sql: &str) -> Result<Option<String>> {
         self.db.query_scalar(sql)
     }
@@ -958,4 +968,244 @@ table "t" {
     db.execute_script("UPDATE t SET code = 'n' || id WHERE code IS NULL OR id = 4").unwrap();
     ruin_testkit::apply_converged(&mut *db, &parsed(&nnd), &PlanOptions::default());
     assert!(db.execute_script("INSERT INTO t (id, code) VALUES (9, NULL), (10, NULL)").is_err());
+}
+
+/// `t (id, n)` with `n` nullable or not, and optionally a unique constraint on `n`.
+fn lock_safety_schema(n_null: bool, unique: bool) -> Schema {
+    let null = if n_null { "" } else { "\n    null = false" };
+    let unique = if unique { "\n  unique \"t_n_key\" {\n    columns = [column.n]\n  }" } else { "" };
+    ruin_hcl::parse_str(&format!(
+        "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{\n    type = text{null}\n  }}{unique}\n  \
+         primary_key {{ columns = [column.id] }}\n}}\n"
+    ))
+    .unwrap()
+}
+
+/// A statement that makes reads or writes wait gives up after `lock_timeout` while another
+/// transaction holds the table, lets the queue through, and runs again once it is free; with no
+/// retries left the apply fails, saying why.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn lock_timeout_retries_then_succeeds() {
+    use ruin_core::locks::LockTimeout;
+    use ruin_core::{PlanOptions, plan};
+    use std::time::{Duration, Instant};
+    let (mut db, url) = fresh_db_and_url();
+    ruin_testkit::apply_converged(&mut *db, &lock_safety_schema(true, false), &PlanOptions::default());
+    let desired = ruin_hcl::parse_str(
+        "table \"t\" {\n  column \"id\" { type = int }\n  column \"n\" { type = text }\n  column \"m\" { type = int }\n  \
+         primary_key { columns = [column.id] }\n}\n",
+    )
+    .unwrap();
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+
+    // A reader in a long transaction: ADD COLUMN's ACCESS EXCLUSIVE waits for it.
+    let mut reader = PostgresDatabase::connect(&url).unwrap();
+    reader.execute_script("BEGIN; SELECT * FROM t").unwrap();
+    db.set_lock_timeout(LockTimeout { timeout: Duration::from_millis(200), retries: 0 });
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    assert!(err.contains("lock timeout") && err.contains("gave up after 1 attempt"), "{err}");
+
+    // While ruin waits for its turn, the table's other queries run (they would queue behind a
+    // waiting ACCESS EXCLUSIVE request for as long as the reader lasts).
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut other = PostgresDatabase::connect(&url).unwrap();
+        let start = Instant::now();
+        other.query_scalar("SELECT count(*) FROM t").unwrap();
+        let waited = start.elapsed();
+        reader.execute_script("COMMIT").unwrap();
+        waited
+    });
+    db.set_lock_timeout(LockTimeout { timeout: Duration::from_millis(200), retries: 5 });
+    let report = ruin_core::state::apply(&mut *db, &p).unwrap();
+    assert!(report.lock_retries >= 1, "{report:?}");
+    assert!(
+        release.join().unwrap() < Duration::from_millis(500),
+        "a query waited behind ruin's lock request"
+    );
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+}
+
+/// Two applies never interleave: one waits for the other's advisory lock.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn apply_waits_for_the_apply_lock() {
+    use ruin_core::{PlanOptions, plan};
+    use std::time::{Duration, Instant};
+    let (mut db, url) = fresh_db_and_url();
+    ruin_testkit::apply_converged(&mut *db, &lock_safety_schema(true, false), &PlanOptions::default());
+    let desired = lock_safety_schema(true, true);
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+
+    let mut other = PostgresDatabase::connect(&url).unwrap();
+    other.lock_apply().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1000));
+        other.unlock_apply().unwrap();
+    });
+    let start = Instant::now();
+    ruin_core::state::apply(&mut *db, &p).unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(900), "applied while another apply held the lock");
+    release.join().unwrap();
+
+    // Taken twice, released twice; released at the end of an apply that took it.
+    db.lock_apply().unwrap();
+    db.lock_apply().unwrap();
+    let mut probe = PostgresDatabase::connect(&url).unwrap();
+    let held = || {
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 1920298350 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+    };
+    db.unlock_apply().unwrap();
+    assert_eq!(probe.query_scalar(held()).unwrap().as_deref(), Some("1"));
+    db.unlock_apply().unwrap();
+    assert_eq!(probe.query_scalar(held()).unwrap().as_deref(), Some("0"));
+
+    // A plan made before another apply changed the database is refused under the lock.
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    assert!(err.contains("stale"), "{err}");
+}
+
+/// NOT NULL goes in through a check validated without blocking writes: NULLs make the apply
+/// fail with nothing left behind; filled, it applies and leaves no check. A check left by an
+/// apply stopped after its validation is dropped by the next.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn not_null_through_a_validated_check() {
+    use ruin_core::{PlanOptions, plan};
+    let mut db = fresh_db();
+    ruin_testkit::apply_converged(&mut *db, &lock_safety_schema(true, false), &PlanOptions::default());
+    db.execute_script("INSERT INTO t VALUES (1, 'a'), (2, NULL)").unwrap();
+    let desired = lock_safety_schema(false, false);
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let not_valid_scan = db.dialect().version() >= ruin_core::Version::new(12, 0, 0);
+    assert_eq!(p.physical.to_sql().contains("t_n__ruin_not_null"), not_valid_scan);
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    let leftovers = "SELECT count(*) FROM pg_constraint WHERE conname LIKE '%ruin_not_null'";
+    if not_valid_scan {
+        assert!(err.contains("t.n holds NULLs"), "{err}");
+    }
+    assert_eq!(db.query_scalar(leftovers).unwrap().as_deref(), Some("0"));
+
+    db.execute_script("UPDATE t SET n = 'b' WHERE id = 2").unwrap();
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+    assert_eq!(db.query_scalar(leftovers).unwrap().as_deref(), Some("0"));
+
+    // Stopped after the validation: the validated check shows, and goes.
+    ruin_testkit::apply_converged(&mut *db, &lock_safety_schema(true, false), &PlanOptions::default());
+    db.execute_script("ALTER TABLE t ADD CONSTRAINT t_n__ruin_not_null CHECK (n IS NOT NULL)").unwrap();
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+    assert_eq!(db.query_scalar(leftovers).unwrap().as_deref(), Some("0"));
+}
+
+/// Unique constraints and primary keys on existing tables are made from an index built
+/// concurrently; duplicates fail the build and leave nothing the next apply trips over, and an
+/// index left by an apply stopped after its build is dropped first.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn unique_and_primary_key_from_concurrent_indexes() {
+    use ruin_core::{PlanOptions, plan};
+    let mut db = fresh_db();
+    let schema = |pk: &str, unique: bool| {
+        let unique = if unique { "\n  unique \"t_n_key\" {\n    columns = [column.n]\n  }" } else { "" };
+        ruin_hcl::parse_str(&format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{\n    type = text\n    null = false\n  \
+             }}{unique}\n  primary_key {{ columns = [{pk}] }}\n}}\n"
+        ))
+        .unwrap()
+    };
+    ruin_testkit::apply_converged(&mut *db, &schema("column.id", false), &PlanOptions::default());
+    db.execute_script("INSERT INTO t VALUES (1, 'a'), (2, 'a')").unwrap();
+
+    // Duplicates (pre-checks skipped): the build fails, the apply with it.
+    let desired = schema("column.id", true);
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert!(p.physical.to_sql().contains("UNIQUE USING INDEX"), "{}", p.physical.to_sql());
+    assert!(ruin_core::state::apply(&mut *db, &p).is_err());
+    db.execute_script("UPDATE t SET n = 'b' WHERE id = 2").unwrap();
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+    let constraint = "SELECT contype FROM pg_constraint WHERE conname = 't_n_key'";
+    assert_eq!(db.query_scalar(constraint).unwrap().as_deref(), Some("u"));
+
+    // The key moves to (id, n), keeping Postgres' name for it.
+    let p = ruin_testkit::apply_converged(
+        &mut *db,
+        &schema("column.id, column.n", true),
+        &PlanOptions::default(),
+    );
+    assert!(p.physical.to_sql().contains("PRIMARY KEY USING INDEX"), "{}", p.physical.to_sql());
+    let key = "SELECT conname FROM pg_constraint WHERE contype = 'p' AND conrelid = 't'::regclass";
+    assert_eq!(db.query_scalar(key).unwrap().as_deref(), Some("t_pkey"));
+
+    // Stopped after the builds: the indexes show, and go before they are built again.
+    ruin_testkit::apply_converged(&mut *db, &schema("column.id", false), &PlanOptions::default());
+    db.execute_script("CREATE UNIQUE INDEX t__ruin_pkey ON t (id, n); CREATE UNIQUE INDEX t_n_key ON t (n)")
+        .unwrap();
+    ruin_testkit::apply_converged(&mut *db, &schema("column.id, column.n", true), &PlanOptions::default());
+    assert_eq!(db.query_scalar(constraint).unwrap().as_deref(), Some("u"));
+}
+
+/// A plan that drops something first stays one transaction: NOT NULL failing on a NULL leaves a
+/// view dropped for its new query in place, not committed gone.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn not_null_stays_in_a_plan_that_drops_a_view() {
+    use ruin_core::{PlanOptions, plan};
+    let schema = |null: &str, filter: &str| {
+        ruin_hcl::parse_str(&format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{\n    type = text{null}\n  }}\n  \
+             primary_key {{ columns = [column.id] }}\n}}\nview \"v\" {{\n  sql = \"SELECT id, n FROM t{filter}\"\n}}\n"
+        ))
+        .unwrap()
+    };
+    let mut db = fresh_db();
+    ruin_testkit::apply_converged(&mut *db, &schema("", ""), &PlanOptions::default());
+    db.execute_script("INSERT INTO t VALUES (1, NULL)").unwrap();
+    let desired = schema("\n    null = false", " WHERE id > 0");
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let sql = p.physical.to_sql();
+    assert!(!sql.contains("__ruin_not_null") && !sql.contains("outside transaction"), "{sql}");
+    ruin_core::state::apply(&mut *db, &p).unwrap_err();
+    assert_eq!(db.query_scalar("SELECT count(*) FROM v").unwrap().as_deref(), Some("1"), "the view is gone");
+}
+
+/// A transaction takes its locks before its first statement: a lock that times out does so
+/// before a rewrite earlier in the same transaction has run, so trying again never repeats it.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn a_transaction_times_out_before_it_rewrites() {
+    use ruin_core::locks::LockTimeout;
+    use ruin_core::{PlanOptions, plan};
+    use std::time::Duration;
+    let schema = |ty: &str, extra: &str| {
+        ruin_hcl::parse_str(&format!(
+            "table \"a\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{ type = {ty} }}\n  \
+             primary_key {{ columns = [column.id] }}\n}}\ntable \"b\" {{\n  column \"id\" {{ type = int }}{extra}\n  \
+             primary_key {{ columns = [column.id] }}\n}}\n"
+        ))
+        .unwrap()
+    };
+    let (mut db, url) = fresh_db_and_url();
+    ruin_testkit::apply_converged(&mut *db, &schema("int", ""), &PlanOptions::default());
+    db.execute_script("INSERT INTO a SELECT g, g FROM generate_series(1, 1000) g").unwrap();
+    let desired = schema("bigint", "\n  column \"m\" { type = int }");
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let mut reader = PostgresDatabase::connect(&url).unwrap();
+    reader.execute_script("BEGIN; SELECT * FROM b").unwrap();
+    db.set_lock_timeout(LockTimeout { timeout: Duration::from_millis(200), retries: 0 });
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    assert!(
+        err.contains("lock timeout") && err.contains("LOCK TABLE \"a\" IN ACCESS EXCLUSIVE MODE"),
+        "{err}"
+    );
+    reader.execute_script("COMMIT").unwrap();
+    db.set_lock_timeout(LockTimeout::default());
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
 }
