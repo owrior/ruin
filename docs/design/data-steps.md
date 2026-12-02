@@ -1,8 +1,9 @@
 # Data steps
 
 Status: **implemented** (`step` blocks: run-once SQL, batched `set` updates, verify-only gates;
-attached to the next apply, a lifecycle stage or an on/off feature; recorded per database; on
-SQLite, Postgres and MySQL).
+attached to the next apply, a lifecycle stage or an on/off feature; recorded per database;
+`before = [...]` to run ahead of the constraint a step prepares the data for; on SQLite,
+Postgres and MySQL).
 
 ## Problem
 
@@ -58,6 +59,15 @@ step "notify_owners_table" {
   after = [step.backfill_owners]
   sql   = "UPDATE accounts SET notified = FALSE WHERE notified IS NULL"
 }
+
+# 4. Data work before DDL: clear the duplicates, then add the key, in one apply.
+step "dedupe_emails" {
+  sql = <<-SQL
+    UPDATE users SET email = NULL
+    WHERE id NOT IN (SELECT keep FROM (SELECT min(id) AS keep FROM users GROUP BY email) k)
+  SQL
+  before = [unique.users_email_key]
+}
 ```
 
 - Exactly one of `sql` (any SQL, any number of statements), `set` (with `table`; values are
@@ -69,6 +79,9 @@ step "notify_owners_table" {
   must be a real boolean (`count(*) = 0`, `NOT EXISTS (...)`); SQLite and MySQL accept 1/0.
 - `after = [step.x]`: x runs first. Unknown names and cycles are errors (also in `ruin
   validate`).
+- `before = [unique.x, index.y, check.z, foreign_key.w]`: the constraints and indexes the step
+  prepares the data for (see [Before the schema changes](#before-the-schema-changes)). Each must
+  be declared on some table (at any stage); a verify-only step cannot have `before`.
 - A `set` step due at the environment's stage is checked against the schema there: its table
   and columns must exist. Its SQL is not parsed.
 
@@ -107,6 +120,25 @@ the database recorded, and the step's record (`ruin_core::steps::status`):
   committed, so columns added at expand exist and are backfilled when a step at expand runs.
   Steps run in `after` order, then by name; a step whose `after` step has not run (and does not
   run in this plan) waits.
+- **Before the schema changes.** A step whose `before` names a constraint or index that the
+  plan adds to a table that already exists runs ahead of it: just before the operation that
+  adds it (after the columns it needs), with the plan's statements split there. Its SQL sees
+  the tables as the plan has left them up to that point. This is the dedupe-then-unique case:
+  one apply. The step commits on its own (a batched `set` batch by batch), so there is a short
+  window between the clean-up and the key in which a duplicate can still arrive; the key then
+  fails and the apply stops. The constraint pre-check (`ruin plan`'s "Constraint pre-checks")
+  reports such a constraint as checked when applied, since the step changes the rows first.
+  - Where the plan does not add the constraint to an existing table (a new table, or the
+    constraint is already there), the step runs after the schema changes as usual.
+  - **It waits for its constraint.** While the database has none of the constraints the step
+    names and the plan adds none of them (a key gated off by `enabled`, or by a later lifecycle
+    stage), the step waits rather than running and being recorded: a clean-up run long before
+    its key would let duplicates back in.
+  - If the schema changes after it fail, the step goes back to pending, so the next apply runs
+    it again before them (its earlier changes stay).
+  - A `set` step must update columns that exist at that point: on SQLite, a table rebuild that
+    adds the column and the constraint in one go is refused (apply the column first).
+  - It cannot be `after` a step that runs later in the same plan (an error naming both).
 - **Leaving a stage.** A move out of S (forward) requires every step attached to S to be done:
   a `sql`/`set` step that has not run (say, added after the database reached S) refuses the
   move at plan time, naming the step and saying to apply at S first.
@@ -159,7 +191,10 @@ UPDATE "accounts" SET "owner_id" = (...) WHERE "id" > :after AND "id" <= :last A
 | `sql` step + verify + record | one transaction | one transaction | one transaction for DML; DDL inside the SQL commits on its own (plans note it) |
 | each `set` batch + progress | own transaction | own transaction | own transaction |
 
-Steps run after the plan's own transaction(s) commit. A failing step fails the apply and leaves
+Steps run after the plan's own transaction(s) commit. A step ahead of the schema changes splits
+the plan: the statements before it commit, the step runs in its own transaction(s), then the
+rest. If the rest fails, the step's record goes back to pending (its data changes stay), and the
+next apply runs it again before retrying the changes. A failing step fails the apply and leaves
 the lifecycle stages unrecorded, so the next apply makes the same move again: schema changes are
 already done, backfills only fill what is missing, finished steps are skipped, and the failed
 one runs (or resumes).
@@ -194,8 +229,9 @@ one runs (or resumes).
 - `ruin_core::steps`: the model (`DataStep`, `Trigger`, `Action`, `StepRecord`), ordering,
   fingerprints, status, planning (`steps::plan`, called by the planner after the row operations)
   and running (`steps::run`).
-- Logical operations `RunStep` (appended last) and `VerifyStep` (prepended; lowered to a
-  `Check` step). `RunStep` lowers to `StepKind::Data` statements, shown in the plan's SQL and
+- Logical operations `RunStep` (appended last, or with `before_ddl` placed just before the
+  operation adding its constraint) and `VerifyStep` (prepended; lowered to a `Check` step). `state::apply` runs
+  the plan's statements in parts, cut at each `before_ddl` step. `RunStep` lowers to `StepKind::Data` statements, shown in the plan's SQL and
   checked by saved-plan re-derivation, but executed by `state::apply` after `Database::execute`,
   through two driver methods: `run_step_unit` (SQL, check and record in one transaction) and
   `read_meta_prefix`.

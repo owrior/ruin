@@ -818,11 +818,37 @@ impl OptimizerRule for DependencyOrder {
         };
         let view = |i: usize| views[i].as_ref().unwrap_or(&ops[i]);
 
+        // Other tables each operation reads, and the column names it mentions (parsed once: see
+        // `tables_read`).
+        let reads: Vec<(BTreeSet<String>, BTreeSet<String>)> = ops
+            .iter()
+            .map(|op| {
+                let tables = tables_read(op);
+                let mut columns = match (tables.is_empty(), op) {
+                    (false, LogicalOp::VerifyEvaluates { expr, .. })
+                    | (
+                        false,
+                        LogicalOp::Backfill { source: crate::lifecycle::BackfillSource::Sql(expr), .. },
+                    ) => crate::views::referenced_columns(expr),
+                    _ => BTreeSet::new(),
+                };
+                // The read tables' reference rows are written just before it (see
+                // `planner::place_rows`): the columns they write must be there too.
+                for set in ctx.desired.data.values() {
+                    if tables.iter().any(|t| t.eq_ignore_ascii_case(&set.table)) {
+                        columns.extend(set.key.iter().cloned());
+                        columns.extend(set.rows.iter().flat_map(|r| r.keys().cloned()));
+                    }
+                }
+                (tables, columns)
+            })
+            .collect();
+
         // edges[b] = set of a such that a must run before b.
         let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
         for (b, edges) in before.iter_mut().enumerate() {
-            for a in 0..n {
-                if a != b && must_precede(view(a), view(b)) {
+            for (a, op) in ops.iter().enumerate() {
+                if a != b && (must_precede(view(a), view(b)) || reads_after(op, &reads[b].0, &reads[b].1)) {
                     edges.insert(a);
                 }
             }
@@ -982,6 +1008,43 @@ fn referenced_tables(op: &LogicalOp) -> Vec<&str> {
     .into_iter()
     .filter(|t| *t != op.table_name())
     .collect()
+}
+
+/// Other tables an operation reads rows of: those a transform's subqueries read (a lookup,
+/// `(SELECT s.id FROM statuses s WHERE s.code = orders.status)`), for the check that tries it on
+/// every row and the backfill that runs it. They must be in their final shape first, and hold
+/// their reference rows (see `planner::place_rows`).
+pub(crate) fn tables_read(op: &LogicalOp) -> BTreeSet<String> {
+    let expr = match op {
+        LogicalOp::VerifyEvaluates { expr, .. } => expr,
+        LogicalOp::Backfill { source: crate::lifecycle::BackfillSource::Sql(expr), .. } => expr,
+        _ => return BTreeSet::new(),
+    };
+    let own = op.table_name();
+    crate::views::expression_tables(expr).into_iter().filter(|t| !t.eq_ignore_ascii_case(own)).collect()
+}
+
+/// Whether `a` changes what an operation reading the tables `reads` (and mentioning the column
+/// names `columns`) reads from another table (a lookup), which must be in place first: the
+/// table created or renamed into place, or a column it mentions added, renamed, retyped or
+/// rebuilt. Other changes to the table (an index, an unrelated column) don't matter to it, and
+/// ordering after them could close a loop (two transforms each reading the other's table).
+fn reads_after(a: &LogicalOp, reads: &BTreeSet<String>, columns: &BTreeSet<String>) -> bool {
+    use LogicalOp::*;
+    if reads.is_empty() || !reads.iter().any(|t| t.eq_ignore_ascii_case(a.table_name())) {
+        return false;
+    }
+    let mentioned = |c: &str| columns.iter().any(|m| m.eq_ignore_ascii_case(c));
+    match a {
+        CreateTable { .. } | RenameTable { .. } => true,
+        AddColumn { column, .. } => mentioned(&column.name),
+        AlterColumn { to, .. } => mentioned(&to.name),
+        RenameColumn { to, .. } => mentioned(to),
+        RebuildTable { from, to } => {
+            to.columns.values().any(|c| mentioned(&c.name) && from.columns.get(&c.name) != Some(c))
+        }
+        _ => false,
+    }
 }
 
 /// Tables whose references an operation removes.

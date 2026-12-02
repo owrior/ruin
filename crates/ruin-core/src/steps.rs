@@ -50,6 +50,12 @@ pub struct DataStep {
     /// Steps that must have run first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// Constraints and indexes (`unique.<name>`, `index.<name>`, `check.<name>`,
+    /// `foreign_key.<name>`) the step prepares the data for: when a plan adds one of them to a
+    /// table that already exists, the step runs before the plan's schema changes rather than
+    /// after them (a dedupe before a unique key, say).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,10 +334,33 @@ pub fn statuses(
     targets: &Stages,
     recorded: &Stages,
 ) -> std::result::Result<Vec<StepState>, String> {
+    statuses_with(steps, records, targets, recorded, None)
+}
+
+/// [`statuses`], knowing which constraints and indexes (by name) the database has once the plan
+/// ran: a step whose `before` names only constraints it won't have waits for one of them (a
+/// clean-up for a key a flag keeps off must run when the key is added, not now).
+pub fn statuses_with(
+    steps: &BTreeMap<String, DataStep>,
+    records: &BTreeMap<String, StepRecord>,
+    targets: &Stages,
+    recorded: &Stages,
+    constraints: Option<&BTreeSet<String>>,
+) -> std::result::Result<Vec<StepState>, String> {
     let mut out: Vec<StepState> = Vec::new();
     for step in order(steps)? {
         let record = records.get(&step.name);
-        let status = status(step, record, targets, recorded, &out);
+        let mut status = status(step, record, targets, recorded, &out);
+        if let Some(present) = constraints
+            && !step.before.is_empty()
+            && status.is_due()
+            && !step.before.iter().any(|b| present.contains(target_name(b)))
+        {
+            status = Status::Waiting(format!(
+                "runs before {} is added; the database does not have it, and this plan does not add it",
+                step.before.join(" or ")
+            ));
+        }
         out.push(StepState {
             name: step.name.clone(),
             when: step.when.as_ref().map(ToString::to_string),
@@ -410,12 +439,20 @@ fn status(
     match (&step.action, running) {
         (Action::Verify, _) if at_stage => Status::AwaitingGate,
         (Action::Verify, _) => Status::Check,
+        // Reopened (see `reopen`): nothing to resume from, it runs again from the start.
+        (_, Some(rec)) if rec.last_key.is_none() && rec.batches == 0 => Status::Pending,
         (_, Some(rec)) if rec.fingerprint == fingerprint(step) => {
             Status::Resume { batches: rec.batches, rows: rec.rows }
         }
         (_, Some(_)) => Status::Restart,
         _ => Status::Pending,
     }
+}
+
+/// The constraint or index name a `before` entry names (`unique.users_email_key` →
+/// `users_email_key`).
+pub fn target_name(target: &str) -> &str {
+    target.split_once('.').map_or(target, |(_, name)| name)
 }
 
 /// Planned step operations: gate checks for the front of the plan, steps to run at its end.
@@ -430,6 +467,7 @@ pub struct Planned {
 /// Plans `desired`'s steps against the records read into `current`. Steps attached to a feature
 /// in `held_back` (its move to contract is not recorded because its drops were deferred) are
 /// deferred too, as are steps that delete data when `defer_destructive`, and steps after those.
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     current: &Schema,
     desired: &Schema,
@@ -438,8 +476,11 @@ pub fn plan(
     recorded: &Stages,
     defer_destructive: bool,
     held_back: &[String],
+    added: &BTreeSet<String>,
+    constraints: &BTreeSet<String>,
 ) -> Result<Planned> {
-    let states = statuses(&desired.steps, &current.step_records, targets, recorded).map_err(Error::Schema)?;
+    let states = statuses_with(&desired.steps, &current.step_records, targets, recorded, Some(constraints))
+        .map_err(Error::Schema)?;
     let blocked: Vec<String> = states
         .iter()
         .filter_map(|s| match &s.status {
@@ -507,12 +548,28 @@ pub fn plan(
                     out.deferred.push(Deferred::Step { name: step.name.clone(), reason });
                     continue;
                 }
-                let (key, batch_size) = batching(step, current, desired, dialect)?;
+                // Ahead of the schema changes when the plan adds a constraint it prepares for.
+                let before_ddl = step.before.iter().any(|b| added.contains(b));
+                if before_ddl
+                    && let Some(dep) = step.after.iter().find(|d| {
+                        out.runs.iter().any(|r| {
+                            matches!(r, LogicalOp::RunStep { step: s, before_ddl: false, .. } if s.name == **d)
+                        })
+                    })
+                {
+                    return Err(Error::Schema(format!(
+                        "step {}: runs before the schema changes (this plan adds {}), but it runs after step \
+                         {dep}, which runs after them. Give step {dep} the same `before`, or apply them separately",
+                        step.name,
+                        step.before.iter().filter(|b| added.contains(*b)).cloned().collect::<Vec<_>>().join(", ")
+                    )));
+                }
+                let (key, batch_size) = batching(step, current, desired, dialect, before_ddl)?;
                 let resume = match &state.status {
                     Status::Resume { batches, rows } => Some((*batches, *rows)),
                     _ => None,
                 };
-                out.runs.push(LogicalOp::RunStep { step: step.clone(), key, batch_size, resume });
+                out.runs.push(LogicalOp::RunStep { step: step.clone(), key, batch_size, resume, before_ddl });
             }
             _ => {}
         }
@@ -528,9 +585,12 @@ fn batching(
     current: &Schema,
     desired: &Schema,
     dialect: &dyn Dialect,
+    before_ddl: bool,
 ) -> Result<(Vec<KeyColumn>, Option<u32>)> {
     let Action::Set { table, batch_size, .. } = &step.action else { return Ok((Vec::new(), None)) };
-    let Some(t) = desired.tables.get(table).or_else(|| current.tables.get(table)) else {
+    // A step ahead of the schema changes walks the table as it is.
+    let (first, second) = if before_ddl { (current, desired) } else { (desired, current) };
+    let Some(t) = first.tables.get(table).or_else(|| second.tables.get(table)) else {
         return Err(Error::Schema(format!("step {}: table {table} does not exist", step.name)));
     };
     if let Some(pk) = &t.primary_key {
@@ -734,6 +794,22 @@ pub fn read_records(db: &mut dyn Database) -> Result<BTreeMap<String, StepRecord
         .collect()
 }
 
+/// Puts a step that ran ahead of the schema changes back to pending (keeping what it did): the
+/// changes it prepared failed, so the next apply runs it again before them rather than skipping
+/// it as done. Its rows stay changed; a clean-up step finds less to do the second time.
+pub fn reopen(db: &mut dyn Database, step: &str) -> Result<()> {
+    let Some(mut record) = read_records(db)?.remove(step) else { return Ok(()) };
+    record.status = RecordStatus::Running;
+    record.finished_at = None;
+    record.last_key = None;
+    record.rows = 0;
+    record.batches = 0;
+    db.write_meta(
+        &format!("{RECORD_PREFIX}{step}"),
+        &serde_json::to_string(&record).expect("record serializes"),
+    )
+}
+
 /// Marks a verify-only step done (its verify held at a check in this apply).
 pub fn record_checked(db: &mut dyn Database, step: &str, verify: &str) -> Result<()> {
     let now = now();
@@ -745,6 +821,7 @@ pub fn record_checked(db: &mut dyn Database, step: &str, verify: &str) -> Result
             action: Action::Verify,
             verify: Some(verify.into()),
             after: Vec::new(),
+            before: Vec::new(),
         }),
         status: RecordStatus::Done,
         started_at: now.clone(),
@@ -895,6 +972,7 @@ mod tests {
             action: Action::Sql { sql: format!("UPDATE t SET x = '{name}'") },
             verify: None,
             after: after.iter().map(|s| s.to_string()).collect(),
+            before: Vec::new(),
         }
     }
 

@@ -398,16 +398,31 @@ pub(crate) fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<Str
 /// (re-running its backfills, which only fill what is still missing) and resumes the step.
 pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     use crate::logical::LogicalOp;
-    let schema_steps = crate::physical::PhysicalPlan {
-        dialect: plan.physical.dialect.clone(),
-        steps: plan
-            .physical
-            .steps
-            .iter()
-            .filter(|s| !matches!(s.kind, crate::physical::StepKind::Data { .. }))
-            .cloned()
-            .collect(),
-    };
+    // The plan's statements, cut where a data step runs ahead of the schema changes (see
+    // `steps`): each part is executed, then the step that follows it.
+    let mut parts: Vec<(crate::physical::PhysicalPlan, Option<&LogicalOp>)> = Vec::new();
+    let mut part =
+        crate::physical::PhysicalPlan { dialect: plan.physical.dialect.clone(), steps: Vec::new() };
+    let mut last_node = None;
+    for step in &plan.physical.steps {
+        let op = plan.logical.nodes.get(step.node).map(|n| &n.op);
+        if let Some(op @ LogicalOp::RunStep { before_ddl: true, .. }) = op {
+            if last_node != Some(step.node) {
+                let done = std::mem::replace(
+                    &mut part,
+                    crate::physical::PhysicalPlan {
+                        dialect: plan.physical.dialect.clone(),
+                        steps: Vec::new(),
+                    },
+                );
+                parts.push((done, Some(op)));
+            }
+        } else if !matches!(step.kind, crate::physical::StepKind::Data { .. }) {
+            part.steps.push(step.clone());
+        }
+        last_node = Some(step.node);
+    }
+    parts.push((part, None));
     // Flags turning off and lifecycle features moving back are published first: apps stop using
     // what the DDL removes before it goes.
     let (early, late): (Vec<_>, Vec<_>) = plan.feature_changes.iter().partition(|c| c.before_ddl());
@@ -426,7 +441,33 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
         let json = serde_json::to_string(&renames).expect("renames serialize");
         db.write_meta(VALUE_RENAMES_KEY, &json)?;
     }
-    let mut report = db.execute(&schema_steps)?;
+    let mut report = ExecReport::default();
+    // Steps run ahead of the schema changes so far: if a later part fails, they go back to
+    // pending, so the next apply runs them again before the changes they prepare.
+    let mut ran_early: Vec<&str> = Vec::new();
+    for (part, then) in &parts {
+        let result = (|| -> Result<()> {
+            if !part.steps.is_empty() {
+                let done = db.execute(part)?;
+                report.rows += done.rows;
+                report.batches += done.batches;
+                report.steps.extend(done.steps);
+            }
+            if let Some(LogicalOp::RunStep { step, key, batch_size, .. }) = then {
+                report.steps.push(crate::steps::run(db, step, key, *batch_size)?);
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            for name in &ran_early {
+                crate::steps::reopen(db, name)?;
+            }
+            return Err(e);
+        }
+        if let Some(LogicalOp::RunStep { step, .. }) = then {
+            ran_early.push(&step.name);
+        }
+    }
     if started {
         db.write_meta(VALUE_RENAMES_KEY, "[]")?;
     }
@@ -441,7 +482,7 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
             LogicalOp::VerifyStep { name, verify, completes: true, .. } => {
                 crate::steps::record_checked(db, name, verify)?
             }
-            LogicalOp::RunStep { step, key, batch_size, .. } => {
+            LogicalOp::RunStep { step, key, batch_size, before_ddl: false, .. } => {
                 report.steps.push(crate::steps::run(db, step, key, *batch_size)?)
             }
             _ => {}

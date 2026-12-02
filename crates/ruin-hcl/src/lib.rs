@@ -238,9 +238,11 @@ fn resolve(
         replacements: Vec::new(),
         constraint_sources: BTreeMap::new(),
         constraint_names: BTreeMap::new(),
+        declared_constraints: BTreeSet::new(),
         carried: Vec::new(),
         declared_columns: BTreeSet::new(),
         declared_defaults: BTreeMap::new(),
+        absent_table_columns: BTreeSet::new(),
         moves: scan_moves(bodies, features)?,
         pairs: Vec::new(),
         column_pairs: Vec::new(),
@@ -293,7 +295,7 @@ fn resolve(
     parser.check_disabled_references()?;
     parser.check_backfills()?;
     parser.check_data(data_sets)?;
-    steps::check(&parser.schema, features)?;
+    steps::check(&parser.schema, features, &parser.declared_constraints)?;
     parser.check_overlaps()?;
     parser.settle_pairs();
 
@@ -391,12 +393,18 @@ struct Parser<'a> {
     /// Every constraint name declared on each table, whatever its flags or stage, so carried
     /// names are the same in every environment.
     constraint_names: BTreeMap<String, BTreeSet<String>>,
+    /// Every constraint and index declared, as `kind.name` (`unique.users_email_key`), whatever
+    /// its flags or stage: what a step's `before` may name.
+    declared_constraints: BTreeSet<String>,
     carried: Vec<CarriedConstraint>,
     /// Every column block, as `(table, column)`, whatever its flags or stage.
     declared_columns: BTreeSet<(String, String)>,
     /// The declared default of every column not switched off by a flag, at any stage (a column
     /// added by copying has none in the schema until contract).
     declared_defaults: BTreeMap<(String, String), Option<String>>,
+    /// The columns of tables absent at this stage, as `(table, column)`: what a data block that
+    /// follows such a table may name.
+    absent_table_columns: BTreeSet<(String, String)>,
     /// Every `replaces` naming a column of another table, at any stage, found before the tables
     /// are read: their old columns go at contract (whether declared or derived).
     moves: Vec<MoveDecl>,
@@ -658,6 +666,10 @@ impl Parser<'_> {
         let presence = self.features.presence(&block.body, &ctx, None)?;
         self.bind(&presence, Element::Table { table: name.clone() });
         if !self.admit(&presence, name.clone(), &block.body) {
+            // Its columns, for checking a data block that follows the table.
+            for child in block.body.blocks().filter(|b| b.identifier.as_str() == "column") {
+                self.absent_table_columns.insert((name.clone(), label(child)?));
+            }
             return Ok(());
         }
         if self.schema.tables.contains_key(&name) {
@@ -813,6 +825,7 @@ impl Parser<'_> {
                 "column" => None,
                 _ => {
                     self.constraint_names.entry(name.clone()).or_default().insert(child_name.clone());
+                    self.declared_constraints.insert(format!("{kind}.{child_name}"));
                     if !presence.present && !presence.absent_by_lifecycle {
                         None // switched off by a flag
                     } else {
@@ -1951,10 +1964,30 @@ impl Parser<'_> {
     }
 
     /// Data blocks may only use tables and columns present at this stage and with these flags;
-    /// one data block per table.
+    /// one data block per table. A data block on a table a lifecycle feature adds or removes
+    /// follows the table: while the table is absent, the block manages nothing.
     fn check_data(&mut self, sets: Vec<ruin_core::data::DataSet>) -> Result<()> {
+        // Blocks on tables absent at this stage, by table: still one per table, naming columns
+        // the table declares, so a mistake shows at every stage, not only once the table exists.
+        let mut absent: BTreeMap<String, String> = BTreeMap::new();
         for set in sets {
             let ctx = format!("data {}", set.name);
+            if self.lifecycle_absent.contains(&set.table) {
+                if let Some(other) = absent.insert(set.table.clone(), set.name.clone()) {
+                    return Err(invalid(format!(
+                        "{ctx}: table {} already has data block {other}; declare its rows in one block",
+                        set.table
+                    )));
+                }
+                let declared =
+                    |c: &String| self.absent_table_columns.contains(&(set.table.clone(), c.clone()));
+                if let Some(c) =
+                    set.key.iter().chain(set.rows.iter().flat_map(|r| r.keys())).find(|c| !declared(c))
+                {
+                    return Err(invalid(format!("{ctx}: table {} has no column {c}", set.table)));
+                }
+                continue;
+            }
             let mut columns: Vec<&String> = set.key.iter().collect();
             for row in &set.rows {
                 columns.extend(row.keys().filter(|c| !set.key.contains(c)));
@@ -1988,8 +2021,7 @@ impl Parser<'_> {
                         .collect();
                     return Err(invalid(format!(
                         "{ctx}: {what} does not exist at this lifecycle stage ({}), so its rows cannot be \
-                         written. Leave it out of the rows until the stage that has it, or put those rows in a \
-                         data block gated with `enabled`",
+                         written. Leave it out of the rows until the stage that has it",
                         features.join(", ")
                     )));
                 }
@@ -2426,13 +2458,16 @@ fn build_sync(
             )));
         }
         (SyncMode::Bidirectional, BackfillSource::Sql(expr), Some(rev)) => {
-            let reads: Vec<String> = ruin_core::views::referenced_columns(expr)
+            let reads: Vec<String> = ruin_core::views::referenced_columns_of(expr, &table.name)
                 .into_iter()
                 .filter(|c| table.columns.contains_key(c) && *c != column)
                 .collect();
             let [target] = reads.as_slice() else {
                 return Err(invalid(format!(
-                    "{cctx}: `reverse` needs a backfill that reads exactly one column (it writes that column)"
+                    "{cctx}: `reverse` needs a backfill that reads exactly one column of this table (it writes that column); \
+                     qualify the table's columns with its name ({}.<column>) and others with their own table or alias, \
+                     so a lookup's columns are not taken for this table's",
+                    table.name
                 )));
             };
             Some((target.clone(), BackfillSource::Sql(rev)))

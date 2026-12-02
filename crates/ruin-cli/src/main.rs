@@ -1525,9 +1525,17 @@ fn print_plan(plan: &Plan, dialect: &dyn Dialect) {
 /// them with the offending rows (and know when this plan fills the column first).
 fn failed_checks(db: &mut dyn Database, plan: &Plan, prechecked: bool) -> Result<Vec<String>> {
     let mut failures = Vec::new();
+    // Checks after the plan's first change describe the database the changes before them make
+    // (a transform reading a lookup table the plan creates and fills): apply runs them in place.
+    let first_change = plan
+        .logical
+        .nodes
+        .iter()
+        .position(|n| !checks_start_state(Some(&n.op), false))
+        .unwrap_or(plan.logical.nodes.len());
     for step in &plan.physical.steps {
         let op = plan.logical.nodes.get(step.node).map(|n| &n.op);
-        if !checks_start_state(op, prechecked) {
+        if step.node > first_change || !checks_start_state(op, prechecked) {
             continue;
         }
         if let StepKind::Check { expect, message } = &step.kind {
