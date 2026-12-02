@@ -639,8 +639,16 @@ impl SqliteDialect {
             let changed: Vec<String> =
                 sources.iter().map(|c| format!("NEW.{0} IS NOT OLD.{0}", q(c))).collect();
             let of: Vec<String> = sources.iter().map(|c| q(c)).collect();
+            // Not the write-back of the new column (by `_rev` or the insert trigger, which fire
+            // this one from inside): with a lossy pair (`cents / 100`) copying it forward again
+            // would clobber the new column's value. An old-version write of exactly that value
+            // is left alone too, which changes nothing it reads.
+            let echo = match &sync.reverse {
+                Some(rev) => format!(" AND NEW.{} IS NOT {}", q(&rev.column), on_new(&rev.value)?),
+                None => String::new(),
+            };
             sql.push(format!(
-                "CREATE TRIGGER {} AFTER UPDATE OF {} ON {t} WHEN ({}) AND NEW.{new} IS OLD.{new} \
+                "CREATE TRIGGER {} AFTER UPDATE OF {} ON {t} WHEN ({}) AND NEW.{new} IS OLD.{new}{echo} \
                  BEGIN UPDATE {t} SET {new} = {value} WHERE {row}; END",
                 name("_fwd"),
                 of.join(", "),
@@ -697,7 +705,7 @@ impl SqliteDialect {
             write.push_str(&format!(
                 " INSERT INTO {to} ({}) SELECT {} WHERE ({}) AND NOT EXISTS (SELECT 1 FROM {to} WHERE {});",
                 cols.iter().map(|(_, c)| q(c)).collect::<Vec<_>>().join(", "),
-                cols.iter().map(|(f, _)| format!("NEW.{}", q(f))).collect::<Vec<_>>().join(", "),
+                link.insert_values("NEW", q),
                 any.join(" OR "),
                 row("NEW")
             ));

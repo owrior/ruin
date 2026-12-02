@@ -708,8 +708,17 @@ What each stage does:
 
 - **expand:** adds the new structures. `NOT NULL` is relaxed on both columns, because old and
   new app instances are both writing. Other constraints stay enforced, and they follow their
-  columns' stage. Backfills existing rows and installs sync triggers.
-- **migrate:** a catch-up backfill.
+  columns' stage. Backfills existing rows and installs sync triggers. A column filled by
+  copying is added **without its default** (so the copy sees which rows it has not filled):
+  with sync it gets the default at contract (the triggers fill inserts that leave it out
+  meanwhile), without sync at migrate. Into a table the feature creates, it has it from the start.
+- **migrate:** without sync, a catch-up backfill (and the copy's default); with sync, nothing to
+  catch up (the triggers copied every write).
+- Insert triggers, per column pair: a value in the new column wins (mirrored back with two-way
+  sync), else the old column's value is copied; for a plain copy whose old column has no default
+  and no unique key on either, both left NULL get the new column's default in both (existing
+  rows too). A trigger cannot tell an omitted column from NULL. Validate warns when the two
+  columns' defaults differ; give them the same one where you can.
 - **contract:** checks that tightened columns have no NULLs (refusing otherwise, listing the
   rows), drops the old structures, and switches views to the new columns, keeping the views'
   output names.
@@ -784,6 +793,10 @@ table "user_profiles" {
 }
 ```
 
+- Into a child table that already exists, the copy also fills its existing rows; it inserts rows
+  with only the key and the moved columns, so ruin refuses while another column of it is NOT
+  NULL without a default, and warns that the old version's own inserts into it must upsert and
+  that rolling back leaves the rows it created.
 - A missing child row reads as NULL in every moved column: rows are copied (and created by the
   triggers) only where some moved column has a value. So the new app version inserts the parent,
   then its own child row; it should upsert child rows (`ON CONFLICT` / `ON DUPLICATE KEY`) and
@@ -791,7 +804,7 @@ table "user_profiles" {
 - expand: copy across in batches (`copy bio from users to user_profiles`), triggers on both
   tables (MySQL: on the old side only; it refuses triggers writing back, so `sync =
   "bidirectional"` is refused there with a message). Deleting a child row clears the parent's
-  copies; deleting a parent cascades. migrate: catch-up copy. contract: triggers dropped, old
+  copies; deleting a parent cascades. migrate: catch-up copy without sync only. contract: triggers dropped, old
   columns (split) or the old table (merge, `until`) dropped: `--allow-destructive=<feature>`.
 - Not supported (refused with a message): `using`/`reverse`/`carry_constraints` across tables,
   moving key columns, moving both ways at once, one pair of tables under two features. Views

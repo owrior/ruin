@@ -67,7 +67,7 @@ impl Stage {
             Stage::Off => format!("`ruin feature advance {feature}{env_flag}` starts it (expand)"),
             Stage::Expand => format!(
                 "deploy the app version that uses the new structures, then `ruin feature advance \
-                 {feature}{env_flag}` (migrate: a catch-up backfill for rows old app instances wrote since)"
+                 {feature}{env_flag}` (migrate: without sync, a catch-up backfill for rows old app instances wrote since)"
             ),
             Stage::Migrate => format!(
                 "once no old app instances remain, `ruin feature advance {feature}{env_flag} \
@@ -264,6 +264,10 @@ pub struct Backfill {
     /// (which could only overwrite a NULL the new version wrote on purpose).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub synced: bool,
+    /// What a row whose source is NULL gets: the new column's declared default, matching what
+    /// the sync trigger gives an insert leaving both columns unset (see `SyncTrigger::default`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
 }
 
 /// A column that must have no NULL rows before its feature's contract tightens it.
@@ -381,6 +385,42 @@ pub fn due_backfills<'a>(transitions: &[Transition<'_>], backfills: &'a [Backfil
             })
         })
         .collect()
+}
+
+/// Columns a lifecycle copy fills that the database holds with a default while the schema, before
+/// contract, has none: added by a ruin from before #27, which gave them their default when it
+/// added them, so the expand copy skipped every row (#21), and synced copies get no catch-up at
+/// migrate any more. One warning per column, for plans to show.
+pub fn stale_copy_defaults(
+    current: &crate::schema::Schema,
+    desired: &crate::schema::Schema,
+    backfills: &[Backfill],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for b in backfills {
+        let columns: Vec<(&str, &str)> = match &b.across {
+            Some(link) => link.columns.iter().map(|(_, to)| (link.to.as_str(), to.as_str())).collect(),
+            None => vec![(b.table.as_str(), b.column.as_str())],
+        };
+        for (table, column) in columns {
+            let now = current.tables.get(table).and_then(|t| t.columns.get(column));
+            let want = desired.tables.get(table).and_then(|t| t.columns.get(column));
+            if let (Some(now), Some(want)) = (now, want)
+                && now.default.is_some()
+                && want.default.is_none()
+            {
+                out.push(format!(
+                    "{table}.{column} has default {} in the database while {} copies into it: an older ruin added it \
+                     with its default, which filled the rows the copy was to fill, so their values may never have been \
+                     copied. Compare it with its source and fix the rows still holding the default before contract \
+                     (the plan drops the default until then)",
+                    now.default.as_deref().unwrap_or_default(),
+                    b.feature
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Checks to run when features move into `contract`, or roll back to `off`: every column the
@@ -684,6 +724,7 @@ mod tests {
             batch_size: None,
             across: None,
             synced: false,
+            default: None,
         };
         let backfills = [fill.clone()];
         let start = [Transition { feature: "f", from: Stage::Off, to: Stage::Expand }];

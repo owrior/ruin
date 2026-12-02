@@ -89,8 +89,8 @@ The schema files describe the final shape. ruin derives the shape for each stage
 | Stage    | Old column | New column | Constraints | Runs |
 |----------|------------|------------|-------------|------|
 | off      | as declared | absent | old only | none |
-| expand   | `NOT NULL` relaxed | present, `NOT NULL` relaxed | old and new, enforced | backfill (fills existing rows) |
-| migrate  | same as expand | same as expand | same as expand | backfill again (catches up) |
+| expand   | `NOT NULL` relaxed | present, `NOT NULL` relaxed, no default (a copied column) | old and new, enforced | backfill (fills existing rows) |
+| migrate  | same as expand | same as expand (without sync: its default) | same as expand | without sync: backfill again (catches up) |
 | contract | removed | as declared (tightened) | new only | none |
 
 ### Why only `NOT NULL` is relaxed
@@ -209,10 +209,13 @@ a default on either column defeated them: adding the new column with its default
 existing row, so the backfill (`WHERE new IS NULL`) copied nothing and contract dropped the
 original; insert triggers (`coalesce`, `WHEN new IS NULL`) left a defaulted side alone. Now:
 
-- **The new column is added without its default until contract.** At expand and migrate a
-  column with `from { backfill = ... }` or `replaces` has no default, so existing rows are NULL
-  there until copied and an old-version insert leaves it NULL; the diff to the contract shape
-  sets the default (`SET DEFAULT`, a rebuild on SQLite). The old column keeps its default: the
+- **The new column is added without its default while the copy runs**, so existing rows are
+  NULL there until copied and an old-version insert leaves it NULL. With sync, until contract:
+  the triggers fill inserts that leave it out meanwhile. Without sync (and for a move synced one
+  way, whose new side has no trigger), until migrate: the diff sets it after the catch-up copy,
+  so the new version's inserts get it from then on (the review of #46 found the
+  until-contract version left them NULL for good). A table the feature creates has no rows for a
+  default to mask, so its columns keep theirs throughout. The old column keeps its default: the
   old version may rely on it.
 - **Insert triggers apply one rule per column pair**, instead of filling whichever side is NULL:
   1. The new column has a value: the new version wrote it (the old one never does, and it has
@@ -221,9 +224,12 @@ original; insert triggers (`coalesce`, `WHEN new IS NULL`) left a defaulted side
   2. Otherwise the old column's value is copied to the new one.
   3. If that leaves the new column NULL (both unset) and it declares a default, the default is
      applied, and with two-way sync reversed into the old column, so the row reads the same
-     either way and at contract. Only where the old column has no default of its own: a NULL
-     in a column with a default was written on purpose (an insert leaving it out gets the
-     default), so it is copied as NULL.
+     either way and at contract. Only for a plain copy (with a transform a NULL result need not
+     mean a NULL source), whose old column has no default of its own (a NULL in one with a
+     default was written on purpose: an insert leaving it out gets the default), and where no
+     unique key covers either column (every such row would get the same value, and a write the
+     old version could always make would start failing). The backfill gives existing rows whose
+     old column is NULL the same default, so a row reads the same whenever it was written.
   Update triggers are unchanged: they carry a changed side over, whatever was there.
 - **A trigger cannot tell an explicit NULL from an omitted column.** The new column has no
   default yet, so a NULL in it may be the old version leaving it out or the new version writing
@@ -239,9 +245,15 @@ original; insert triggers (`coalesce`, `WHEN new IS NULL`) left a defaulted side
   omitted the new one" look the same to the trigger, and the new version's insert gets the old
   default copied. `ruin validate` and plans warn about such pairs (plain copies and moved
   columns; with `using` the values differ by design).
-- **Backfills copy stored values as they are**: a stored NULL is a value, not an omission, so the
-  backfill does not apply the default (rows whose source is NULL stay NULL, and a `NOT NULL`
-  target stops at contract's verification, as before).
+- **SQLite's forward trigger skips the reverse's own write.** Its triggers update the row after
+  the fact, so the reverse filling the old column fired the forward trigger, which copied it
+  back over the new column: with a lossy pair (`cents` from `price * 100`, reverse
+  `cents / 100`) every new-version write of `cents` was clobbered. The forward trigger now skips
+  an old value equal to the reverse of the new one (an old-version write of exactly that value
+  changes nothing it reads).
+- **Databases already at expand or migrate under an older ruin** hold the new column with its
+  default, which filled the rows the copy was to fill. Plans warn about such columns (compare
+  them with their source before contract); the plan drops the default until then.
 - **No catch-up at migrate for synced columns.** With a sync trigger every write after expand is
   already copied (the expand backfill runs after the triggers exist), and the catch-up could
   only do harm: it would overwrite a NULL the new version wrote on purpose with the old value.

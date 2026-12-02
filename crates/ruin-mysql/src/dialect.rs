@@ -377,9 +377,11 @@ impl SqlWriter for MysqlDialect {
         let sets: Vec<String> = link
             .columns
             .iter()
-            .map(|(f, t)| {
+            .enumerate()
+            .map(|(i, (f, t))| {
+                let or = link.default_of(i).map(|d| format!(", {d}")).unwrap_or_default();
                 format!(
-                    "{to}.{0} = coalesce({to}.{0}, (SELECT _s.{1} FROM {from} AS _s WHERE {matching}))",
+                    "{to}.{0} = coalesce({to}.{0}, (SELECT _s.{1} FROM {from} AS _s WHERE {matching}){or})",
                     q(t),
                     q(f)
                 )
@@ -1260,7 +1262,7 @@ impl MysqlDialect {
                  {first_key} = {first_key}; END IF;",
                 any.join(" OR "),
                 cols.iter().map(|(_, c)| q(c)).collect::<Vec<_>>().join(", "),
-                cols.iter().map(|(f, _)| format!("NEW.{}", q(f))).collect::<Vec<_>>().join(", "),
+                link.insert_values("NEW", q),
             ));
         }
         let unchanged: Vec<String> =

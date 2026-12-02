@@ -107,7 +107,7 @@ design note and the skill say so.
 |---|---|---|---|---|
 | off | as declared | absent (the child table too, with a table-level `from`) | | |
 | expand | `NOT NULL` relaxed | present, relaxed | copied across in batches | in place |
-| migrate | as expand | as expand | copied again (catch-up) | in place |
+| migrate | as expand | as expand | copied again without sync (catch-up) | in place |
 | contract | dropped (merge: the `until` table) | tightened (after `VerifyFilled`) | | dropped |
 
 Rolling back expand -> off drops the new column (or table); with two-way sync the old columns
@@ -128,9 +128,13 @@ column is copied on its own, into rows where it is NULL and the source has a val
   were *all* NULL were filled); MySQL `UPDATE ... WHERE ... LIMIT n` (the subqueries read the
   other table, which MySQL allows).
 
-As for column copies, the new column is added without its default until contract (so existing
-rows are NULL there until copied), a value already in the new column is kept, and with sync
-there is no catch-up copy at migrate (see
+As for column copies, the new column is added without its default while the copy runs (so
+existing rows are NULL there until copied): until contract with two-way sync, until migrate
+otherwise (the new side has no trigger to fill its inserts), and not at all into a table the
+feature creates. A value already in the new copy is kept; where both copies are NULL and both
+rows exist, the copy gives the new column's default, as the triggers do (only where the old
+column has no default and no unique key covers either column). With sync there is no catch-up
+copy at migrate (see
 [defaults](expand-migrate-contract.md#defaults-and-what-an-insert-trigger-does)). Plans warn
 when the old column has a default the new one does not share.
 
@@ -210,3 +214,8 @@ source table's block (declared ones too, with the constraints on them) and an `u
 - During expand and migrate, a row inserted on the new side whose counterpart is missing (a
   merge's parent row with no child row) gets NULL rather than the new column's default; the
   default applies from contract.
+- A split into a table that already has rows (#24): the copy and the triggers insert rows with
+  only the key and the moved columns. Refused while another column of the child is NOT NULL
+  without a default (the insert would fail); warned about otherwise, since the old version's own
+  inserts into the child can then conflict with a row the trigger made (it must upsert), and
+  rolling back to off keeps the rows they inserted (the moved columns go).

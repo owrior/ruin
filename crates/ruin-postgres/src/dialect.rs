@@ -255,7 +255,7 @@ impl PostgresDialect {
                 "IF NOT FOUND AND ({}) THEN\n      INSERT INTO {to} ({}) VALUES ({}) ON CONFLICT DO NOTHING;\n    END IF;",
                 any.join(" OR "),
                 cols.iter().map(|(_, t)| q(t)).collect::<Vec<_>>().join(", "),
-                cols.iter().map(|(f, _)| format!("NEW.{}", q(f))).collect::<Vec<_>>().join(", ")
+                link.insert_values("NEW", q)
             );
             on_insert.push(insert.clone());
             on_update.push(insert);

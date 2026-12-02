@@ -220,13 +220,19 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   sync triggers copy only into a NULL side, so a default on either column defeats them too.
 - **Without the simulator**: renaming a column that has a default is common, and nothing fails
   until someone reads the values after contract.
-- **Fix** (#27): the new column is added without its default until contract, insert triggers
-  apply explicit per-pair rules instead of filling a NULL side, `CopyAcross` copies column by
-  column (and fills a split's existing child rows, #24), and synced copies have no catch-up at
-  migrate. See [the design note](design/expand-migrate-contract.md#defaults-and-what-an-insert-trigger-does).
-  Tests: `replaces_with_default_keeps_values`, `insert_without_either_column_gets_the_default`,
-  `table_split_into_existing_table` and others, every engine. The simulator now picks columns
-  with a default (except unique ones, see #16).
+- **Fix** (#27, for new migrations): the new column is added without its default while the copy
+  runs (until contract with sync, until migrate without), insert triggers apply explicit
+  per-pair rules instead of filling a NULL side, `CopyAcross` copies column by column (and fills
+  a split's existing child rows, #24), and synced copies have no catch-up at migrate. See
+  [the design note](design/expand-migrate-contract.md#defaults-and-what-an-insert-trigger-does).
+  Tests: `replaces_with_default_keeps_values`, `default_for_both_unset_agrees`,
+  `unsynced_copy_gets_its_default_at_migrate`, `table_split_into_existing_table` and others,
+  every engine. The simulator now picks columns with a default (except unique ones, see #16)
+  in the cases it models: both columns with the same default, two-way sync (forward on MySQL
+  splits).
+- **Not repaired**: a database already at expand or migrate under an older ruin keeps the rows
+  the default filled; plans now warn about such columns, and the user has to compare and fix
+  them before contract.
 
 ### 13. `feature finish` kept indexes on the removed column
 
@@ -287,12 +293,14 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   default, reversed into the old one") treated the old version's explicit NULL as unset and gave
   both columns the default, so the second such insert broke the unique constraint: a write the
   old version had always been able to make started failing at expand.
-- **Fix**: the default applies only where the old column has no default of its own: in a column
-  with a default, NULL is never what an insert leaving it out gets, so it was written on
-  purpose. What remains is inherent and documented: a new-version insert writing NULL into the
-  new column gets the old column's value copied (its default, if the insert left the old column
-  out), which a unique key can reject; the simulator leaves unique columns with a default out
-  of `replaces`.
+- **Fix**: the default applies only to plain copies whose old column has no default of its own
+  (in a column with a default, NULL is never what an insert leaving it out gets, so it was
+  written on purpose) and where no unique key covers either column (the review of #46 showed the
+  same failure with an old column without a default); the backfill gives existing rows the same
+  default, so trigger and copy agree. What remains is inherent and documented: a new-version
+  insert writing NULL into the new column gets the old column's value copied (its default, if
+  the insert left the old column out), which a unique key can reject; the simulator leaves
+  unique columns with a default out of `replaces`. Test: `default_for_both_unset_agrees`.
 - **Without the simulator**: the rule came from the design review; a unique column with a
   default and NULL inserts is rare enough that it would have surfaced in production, as
   failed writes mid-migration.

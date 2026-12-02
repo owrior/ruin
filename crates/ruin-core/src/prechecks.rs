@@ -1075,6 +1075,7 @@ mod tests {
                 source: crate::lifecycle::BackfillSource::Sql("'x'".into()),
                 key: vec!["id".into()],
                 batch_size: 100,
+                default: None,
             },
             LogicalOp::VerifyFilled { table: "users".into(), column: "mail".into() },
             LogicalOp::AlterColumn {

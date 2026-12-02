@@ -271,6 +271,7 @@ pub fn plan(
                 source: b.source.clone(),
                 key: key_of(&b.table),
                 batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
+                default: b.default.clone(),
             },
         }))
         .nodes,

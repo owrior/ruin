@@ -226,6 +226,17 @@ impl TableLink {
     pub fn default_of(&self, i: usize) -> Option<&str> {
         self.defaults.get(i).and_then(Option::as_deref)
     }
+
+    /// The values a trigger inserts into a missing `to` row from record `rec` (`NEW`): the key,
+    /// then each moved column, with its default where it has one and the value is NULL.
+    pub fn insert_values(&self, rec: &str, quote: impl Fn(&str) -> String) -> String {
+        let key = self.key.iter().map(|(f, _)| format!("{rec}.{}", quote(f)));
+        let cols = self.columns.iter().enumerate().map(|(i, (f, _))| match self.default_of(i) {
+            Some(d) => format!("coalesce({rec}.{}, {d})", quote(f)),
+            None => format!("{rec}.{}", quote(f)),
+        });
+        key.chain(cols).collect::<Vec<_>>().join(", ")
+    }
 }
 
 /// What a value-translating sync trigger does: on insert and update, a value of the column
