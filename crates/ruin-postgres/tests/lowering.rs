@@ -265,3 +265,25 @@ virtual_table "notes" {
         ruin_core::validate::validate_for(&schema, &ruin_postgres::PostgresDialect::default()).unwrap_err();
     assert!(err.to_string().contains("postgres has no virtual tables"), "{err}");
 }
+
+/// A generated column replaced under a unique constraint: the unique is dropped and added back
+/// under the same name, so the plan keeps its transaction whole (`KeepTransactionsWhole`). It is
+/// an in-transaction `ADD CONSTRAINT`, not a concurrent build that would commit on its own and
+/// could leave the column without its unique.
+#[test]
+fn generated_unique_precheck() {
+    run("generated_unique_precheck");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generated_unique_precheck");
+    let from = ruin_hcl::parse_path(&dir.join("from.hcl")).unwrap();
+    let to = ruin_hcl::parse_path(&dir.join("to.hcl")).unwrap();
+    let plan = plan(&from, &to, &PostgresDialect::default(), &PlanOptions::default()).unwrap();
+    let add: Vec<_> = plan
+        .physical
+        .steps
+        .iter()
+        .filter(|st| st.sql.contains("ADD CONSTRAINT \"people_handle_key\" UNIQUE"))
+        .collect();
+    assert_eq!(add.len(), 1, "{}", plan.physical.to_sql());
+    assert!(add[0].transactional, "{}", plan.physical.to_sql());
+    assert!(!plan.physical.to_sql().contains("CONCURRENTLY"), "{}", plan.physical.to_sql());
+}
