@@ -209,8 +209,8 @@ Enforcing early on Postgres is a possible later refinement.
 ## Views switch automatically
 
 > A redesign is proposed in [view switching](view-switching.md) (#36): views in final shape,
-> derived earlier shapes for `using` and cross-table moves, a `before` override, `SELECT *`
-> expansion and `CREATE OR REPLACE VIEW`. This section describes current behaviour.
+> derived earlier shapes for `using` and cross-table moves, a `before` override, switching
+> after the backfill and `CREATE OR REPLACE VIEW`. This section describes current behaviour.
 
 A view may be written against either column of a column-copy pair (`backfill = column.email`,
 with `email` marked `until`). ruin rewrites it to read whichever column exists at each stage,

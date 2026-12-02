@@ -5,6 +5,11 @@ review: nothing here is built yet. Where it describes current behaviour, it says
 it relies on was checked on Postgres 17, MySQL 8.4 and SQLite 3.53 (see
 [Verification](#verification)).
 
+Revised after the first review. The changes: the `SELECT *` claim is corrected and the
+options are put to the owner, the merge and split derivations are fixed, there are new rules
+for ordering against drops (contract and rollback), read-only derived columns, collations,
+`validate` with several features in flight, and views over views, and the work is sliced.
+
 ## The problem today
 
 A view that reads a column which a lifecycle feature changes gets one of three treatments.
@@ -61,13 +66,16 @@ absent at the current stage, `R` is replaced with:
 | Plain copy (`email` → `email_address`) | `t.email AS email_address` | `t.email_address AS email` |
 | `replaces { using = U, reverse = V }` | `CAST((U over t) AS <new type>) AS new` | `CAST((V over t) AS <old type>) AS old` |
 | `replaces { using = U }` with no `reverse` | `CAST((U over t) AS <new type>) AS new` | Error: there is nothing to derive the old value from. The message names the three fixes: final shape, `reverse`, or `before`. |
-| Split: `users.bio` → `user_profiles.bio`, referenced from `users` | (see [Cross-table](#cross-table)) | `(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = t.id) AS bio` |
-| Merge: `user_profiles.bio` → `users.bio`, referenced from `user_profiles` (which stays) | `(SELECT _m.bio FROM users _m WHERE _m.id = t.user_id) AS bio` | (see [Cross-table](#cross-table)) |
+| Split: `users.bio` → `user_profiles.bio` | A view over `user_profiles` (`t`), when the child already exists before expand (#24, PR #46): `(SELECT _m.bio FROM users _m WHERE _m.id = t.user_id) AS bio`. A view joining the child: see [Cross-table](#cross-table). | A view over `users` (`t`): `(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = t.id) AS bio` |
+| Merge: `user_profiles.bio` → `users.bio` | A view over `users` (`t`): `(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = t.id) AS bio` | A view over `user_profiles` (`t`), if the child stays: `(SELECT _m.bio FROM users _m WHERE _m.id = t.user_id) AS bio`. If the child goes at contract, it can't be derived. |
 
-- "`U` over `t`" is the `using` expression with its column references qualified by the view's
-  alias for that table. The pieces already exist: `qualify_columns` and `unqualify_table` in
-  `views.rs`. A table read twice (a self-join) is handled per reference, since each reference
-  resolves through its own qualifier.
+- "`U` over `t`" is the `using` expression with each column reference *of the row* qualified by
+  the view's alias for that table. Today's `qualify_columns` can't do this: it rewrites every
+  identifier, including the columns of a lookup subquery inside `using` (`(SELECT s.code FROM
+  statuses s WHERE s.id = status_id)`). It needs the scope-aware resolver (`row_columns`)
+  proposed in [multi-column replaces](multi-column-replaces.md) (#38). **That resolver ships
+  first.** It also fixes the same bug in today's trigger bodies. A table read twice (a
+  self-join) is handled per reference, since each reference resolves through its own qualifier.
 - The `AS name` alias is added only where the reference is a bare select item, as
   `swap_columns` does today. In `WHERE`, `ORDER BY`, `JOIN ... ON` and nested expressions, the
   expression goes in as it is (in parentheses).
@@ -77,13 +85,19 @@ absent at the current stage, `R` is replaced with:
   cast keeps types identical across stages, so the switch can always replace the view in place.
   A plain column copy gets no cast when the two declared types are equal. A scalar subquery keeps
   the column's typmod (verified), so it needs no cast either.
+- **Collations count too.** Postgres refuses `OR REPLACE` when a column's collation changes
+  (verified: `cannot change collation of view column "name" from "default" to "C"`). `CAST`
+  keeps its input's implicit collation, so when the stand-in's collation differs from the
+  declared column's, the derived expression gets an explicit `COLLATE`.
 - Derivations always need `using`, never `reverse`. So the case that is an error today (a
   `using` transform with no `reverse`) works once the view is written in final shape. That is the
   main practical argument for the rule.
 
 ### Cross-table
 
-**The correlated subquery.** In the table above, `_m` is a fresh alias, and the key pairs come
+**The correlated subquery.** The subquery always reads the table that has the column at that
+stage. Which direction the key goes (`_m.user_id = t.id` or `_m.id = t.user_id`) follows from
+which side `t` is. In the table above, `_m` is a fresh alias, and the key pairs come
 from the one-to-one foreign key that the move already requires. That key is the child's whole
 primary key, referencing the parent's whole primary key, so the subquery returns at most one
 row. This answers the objection in `table-split-merge.md` that a join "changes the query's
@@ -100,8 +114,8 @@ subquery safe.
 SELECT u.id, p.bio FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id
 ```
 
-Before expand, `user_profiles` may not exist at all (a table-level `from`), so there is nothing
-to substitute into. ruin can derive this one narrow form: **a `LEFT JOIN` of the move's other
+With a new child table (a table-level `from`), `user_profiles` doesn't exist before expand, so
+there is nothing to substitute into. ruin can derive this one narrow form: **a `LEFT JOIN` of the move's other
 table, on exactly the move's key, read only for moved columns**. For earlier stages it drops the
 join and reads `u.bio`. Under the one-to-one key a `LEFT JOIN` keeps every outer row and adds
 none, so dropping it is exact. An inner join is not equivalent (users without a profile row
@@ -117,9 +131,23 @@ would vanish), and neither is a join on anything else. Anything outside the narr
 
 **Plans show the derived SQL.** Every view whose SQL differs from its file text at the planned
 stage gets a line in the plan explanation, giving the derived SQL and the reason, for example
-`users.email_address is absent at off; reads users.email`. `ruin validate` derives each view at
-each stage of each feature and runs `unknown_columns` on the result, so derivation failures show
-up there and not at apply.
+`users.email_address is absent at off; reads users.email`.
+
+### `validate`
+
+`ruin validate` derives each view at each stage of each feature and runs `unknown_columns` on the
+result, so derivation failures show up there and not at apply.
+
+- **Several features in flight:** each feature's stages are derived with every other feature
+  held at its recorded stage, or at its target stage when the run targets one (`-F`, the
+  environment file). It is not the cross product of all stages: those combinations can't occur
+  in one environment.
+- **Views over views.** A view that another view reads must keep the output columns its
+  dependents use, at every stage. Switches keep them by construction. A `before` override, or any
+  view change on MySQL (where `OR REPLACE` accepts anything), may not. Postgres refuses such a
+  change. MySQL accepts it, and the dependent view then fails on every read (`ERROR 1356`). So
+  `validate` checks each dependent view against its dependency's derived output columns at
+  every stage.
 
 ## The `before` override
 
@@ -175,7 +203,48 @@ column is complete:
   backfill. So the view waits until then. Before that it is stale for new-app writes, and that is
   unavoidable without sync. Plans say so.
 
+### Ordering against column drops, both ways
+
+A view must stop reading a column before that column is dropped. Postgres refuses `DROP COLUMN`
+while a view depends on it. MySQL lets the drop through, and the view then fails on every read
+(`ERROR 1356`). Both were verified with `SELECT *` views (see [Verification](#verification)).
+So:
+
+- **Contract:** old-form views are replaced with their derived form (reading the new column)
+  *before* the old column is dropped.
+- **Rollback to off:** final-shape views are replaced with their derived form (reading the old
+  column) *before* the new column or table is dropped. With `sync = "none"` the old column
+  doesn't hold what the new app wrote, so the view reads stale values after rollback. The plan
+  says so, as it already does for the data itself.
+- **Expand:** the switch to final shape goes *after* the backfill (above). That only moves it
+  later, past a column that was added in the same plan, so it doesn't conflict with the two
+  rules above.
+
+The optimizer gets these as dependencies: `ReplaceView` (to derived) before `DropColumn` /
+`DropTable` of a column it stops reading, and `ReplaceView` (to final) after the feature's
+`Backfill` / `CopyAcross`. They don't conflict, because a single plan never both drops a column
+and backfills the same feature.
+
+### Derived columns are read-only
+
+A derived column can't be written through the view (verified):
+
+- **Postgres:** a column that is a `CAST` with a real type change (including a typmod-only one),
+  a `COALESCE` or a subquery is read-only: `cannot update column "p" of view "vw"`. The other
+  columns stay updatable. A cast to the column's own type is removed by the parser, so the column
+  stays updatable.
+- **MySQL:** a subquery in the select list makes **the whole view** non-updatable: `ERROR 1288:
+  The target table v of the UPDATE is not updatable`. `information_schema.VIEWS.IS_UPDATABLE`
+  still says `YES`, so it can't be used to detect this.
+- **SQLite:** views are never updatable.
+
+An app that writes through a view would start failing at the stage where the view is derived. At
+minimum, plans and `validate` warn whenever a derivation makes an updatable view, or one of its
+columns, read-only. Whether to refuse instead is a question for the owner (below).
+
 ## `SELECT *`
+
+**Revised after review: the original proposal didn't hold, and this is now an owner decision.**
 
 The engines don't agree on what `*` in a view means (verified):
 
@@ -190,22 +259,47 @@ The engines don't agree on what `*` in a view means (verified):
 Today ruin warns. The issue offers two options: an error with an opt-out, or expanding `*` to an
 explicit list that stays stable until contract.
 
-**Proposal: expand.** While a lifecycle feature touches a table that a view reads with `*` or
-`t.*`, ruin expands the wildcard to that table's **final-shape columns**: the columns present
-after contract, in declaration order. It then derives the earlier stages like any explicit list.
-This is the one rule applied to `*`: the files describe the final shape, so `*` means the final
-columns. The output is stable at every stage and on every engine, SQLite included.
+The first version of this doc proposed expanding `*` to the final-shape columns in declaration
+order, and claimed that at contract the user's `*` "equals the final list". **That is false.**
+`*` follows the table's *physical* column order. `ADD COLUMN` appends, and ruin never reorders.
+So after a rename, the physical order differs from the declared order:
 
-- At contract, and once the feature is finished, ruin emits the user's `*` text unchanged. It
-  equals the final list, so there is no plan change after `finish` and no rewrite by `finish`.
-- An error with an opt-out was rejected. It would force the user to type the same list by hand,
-  and the opt-out would bring back the stage-dependent output the error exists to prevent.
-- Plans show the expanded SQL, as for any derived view.
+- **Postgres** (verified): `CREATE OR REPLACE VIEW vs AS SELECT *` over a table that went
+  `id, email` → `id, email, name, email_address` → `id, name, email_address` fails with
+  `cannot change name of view column "email_address" to "name"`, when the view had been
+  expanded in declared order (`id, email_address, name`).
+- **SQLite**: the physical order after the same add and drop is `id, name, email_address`.
+  #46's SQLite contract rebuild may reorder again.
+- **MySQL** (verified): `OR REPLACE` accepts it and reorders the output silently
+  (`id, name, email_address`).
+
+The options for the owner:
+
+1. **Expand in physical order.** Compute each engine's physical order per stage: the introspected
+   live order, minus dropped columns, plus appended ones, accounting for SQLite rebuilds. Exact,
+   but engine-specific, and it couples view derivation to how each table is altered.
+2. **Expand in declared order, and drop and recreate at contract**, with a plan note that the
+   view's column order changes. Simple, but the view's readers see a reorder at contract, and
+   Postgres loses dependent views and grants (ruin restores them).
+3. **Keep the warning, or make it an error, and leave `*` expansion out of the first slice.**
+
+**Recommendation: 3 for the first slice**, as an error with a fix-it that prints the explicit
+column list. Revisit 1 once a user needs it. Whatever is chosen, `finish` never rewrites a `*`
+view.
 
 ## `CREATE OR REPLACE VIEW`
 
-Switching only ever replaces a column reference with an expression of the same name and type, so
-the view's output columns don't change. Each engine handles that as follows:
+Switching only ever replaces a column reference with an expression of the same name, type and
+collation, so the view's output columns don't change. One rule, shared with
+[table-level `replaces`](table-replaces.md) (#41):
+
+- **Existing columns unchanged (names, types and collations, in order), with any new columns
+  appended at the end:** `ReplaceView`, which is `CREATE OR REPLACE VIEW`.
+- **Anything else:** drop and create, restoring dependent views and grants, as today.
+- MySQL accepts any change through `OR REPLACE`, so there every view change is a `ReplaceView`.
+  `validate` covers the dependent views (see [`validate`](#validate)).
+
+Each engine handles that as follows:
 
 | Engine | Proposal | Why |
 |---|---|---|
@@ -213,11 +307,14 @@ the view's output columns don't change. Each engine handles that as follows:
 | MySQL | `CREATE OR REPLACE VIEW` for **every** view change. | MySQL allows renamed, retyped and added columns. It is atomic DDL. Drop and create is two auto-committed statements, so readers saw the view missing (1039 errors in the test below). Grants are kept either way (MySQL keys privileges by name). |
 | SQLite | Drop and create, as today. | There is no `OR REPLACE` ("near "OR": syntax error"). The plan runs in one transaction, so readers never see the gap. |
 
-On Postgres this needs a dialect method, `replace_view`, and a `LogicalOp::ReplaceView`. The
-planner emits `ReplaceView` only when it can tell the output columns are unchanged, which a
-switch guarantees by construction. For any other change on Postgres it keeps drop and create.
-Grants handling (`roles.rs`, `dropped`) must not count a `ReplaceView` as a drop, since the
-grants stay.
+This needs a dialect method, `replace_view` (Postgres and MySQL), and a `LogicalOp::ReplaceView`.
+On Postgres the planner emits `ReplaceView` only when the rule above holds:
+
+- A switch guarantees it by construction.
+- #41's compatibility view only gains columns, which also satisfies it.
+- Anything else on Postgres keeps drop and create.
+
+Grants handling (`roles.rs`, `dropped`) treats `ReplaceView` as a non-drop, since grants stay.
 
 ## `feature finish`
 
@@ -225,16 +322,16 @@ grants stay.
 |---|---|
 | Final shape (derived at earlier stages) | Nothing. |
 | Has `before { feature = <this> }` | Deletes the `before` block. Leaves `sql` alone. |
-| `SELECT *`, expanded during the feature | Nothing. |
+| `SELECT *` | Nothing (see [`SELECT *`](#select-) for what happens during the feature). |
 | Old form, plain copy or `reverse` | Writes the contract SQL into the file, as today, and reports it. |
 | Old form, cross-table | Writes the subquery form, and suggests rewriting it as a `LEFT JOIN`. |
 | Two same-named blocks (deprecated) | Deletes the `until` block and the other block's `from`, as today. |
 
-For old-form views, the rewrite should splice the new text into the original at the spans of the
-replaced identifiers, rather than re-rendering the whole statement. sqlparser 0.63 (the version
-in `Cargo.lock`) carries source spans on identifiers, so formatting and comments outside the
-changed references would survive. This hasn't been prototyped. If spans prove unreliable,
-fall back to re-rendering as today. Plans and `validate` also show a note for old-form views
+For old-form views, `finish` re-renders the statement as today. A later step could splice the new
+text into the original at the spans of the replaced identifiers instead (deferred; see
+[Slices](#slices)). sqlparser 0.63 (the version in `Cargo.lock`) carries source spans on
+identifiers, so formatting and comments outside the changed references would survive. This
+hasn't been prototyped. Plans and `validate` also show a note for old-form views
 (`view user_emails is written against users.email; finish will rewrite it. Write it against
 email_address to keep it as written`).
 
@@ -254,8 +351,9 @@ next lifecycle item after this one. Leave full versioned schemas optional.
   (`INSERT`, `UPDATE` and `DELETE` through it were verified). SQLite views can never be written
   ("cannot modify clients because it is a view"), so there it needs `INSTEAD OF` triggers, which
   ruin doesn't generate yet (its sync triggers are `AFTER` triggers).
-- It reuses this design: the compatibility view is a derived view, with `CREATE OR REPLACE` and
-  `before` semantics.
+- It reuses this design's `ReplaceView` rule (append-only → `CREATE OR REPLACE`). The
+  compatibility view is generated, and never appears in the files, so `before` doesn't apply to
+  it. [Table-level `replaces`](table-replaces.md) (#41) has the details.
 - Full versioned schemas depend on `search_path`, which only Postgres has. They also change how
   apps connect, which is a bigger ask than anything else in ruin. Leave them optional until
   someone asks.
@@ -281,40 +379,58 @@ The scripts were throwaway and aren't committed.
 | `SELECT *`, then add a column | The view keeps the old columns. | The view keeps the old columns. | The view gains the column. |
 | `SELECT *`, then drop a column the view reads | Refused: `view vs depends on column b` | Allowed. The view then fails with `ERROR 1356`. | (not relevant) |
 | Writing through a simple view of a renamed table (for E5) | `INSERT`/`UPDATE`/`DELETE` work | `INSERT`/`UPDATE`/`DELETE` work | `cannot modify clients because it is a view` |
-| Updating a scalar-subquery column through the view | `cannot update column "bio" of view` (the other columns stay updatable) | (not tested) | (views are read-only) |
+| Updating a scalar-subquery column through the view | `cannot update column "bio" of view` (the other columns stay updatable) | `ERROR 1288`: the whole view isn't updatable, although `IS_UPDATABLE` says `YES` | (views are read-only) |
+| Updating a `CAST` column with a real type change (`numeric` → `numeric(10,2)`, `varchar(50)` → `text`) | `cannot update column "p" of view` (a cast to the column's own type is removed by the parser, so stays updatable) | (not tested) | (views are read-only) |
+| `OR REPLACE` with a changed collation | `cannot change collation of view column` | (not tested) | (n/a) |
+| `OR REPLACE` over `SELECT *` after an add and a drop changed the physical order | `cannot change name of view column "email_address" to "name"` | Accepted, output reordered | (physical order `id, name, email_address`) |
 
 A performance note follows from this. The subquery form is fine for lookups by key, but slow
 for filtering on the moved column, on Postgres and MySQL. It is meant for derived stages, which
 are transitional. That is another reason `finish` should suggest the `LEFT JOIN` for old-form
 cross-table views instead of leaving the subquery in place for good.
 
-## Implementation sketch
+## Slices
 
 This is for sizing; it isn't part of this PR.
 
-1. `views.rs`: change `ColumnSwap.new: Option<String>` to a stand-in that is a column, an
-   expression with a type, or a keyed subquery. The swapper parses the stand-in, qualifies it
-   with the reference's alias, wraps it in `CAST(...)` and `Expr::Nested`, and keeps the output
-   alias as now. Add `LEFT JOIN` removal for the narrow cross-table form, and `*` expansion
-   against a column list.
-2. `ruin-hcl` `switch_views`: build stand-ins from column copies, `using`/`reverse` and moves,
-   for each stage, in the final-shape direction first. Parse `before`. Warn about same-named
-   blocks.
-3. Core: `LogicalOp::ReplaceView` and `Dialect::replace_view` (Postgres and MySQL), with
-   ordering after the feature's backfill or copy. The diff uses `ReplaceView` for a switch, and
-   for every change on MySQL. Grants treat it as a non-drop.
-4. `edit.rs`: delete `before` blocks, and rewrite old-form views by splicing at spans.
-5. Tests: unit tests for each stand-in kind. Live tests per engine for the in-place switch.
-   On MySQL, a reader-during-switch test like the one above.
+**Prerequisite:** the scope-aware column resolver from #38 (`row_columns`, scope-aware
+`qualify_columns` / `unqualify_table`).
 
-## Open questions
+**Slice 1.**
 
-- Two features in flight that both touch one view. Derivations compose (substitute for each
-  absent column). A `before` block names one feature, though. Should a second feature touching a
-  view that has `before` be refused?
-- Should `before` accept a stage other than contract in practice? Allowing it costs nothing,
-  but it's hard to think of a case that needs it.
-- Is the narrow `LEFT JOIN` derivation worth building, or should every final-shape cross-table
-  view use `before`? It covers the pattern the split design tells the new app to use.
-- How long should the two same-named blocks stay deprecated before they become an error:
-  one release, or until the next breaking release?
+1. **Switch after the backfill.** This is a bug fix and stands alone. It needs `ReplaceView` and
+   `Dialect::replace_view` (Postgres and MySQL). The op is ordered after the feature's `Backfill`
+   / `CopyAcross`, and before drops on contract and rollback. Grants treat it as a non-drop.
+2. **The `ReplaceView` rule**: existing columns unchanged plus appended → `OR REPLACE`. On MySQL,
+   every view change. Otherwise drop and create.
+3. **`using` derivation with `CAST`/`COLLATE`**, in `views.rs`. `ColumnSwap.new: Option<String>`
+   becomes a stand-in that is a column or a typed expression.
+4. **`validate`**: the multi-feature rule, views over views, and read-only warnings.
+5. **`SELECT *`**: per the owner's answer. The recommendation is an error with a fix-it.
+
+**Phase 2.**
+
+1. `before`, deprecating the same-named blocks, and deleting `before` in `finish`.
+2. The cross-table correlated subquery stand-in, both directions.
+
+**Deferred or cut:** the narrow `LEFT JOIN` derivation, span-splicing in `finish` (re-rendering
+stays as today), and `*` expansion.
+
+Tests for each slice: unit tests for each stand-in kind, and live tests per engine for the
+in-place switch and for the ordering against drops (contract and rollback). On MySQL, add a
+reader-during-switch test like the one in [Verification](#verification).
+
+## Questions for the owner
+
+- **`SELECT *`:** option 1 (physical order), 2 (declared order, drop and create at contract) or
+  3 (an error, and no expansion in slice 1)? The recommendation is 3.
+- **`LEFT JOIN` derivation:** build the narrow form, or always require `before` for final-shape
+  views that join the other table? The recommendation is to defer it.
+- **Read-only views:** when a derivation makes an updatable view (or a column of one) read-only,
+  should ruin warn or refuse?
+- **A second feature on a `before` view:** should a second feature in flight that touches a view
+  with a `before` block be refused?
+- **Deprecation:** how long do the same-named blocks stay deprecated before they become an
+  error: one release, or until the next breaking release?
+- **`before` stage:** should `before` accept a stage other than contract? Allowing it costs
+  nothing, but it's hard to think of a case that needs it.
