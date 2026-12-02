@@ -78,8 +78,9 @@ const FEATURES: FeatureTable<Feature> = FeatureTable(&[
 #[derive(Debug, Clone, Copy)]
 pub struct PostgresDialect {
     version: Version,
-    /// Lowering a plan that removes something first (see `LogicalOp::removes_something`): no
-    /// statement is moved out of the plan's transaction that could stay in it.
+    /// Lowering a plan that keeps its transactions whole (see
+    /// `LogicalPlan::keeps_transactions_whole`): no statement is moved out of the plan's
+    /// transaction that could stay in it.
     whole_transactions: bool,
 }
 
@@ -110,7 +111,26 @@ impl PostgresDialect {
         let old_new = format!("OLD.{}", q(&sync.column));
         let value = on_new(source)?;
 
-        let mut insert = vec![format!("IF {new} IS NULL THEN {new} := {value}; END IF;")];
+        // On insert, one rule per pair (#27): a value in the new column came from the new version
+        // (it has no default until contract), so it is mirrored to the old one; otherwise the old
+        // value is copied; if both are unset, the new column's declared default (`sync.default`) applies
+        // to both.
+        let rev = sync.reverse.as_ref().map(|rev| -> Result<String> {
+            Ok(format!("NEW.{} := {};", q(&rev.column), on_new(&rev.value)?))
+        });
+        let rev = rev.transpose()?;
+        let mut insert = vec![match &rev {
+            Some(mirror) => format!("IF {new} IS NOT NULL THEN {mirror} ELSE"),
+            None => format!("IF {new} IS NULL THEN"),
+        }];
+        insert.push(format!("  {new} := {value};"));
+        if let Some(default) = &sync.default {
+            insert.push(format!(
+                "  IF {new} IS NULL THEN {new} := {default}; {}END IF;",
+                rev.as_ref().map(|m| format!("{m} ")).unwrap_or_default()
+            ));
+        }
+        insert.push("END IF;".into());
         let changed: Vec<String> =
             sync.source_columns().iter().map(|c| format!("NEW.{0} IS DISTINCT FROM OLD.{0}", q(c))).collect();
         let mut update = Vec::new();
@@ -124,7 +144,6 @@ impl PostgresDialect {
             let target = format!("NEW.{}", q(&rev.column));
             let old_target = format!("OLD.{}", q(&rev.column));
             let rev_value = on_new(&rev.value)?;
-            insert.push(format!("IF {target} IS NULL THEN {target} := {rev_value}; END IF;"));
             // Only an independent change: the backfill's own writes match the source.
             let keyword = if update.is_empty() { "IF" } else { "ELSIF" };
             update.push(format!(
@@ -206,23 +225,74 @@ impl PostgresDialect {
             "IF TG_OP = 'UPDATE' AND {} THEN\n    RETURN NULL;\n  END IF;",
             unchanged.join(" AND ")
         ));
-        body.push(format!(
+        // An insert follows the per-pair rules (#27): the new copy's value wins, else the old
+        // copy's, else the new column's declared default; with two-way sync the inserted row is
+        // then updated to match. An update carries the change over.
+        let inserted: Vec<(String, String)> = link
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, (f, t))| {
+                let (ours, theirs) = (format!("NEW.{}", q(f)), format!("{to}.{}", q(t)));
+                let mut parts = if link.back { vec![ours, theirs] } else { vec![theirs, ours] };
+                parts.extend(link.default_of(i).map(str::to_string));
+                (q(t), format!("coalesce({})", parts.join(", ")))
+            })
+            .collect();
+        let inserted_differ: Vec<String> =
+            inserted.iter().map(|(t, v)| format!("{to}.{t} IS DISTINCT FROM {v}")).collect();
+        let inserted: Vec<String> = inserted.iter().map(|(t, v)| format!("{t} = {v}")).collect();
+        let mut on_insert = vec![format!(
+            "UPDATE {to} SET {} WHERE {} AND ({});",
+            inserted.join(", "),
+            row("NEW"),
+            inserted_differ.join(" OR ")
+        )];
+        let mut on_update = vec![format!(
             "UPDATE {to} SET {} WHERE {} AND ({});",
             sets.join(", "),
             row("NEW"),
             differ.join(" OR ")
-        ));
+        )];
         if link.to_child {
             let cols: Vec<&(String, String)> = link.key.iter().chain(&link.columns).collect();
             let any: Vec<String> =
                 link.columns.iter().map(|(f, _)| format!("NEW.{} IS NOT NULL", q(f))).collect();
-            body.push(format!(
-                "IF NOT FOUND AND ({}) THEN\n    INSERT INTO {to} ({}) VALUES ({}) ON CONFLICT DO NOTHING;\n  END IF;",
+            let insert = format!(
+                "IF NOT FOUND AND ({}) THEN\n      INSERT INTO {to} ({}) VALUES ({}) ON CONFLICT DO NOTHING;\n    END IF;",
                 any.join(" OR "),
                 cols.iter().map(|(_, t)| q(t)).collect::<Vec<_>>().join(", "),
-                cols.iter().map(|(f, _)| format!("NEW.{}", q(f))).collect::<Vec<_>>().join(", ")
+                link.insert_values("NEW", q)
+            );
+            on_insert.push(insert.clone());
+            on_update.push(insert);
+        }
+        if link.both_ways {
+            let own = q(&sync.table);
+            let matched: Vec<String> =
+                link.key.iter().map(|(f, t)| format!("_o.{} = {own}.{}", q(t), q(f))).collect();
+            let pulled: Vec<String> =
+                link.columns.iter().map(|(f, t)| format!("{} = _o.{}", q(f), q(t))).collect();
+            let apart: Vec<String> = link
+                .columns
+                .iter()
+                .map(|(f, t)| format!("{own}.{} IS DISTINCT FROM _o.{}", q(f), q(t)))
+                .collect();
+            let this_row: Vec<String> =
+                link.key.iter().map(|(f, _)| format!("{own}.{0} = NEW.{0}", q(f))).collect();
+            on_insert.push(format!(
+                "UPDATE {own} SET {} FROM {to} AS _o WHERE {} AND {} AND ({});",
+                pulled.join(", "),
+                this_row.join(" AND "),
+                matched.join(" AND "),
+                apart.join(" OR ")
             ));
         }
+        body.push(format!(
+            "IF TG_OP = 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;",
+            on_insert.join("\n    "),
+            on_update.join("\n    ")
+        ));
         body.push("RETURN NULL;".into());
         let body = format!("BEGIN\n  {}\nEND", body.join("\n  "));
         let events = if link.to_child { "INSERT OR UPDATE" } else { "INSERT OR UPDATE OR DELETE" };
@@ -362,7 +432,7 @@ impl PostgresDialect {
 
     /// This dialect, lowering `plan` (see `whole_transactions`).
     fn for_plan(&self, plan: &ruin_core::LogicalPlan) -> Self {
-        PostgresDialect { whole_transactions: plan.nodes.iter().any(|n| n.op.removes_something()), ..*self }
+        PostgresDialect { whole_transactions: plan.keeps_transactions_whole(), ..*self }
     }
 
     /// Whether making a column NOT NULL goes through a validated check (see
@@ -516,6 +586,23 @@ impl SqlWriter for PostgresDialect {
     /// The physical row address, for batching tables without a primary key.
     fn row_locator(&self) -> Option<&'static str> {
         Some("ctid")
+    }
+
+    fn hex_read(&self, expr: &str) -> String {
+        format!("encode({expr}, 'hex')")
+    }
+
+    fn hex_literal(&self, hex: &str) -> String {
+        format!("'\\x{hex}'::bytea")
+    }
+
+    /// The planner's estimate (-1, or 0, before the table is first vacuumed or analyzed).
+    fn estimate_rows(&self, table: &str) -> Option<String> {
+        // A literal, not a parameter: to_regclass takes `cstring` on older servers.
+        Some(format!(
+            "SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass({})",
+            self.quote_literal(&self.quote_ident(table))
+        ))
     }
 
     /// Postgres needs an explicit cast when there is no implicit one (e.g. `text` → `integer`).

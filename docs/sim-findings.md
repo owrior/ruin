@@ -25,10 +25,13 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 9 | [Column leaving the primary key changed too early](#9-column-leaving-the-primary-key-changed-too-early) | Postgres, MySQL | medium | failed apply | fixed |
 | 10 | [Key changed while a dropped table's foreign key still used it](#10-key-changed-while-a-dropped-tables-foreign-key-still-used-it) | MySQL, Postgres | medium | partial apply | fixed |
 | 11 | [Enum rename stopped part-way can't be planned again](#11-enum-rename-stopped-part-way-cant-be-planned-again) | MySQL | medium | plan refused after a failed apply; manual repair | fixed (#18) |
-| 12 | [`replaces` on a column with a default loses the copy](#12-replaces-on-a-column-with-a-default-loses-the-copy) | all | medium | silent data loss at contract; or failed expand | open (#21) |
+| 12 | [`replaces` on a column with a default loses the copy](#12-replaces-on-a-column-with-a-default-loses-the-copy) | all | medium | silent data loss at contract; or failed expand | fixed (#27) |
 | 13 | [`feature finish` kept indexes on the removed column](#13-feature-finish-kept-indexes-on-the-removed-column) | all | medium | finished files don't load | fixed |
 | 14 | [Splitting a NOT NULL column off a table: "dependency cycle"](#14-splitting-a-not-null-column-off-a-table-dependency-cycle) | all | medium | plan refused | fixed |
 | 15 | [A MySQL sync trigger stopped half made read as complete](#15-a-mysql-sync-trigger-stopped-half-made-read-as-complete) | MySQL | high | silent: updates no longer synced | fixed |
+| 16 | [Insert triggers turned a deliberate NULL into the default](#16-insert-triggers-turned-a-deliberate-null-into-the-default) | all | high | failed application writes during a migration | fixed (#27, before release) |
+| 17 | [Renaming a column in an expression index next to a rebuilt foreign key: "dependency cycle"](#17-renaming-a-column-in-an-expression-index-next-to-a-rebuilt-foreign-key-dependency-cycle) | MySQL | high | plan refused | open |
+| 18 | [Widening a column left its MySQL functional index at the old length (ERROR 3907)](#18-widening-a-column-left-its-mysql-functional-index-at-the-old-length-error-3907) | MySQL | medium | writes refused after the apply | open |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -219,7 +222,19 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   sync triggers copy only into a NULL side, so a default on either column defeats them too.
 - **Without the simulator**: renaming a column that has a default is common, and nothing fails
   until someone reads the values after contract.
-- **Status**: open (#21). The simulator avoids `replaces` on columns with a default meanwhile.
+- **Fix** (#27, for new migrations): the new column is added without its default while the copy
+  runs (until contract with sync, until migrate without), insert triggers apply explicit
+  per-pair rules instead of filling a NULL side, `CopyAcross` copies column by column (and fills
+  a split's existing child rows, #24), and synced copies have no catch-up at migrate. See
+  [the design note](design/expand-migrate-contract.md#defaults-and-what-an-insert-trigger-does).
+  Tests: `replaces_with_default_keeps_values`, `default_for_both_unset_on_insert`,
+  `unsynced_copy_gets_its_default_at_migrate`, `table_split_into_existing_table` and others,
+  every engine. The simulator now picks columns with a default (except unique ones, see #16)
+  in the cases it models: both columns with the same default, two-way sync (forward on MySQL
+  splits).
+- **Not repaired**: a database already at expand or migrate under an older ruin keeps the rows
+  the default filled; plans now warn about such columns, and the user has to compare and fix
+  them before contract.
 
 ### 13. `feature finish` kept indexes on the removed column
 
@@ -270,10 +285,66 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 - **Without the simulator**: needs a lost connection or killed deploy in the middle of an
   expand on MySQL, then nothing fails: only the data drifts.
 
+### 16. Insert triggers turned a deliberate NULL into the default
+
+- **Found**: SQLite, seed 17617094406747141641 (round 84), on the #27 work in progress, in the
+  first run with `replaces` on columns with a default.
+- **Shape**: `replaces` on a nullable column with a default and a unique constraint (carried to
+  the new column); the old version inserts rows writing NULL to it.
+- **What happened**: the first version of #27's rule 3 ("both columns unset: the new column's
+  default, reversed into the old one") treated the old version's explicit NULL as unset and gave
+  both columns the default, so the second such insert broke the unique constraint: a write the
+  old version had always been able to make started failing at expand.
+- **Fix**: the default applies only to plain copies whose old column has no default of its own
+  (in a column with a default, NULL is never what an insert leaving it out gets, so it was
+  written on purpose) and where no unique key covers either column (the review of #46 showed the
+  same failure with an old column without a default, and keys declared for contract only count
+  too); rows from before expand are copied as they are. What remains is inherent and documented: a new-version
+  insert writing NULL into the new column gets the old column's value copied (its default, if
+  the insert left the old column out), which a unique key can reject; the simulator leaves
+  unique columns with a default out of `replaces`. Test: `default_for_both_unset_on_insert`.
+- **Without the simulator**: the rule came from the design review; a unique column with a
+  default and NULL inserts is rare enough that it would have surfaced in production, as
+  failed writes mid-migration.
+
+### 17. Renaming a column in an expression index next to a rebuilt foreign key: "dependency cycle"
+
+- **Found**: MySQL 8.4, seed 10278784352648575954 (round 86), at 143cf22 (the #32 branch); it
+  replays the same at a7641a2 (main), so it predates the keyset batching.
+- **Shape**: table `t3025` has an expression index `i3026 ((lower(c1933)) DESC, c2536)` and a
+  foreign key `fk2535 (c2536) -> t2212(id)`, plus a view over it. One change renames `c1933`,
+  renames the table, drops another table and adds a column with a foreign key to `t2212`.
+- **What happened**: planning refused: "dependency cycle in plan involving: t3140, v3012 (drop
+  foreign key fk2535 on t3140(c2536) -> t2212 -> drop index i3026 on t3140 -> rename column
+  t3140.c1933 -> c3137 -> back to the first)". The index is dropped and recreated around the
+  rename (its expression names the column), and the foreign key it shares a column with is
+  dropped and recreated around the index (finding 3's rule), which the rename then has to
+  follow.
+- **Status**: open. Replay: `scripts/sim-server.sh mysql 8.4 -- run 10278784352648575954`.
+- **Without the simulator**: needs an expression index over a renamed column sharing a column
+  with a foreign key, in one change; a user would see the plan refused.
+
+### 18. Widening a column left its MySQL functional index at the old length (ERROR 3907)
+
+- **Found**: MySQL 8.4, seed 1396072953914043297 (round 111), at 143cf22 (the #32 branch); it
+  replays the same at a7641a2 (main).
+- **Shape**: `t168.c169 varchar(3)` with a functional index `i200 ((lower(c169)) DESC)`; later
+  rounds widen the column to `varchar(63)`, then `varchar(76)`.
+- **What happened**: MySQL keeps a functional index as a hidden generated column typed when
+  the index was created (`varchar(3)` here). `MODIFY COLUMN` widens the column but not the
+  hidden one, so after the widening every write of a value longer than 3 characters fails:
+  "ERROR 3907 (22001): Data too long for functional index 'i200'". The schema reads back as
+  converged, so ruin never repairs it.
+- **Fix (to do)**: on MySQL, a type change of a column that a functional index's expression
+  reads drops and recreates that index around the change.
+- **Status**: open. Replay: `scripts/sim-server.sh mysql 8.4 -- run 1396072953914043297`.
+- **Without the simulator**: widening a column under an expression index is ordinary; the
+  first long value the application writes afterwards fails, in production.
+
 ## Tally
 
 | Engine | Seeds run | ruin bugs |
 |---|---|---|
-| SQLite | thousands | 5 (1 limitation open, 1 open (#21), 3 fixed) |
-| Postgres 17 | 600+ | 3 (fixed) |
-| MySQL 8.4 | 800+ | 9 (fixed) |
+| SQLite | thousands | 6 (1 limitation open, 5 fixed) |
+| Postgres 17 | 625+ | 3 (fixed) |
+| MySQL 8.4 | 886+ | 11 (9 fixed, 2 open) |

@@ -75,6 +75,8 @@ pub fn link(
         columns,
         to_child: child_is_to,
         both_ways: false,
+        back: false,
+        defaults: Vec::new(),
     })
 }
 
@@ -155,7 +157,7 @@ mod tests {
         let merge = link(&s, "f", "user_profiles", "users", cols).unwrap();
         assert!(!merge.to_child);
         assert_eq!(merge.key, vec![("user_id".to_string(), "id".to_string())]);
-        assert_eq!(merge.reversed(), split);
+        assert_eq!(merge.reversed(), TableLink { back: true, ..split });
     }
 
     #[test]

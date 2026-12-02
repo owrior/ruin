@@ -58,9 +58,13 @@ enum Command {
         /// Leave destructive changes out of the plan.
         #[arg(long)]
         non_destructive: bool,
-        /// Allow lifecycle features to move more than one stage at once.
+        /// Allow lifecycle features to move forward more than one stage at once.
         #[arg(long)]
         allow_skip: bool,
+        /// Allow lifecycle features to roll back where their sync would lose the new app version's
+        /// writes, or from contract (which recreates the removed structures empty).
+        #[arg(long)]
+        allow_backward: bool,
         /// Move lifecycle features more than one stage behind through each stage in turn (the
         /// plan shows the first step). Implied for a disposable environment.
         #[arg(long, conflicts_with = "allow_skip")]
@@ -209,9 +213,13 @@ struct ApplyFlags {
     /// Apply only the non-destructive changes; defer the rest.
     #[arg(long)]
     apply_non_destructive: bool,
-    /// Allow lifecycle features to move more than one stage at once.
+    /// Allow lifecycle features to move forward more than one stage at once.
     #[arg(long)]
     allow_skip: bool,
+    /// Allow lifecycle features to roll back where their sync would lose the new app version's
+    /// writes, or from contract (which recreates the removed structures empty).
+    #[arg(long)]
+    allow_backward: bool,
     /// Move lifecycle features more than one stage behind through each stage in turn, as
     /// successive applies would (each stage's backfills, data steps and checks, in order).
     /// Implied for a disposable environment.
@@ -231,29 +239,76 @@ struct ApplyFlags {
     /// Postgres: the longest a statement that makes reads or writes wait may wait for its lock
     /// (`lock_timeout`), meanwhile queueing the table's other queries behind it: `2s` (the
     /// default), `500ms`, or `0` to wait as long as it takes.
-    #[arg(long, value_name = "DURATION", value_parser = parse_lock_timeout)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     lock_timeout: Option<std::time::Duration>,
     /// Postgres: how many times a statement (or its transaction) that waited longer than
     /// --lock-timeout runs again, after a pause of 1s, 2s, 4s... (default 5).
     #[arg(long, value_name = "N")]
     lock_retries: Option<u32>,
+    /// Pause between batches of backfills, copies, enum value rewrites and data steps
+    /// (`250ms`, `2s`), to leave room for replicas and other writers. Overrides the
+    /// environment's `batch_pause` in ruin.toml.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    batch_pause: Option<std::time::Duration>,
     /// Show the plan and stop (set by `feature set/advance --plan-only`).
     #[arg(skip)]
     plan_only: bool,
 }
 
-/// `2s`, `500ms`, `1m` or `0` (a bare number is seconds).
-fn parse_lock_timeout(s: &str) -> std::result::Result<std::time::Duration, String> {
+/// `250ms`, `2s`, `1m`, or a bare `0`.
+fn parse_duration(s: &str) -> std::result::Result<std::time::Duration, String> {
     let s = s.trim();
+    if s == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (n, unit) = s.split_at(split);
-    let n: u64 = n.parse().map_err(|_| format!("`{s}` is not a duration: write 2s, 500ms, 1m or 0"))?;
-    match unit {
+    let n: u64 = n.parse().map_err(|_| format!("`{s}`: expected a number and a unit, like 250ms or 2s"))?;
+    match unit.trim() {
         "ms" => Ok(std::time::Duration::from_millis(n)),
-        "" | "s" => Ok(std::time::Duration::from_secs(n)),
-        "m" | "min" => Ok(std::time::Duration::from_secs(n * 60)),
-        _ => Err(format!("`{s}` is not a duration: write 2s, 500ms, 1m or 0")),
+        "s" => Ok(std::time::Duration::from_secs(n)),
+        "m" => Ok(std::time::Duration::from_secs(n * 60)),
+        _ => Err(format!("`{s}`: expected a unit of ms, s or m, like 250ms or 2s")),
     }
+}
+
+/// Prints how far long-running batched changes have got, to stderr: once one has run for a few
+/// seconds, every few seconds and when it finishes. Short ones stay quiet (apply's summary
+/// reports their rows).
+fn progress_sink() -> Box<dyn FnMut(&ruin_core::batching::BatchProgress<'_>)> {
+    use std::time::{Duration, Instant};
+    const EVERY: Duration = Duration::from_secs(3);
+    let mut current: Option<(String, Instant, Instant, bool)> = None;
+    Box::new(move |p| {
+        let now = Instant::now();
+        let fresh = current.as_ref().is_none_or(|(label, ..)| label != p.label) || p.batches == 1;
+        if fresh {
+            current = Some((p.label.to_string(), now, now, false));
+        }
+        let (_, started, last, printed) = current.as_mut().expect("set above");
+        let due = now.duration_since(*last) >= EVERY && now.duration_since(*started) >= EVERY;
+        if !(due || (p.done && *printed)) {
+            return;
+        }
+        *last = now;
+        *printed = true;
+        let mut line = format!("  {}: ", p.label);
+        match (p.scanned, p.total) {
+            (Some(scanned), Some(total)) => {
+                let pct = (scanned as f64 / total.max(scanned) as f64 * 100.0).round();
+                line.push_str(&format!("{scanned} of ~{total} rows walked ({pct}%), {} changed", p.changed));
+            }
+            (Some(scanned), None) => line.push_str(&format!("{scanned} rows walked, {} changed", p.changed)),
+            _ => line.push_str(&format!("{} rows changed", p.changed)),
+        }
+        line.push_str(&format!(
+            ", {} batch(es), {}s{}",
+            p.batches,
+            now.duration_since(*started).as_secs(),
+            if p.done { ", done" } else { "" }
+        ));
+        eprintln!("{line}");
+    })
 }
 
 impl ApplyFlags {
@@ -347,13 +402,18 @@ struct EnvConfig {
     /// local file can't, so a stray local file never makes a shared database disposable.
     #[serde(default)]
     allow_local_disposable: bool,
+    /// Pause between batches (`250ms`, `2s`) when applying to this environment; `--batch-pause`
+    /// overrides it.
+    #[serde(default)]
+    batch_pause: Option<String>,
     /// This environment's section of `ruin.local.toml`, if any.
     #[serde(skip)]
     local: Option<LocalEnv>,
 }
 
 /// `ruin.local.toml`: per-checkout settings layered over `ruin.toml`, kept out of version
-/// control. Only what is safe to vary per checkout: feature values and `disposable`.
+/// control. Only what is safe to vary per checkout: feature values, `disposable` and
+/// `batch_pause`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalConfig {
@@ -368,6 +428,9 @@ struct LocalEnv {
     features: BTreeMap<String, toml::Value>,
     #[serde(default)]
     disposable: Option<bool>,
+    /// Overrides the environment's `batch_pause` for this checkout.
+    #[serde(default)]
+    batch_pause: Option<String>,
 }
 
 /// Which file a setting comes from.
@@ -503,6 +566,25 @@ impl Cli {
         self.local_config_path().display().to_string()
     }
 
+    /// The pause between batches: `--batch-pause`, else the environment's `batch_pause` in
+    /// ruin.local.toml, else in ruin.toml.
+    fn batch_pause(&self, flags: &ApplyFlags) -> Result<std::time::Duration> {
+        if let Some(pause) = flags.batch_pause {
+            return Ok(pause);
+        }
+        if !self.uses_env() {
+            return Ok(std::time::Duration::ZERO);
+        }
+        let Some(env) = self.env_config()? else { return Ok(std::time::Duration::ZERO) };
+        let local = env.local.as_ref().and_then(|l| l.batch_pause.clone());
+        let file = if local.is_some() { self.local_name() } else { self.config.display().to_string() };
+        match local.or(env.batch_pause) {
+            Some(raw) => parse_duration(&raw)
+                .map_err(|e| anyhow::anyhow!("[env.{}] batch_pause ({file}): {e}", self.env_name())),
+            None => Ok(std::time::Duration::ZERO),
+        }
+    }
+
     /// Whether the environment in use is disposable, as `[env.dev] is disposable (ruin.toml)`.
     /// Never with `--url` alone: the environment's settings describe its own database.
     fn disposable(&self) -> Result<Option<String>> {
@@ -537,6 +619,9 @@ impl Cli {
                 None => format!("{name} = {}", plain(value)),
             })
             .collect();
+        if let Some(p) = &local.batch_pause {
+            items.push(format!("batch_pause = {p}"));
+        }
         if let Some(d) = local.disposable {
             items.push(format!("disposable = {d}"));
         }
@@ -778,6 +863,29 @@ fn print_warnings(loaded: &Loaded) {
     }
 }
 
+/// The constraints `replaces` carries to new columns, for features this plan moves past off (to
+/// expand, or further with a skip), where they are created: their names (derived from the old ones, hashed when too long) are
+/// otherwise first seen at `ruin feature finish`, which writes them into the files.
+fn print_carried(loaded: &Loaded, recorded: &lifecycle::Stages) {
+    let entering = |f: &str| {
+        loaded.stages.get(f).is_some_and(|s| *s > Stage::Off)
+            && recorded.get(f).copied().unwrap_or(Stage::Off) == Stage::Off
+    };
+    let lines: Vec<String> = loaded
+        .carried
+        .iter()
+        .filter(|c| entering(&c.feature))
+        .map(|c| format!("  {} ({}): {} {} -> {}", c.table, c.feature, c.kind, c.source, c.name))
+        .collect();
+    if !lines.is_empty() {
+        println!(
+            "Constraints carried to the new columns (created at expand; `ruin feature finish` writes them \
+             into the files under these names):\n{}\n",
+            lines.join("\n")
+        );
+    }
+}
+
 /// Data steps that this plan does not run, and why: waiting for their stage, a gate, skipped, or
 /// changed after they ran (a warning: they never run again). Steps that run are in the plan.
 fn print_steps(plan: &Plan) {
@@ -801,6 +909,11 @@ fn print_steps(plan: &Plan) {
             )),
             Status::Restart => warnings.push(format!(
                 "Warning: step {} changed since an interrupted run; it starts over from the first batch.",
+                state.name
+            )),
+            Status::Rerun => warnings.push(format!(
+                "Warning: step {} runs again: it ran before a constraint that then failed to go in, and what that \
+                 run changed is still changed.",
                 state.name
             )),
             _ => {}
@@ -830,7 +943,7 @@ fn walk_steps(
     if !walk || allow_skip || current.tables.is_empty() {
         return Vec::new();
     }
-    lifecycle::walk(recorded, &desired.stages).unwrap_or_default()
+    lifecycle::walk(recorded, &desired.stages, &desired.requires).unwrap_or_default()
 }
 
 /// A walk through several lifecycle stages, for output.
@@ -1024,6 +1137,105 @@ fn print_divergence(plan: &Plan, steps: &[lifecycle::Stages], recorded: &lifecyc
     println!("To match these files: {fix}");
 }
 
+/// Refuses to expand a lifecycle feature whose schema can't reach contract (what `ruin validate`
+/// checks): the migration would start and have no way to finish. A feature already past off
+/// gets a warning instead, so the fix can still be planned.
+fn check_reaches_contract(cli: &Cli, recorded: &lifecycle::Stages, desired: &Loaded) -> Result<()> {
+    for (feature, &to) in &desired.stages {
+        if to == Stage::Off || to == Stage::Contract {
+            continue;
+        }
+        match contract_reach(cli, feature, desired)? {
+            ContractReach::Alone => {}
+            ContractReach::WithOthers(others) => println!(
+                "Warning: feature {feature} reaches contract only once {} reach(es) contract too: contract \
+                 them first, or together.\n",
+                others.join(", ")
+            ),
+            ContractReach::Never(e) if recorded.get(feature).copied().unwrap_or(Stage::Off) == Stage::Off => {
+                bail!(
+                    "feature {feature} cannot reach contract: {e}\nExpanding it would start a migration that \
+                     can't finish; fix the schema first (`ruin validate` checks every lifecycle feature)."
+                );
+            }
+            ContractReach::Never(e) => {
+                println!("Warning: feature {feature} cannot reach contract until the schema is fixed: {e}\n")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a lifecycle feature's schema loads at contract.
+enum ContractReach {
+    /// On its own, the other features at their configured stages.
+    Alone,
+    /// Only with these other features (every one short of contract) at contract too: a view
+    /// `until` one of them reading a column `until` this one, say.
+    WithOthers(Vec<String>),
+    /// Not even then; the error at contract on its own.
+    Never(anyhow::Error),
+}
+
+/// Loads the schema with `feature` at contract, with the features it requires (transitively),
+/// which must be there first; the other features keep their configured stages (ruin.toml,
+/// ruin.local.toml or `-F`). Then with every lifecycle feature short of contract at contract too.
+fn contract_reach(cli: &Cli, feature: &str, desired: &Loaded) -> Result<ContractReach> {
+    let mut alone = lifecycle::Stages::new();
+    let mut todo = vec![feature.to_string()];
+    while let Some(f) = todo.pop() {
+        if alone.insert(f.clone(), Stage::Contract).is_none() {
+            todo.extend(desired.requires.get(&f).into_iter().flatten().map(|(o, _)| o.clone()));
+        }
+    }
+    let Err(e) = cli.desired_at(&alone) else { return Ok(ContractReach::Alone) };
+    let others: Vec<String> = desired
+        .stages
+        .iter()
+        .filter(|(f, s)| !alone.contains_key(*f) && **s < Stage::Contract)
+        .map(|(f, _)| f.clone())
+        .collect();
+    if others.is_empty() {
+        return Ok(ContractReach::Never(e));
+    }
+    let mut all = alone;
+    all.extend(others.iter().map(|f| (f.clone(), Stage::Contract)));
+    Ok(match cli.desired_at(&all) {
+        Ok(_) => ContractReach::WithOthers(others),
+        Err(_) => ContractReach::Never(e),
+    })
+}
+
+/// `--allow-skip` and `--allow-backward` as given.
+#[derive(Clone, Copy, Default)]
+struct StageMoves {
+    /// Lifts [`lifecycle::Refusal::Skip`]: forward more than one stage.
+    skip: bool,
+    /// Lifts [`lifecycle::Refusal::LossyRollback`] and [`lifecycle::Refusal::FromContract`].
+    backward: bool,
+}
+
+impl StageMoves {
+    /// The overrides for `transitions`. `--allow-skip` used to lift backward refusals too; it
+    /// still does, with a deprecation warning, when one of them is what it lifts. A
+    /// `requires` refusal is never lifted.
+    fn overrides(self, recorded: &lifecycle::Stages, desired: &Loaded) -> lifecycle::Overrides {
+        use lifecycle::Refusal;
+        let backward_refused =
+            lifecycle::refusals(recorded, &desired.stages, &desired.pairs, &desired.requires)
+                .iter()
+                .any(|r| matches!(r.kind, Refusal::LossyRollback | Refusal::FromContract));
+        let deprecated = backward_refused && self.skip && !self.backward;
+        if deprecated {
+            println!(
+                "Warning: --allow-skip permitting a backward stage move is deprecated; pass --allow-backward \
+                 instead.\n"
+            );
+        }
+        lifecycle::Overrides { skip: self.skip, backward: self.backward || deprecated }
+    }
+}
+
 /// Planning inputs for lifecycle features: enforces the one-step rule against the stages the
 /// database recorded, and picks the backfills the transitions trigger.
 fn plan_options(
@@ -1031,13 +1243,24 @@ fn plan_options(
     current: &Schema,
     desired: &Loaded,
     defer_destructive: bool,
-    allow_skip: bool,
+    moves: StageMoves,
 ) -> Result<PlanOptions> {
     let recorded = state::read_feature_stages(db)?;
-    let transitions =
-        lifecycle::transitions(&recorded, &desired.stages, current.tables.is_empty(), allow_skip)?;
+    let empty = current.tables.is_empty();
+    let overrides = if empty { lifecycle::Overrides::default() } else { moves.overrides(&recorded, desired) };
+    let transitions = lifecycle::transitions(
+        &recorded,
+        &desired.stages,
+        &desired.pairs,
+        &desired.requires,
+        empty,
+        overrides,
+    )?;
     let backfills = lifecycle::due_backfills(&transitions, &desired.backfills).into_iter().cloned().collect();
     let verifications = lifecycle::due_verifications(&transitions, &desired.schema, &desired.bindings);
+    for warning in lifecycle::stale_copy_defaults(current, &desired.schema, &desired.backfills) {
+        println!("Warning: {warning}\n");
+    }
     Ok(PlanOptions {
         defer_destructive,
         backfills,
@@ -1314,6 +1537,18 @@ fn check_identity(
 
 /// What `ruin dump` left out of the schema and put in its `ignore` block, on stderr.
 fn print_unmanaged(schema: &Schema) {
+    let owned: Vec<String> = schema
+        .extension_objects
+        .iter()
+        .map(|o| format!("  - {} {} (extension {})", o.kind, o.name, o.extension))
+        .collect();
+    if !owned.is_empty() {
+        eprintln!(
+            "ruin dump: {} object(s) owned by extensions are left out (the extension manages them):\n{}",
+            owned.len(),
+            owned.join("\n")
+        );
+    }
     let refused: Vec<String> =
         schema.unmanaged.iter().filter(|u| u.refused).map(|u| format!("  - {u}")).collect();
     if refused.is_empty() {
@@ -1409,9 +1644,17 @@ fn print_plan(plan: &Plan, dialect: &dyn Dialect) {
 /// them with the offending rows (and know when this plan fills the column first).
 fn failed_checks(db: &mut dyn Database, plan: &Plan, prechecked: bool) -> Result<Vec<String>> {
     let mut failures = Vec::new();
+    // Checks after the plan's first change describe the database the changes before them make
+    // (a transform reading a lookup table the plan creates and fills): apply runs them in place.
+    let first_change = plan
+        .logical
+        .nodes
+        .iter()
+        .position(|n| !checks_start_state(Some(&n.op), false))
+        .unwrap_or(plan.logical.nodes.len());
     for step in &plan.physical.steps {
         let op = plan.logical.nodes.get(step.node).map(|n| &n.op);
-        if !checks_start_state(op, prechecked) {
+        if step.node > first_change || !checks_start_state(op, prechecked) {
             continue;
         }
         if let StepKind::Check { expect, message } = &step.kind {
@@ -1490,6 +1733,7 @@ fn main() -> Result<()> {
             out,
             non_destructive,
             allow_skip,
+            allow_backward,
             walk,
             detailed_exitcode,
             allow_empty_schema,
@@ -1503,6 +1747,7 @@ fn main() -> Result<()> {
             let identity = check_identity(&cli, db.as_mut(), &current, *reclaim, "plan")?;
             guard_empty_schema(&cli, &desired.schema, &current, *allow_empty_schema)?;
             let recorded = state::read_feature_stages(db.as_mut())?;
+            check_reaches_contract(&cli, &recorded, &desired)?;
             let steps = walk_steps(&recorded, &desired, &current, *allow_skip, *walk || disposable.is_some());
             let first = match steps.first() {
                 Some(stages) if steps.len() > 1 => {
@@ -1524,7 +1769,8 @@ fn main() -> Result<()> {
                 }
                 _ => desired,
             };
-            let options = plan_options(db.as_mut(), &current, &first, *non_destructive, *allow_skip)?;
+            let moves = StageMoves { skip: *allow_skip, backward: *allow_backward };
+            let options = plan_options(db.as_mut(), &current, &first, *non_destructive, moves)?;
             let mut plan = ruin_core::plan(&current, &first.schema, db.dialect(), &options)?;
             plan.identity = identity.plan_identity();
             if let Some(note) = missing {
@@ -1532,6 +1778,7 @@ fn main() -> Result<()> {
             }
             print_features(&first.features);
             print_warnings(&first);
+            print_carried(&first, &recorded);
             for note in ruin_core::enum_renames::applied_hints(&current, &first.schema, db.dialect()) {
                 println!("Note: {note}\n");
             }
@@ -1726,13 +1973,24 @@ fn main() -> Result<()> {
             }
             print_features(&desired.features);
             print_warnings(&desired);
+            // Features out of the order `requires` declares (allowed to load, so that they can
+            // be put right, but wrong).
+            let unmet = lifecycle::unmet_requirements(&desired.stages, &desired.requires);
+            if !unmet.is_empty() {
+                bail!("features out of order in {}:\n  - {}", cli.env_name(), unmet.join("\n  - "));
+            }
             // Every lifecycle feature must be able to reach contract (e.g. views switchable).
+            // Some features only reach contract together (or in order); that is reported, not refused.
             for (feature, value) in &desired.features {
                 if matches!(value, FeatureValue::Stage(s) if *s < Stage::Contract) {
-                    let mut overrides = cli.feature_overrides()?;
-                    overrides.insert(feature.clone(), Stage::Contract.to_string());
-                    if let Err(e) = ruin_hcl::load(&cli.schema_path()?, &overrides) {
-                        bail!("feature {feature} cannot reach contract: {e}");
+                    match contract_reach(&cli, feature, &desired)? {
+                        ContractReach::Alone => {}
+                        ContractReach::WithOthers(others) => println!(
+                            "Note: feature {feature} reaches contract only once {} reach(es) contract too: \
+                             contract them first, or together.",
+                            others.join(", ")
+                        ),
+                        ContractReach::Never(e) => bail!("feature {feature} cannot reach contract: {e}"),
                     }
                 }
             }
@@ -1872,6 +2130,8 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     if !flags.plan_only && db.dialect().apply_lock().is_some_and(|l| l.whole_apply) {
         db.lock_apply()?;
     }
+    ruin_core::batching::set_pause(cli.batch_pause(flags)?);
+    ruin_core::batching::set_progress(Some(progress_sink()));
     let mut current = state::current_state(db.as_mut())?;
     let disposable = cli.disposable()?;
     if let Some(path) = plan_file {
@@ -1913,6 +2173,7 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     let desired = cli.desired()?;
     guard_empty_schema(cli, &desired.schema, &current, flags.allow_empty_schema)?;
     let recorded = state::read_feature_stages(db.as_mut())?;
+    check_reaches_contract(cli, &recorded, &desired)?;
     let steps =
         walk_steps(&recorded, &desired, &current, flags.allow_skip, flags.walk || disposable.is_some());
     let walking = Walk::new(&steps, &recorded, disposable.as_deref());
@@ -1940,8 +2201,9 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         if let Some(w) = &walking {
             w.print_header(i);
         }
-        let options =
-            plan_options(db.as_mut(), &current, &step, flags.apply_non_destructive, flags.allow_skip)?;
+        let moves = StageMoves { skip: flags.allow_skip, backward: flags.allow_backward };
+        let options = plan_options(db.as_mut(), &current, &step, flags.apply_non_destructive, moves)?;
+        print_carried(&step, &options.recorded_stages);
         let mut plan = ruin_core::plan(&current, &step.schema, db.dialect(), &options)?;
         plan.identity = identity.plan_identity();
         let source = |f: &str| walk_source(cli, walking.as_ref(), i, f);
@@ -2313,6 +2575,12 @@ struct FeatureTable {
     disposable: Vec<(String, Source)>,
     /// Only some environments are shown (`-e`): no "ready to finish" verdicts.
     partial: bool,
+    /// (feature, env index) -> its stage there and its unmet requirements (`f.contract`): what
+    /// keeps it at off, or, past off, what it is out of order with.
+    blocked: BTreeMap<(String, usize), (Stage, Vec<String>)>,
+    /// With --live, (feature, env index) -> why applying the setting to the database would be
+    /// refused, by the transition rules.
+    refused: BTreeMap<(String, usize), lifecycle::Refusal>,
 }
 
 /// Rows of cells, left-aligned in columns.
@@ -2344,6 +2612,8 @@ impl FeatureTable {
         let mut steps: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
         let mut local = std::collections::BTreeSet::new();
         let mut disposable = Vec::new();
+        let mut blocked = BTreeMap::new();
+        let mut refused = BTreeMap::new();
         for (i, (env_name, env)) in selected().enumerate() {
             let overrides = config_feature_values(&env.effective_features(), env_name)?;
             for feature in overrides.keys() {
@@ -2361,6 +2631,12 @@ impl FeatureTable {
                 let row = rows.entry(feature.clone()).or_insert_with(|| (lifecycle, Vec::new()));
                 row.1.resize(i, *value);
                 row.1.push(*value);
+                if let FeatureValue::Stage(stage) = value {
+                    let waits = lifecycle::blocked_by(feature, &loaded.stages, &loaded.requires);
+                    if !waits.is_empty() {
+                        blocked.insert((feature.clone(), i), (*stage, waits));
+                    }
+                }
             }
             let cells = if let Some(recorded) = &mut recorded {
                 let read = env.resolved_url(env_name).and_then(|url| connect(&url)).and_then(|mut db| {
@@ -2372,6 +2648,10 @@ impl FeatureTable {
                 });
                 match read {
                     Ok((stages, claim, rows, cells)) => {
+                        for r in lifecycle::refusals(&stages, &loaded.stages, &loaded.pairs, &loaded.requires)
+                        {
+                            refused.entry((r.feature, i)).or_insert(r.kind);
+                        }
                         recorded.push(Some(stages));
                         claims.push(Ok(claim));
                         published.push(rows);
@@ -2407,6 +2687,8 @@ impl FeatureTable {
             local,
             disposable,
             partial: only.is_some(),
+            blocked,
+            refused,
         })
     }
 
@@ -2478,12 +2760,25 @@ impl FeatureTable {
                 if self.local.contains(&(feature.clone(), i)) {
                     cell.push_str(" (local)");
                 }
+                match self.blocked.get(&(feature.clone(), i)) {
+                    Some((Stage::Off, waits)) => {
+                        cell.push_str(&format!(" (blocked: requires {})", waits.join(", ")))
+                    }
+                    Some((_, waits)) => {
+                        cell.push_str(&format!(" (out of order: requires {})", waits.join(", ")))
+                    }
+                    None => {}
+                }
                 match (&self.recorded, value) {
                     (Some(recorded), _) if recorded[i].is_none() => cell.push_str(" (db unreachable)"),
                     (Some(recorded), FeatureValue::Stage(want)) => {
                         let stages = recorded[i].as_ref().expect("reachable");
                         let have = stages.get(feature).copied().unwrap_or(Stage::Off);
-                        cell.push_str(&stage_gap(*want, have));
+                        cell.push_str(&stage_gap(
+                            *want,
+                            have,
+                            self.refused.get(&(feature.clone(), i)).copied(),
+                        ));
                     }
                     (Some(_), FeatureValue::Flag(_)) => match self.published[i].get(feature) {
                         None => cell.push_str(" (db: no row yet: apply pending)"),
@@ -2570,6 +2865,7 @@ impl FeatureTable {
                 Status::Pending => "due".to_string(),
                 Status::Resume { batches, .. } => format!("interrupted after batch {batches}"),
                 Status::Restart => "pending (restarts)".to_string(),
+                Status::Rerun => "pending (runs again)".to_string(),
                 Status::Check | Status::AwaitingGate => match (db.as_deref_mut(), verify) {
                     (Some(db), Some(v)) => match db.query_scalar(&steps::verify_query(&v)) {
                         Ok(Some(one)) if one == "1" => "verify holds".to_string(),
@@ -2769,16 +3065,21 @@ fn file_name(path: &Path) -> String {
 
 /// How a database's recorded stage differs from the configured one, for `ruin features --live`
 /// (empty when they agree).
-fn stage_gap(want: Stage, have: Stage) -> String {
+fn stage_gap(want: Stage, have: Stage, refused: Option<lifecycle::Refusal>) -> String {
+    use lifecycle::Refusal;
     use std::cmp::Ordering;
-    match have.cmp(&want) {
-        Ordering::Equal => String::new(),
-        Ordering::Less if have.next() == Some(want) => format!(" (db at {have}: apply pending)"),
-        Ordering::Less => format!(" (db at {have}: more than one stage behind)"),
-        Ordering::Greater if have == Stage::Expand && want == Stage::Off => {
-            format!(" (db at {have}: apply rolls back)")
+    match (have.cmp(&want), refused) {
+        (Ordering::Equal, _) => String::new(),
+        (_, Some(Refusal::Requirement)) => {
+            format!(" (db at {have}: apply refused: a feature it requires is behind)")
         }
-        Ordering::Greater => format!(" (db at {have}: ahead of this setting)"),
+        (Ordering::Less, Some(Refusal::Skip)) => format!(" (db at {have}: more than one stage behind)"),
+        (Ordering::Less, _) => format!(" (db at {have}: apply pending)"),
+        (Ordering::Greater, None) => format!(" (db at {have}: apply rolls back)"),
+        (Ordering::Greater, Some(Refusal::LossyRollback)) => {
+            format!(" (db at {have}: rollback refused: it would lose writes)")
+        }
+        (Ordering::Greater, Some(_)) => format!(" (db at {have}: ahead of this setting)"),
     }
 }
 
@@ -2871,6 +3172,22 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, local: bool, flags: &
             (next.as_str().into(), format!("\"{next}\""))
         }
     };
+    if let Some(stage) =
+        new_value.as_str().and_then(|s| s.parse::<Stage>().ok()).filter(|_| decl.is_lifecycle())
+    {
+        let mut stages = desired.stages.clone();
+        stages.insert(name.to_string(), stage);
+        // Only what this move breaks: one that leaves features out of order as they were, or
+        // puts them right, goes ahead.
+        if let Some(unmet) =
+            lifecycle::requirement_violations(&desired.stages, &stages, &desired.requires, true)
+                .into_iter()
+                .next()
+        {
+            bail!("{unmet} (in {env})");
+        }
+        println!("App versions at {stage}: {}.\n", stage.app_versions());
+    }
 
     let created = !target.exists();
     let old = if created {
@@ -3084,6 +3401,16 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
 mod tests {
     use super::*;
     use ruin_core::{Hazard, LogicalOp};
+
+    #[test]
+    fn batch_pause_durations() {
+        use std::time::Duration;
+        assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
+        assert_eq!(parse_duration("2s"), Ok(Duration::from_secs(2)));
+        assert_eq!(parse_duration("1m"), Ok(Duration::from_secs(60)));
+        assert!(parse_duration("2").unwrap_err().contains("unit"));
+        assert!(parse_duration("fast").is_err());
+    }
 
     #[test]
     fn config_urls_expand_environment_variables() {

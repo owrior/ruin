@@ -1,5 +1,5 @@
 //! Lifecycle features (expand/migrate/contract) in the simulator. A migration starts on one
-//! table or enum, written as a user would write it (`replaces`, `tighten`, `rename_values` in
+//! table or enum, written as a user would write it (`replaces`, `tighten`, `replaces_values` in
 //! the HCL the model prints), and moves through its stages one apply at a time, as `ruin feature
 //! advance` / `set` / `--walk` / `finish` would. Between stages, old and new versions of the
 //! application write rows shaped as they know the schema (see `docs/design/simulation.md`).
@@ -15,12 +15,14 @@ pub(super) enum Change {
     Replace { table: String, old: String, new: String, declared: bool },
     /// `tighten`: `column` becomes NOT NULL; NULLs are filled with `fill` (as read back).
     Tighten { table: String, column: String, fill: String },
-    /// `rename_values`: enum value `from` becomes `to`.
+    /// `replaces_values`: enum value `from` becomes `to`.
     RenameValue { name: String, from: String, to: String },
-    /// A table split: `column` moves from `parent` to a new `child` table keyed one to one (its
-    /// `id` a foreign key to the parent's, `ON DELETE CASCADE`), with `replaces` naming the
-    /// parent's column. `forward`: one-way sync (MySQL refuses two-way).
-    Split { parent: String, child: String, column: String, forward: bool },
+    /// A table split: `column` moves from `parent` to a `child` table keyed one to one (its `id`
+    /// a foreign key to the parent's, `ON DELETE CASCADE`), with `replaces` naming the parent's
+    /// column. `forward`: one-way sync (MySQL refuses two-way). `existing`: the child is a table
+    /// the model already has (one an earlier split made), with rows of its own (#24); otherwise
+    /// it is new, appearing at expand.
+    Split { parent: String, child: String, column: String, forward: bool, existing: bool },
 }
 
 impl Change {
@@ -32,9 +34,10 @@ impl Change {
             }
             Change::Tighten { table, column, fill } => format!("tighten {table}.{column} (fill {fill})"),
             Change::RenameValue { name, from, to } => format!("enum {name}: rename value {from} -> {to}"),
-            Change::Split { parent, child, column, forward } => {
+            Change::Split { parent, child, column, forward, existing } => {
                 let sync = if *forward { "forward" } else { "two-way" };
-                format!("split {parent}.{column} into {child} ({sync})")
+                let into = if *existing { "existing " } else { "" };
+                format!("split {parent}.{column} into {into}{child} ({sync})")
             }
         }
     }
@@ -69,13 +72,24 @@ pub(super) enum Version {
 }
 
 impl Migration {
-    /// The versions running at the current stage: the old one until contract, the new one from
-    /// expand.
+    /// The versions running at the current stage (see `Stage::app_versions`): the old one until
+    /// migrate, the new one from expand. A rollback from migrate brings the old one back.
     fn versions(&self) -> &'static [Version] {
         match self.stage {
             Stage::Off => &[Version::Old],
-            Stage::Expand | Stage::Migrate => &[Version::Old, Version::New],
-            Stage::Contract => &[Version::New],
+            Stage::Expand => &[Version::Old, Version::New],
+            Stage::Migrate | Stage::Contract => &[Version::New],
+        }
+    }
+
+    /// Whether rolling back from `from` to `to` keeps the new version's writes where the old one
+    /// reads them, so `ruin feature set` allows it without --allow-backward: every pair synced both
+    /// ways (a tighten has none), or an enum rename going to off (which rewrites rows back).
+    fn rollback_allowed(&self, from: Stage, to: Stage) -> bool {
+        match &self.change {
+            Change::Replace { .. } | Change::Tighten { .. } => true,
+            Change::Split { forward, .. } => !forward,
+            Change::RenameValue { .. } => to == Stage::Off || from == Stage::Expand,
         }
     }
 
@@ -100,8 +114,7 @@ impl Sim<'_> {
             Stage::Off => unreachable!("a migration rolled back to off ends"),
             Stage::Expand => {
                 if self.prng.chance(ratio(1, 6)) {
-                    self.stage_apply(Stage::Off, "set");
-                    self.end_rolled_back();
+                    self.rollback(Stage::Expand, Stage::Off);
                 } else if self.prng.chance(ratio(1, 8)) {
                     self.expect_refused(Stage::Contract);
                     self.walk(Stage::Contract);
@@ -112,11 +125,28 @@ impl Sim<'_> {
             Stage::Migrate => {
                 if self.prng.chance(ratio(1, 8)) {
                     let back = if self.prng.boolean() { Stage::Expand } else { Stage::Off };
-                    self.expect_refused(back);
+                    self.rollback(Stage::Migrate, back);
+                } else {
+                    self.stage_apply(Stage::Contract, "advance");
                 }
-                self.stage_apply(Stage::Contract, "advance");
             }
             Stage::Contract => self.finish(&feature),
+        }
+    }
+
+    /// `ruin feature set f <to>` back from `from`: applied where the sync keeps every write
+    /// (ending the migration at off), refused otherwise (the migration then goes on forward).
+    fn rollback(&mut self, from: Stage, to: Stage) {
+        let m = self.migration.as_ref().expect("a migration");
+        if !m.rollback_allowed(from, to) {
+            self.expect_refused(to);
+            let next = from.next().expect("before contract");
+            self.stage_apply(next, "advance");
+            return;
+        }
+        self.stage_apply(to, "set");
+        if to == Stage::Off {
+            self.end_rolled_back();
         }
     }
 
@@ -157,12 +187,18 @@ impl Sim<'_> {
                 0 => {
                     // Not a primary key column, nor one a view reads (views would switch to the
                     // new column, which the model's views don't express).
+                    // Nor a unique one with a default: a new-version insert writing NULL into the
+                    // new column gets the old one's default copied (indistinguishable from an
+                    // old-version insert leaving it out), so two of them collide.
                     let (table, old) = self.pick_column(&model, |t, c| {
-                        // Nor one with a default until #21 (its copy is lost at expand).
                         !viewed.contains(&t.name)
                             && !pk_columns(t).contains(&c.name)
                             && !c.identity
-                            && c.default.is_none()
+                            && !(c.default.is_some()
+                                && (t.uniques.values().any(|u| u.columns.contains(&c.name))
+                                    || t.indexes
+                                        .values()
+                                        .any(|i| i.unique && i.referenced_columns().contains(&c.name))))
                     })?;
                     Change::Replace { table, old, new: self.fresh("c"), declared: self.prng.boolean() }
                 }
@@ -192,14 +228,49 @@ impl Sim<'_> {
                         !viewed.contains(&t.name)
                             && pk_columns(t) == ["id"]
                             && !c.identity
-                            && c.default.is_none()
                             && !constrained(t, &c.name)
                             && !t.indexes.values().any(|i| i.referenced_columns().contains(&c.name))
                     }) else {
                         continue;
                     };
                     let forward = self.db.dialect().name() == "mysql";
-                    Change::Split { parent, child: self.fresh("t"), column, forward }
+                    // Into a table keyed by the parent's id already (an earlier split's), now and
+                    // then: one no view reads, without the column, whose other columns a row
+                    // inserted with only the key and the moved column can leave NULL or default.
+                    let existing: Vec<String> = model
+                        .schema
+                        .tables
+                        .values()
+                        .filter(|t| {
+                            t.name != parent
+                                && !viewed.contains(&t.name)
+                                && pk_columns(t) == ["id"]
+                                && !t.columns.contains_key(&column)
+                                && t.foreign_keys.iter().any(|fk| {
+                                    fk.columns == ["id"]
+                                        && fk.ref_table == parent
+                                        && fk.ref_columns == ["id"]
+                                        && fk.on_delete == ReferentialAction::Cascade
+                                })
+                                && t.columns.values().filter(|c| c.name != "id").all(|c| {
+                                    c.nullable
+                                        && (c.default.is_none()
+                                            || (!constrained(t, &c.name)
+                                                && !t.indexes.values().any(|i| {
+                                                    i.unique && i.referenced_columns().contains(&c.name)
+                                                })))
+                                })
+                        })
+                        .map(|t| t.name.clone())
+                        .collect();
+                    match self.prng.pick_opt(&existing).cloned() {
+                        Some(child) if self.prng.boolean() => {
+                            Change::Split { parent, child, column, forward, existing: true }
+                        }
+                        _ => {
+                            Change::Split { parent, child: self.fresh("t"), column, forward, existing: false }
+                        }
+                    }
                 }
                 _ => {
                     let used: Vec<String> = model
@@ -289,13 +360,13 @@ impl Sim<'_> {
                 let hcl = ruin_hcl::to_hcl(&schema);
                 let (s, e) = block_range(&hcl, "", &format!("enum \"{name}\"")).expect("enum printed");
                 let block = format!(
-                    "{}  rename_values {{\n    feature = {feature}\n    values  = {{ \"{from}\" = \"{to}\" }}{}\n  }}\n}}\n",
+                    "{}  replaces_values {{\n    feature = {feature}\n    values  = {{ \"{from}\" = \"{to}\" }}{}\n  }}\n}}\n",
                     hcl[s..e].strip_suffix("}\n").expect("block ends"),
                     batch_at("    "),
                 );
                 format!("{}{block}{}", &hcl[..s], &hcl[e..])
             }
-            Change::Split { parent, child, column, forward } => {
+            Change::Split { parent, child, column, forward, existing } => {
                 let hcl = ruin_hcl::to_hcl(&schema);
                 let (ts, te) = block_range(&hcl, "", &format!("table \"{parent}\"")).expect("table printed");
                 let tbl = &hcl[ts..te];
@@ -304,15 +375,27 @@ impl Sim<'_> {
                 let body = tbl[cs..ce].strip_suffix("  }\n").expect("block ends");
                 let tbl = format!("{}{}", &tbl[..cs], &tbl[ce..]);
                 let sync = if *forward { "\n      sync    = \"forward\"" } else { "" };
-                let fk = self.fresh("fk");
-                let child_block = format!(
-                    "table \"{child}\" {{\n  from {{ feature = {feature} }}\n  column \"id\" {{\n    type = bigint\n  }}\n\
-                     {body}    replaces {{\n      column  = table.{parent}.column.{column}\n      feature = {feature}{sync}{}\n    }}\n  }}\n\n\
-                     \x20 primary_key {{\n    columns = [column.id]\n  }}\n\n\
-                     \x20 foreign_key \"{fk}\" {{\n    columns    = [column.id]\n    references = [table.{parent}.column.id]\n    on_delete  = cascade\n  }}\n}}\n",
+                let moved = format!(
+                    "{body}    replaces {{\n      column  = table.{parent}.column.{column}\n      feature = {feature}{sync}{}\n    }}\n  }}\n",
                     batch_at("      "),
                 );
-                format!("{}{tbl}{}\n{child_block}", &hcl[..ts], &hcl[te..])
+                if *existing {
+                    // The column block goes into the child's block.
+                    let hcl = format!("{}{tbl}{}", &hcl[..ts], &hcl[te..]);
+                    let (cs, _) =
+                        block_range(&hcl, "", &format!("table \"{child}\"")).expect("child printed");
+                    let open = cs + hcl[cs..].find('\n').expect("block opens") + 1;
+                    format!("{}{moved}{}", &hcl[..open], &hcl[open..])
+                } else {
+                    let fk = self.fresh("fk");
+                    let child_block = format!(
+                        "table \"{child}\" {{\n  from {{ feature = {feature} }}\n  column \"id\" {{\n    type = bigint\n  }}\n\
+                         {moved}\n\
+                         \x20 primary_key {{\n    columns = [column.id]\n  }}\n\n\
+                         \x20 foreign_key \"{fk}\" {{\n    columns    = [column.id]\n    references = [table.{parent}.column.id]\n    on_delete  = cascade\n  }}\n}}\n",
+                    );
+                    format!("{}{tbl}{}\n{child_block}", &hcl[..ts], &hcl[te..])
+                }
             }
         };
         format!("feature \"{feature}\" {{\n  lifecycle = true\n}}\n\n{text}")
@@ -341,8 +424,15 @@ impl Sim<'_> {
         let current = current_state(self.db).unwrap_or_else(|e| fail(self.round, check, e.to_string()));
         let recorded = ruin_core::state::read_feature_stages(self.db)
             .unwrap_or_else(|e| fail(self.round, check, e.to_string()));
-        let transitions = lifecycle::transitions(&recorded, &loaded.stages, current.tables.is_empty(), false)
-            .unwrap_or_else(|e| fail(self.round, check, format!("{describe} -> {stage}: {e}")));
+        let transitions = lifecycle::transitions(
+            &recorded,
+            &loaded.stages,
+            &loaded.pairs,
+            &loaded.requires,
+            current.tables.is_empty(),
+            false,
+        )
+        .unwrap_or_else(|e| fail(self.round, check, format!("{describe} -> {stage}: {e}")));
         let options = PlanOptions {
             defer_destructive: false,
             backfills: lifecycle::due_backfills(&transitions, &loaded.backfills)
@@ -362,13 +452,17 @@ impl Sim<'_> {
         (current, p)
     }
 
-    /// A move the one-step rule refuses (a skip, or a backwards move other than expand -> off).
+    /// A move the transition rules refuse: a skip, or a rollback the feature's sync does not
+    /// make safe.
     fn expect_refused(&mut self, target: Stage) {
         let m = self.migration.as_ref().expect("a migration");
         let recorded = ruin_core::state::read_feature_stages(self.db)
             .unwrap_or_else(|e| fail(self.round, "read stages", e.to_string()));
         let target_stages = self.stages_at(target);
-        if lifecycle::transitions(&recorded, &target_stages, false, false).is_ok() {
+        let loaded = self.load_at(&m.src, &target_stages, &m.change);
+        if lifecycle::transitions(&recorded, &target_stages, &loaded.pairs, &loaded.requires, false, false)
+            .is_ok()
+        {
             fail(
                 self.round,
                 "stages move one at a time",
@@ -383,7 +477,8 @@ impl Sim<'_> {
         let m = self.migration.as_ref().expect("a migration");
         let recorded = ruin_core::state::read_feature_stages(self.db)
             .unwrap_or_else(|e| fail(self.round, "read stages", e.to_string()));
-        let steps = lifecycle::walk(&recorded, &self.stages_at(target)).unwrap_or_else(|| {
+        let requires = self.load_at(&m.src, &self.stages_at(target), &m.change).requires;
+        let steps = lifecycle::walk(&recorded, &self.stages_at(target), &requires).unwrap_or_else(|| {
             fail(self.round, "a walk is planned", format!("{}: {} -> {target}", m.change.describe(), m.stage))
         });
         let feature = m.feature.clone();
@@ -453,7 +548,7 @@ impl Sim<'_> {
             for id in ids {
                 let mut written = Row::new();
                 written.insert(column.clone(), Some(fill.clone()));
-                let stored = self.stored(&table, id, written);
+                let stored = self.stored(&table, id, written, false);
                 let row = self.model.rows.get_mut(&table).and_then(|r| r.get_mut(&id)).expect("listed");
                 row.extend(stored);
             }
@@ -617,9 +712,8 @@ impl Sim<'_> {
         match change {
             Change::Replace { table, old, new, .. } => {
                 for row in self.model.rows.entry(table).or_default().values_mut() {
-                    if (entering(Stage::Expand) || entering(Stage::Migrate))
-                        && row.get(&new).is_none_or(Option::is_none)
-                    {
+                    // Synced (the sim's replaces sync both ways): copied at expand only.
+                    if entering(Stage::Expand) && row.get(&new).is_none_or(Option::is_none) {
                         let v = row.get(&old).cloned().flatten();
                         row.insert(new.clone(), v);
                     }
@@ -640,22 +734,34 @@ impl Sim<'_> {
                     }
                 }
             }
-            Change::Split { parent, child, column, .. } => {
+            Change::Split { parent, child, column, existing, .. } => {
                 if to == Stage::Off {
-                    self.model.rows.remove(&child);
+                    if existing {
+                        for row in self.model.rows.entry(child).or_default().values_mut() {
+                            row.remove(&column);
+                        }
+                    } else {
+                        self.model.rows.remove(&child);
+                    }
                     return;
                 }
-                if entering(Stage::Expand) || entering(Stage::Migrate) {
+                // Synced either way: copied at expand only, into the child rows that exist (#24)
+                // and into new ones for the parents with a value that have none.
+                if entering(Stage::Expand) {
+                    self.model.rows.entry(child.clone()).or_default();
                     let parents = self.model.rows.get(&parent).cloned().unwrap_or_default();
-                    let kids = self.model.rows.entry(child.clone()).or_default();
                     for (id, r) in parents {
-                        if let Some(Some(v)) = r.get(&column)
-                            && !kids.contains_key(&id)
-                        {
-                            let mut row = Row::new();
-                            row.insert("id".into(), Some(id.to_string()));
-                            row.insert(column.clone(), Some(v.clone()));
-                            kids.insert(id, row);
+                        let Some(Some(v)) = r.get(&column) else { continue };
+                        match self.model.rows.get_mut(&child).and_then(|k| k.get_mut(&id)) {
+                            Some(k) => {
+                                if k.get(&column).is_none_or(Option::is_none) {
+                                    k.insert(column.clone(), Some(v.clone()));
+                                }
+                            }
+                            None => {
+                                let row = self.invented_child_row(&child, id, &column, Some(v.clone()));
+                                self.model.rows.entry(child.clone()).or_default().insert(id, row);
+                            }
                         }
                     }
                 }
@@ -748,10 +854,33 @@ impl Sim<'_> {
     /// What an application write to row `id` of `table` sets, as the database then holds it:
     /// `written` plus what the triggers copy into the row (the replaced column; an old enum value
     /// translated). Triggers writing other tables (a split's child rows) update the model here.
-    pub(super) fn stored(&mut self, table: &str, id: i64, mut row: Row) -> Row {
+    /// An `insert` writes every column its version knows; the database fills the others with
+    /// their defaults, and the insert triggers apply their per-pair rules (#27).
+    pub(super) fn stored(&mut self, table: &str, id: i64, mut row: Row, insert: bool) -> Row {
         let Some(m) = &self.migration else { return row };
         let syncing = m.stage != Stage::Contract;
+        // The default the old column has while both exist (the new one has none until contract).
+        let old_default = |t: &str, c: &str| {
+            m.old_app
+                .tables
+                .get(t)
+                .and_then(|t| t.columns.get(c))
+                .and_then(|c| c.default.as_deref())
+                .map(super::literal_value)
+        };
         match m.change.clone() {
+            Change::Replace { table: t, old, new, .. } if t == table && syncing && insert => {
+                // A value in the new column wins (mirrored to the old one), else the old one's
+                // (written, or its default when the new version leaves it out) is copied. The
+                // new column's default would go to both unset, but only where the old column
+                // has none, and the sim's new column is the old one renamed: same default.
+                let v = match row.get(&old) {
+                    Some(written) => row.get(&new).cloned().flatten().or(written.clone()),
+                    None => row.get(&new).cloned().flatten().or(old_default(&t, &old)),
+                };
+                row.insert(old, v.clone());
+                row.insert(new, v);
+            }
             Change::Replace { table: t, old, new, .. } if t == table && syncing => {
                 if let Some(v) = row.get(&old).cloned() {
                     row.insert(new, v);
@@ -767,18 +896,19 @@ impl Sim<'_> {
                 }
             }
             Change::Split { parent, child, column, .. } if parent == table && syncing => {
+                // The new version's insert leaves the moved column out: its default.
+                if insert && !row.contains_key(&column) {
+                    row.insert(column.clone(), old_default(&parent, &column));
+                }
                 // Into the child: update its row, or insert one if there is a value.
                 if let Some(v) = row.get(&column).cloned() {
-                    let kids = self.model.rows.entry(child).or_default();
-                    match kids.get_mut(&id) {
+                    match self.model.rows.get_mut(&child).and_then(|k| k.get_mut(&id)) {
                         Some(k) => {
                             k.insert(column, v);
                         }
                         None if v.is_some() => {
-                            let mut k = Row::new();
-                            k.insert("id".into(), Some(id.to_string()));
-                            k.insert(column, v);
-                            kids.insert(id, k);
+                            let k = self.invented_child_row(&child, id, &column, v);
+                            self.model.rows.entry(child).or_default().insert(id, k);
                         }
                         None => {}
                     }
@@ -795,7 +925,7 @@ impl Sim<'_> {
     /// copy itself, and the trigger fills the child. Returns the writes made.
     pub(super) fn split_writes(&mut self, sql: &mut String) -> u64 {
         let Some(m) = &self.migration else { return 0 };
-        let Change::Split { parent, child, column, forward } = m.change.clone() else { return 0 };
+        let Change::Split { parent, child, column, forward, .. } = m.change.clone() else { return 0 };
         if m.stage == Stage::Off || !self.prng.chance(ratio(2, 3)) {
             return 0;
         }
@@ -818,11 +948,11 @@ impl Sim<'_> {
                 Some(s) => format!("'{}'", s.replace('\'', "''")),
             };
             if exists && self.prng.chance(ratio(1, 4)) {
-                if syncing && forward {
+                if syncing && forward || self.delete_blocked(&child, id, &mut BTreeSet::new()) {
                     continue; // not seen by the old version: not modelled
                 }
                 let _ = writeln!(sql, "DELETE FROM {child} WHERE id = {id};");
-                self.model.rows.get_mut(&child).expect("has rows").remove(&id);
+                self.delete_row(&child, id);
                 if syncing && let Some(r) = self.model.rows.get_mut(&parent).and_then(|r| r.get_mut(&id)) {
                     r.insert(column.clone(), None);
                 }
@@ -837,17 +967,23 @@ impl Sim<'_> {
                     .get_mut(&id)
                     .expect("has row")
                     .insert(column.clone(), v.clone());
-                self.stored(&parent, id, written);
+                self.stored(&parent, id, written, false);
             } else {
                 if exists {
                     let _ = writeln!(sql, "UPDATE {child} SET {column} = {} WHERE id = {id};", lit(&v));
                 } else {
                     let _ = writeln!(sql, "INSERT INTO {child} (id, {column}) VALUES ({id}, {});", lit(&v));
                 }
-                let mut k = Row::new();
-                k.insert("id".into(), Some(id.to_string()));
-                k.insert(column.clone(), v.clone());
-                self.model.rows.entry(child.clone()).or_default().insert(id, k);
+                // An insert with no value would take the parent's, but a parent with a value has
+                // its child row; and the default for both unset applies only where the parent's
+                // column has none, while the sim's moved column keeps its definition.
+                if exists {
+                    let k = self.model.rows.get_mut(&child).and_then(|r| r.get_mut(&id)).expect("exists");
+                    k.insert(column.clone(), v.clone());
+                } else {
+                    let k = self.invented_child_row(&child, id, &column, v.clone());
+                    self.model.rows.entry(child.clone()).or_default().insert(id, k);
+                }
                 if syncing && let Some(r) = self.model.rows.get_mut(&parent).and_then(|r| r.get_mut(&id)) {
                     r.insert(column.clone(), v);
                 }
@@ -855,6 +991,20 @@ impl Sim<'_> {
             writes += 1;
         }
         writes
+    }
+
+    /// A child row inserted with only its key and `column` (by a copy, a trigger, or the new
+    /// version): the child's other columns take their defaults (as of now), or NULL.
+    fn invented_child_row(&self, child: &str, id: i64, column: &str, v: Option<String>) -> Row {
+        let mut row = Row::new();
+        if let Some(t) = self.model.schema.tables.get(child) {
+            for c in t.columns.values() {
+                row.insert(c.name.clone(), c.default.as_deref().map(super::literal_value));
+            }
+        }
+        row.insert("id".into(), Some(id.to_string()));
+        row.insert(column.to_string(), v);
+        row
     }
 
     pub(super) fn migrating(&self) -> bool {

@@ -84,7 +84,10 @@ type changes too, and when the plan removes anything (`LogicalOp::removes_someth
 a view recreated later, a foreign key re-added later, a column or table, a rebuild): the
 validation runs outside the transaction, so it would commit the removal first, and a failed
 validation would leave a dropped view or key gone. The Postgres dialect lowers a plan knowing
-whether it removes anything (`Dialect::lower` overridden, `explain_lowering_in`).
+whether it removes anything (`Dialect::lower` overridden, `explain_lowering_in`). The same holds
+for a plan with a data step that runs ahead of a constraint (`before`): what follows the step
+must roll back with the constraint (`LogicalPlan::keeps_transactions_whole`, applied again by
+the planner once those steps are placed, since the optimizer runs before).
 
 - NULLs (pre-checks skipped, or written since): the validation drops the check again and the
   apply fails with "t.c holds NULLs, so it was not made NOT NULL". The check is gone; what ran
@@ -161,6 +164,11 @@ connection releases it), described by `Dialect::apply_lock` and shown under ever
   the lock is released, unit by unit as before: with foreign keys enforced and their actions
   (`ON DELETE CASCADE`) firing, application writes let in between, and progress kept through a
   crash. A first version held the lock through them; a review found cascades no longer fired.
+  Data steps that run ahead of a constraint (`before`, see [data-steps.md](data-steps.md)) are
+  part of the schema change, so they run under the lock with `foreign_keys` off: where it was
+  on, each unit counts foreign key violations before and after and fails if it added any.
+  `ON DELETE` actions don't fire there, so a delete one would follow fails rather than leaving
+  orphans.
   *Gap:* a second apply planned after the first's schema change commits can take the lock while
   the first's data steps run; it is checked against the database as it then is (data step
   records included) like any other.

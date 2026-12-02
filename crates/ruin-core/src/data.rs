@@ -697,7 +697,7 @@ pub fn validate(schema: &Schema) -> Vec<String> {
 }
 
 /// Tables whose rows `set`'s rows need first: foreign keys and `ref()`s to other data blocks.
-fn parents(schema: &Schema, set: &DataSet) -> BTreeSet<String> {
+pub(crate) fn parents(schema: &Schema, set: &DataSet) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = schema
         .tables
         .get(&set.table)

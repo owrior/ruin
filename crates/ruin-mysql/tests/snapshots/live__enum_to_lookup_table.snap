@@ -1,0 +1,73 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+assertion_line: 102
+expression: "$crate :: enum_to_lookup_table(& mut * db)"
+---
+=== off
+#0 + create table orders
+      id int not null
+      status enum.order_status not null
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+=== expand
+#0 + create table statuses  [status_lookup]
+      id int not null
+      code varchar(20) not null
+#1 + row statuses[new]  [status_lookup]
+      code = "new"
+      id = 1
+#2 + row statuses[paid]  [status_lookup]
+      code = "paid"
+      id = 2
+#3 + row statuses[shipped]  [status_lookup]
+      code = "shipped"
+      id = 3
+#4 ? verify (SELECT s.id FROM statuses s WHERE s.code = orders.status) evaluates for every row of orders  (after #0, #1, #2, #3)
+      before installing the trigger that fills status_id with it
+      lock: consistent read on orders: reads and writes continue while it scans orders (time grows with the table)
+#5 ~ alter column orders.status  (after #4)  [status_lookup]
+      drop not null
+      lock: ALGORITHM=INPLACE, LOCK=NONE on orders: reads and writes continue while it rewrites orders (time grows with the table)
+#6 + add column orders.status_id  (after #4)  [status_lookup]
+      status_id int
+      lock: ALGORITHM=INSTANT on orders: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+#7 + add foreign key orders_status_fk on orders(status_id) -> statuses(id)  (after #5, #6, #0, #4)  [status_lookup]
+      lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
+#8 + create sync trigger _ruin_sync_orders_status_id_7cefa8ae on orders  (after #6, #4)  [status_lookup]
+      writes fill status_id = (SELECT s.id FROM statuses s WHERE s.code = status)
+      writes to status_id fill status
+      ! may fail: orders: old-app writes fail if the transform errors on a value they write (e.g. a value that does not convert); check the expression handles every value
+      lock: metadata lock on orders: reads and writes wait, briefly
+#9 ~ backfill orders.status_id  (after #6, #0, #8, #4)  [status_lookup]
+      = (SELECT s.id FROM statuses s WHERE s.code = orders.status), where status_id is null, 1000 rows at a time
+      lock: row locks on orders: writes to those rows wait while it changes rows of orders; one batch at a time, each committed on its own
+
+Linked steps:
+  lifecycle status_lookup: off -> expand (#0, #1, #2, #3, #5, #6, #7, #8, #9)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+
+Plan: 7 to add, 2 to change, 0 to destroy.
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+=== contract
+#0 ? verify orders.status_id has no NULL rows  [status_lookup]
+      required before it is tightened
+      lock: consistent read on orders: reads and writes continue while it scans orders (time grows with the table)
+#1 - drop check orders_status_enum_d75ec760 on orders  (after #0)
+      lock: ALGORITHM=INSTANT on orders: reads and writes wait, briefly
+#2 - drop sync trigger _ruin_sync_orders_status_id_7cefa8ae on orders  (after #0)  [status_lookup]
+      lock: metadata lock on orders: reads and writes wait, briefly
+#3 ~ alter column orders.status_id  (after #1, #2, #0)  [status_lookup]
+      set not null
+      ! may fail: orders.status_id: fails if any row is NULL
+      lock: ALGORITHM=INPLACE, LOCK=NONE on orders: reads and writes continue while it rewrites orders (time grows with the table)
+#4 - drop column orders.status  (after #1, #2, #0)  [status_lookup]
+      ! DATA LOSS: drops column orders.status
+      lock: ALGORITHM=INSTANT on orders: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+
+Linked steps:
+  lifecycle status_lookup: migrate -> contract (#0, #2, #3, #4)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 1 to change, 3 to destroy.

@@ -91,11 +91,14 @@ Design: [`design/reference-data.md`](design/reference-data.md).
 - Rows are read, compared in a canonical form per type (decimals, bools, timestamps in UTC,
   JSON, `char` padding) and planned row by row after the DDL, parents first; deletes children
   first. The rows are part of the saved-plan fingerprint.
-- Gated by `enabled`; a data block using a column absent at the lifecycle stage is refused.
+- Gated by `enabled`; a data block on a table a lifecycle feature adds or removes follows the
+  table (absent with it, written in the plan that creates it); one using a column absent at the
+  lifecycle stage is refused. Rows a lifecycle transform reads (a lookup table's) are written
+  before the transform's check and backfill, which follow the tables they read.
   `ruin dump --data TABLE` bootstraps a block from existing rows; `ruin diff` treats `FROM`'s
   data as applied.
 - *Deferred:* `bytes` columns; `ref()` to tables without a data block, or to the same table;
-  `from`/`until` on data blocks (rows that appear at a stage).
+  data rows that appear at a later stage than their table.
 
 ## Done: `ruin init --from-db`
 
@@ -133,7 +136,9 @@ data changes that lived in an app `seed` command.
   `batch_size`), or `verify` alone (the app does the transform). `feature = f.<stage>` runs it when
   lifecycle feature f reaches that stage (after that apply's DDL, backfills and reference rows),
   `feature = flag` once the flag is on, none on the next apply. `after = [step.x]` orders them
-  (else by name); unknown names and cycles are errors.
+  (else by name); unknown names and cycles are errors. `before = [unique.x]` (or `index.`,
+  `check.`, `foreign_key.`) runs a step ahead of the schema changes of a plan that adds that
+  constraint to an existing table: a dedupe and its unique key in one apply.
 - Recorded per database in `_ruin_meta` (`step:<name>`: definition fingerprint, times, rows,
   batches, progress); a recorded step never runs again, and plans warn when one changed after it
   ran. Records are part of the plan fingerprint (saved plans go stale).
@@ -378,8 +383,8 @@ triggers and a careful drop.
   the parent (the child usually `until = f`). The old column is derived when not declared, and
   goes at contract.
 - expand copies rows across by key in batches (`CopyAcross`, resumable), and triggers keep both
-  copies in step (`sync = "bidirectional"` by default, `"forward"`, `"none"`); migrate copies
-  again; contract drops the triggers and the old columns or table (destructive, per feature);
+  copies in step (`sync = "bidirectional"` by default, `"forward"`, `"none"`); without sync,
+  migrate copies again; contract drops the triggers and the old columns or table (destructive, per feature);
   expand -> off drops the new structures. A missing child row reads as NULL: child rows are
   created only where there is a value, so the new app version can insert its own.
 - Postgres: `AFTER` plpgsql triggers with `ON CONFLICT DO NOTHING`; SQLite: `AFTER` triggers per
@@ -454,7 +459,10 @@ Design: [`design/expand-migrate-contract.md`](design/expand-migrate-contract.md)
   and `ruin feature finish`. Example: `examples/rename-column`.
 - **E2** (done): batched, resumable backfill (primary key or row id, skipping NULL sources,
   per-batch commits on Postgres), checks before contract tightens columns, and apply reporting
-  rows backfilled.
+  rows backfilled. Since #32, backfills, table-move copies and enum value rewrites walk the
+  table by key (keyset batches, linear in the table's size; the repeated `LIMIT` statement only
+  for keyless tables on Postgres/MySQL), with `--batch-pause` / `batch_pause` between batches and
+  progress on stderr.
 - **E3** (done): dual-write sync triggers (`from { sync = "bidirectional" | "forward" }`) for
   Postgres and SQLite, plus views switched automatically between old and new columns (output
   names kept, written into the files by `feature finish`),

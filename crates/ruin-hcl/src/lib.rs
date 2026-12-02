@@ -51,7 +51,9 @@ use features::{Features, Presence, SyncMode};
 use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
 use ruin_core::ignore::{Ignore, ObjectKind};
-use ruin_core::lifecycle::{Backfill, BackfillSource, Binding, Element, Stage, Stages};
+use ruin_core::lifecycle::{
+    Backfill, BackfillSource, Binding, Element, Pair, PairSync, Requires, Stage, Stages,
+};
 use ruin_core::schema::{
     Check, Column, Enum, ForeignKey, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder, PrimaryKey,
     ReferentialAction, Role, Schema, Table, Unique, ValueRename, View,
@@ -98,6 +100,11 @@ pub struct Loaded {
     pub carried: Vec<CarriedConstraint>,
     /// Columns moving from one table to another (a table split or merge), at every stage.
     pub moves: Vec<ColumnMove>,
+    /// Every old/new pair of each lifecycle feature, at every stage, with how it is synced: what
+    /// decides which rollbacks are safe (see `ruin_core::lifecycle::transitions`).
+    pub pairs: Vec<Pair>,
+    /// Each lifecycle feature's `requires`.
+    pub requires: Requires,
 }
 
 /// A column moving to another table: `replaces { column = table.<from>.column.<c> }` on a column
@@ -188,10 +195,37 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
 
     // Pass 1: flags, from all files, so any file can use any flag.
     let features = Features::collect(bodies.iter().map(|(f, b)| (*f, b)), overrides)?;
+    let requires = features.requires();
+    let stages: Stages = features
+        .values
+        .iter()
+        .filter_map(|(name, v)| match v {
+            FeatureValue::Stage(s) => Some((name.clone(), *s)),
+            FeatureValue::Flag(_) => None,
+        })
+        .collect();
+    // Features out of the order `requires` declares are not an error here (moves into such a
+    // state are refused when planned, and `validate` reports it), so that commands can still put
+    // them right. But one ahead of a feature it requires may fail on what that one has not added
+    // yet: say why.
+    let unmet = ruin_core::lifecycle::unmet_requirements(&stages, &requires);
+    let resolved = resolve(&bodies, &features, stages, requires);
+    match (resolved, unmet.first()) {
+        (Err(e), Some(unmet)) => Err(invalid(format!("{e}\n(features are out of order here: {unmet})"))),
+        (resolved, _) => resolved,
+    }
+}
 
+/// Pass 2 of [`load_sources`]: the schema elements, with the features resolved.
+fn resolve(
+    bodies: &[(&str, Body)],
+    features: &Features,
+    stages: Stages,
+    requires: Requires,
+) -> Result<Loaded> {
     // Pass 2: tables, with disabled elements left out.
     let mut parser = Parser {
-        features: &features,
+        features,
         schema: Schema::default(),
         disabled: BTreeMap::new(),
         lifecycle_absent: BTreeSet::new(),
@@ -204,13 +238,19 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         replacements: Vec::new(),
         constraint_sources: BTreeMap::new(),
         constraint_names: BTreeMap::new(),
+        declared_constraints: BTreeSet::new(),
         carried: Vec::new(),
         declared_columns: BTreeSet::new(),
-        moves: scan_moves(&bodies, &features)?,
+        declared_defaults: BTreeMap::new(),
+        absent_table_columns: BTreeSet::new(),
+        moves: scan_moves(bodies, features)?,
+        pairs: Vec::new(),
+        column_pairs: Vec::new(),
+        retired: BTreeSet::new(),
     };
     let mut data_sets = Vec::new();
     let mut grant_blocks = Vec::new();
-    for (file, body) in &bodies {
+    for (file, body) in bodies {
         for block in body.blocks() {
             match block.identifier.as_str() {
                 "feature" => {}
@@ -232,7 +272,7 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
                 "grant" => grant_blocks.push((*file, block)),
                 "step" => {
                     let step =
-                        steps::parse_block(block, &features).map_err(|e| invalid(format!("{file}: {e}")))?;
+                        steps::parse_block(block, features).map_err(|e| invalid(format!("{file}: {e}")))?;
                     if parser.schema.steps.contains_key(&step.name) {
                         return Err(invalid(format!("{file}: step `{}` declared twice", step.name)));
                     }
@@ -246,23 +286,19 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         parser.grant(block, file)?;
     }
     parser.resolve_moves()?;
+    parser.warn_differing_defaults();
     parser.carry_constraints();
     parser.inherit_lifecycle();
+    parser.check_primary_key_lifecycle()?;
     parser.switch_views()?;
     parser.enum_rename_columns();
     parser.check_disabled_references()?;
     parser.check_backfills()?;
     parser.check_data(data_sets)?;
-    steps::check(&parser.schema, &features)?;
+    steps::check(&parser.schema, features, &parser.declared_constraints)?;
+    parser.check_overlaps()?;
+    parser.settle_pairs();
 
-    let stages = features
-        .values
-        .iter()
-        .filter_map(|(name, v)| match v {
-            FeatureValue::Stage(s) => Some((name.clone(), *s)),
-            FeatureValue::Flag(_) => None,
-        })
-        .collect();
     Ok(Loaded {
         schema: parser.schema,
         features: features.values.clone(),
@@ -273,6 +309,8 @@ fn load_sources(sources: &[(String, String)], overrides: &FeatureOverrides) -> R
         existing_columns: parser.existing_columns,
         warnings: parser.warnings,
         carried: parser.carried,
+        pairs: parser.pairs,
+        requires,
         moves: parser
             .moves
             .iter()
@@ -355,12 +393,28 @@ struct Parser<'a> {
     /// Every constraint name declared on each table, whatever its flags or stage, so carried
     /// names are the same in every environment.
     constraint_names: BTreeMap<String, BTreeSet<String>>,
+    /// Every constraint and index declared, as `kind.name` (`unique.users_email_key`), whatever
+    /// its flags or stage: what a step's `before` may name.
+    declared_constraints: BTreeSet<String>,
     carried: Vec<CarriedConstraint>,
     /// Every column block, as `(table, column)`, whatever its flags or stage.
     declared_columns: BTreeSet<(String, String)>,
+    /// The declared default of every column not switched off by a flag, at any stage (a column
+    /// added by copying has none in the schema until contract).
+    declared_defaults: BTreeMap<(String, String), Option<String>>,
+    /// The columns of tables absent at this stage, as `(table, column)`: what a data block that
+    /// follows such a table may name.
+    absent_table_columns: BTreeSet<(String, String)>,
     /// Every `replaces` naming a column of another table, at any stage, found before the tables
     /// are read: their old columns go at contract (whether declared or derived).
     moves: Vec<MoveDecl>,
+    /// Every old/new pair of a lifecycle feature, at any stage (see `ruin_core::lifecycle::Pair`).
+    pairs: Vec<Pair>,
+    /// Same-table column pairs, as (pair, table, source), kept in `pairs` only where the feature
+    /// retires the source (see [`Parser::settle_pairs`]).
+    column_pairs: Vec<(Pair, String, BackfillSource)>,
+    /// Columns a feature removes, as (feature, table, column), at any stage.
+    retired: BTreeSet<(String, String, String)>,
 }
 
 /// `column "new" { replaces { column = table.<from>.column.<old>, feature = f } }` on table `to`:
@@ -612,15 +666,22 @@ impl Parser<'_> {
         let presence = self.features.presence(&block.body, &ctx, None)?;
         self.bind(&presence, Element::Table { table: name.clone() });
         if !self.admit(&presence, name.clone(), &block.body) {
+            // Its columns, for checking a data block that follows the table.
+            for child in block.body.blocks().filter(|b| b.identifier.as_str() == "column") {
+                self.absent_table_columns.insert((name.clone(), label(child)?));
+            }
             return Ok(());
         }
         if self.schema.tables.contains_key(&name) {
             return Err(invalid(format!("{file}: table `{name}` defined twice")));
         }
+        // The feature that creates this table, if any: its columns start out with the table, so
+        // there are no existing rows for a default to mask.
+        let created_by = presence.from_feature.clone();
 
         let mut table =
             Table { renamed_from: string_list_attr(&block.body, "renamed_from", &ctx)?, ..Table::new(&name) };
-        let mut pending_syncs: Vec<(String, BackfillSource, SyncMode, Option<String>)> = Vec::new();
+        let mut pending_syncs: Vec<PendingSync> = Vec::new();
 
         // Columns a sibling `replaces`: they are removed at that feature's contract.
         let declared: BTreeSet<String> = block
@@ -674,8 +735,15 @@ impl Parser<'_> {
                 if table.primary_key.is_some() {
                     return Err(invalid(format!("{ctx}: more than one primary_key")));
                 }
-                check_attrs(&child.body, &ctx, &["columns"])?;
-                table.primary_key = Some(PrimaryKey { columns: column_list(&child.body, &ctx)? });
+                let pctx = format!("{ctx}, primary_key");
+                check_attrs(&child.body, &pctx, &["columns"])?;
+                if let Some(nested) = child.body.blocks().next() {
+                    return Err(invalid(format!(
+                        "{pctx}: unexpected block `{}`",
+                        nested.identifier.as_str()
+                    )));
+                }
+                table.primary_key = Some(PrimaryKey { columns: column_list(&child.body, &pctx)? });
                 continue;
             }
             if kind == "dialect" {
@@ -716,6 +784,21 @@ impl Parser<'_> {
             };
             self.bind(&presence, element);
             if kind == "column"
+                && let (Some((source, sync)), Some(feature)) = (&presence.pair, &presence.from_feature)
+            {
+                let what = match source {
+                    BackfillSource::Column(old) => format!("{name}.{old} -> {name}.{child_name}"),
+                    BackfillSource::Sql(expr) => format!("sql({expr}) -> {name}.{child_name}"),
+                };
+                let pair = Pair { feature: feature.clone(), what, sync: pair_sync(*sync) };
+                self.column_pairs.push((pair, name.clone(), source.clone()));
+            }
+            if kind == "column"
+                && let Some(feature) = &presence.retired_by
+            {
+                self.retired.insert((feature.clone(), name.clone(), child_name.clone()));
+            }
+            if kind == "column"
                 && let (Some(old), Some(feature)) = (&presence.copy_of, &presence.from_feature)
             {
                 self.column_copies.push((feature.clone(), name.clone(), child_name.clone(), old.clone()));
@@ -742,6 +825,7 @@ impl Parser<'_> {
                 "column" => None,
                 _ => {
                     self.constraint_names.entry(name.clone()).or_default().insert(child_name.clone());
+                    self.declared_constraints.insert(format!("{kind}.{child_name}"));
                     if !presence.present && !presence.absent_by_lifecycle {
                         None // switched off by a flag
                     } else {
@@ -750,6 +834,13 @@ impl Parser<'_> {
                         Some(c)
                     }
                 }
+            };
+            let parsed = if kind == "column" && (presence.present || presence.absent_by_lifecycle) {
+                let col = parse_column(child, &ctx)?;
+                self.declared_defaults.insert((name.clone(), child_name.clone()), col.default.clone());
+                Some(col)
+            } else {
+                None
             };
             if !self.admit(&presence, key, &child.body) {
                 continue;
@@ -761,17 +852,34 @@ impl Parser<'_> {
 
             match kind {
                 "column" => {
-                    let mut col = parse_column(child, &ctx)?;
+                    let mut col = match parsed {
+                        Some(col) => col,
+                        None => parse_column(child, &ctx)?,
+                    };
                     if presence.relax_not_null && !col.identity {
                         col.nullable = true;
                     }
+                    // Filled by copying into a table that has rows: no default while the copy
+                    // runs, so it and the triggers see which rows are not copied yet (#21, #27).
+                    // Until contract where a trigger fills inserts that leave the column out (a
+                    // sync); otherwise until migrate, after the catch-up copy, so the new
+                    // version's inserts get the default from then on.
+                    // (A moved column's, which depends on which way it moves, in `resolve_moves`.)
+                    let until = if presence.sync.is_some() { Stage::Contract } else { Stage::Migrate };
+                    let stage = presence.from_feature.as_ref().and_then(|f| self.features.stage(f));
+                    let defer = presence.defer_default
+                        && presence.moves_from.is_none()
+                        && stage.unwrap_or(Stage::Off) < until
+                        && (created_by.is_none() || created_by != presence.from_feature);
+                    let declared_default = if defer { col.default.take() } else { col.default.clone() };
                     if let (Some(mode), Some(source)) = (presence.sync, &presence.backfill) {
-                        pending_syncs.push((
-                            col.name.clone(),
-                            source.clone(),
+                        pending_syncs.push(PendingSync {
+                            column: col.name.clone(),
+                            source: source.clone(),
                             mode,
-                            presence.reverse.clone(),
-                        ));
+                            reverse: presence.reverse.clone(),
+                            default: declared_default,
+                        });
                     }
                     if let (Some(source), Some(feature)) = (&presence.backfill, &presence.from_feature) {
                         self.backfills.push(Backfill {
@@ -781,6 +889,21 @@ impl Parser<'_> {
                             source: source.clone(),
                             batch_size: presence.batch_size,
                             across: None,
+                            synced: presence.sync.is_some(),
+                        });
+                    }
+                    // `tighten` on a column `replaces` adds: its fill runs after the copy.
+                    if let Some((feature, Some(fill), batch_size)) = &presence.tighten_fill {
+                        self.backfills.push(Backfill {
+                            feature: feature.clone(),
+                            table: name.clone(),
+                            column: col.name.clone(),
+                            source: fill.clone(),
+                            batch_size: *batch_size,
+                            across: None,
+                            // Not a copy the triggers keep current: rows an old app version
+                            // writes during the rollout need the catch-up at migrate.
+                            synced: false,
                         });
                     }
                     if table.columns.insert(col.name.clone(), col).is_some() {
@@ -790,8 +913,12 @@ impl Parser<'_> {
                 other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
             }
         }
-        for (column, source, mode, reverse) in pending_syncs {
-            let sync = build_sync(&table, column, source, mode, reverse, &ctx)?;
+        for pending in pending_syncs {
+            let unique = |c: &str| {
+                table.primary_key.as_ref().is_some_and(|pk| pk.columns.iter().any(|x| x == c))
+                    || self.declared_unique(&name, c)
+            };
+            let sync = build_sync(&table, pending, &unique, &ctx)?;
             self.schema.syncs.insert(sync.name.clone(), sync);
         }
         self.schema.tables.insert(name, table);
@@ -817,6 +944,7 @@ impl Parser<'_> {
         }
         let presence = self.features.until_presence(feature);
         let t = table.name.clone();
+        self.retired.insert((feature.to_string(), t.clone(), old.to_string()));
         self.bind(&presence, Element::Column { table: t.clone(), column: old.to_string() });
         self.column_features.insert(format!("{t}.{old}"), presence.bound_by.clone());
         if !self.admit(&presence, format!("{t}.{old}"), &new.body) {
@@ -839,6 +967,13 @@ impl Parser<'_> {
     /// tables' key is worked out, and the rows are copied across and kept in step.
     fn resolve_moves(&mut self) -> Result<()> {
         let moves = self.moves.clone();
+        for m in &moves {
+            self.pairs.push(Pair {
+                feature: m.feature.clone(),
+                what: format!("{}.{} -> {}.{}", m.from, m.from_column, m.to, m.to_column),
+                sync: pair_sync(m.sync),
+            });
+        }
         // One feature and one direction per pair of tables, with one sync and batch size.
         for m in &moves {
             for other in &moves {
@@ -931,8 +1066,88 @@ impl Parser<'_> {
                 })
                 .map(|m| (m.from_column.clone(), m.to_column.clone()))
                 .collect();
-            let link = ruin_core::table_moves::link(&self.schema, &first.feature, &from, &to, both.clone())
-                .map_err(|e| invalid(format!("{}: {e}", first.ctx)))?;
+            let mut link =
+                ruin_core::table_moves::link(&self.schema, &first.feature, &from, &to, both.clone())
+                    .map_err(|e| invalid(format!("{}: {e}", first.ctx)))?;
+            // The new copies' declared defaults, for an insert leaving a pair unset where both
+            // rows exist, and for the rows the triggers insert (rule 3 of #27; the copy leaves
+            // existing rows as they are): only into a table that has rows (one the feature creates
+            // gets its columns with their defaults), where the old column has no default (a NULL
+            // in one with a default was written on purpose) and no unique key covers either
+            // column at any stage (every such row would get the same value).
+            let created = self.bindings.iter().any(|b| {
+                b.feature == first.feature && matches!(&b.element, Element::Table { table } if *table == to)
+            });
+            // The moved columns' defaults, held back while the copy runs into a table that has
+            // rows (#27): until contract with two-way sync, and for a merge whatever the sync
+            // (the parent's default would read as a value the new version wrote, and win over
+            // the old version's inserts of the child row); a split with one-way sync gets it at
+            // migrate, after the catch-up, as its new side has no trigger to fill inserts.
+            let stage = self.features.stage(&first.feature).unwrap_or(Stage::Off);
+            let until = if first.sync == Some(SyncMode::Bidirectional) || !link.to_child {
+                Stage::Contract
+            } else {
+                Stage::Migrate
+            };
+            if !created && stage < until {
+                let table = self.schema.tables.get_mut(&to).expect("both tables exist");
+                for (_, t) in &both {
+                    if let Some(c) = table.columns.get_mut(t) {
+                        c.default = None;
+                    }
+                }
+            }
+            let unique = |t: &str, c: &str| self.declared_unique(t, c);
+            let old_default =
+                |c: &str| self.schema.tables[&from].columns.get(c).is_some_and(|c| c.default.is_some());
+            let defaults: Vec<Option<String>> = both
+                .iter()
+                .map(|(f, t)| {
+                    let declared =
+                        group.iter().find(|m| m.from_column == *f).and_then(|m| m.column.default.clone());
+                    declared.filter(|_| !created && !old_default(f) && !unique(&from, f) && !unique(&to, t))
+                })
+                .collect();
+            if defaults.iter().any(Option::is_some) {
+                link.defaults = defaults;
+            }
+            // A split into a table that has rows of its own: the copy and the triggers insert
+            // rows with only the key and the moved columns.
+            if link.to_child && !created && !both.is_empty() {
+                let stage = self.features.stage(&first.feature).unwrap_or(Stage::Off);
+                let child = &self.schema.tables[&to];
+                let keys: Vec<&String> = link.key.iter().map(|(_, k)| k).collect();
+                let required: Vec<&String> = child
+                    .columns
+                    .values()
+                    .filter(|c| !c.nullable && c.default.is_none() && !c.identity)
+                    .map(|c| &c.name)
+                    .filter(|c| !keys.contains(c) && !both.iter().any(|(_, t)| t == *c))
+                    .collect();
+                if stage < Stage::Contract && !required.is_empty() {
+                    return Err(invalid(format!(
+                        "{}: moving columns into {to}, which already exists, means inserting {to} rows for the {from} rows \
+                         that have none (with only the key and the moved columns), but {} {} NOT NULL without a default; \
+                         give {} a default, or make the column{} nullable while {} is in progress",
+                        first.ctx,
+                        required.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
+                        if required.len() == 1 { "is" } else { "are" },
+                        if required.len() == 1 { "it" } else { "them" },
+                        if required.len() == 1 { "" } else { "s" },
+                        first.feature
+                    )));
+                }
+                let warning = format!(
+                    "table {to}: {} moves columns from {from} into {to}, which already exists: the copy and the \
+                     triggers insert {to} rows for {from} rows with a value that have none, so the old version's own \
+                     inserts into {to} can conflict with them (have it upsert), and rolling back to off leaves those \
+                     rows behind (with the moved columns dropped)",
+                    first.feature
+                );
+                if stage < Stage::Contract && !self.warnings.contains(&warning) {
+                    self.warnings.push(warning);
+                }
+            }
             if both.is_empty() {
                 continue;
             }
@@ -952,10 +1167,83 @@ impl Parser<'_> {
                 source: BackfillSource::Column(both[0].0.clone()),
                 batch_size: first.batch_size,
                 across: Some(link),
+                synced: first.sync.is_some(),
             });
         }
         self.warn_moved_constraints(&moves);
         Ok(())
+    }
+
+    /// Whether a unique key covers `table.column` at any stage (a primary key, a unique
+    /// constraint or index), not counting those switched off by a flag.
+    fn declared_unique(&self, table: &str, column: &str) -> bool {
+        let pk = self.schema.tables.get(table).and_then(|t| t.primary_key.as_ref());
+        pk.is_some_and(|pk| pk.columns.iter().any(|c| c == column))
+            || self.constraint_sources.get(table).into_iter().flatten().any(|c| match c {
+                TableConstraint::Index(i) => i.unique && i.referenced_columns().iter().any(|c| c == column),
+                TableConstraint::Unique(u) => u.columns.iter().any(|c| c == column),
+                _ => false,
+            })
+    }
+
+    /// A copy pair whose defaults differ (#27). Where the old column has one the new one does not
+    /// share, an insert omitting either column looks the same to the copy triggers, so the new
+    /// version's inserts omitting the new column get the old default copied. Where only the new
+    /// column has one, inserts leaving both NULL get it in both, the old column included. Plain
+    /// copies and moved columns (with `using` the values differ by design); only before contract.
+    fn warn_differing_defaults(&mut self) {
+        // (feature, old (table, column), new (table, column))
+        type TableColumn = (String, String);
+        let mut pairs: Vec<(String, TableColumn, TableColumn)> = self
+            .column_copies
+            .iter()
+            .map(|(f, t, new, old)| (f.clone(), (t.clone(), old.clone()), (t.clone(), new.clone())))
+            .collect();
+        for m in &self.moves {
+            pairs.push((
+                m.feature.clone(),
+                (m.from.clone(), m.from_column.clone()),
+                (m.to.clone(), m.to_column.clone()),
+            ));
+        }
+        for (feature, old, new) in pairs {
+            if self.features.stage(&feature).unwrap_or(Stage::Off) >= Stage::Contract {
+                continue;
+            }
+            // An undeclared old column is derived from the new one, default included.
+            let (Some(old_default), Some(new_default)) =
+                (self.declared_defaults.get(&old).cloned(), self.declared_defaults.get(&new).cloned())
+            else {
+                continue;
+            };
+            let warning = match (old_default, new_default) {
+                (Some(old_default), new_default) if new_default.as_deref() != Some(old_default.as_str()) => {
+                    let new_says = match new_default {
+                        Some(d) => format!("{}.{} declares {d}", new.0, new.1),
+                        None => format!("{}.{} declares none", new.0, new.1),
+                    };
+                    format!(
+                        "table {}: column {} has default {old_default} and {new_says}: while {feature} copies \
+                         {}.{} to {}.{}, an insert by the new version that omits {} gets {old_default} copied from {} \
+                         (a trigger cannot tell it from an old-version insert omitting {}); give both the same \
+                         default, or have the new version write {}",
+                        old.0, old.1, old.0, old.1, new.0, new.1, new.1, old.1, old.1, new.1
+                    )
+                }
+                (None, Some(new_default)) => format!(
+                    "table {}: column {} has no default and {}.{} declares {new_default}: while {feature} copies {}.{} \
+                     to {}.{}, rows inserted with neither set (the old version's inserts with {} NULL included) get \
+                     {new_default} in both, so the old version reads {new_default} where it wrote NULL (a trigger \
+                     cannot tell an omitted column from NULL); rows from before expand keep NULL, and with a unique \
+                     key on either column or a transform, inserts keep NULL too",
+                    old.0, old.1, new.0, new.1, old.0, old.1, new.0, new.1, old.1
+                ),
+                _ => continue,
+            };
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
     }
 
     /// Constraints do not follow a column to another table: those on (or referencing) a moving
@@ -1366,6 +1654,56 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Keeps the same-table column pairs whose source the feature itself retires: only then does
+    /// the old app version depend on the source staying current. A column derived from one that
+    /// stays (`backfill = sql("lower(email)")`, `email` kept) loses nothing on a rollback.
+    fn settle_pairs(&mut self) {
+        for (pair, table, source) in std::mem::take(&mut self.column_pairs) {
+            let retired = |column: &str| {
+                self.retired.contains(&(pair.feature.clone(), table.clone(), column.to_string()))
+            };
+            let retires = match &source {
+                BackfillSource::Column(old) => retired(old),
+                BackfillSource::Sql(expr) => expr
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|word| !word.is_empty() && retired(word)),
+            };
+            if retires {
+                self.pairs.push(pair);
+            }
+        }
+    }
+
+    /// Two lifecycle features touching one column must be ordered by `requires`, the later one
+    /// waiting for the earlier one's contract (directly or through others): otherwise each
+    /// environment could run them in either order, or both at once, and one would find the column
+    /// shaped by the other's stage (the later one's contract dropping a column the earlier one's
+    /// new app version still uses, say).
+    fn check_overlaps(&self) -> Result<()> {
+        let mut by_column: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        for b in &self.bindings {
+            if let Element::Column { table, column } = &b.element {
+                by_column.entry((table, column)).or_default().insert(&b.feature);
+            }
+        }
+        for ((table, column), features) in by_column {
+            let features: Vec<&str> = features.into_iter().collect();
+            for (i, a) in features.iter().enumerate() {
+                for b in &features[i + 1..] {
+                    if !self.features.after_contract_of(a, b) && !self.features.after_contract_of(b, a) {
+                        return Err(invalid(format!(
+                            "table {table}, column {column}: lifecycle features {a} and {b} both change it, and \
+                             neither waits for the other's contract. Declare which comes first: add requires = \
+                             [feature.{a}.contract] to feature \"{b}\" (or the other way round); an earlier stage \
+                             would let both change the column at once"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_backfills(&self) -> Result<()> {
         for b in self.backfills.iter().filter(|b| b.across.is_none()) {
             if let BackfillSource::Column(source) = &b.source {
@@ -1385,20 +1723,22 @@ impl Parser<'_> {
     fn enumeration(&mut self, block: &Block, file: &str) -> Result<()> {
         let name = label(block)?;
         let ctx = format!("enum {name}");
-        if attr(&block.body, "rename_values").is_some() {
+        if let Some(key) =
+            ["replaces_values", "rename_values"].into_iter().find(|k| attr(&block.body, k).is_some())
+        {
             return Err(invalid(format!(
-                "{ctx}: `rename_values` is a block (a lifecycle rename): rename_values {{ feature = <f>, values = \
+                "{ctx}: `{key}` is a block (a lifecycle rename): replaces_values {{ feature = <f>, values = \
                  {{ old = \"new\" }} }}. For a one-shot rename, use the attribute renamed_values = {{ old = \"new\" }}"
             )));
         }
         check_attrs(&block.body, &ctx, &["values", "enabled", "from", "until", "renamed_values"])?;
-        if let Some(nested) =
-            block.body.blocks().find(|b| !["from", "rename_values"].contains(&b.identifier.as_str()))
-        {
+        if let Some(nested) = block.body.blocks().find(|b| {
+            !["from", LIFECYCLE_VALUE_RENAME, DEPRECATED_VALUE_RENAME].contains(&b.identifier.as_str())
+        }) {
             return Err(invalid(match nested.identifier.as_str() {
                 "renamed_values" => format!(
                     "{ctx}: `renamed_values` is an attribute (a one-shot rename): renamed_values = {{ old = \"new\" }}. \
-                     For a rename old and new app versions run through, use rename_values {{ feature = <f>, \
+                     For a rename old and new app versions run through, use replaces_values {{ feature = <f>, \
                      values = {{ old = \"new\" }} }}"
                 ),
                 other => format!("{ctx}: unexpected block `{other}`"),
@@ -1406,7 +1746,16 @@ impl Parser<'_> {
         }
         let presence = self.features.presence(&block.body, &ctx, None)?;
         self.bind(&presence, Element::Enum { name: name.clone() });
-        let renames = enum_renames(&block.body, &ctx, self.features)?;
+        let renames = enum_renames(&block.body, &ctx, self.features, &mut self.warnings)?;
+        for r in &renames {
+            if let Some(feature) = &r.feature {
+                self.pairs.push(Pair {
+                    feature: feature.clone(),
+                    what: format!("enum {name}: {} -> {}", r.from, r.to),
+                    sync: PairSync::Rewrite,
+                });
+            }
+        }
         if let Some(feature) = renames.iter().find_map(|r| r.feature.clone())
             && !presence.bound_by.contains(&feature)
         {
@@ -1433,7 +1782,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// For enums with `rename_values` (a lifecycle rename), what the stage needs of the columns
+    /// For enums with `replaces_values` (a lifecycle rename), what the stage needs of the columns
     /// using them: until contract, a default naming a new value names the old one (app versions
     /// that know only the old value may insert relying on it); at migrate, a trigger on each
     /// column turns writes of an old value into the new one (see `ruin_core::enum_renames`).
@@ -1615,10 +1964,30 @@ impl Parser<'_> {
     }
 
     /// Data blocks may only use tables and columns present at this stage and with these flags;
-    /// one data block per table.
+    /// one data block per table. A data block on a table a lifecycle feature adds or removes
+    /// follows the table: while the table is absent, the block manages nothing.
     fn check_data(&mut self, sets: Vec<ruin_core::data::DataSet>) -> Result<()> {
+        // Blocks on tables absent at this stage, by table: still one per table, naming columns
+        // the table declares, so a mistake shows at every stage, not only once the table exists.
+        let mut absent: BTreeMap<String, String> = BTreeMap::new();
         for set in sets {
             let ctx = format!("data {}", set.name);
+            if self.lifecycle_absent.contains(&set.table) {
+                if let Some(other) = absent.insert(set.table.clone(), set.name.clone()) {
+                    return Err(invalid(format!(
+                        "{ctx}: table {} already has data block {other}; declare its rows in one block",
+                        set.table
+                    )));
+                }
+                let declared =
+                    |c: &String| self.absent_table_columns.contains(&(set.table.clone(), c.clone()));
+                if let Some(c) =
+                    set.key.iter().chain(set.rows.iter().flat_map(|r| r.keys())).find(|c| !declared(c))
+                {
+                    return Err(invalid(format!("{ctx}: table {} has no column {c}", set.table)));
+                }
+                continue;
+            }
             let mut columns: Vec<&String> = set.key.iter().collect();
             for row in &set.rows {
                 columns.extend(row.keys().filter(|c| !set.key.contains(c)));
@@ -1652,8 +2021,7 @@ impl Parser<'_> {
                         .collect();
                     return Err(invalid(format!(
                         "{ctx}: {what} does not exist at this lifecycle stage ({}), so its rows cannot be \
-                         written. Leave it out of the rows until the stage that has it, or put those rows in a \
-                         data block gated with `enabled`",
+                         written. Leave it out of the rows until the stage that has it",
                         features.join(", ")
                     )));
                 }
@@ -1667,6 +2035,51 @@ impl Parser<'_> {
             self.schema.data.insert(set.table.clone(), set);
         }
         Ok(())
+    }
+
+    /// A primary key naming a column absent at this stage would surface as a bare "unknown
+    /// column" from validation; say which lifecycle feature removes it, and why.
+    fn check_primary_key_lifecycle(&self) -> Result<()> {
+        let mut problems = Vec::new();
+        for table in self.schema.tables.values() {
+            let t = &table.name;
+            for col in table.primary_key.iter().flat_map(|pk| &pk.columns) {
+                let key = format!("{t}.{col}");
+                if !self.lifecycle_absent.contains(&key) {
+                    continue;
+                }
+                let stage_of = |f: &str| self.features.stage(f).unwrap_or(Stage::Off);
+                let why = if let Some(r) = self.replacements.iter().find(|r| r.table == *t && r.new == *col) {
+                    format!(
+                        "it `replaces` `{}`, so it only exists from {}'s expand stage (now {})",
+                        r.old,
+                        r.feature,
+                        stage_of(&r.feature)
+                    )
+                } else if let Some(r) = self.replacements.iter().find(|r| r.table == *t && r.old == *col) {
+                    format!(
+                        "`{}` `replaces` it, so it is dropped at {}'s contract stage (now {})",
+                        r.new,
+                        r.feature,
+                        stage_of(&r.feature)
+                    )
+                } else {
+                    let features: Vec<String> = self
+                        .column_features
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .map(|f| format!("{f} (now {})", stage_of(f)))
+                        .collect();
+                    format!("its `from` / `until` leaves it out at this stage of {}", features.join(", "))
+                };
+                problems.push(format!(
+                    "table {t}, primary_key: column `{col}` does not exist at this stage: {why}. A primary key \
+                     cannot follow a column's lifecycle; name columns that exist at every stage"
+                ));
+            }
+        }
+        if problems.is_empty() { Ok(()) } else { Err(invalid(problems.join("\n"))) }
     }
 
     fn check_disabled_references(&self) -> Result<()> {
@@ -1749,14 +2162,54 @@ fn check_attrs(body: &Body, ctx: &str, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// An enum's renamed values: `renamed_values = { old = "new" }` (one-shot), or
-/// `rename_values { feature = f, values = { old = "new" }, batch_size = n }` (a lifecycle
-/// change). Old values are object keys, bare or quoted.
-fn enum_renames(body: &Body, ctx: &str, features: &Features) -> Result<Vec<ValueRename>> {
-    let block = body.blocks().find(|b| b.identifier.as_str() == "rename_values");
+/// How a declared sync mode keeps a pair in step.
+fn pair_sync(sync: Option<SyncMode>) -> PairSync {
+    match sync {
+        Some(SyncMode::Bidirectional) => PairSync::Bidirectional,
+        Some(SyncMode::Forward) => PairSync::Forward,
+        None => PairSync::None,
+    }
+}
+
+/// The block naming an enum's lifecycle value renames, as `replaces` names a column's.
+pub(crate) const LIFECYCLE_VALUE_RENAME: &str = "replaces_values";
+/// Its former name, one letter from the one-shot `renamed_values`: still read, with a warning.
+pub(crate) const DEPRECATED_VALUE_RENAME: &str = "rename_values";
+
+/// An enum's renamed values: `renamed_values = { old = "new" }` (one-shot, like `renamed_from`),
+/// or `replaces_values { feature = f, values = { old = "new" }, batch_size = n }` (a lifecycle
+/// change, like `replaces`; formerly `rename_values`). Old values are object keys, bare or quoted.
+fn enum_renames(
+    body: &Body,
+    ctx: &str,
+    features: &Features,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ValueRename>> {
+    let blocks: Vec<&Block> = body
+        .blocks()
+        .filter(|b| [LIFECYCLE_VALUE_RENAME, DEPRECATED_VALUE_RENAME].contains(&b.identifier.as_str()))
+        .collect();
+    if blocks.len() > 1 {
+        let names: BTreeSet<&str> = blocks.iter().map(|b| b.identifier.as_str()).collect();
+        return Err(invalid(if names.len() > 1 {
+            format!(
+                "{ctx}: `{DEPRECATED_VALUE_RENAME}` is the deprecated name of `{LIFECYCLE_VALUE_RENAME}`; keep \
+                 one block, named `{LIFECYCLE_VALUE_RENAME}`, listing every renamed value"
+            )
+        } else {
+            format!("{ctx}: more than one `{}` block", blocks[0].identifier.as_str())
+        }));
+    }
+    let block = blocks.first().copied();
+    if block.is_some_and(|b| b.identifier.as_str() == DEPRECATED_VALUE_RENAME) {
+        warnings.push(format!(
+            "{ctx}: `{DEPRECATED_VALUE_RENAME}` is deprecated; rename the block to `{LIFECYCLE_VALUE_RENAME}` \
+             (same contents), which reads apart from the one-shot `renamed_values`"
+        ));
+    }
     match (attr(body, "renamed_values"), block) {
         (Some(_), Some(_)) => Err(invalid(format!(
-            "{ctx}: use either `renamed_values` (one-shot) or `rename_values {{ feature = ... }}` (a lifecycle \
+            "{ctx}: use either `renamed_values` (one-shot) or `replaces_values {{ feature = ... }}` (a lifecycle \
              change), not both"
         ))),
         (Some(expr), None) => Ok(value_map(expr, &format!("{ctx}, renamed_values"))?
@@ -1764,7 +2217,7 @@ fn enum_renames(body: &Body, ctx: &str, features: &Features) -> Result<Vec<Value
             .map(|(from, to)| ValueRename { from, to, feature: None, batch_size: None })
             .collect()),
         (None, Some(block)) => {
-            let bctx = format!("{ctx}, rename_values");
+            let bctx = format!("{ctx}, {}", block.identifier.as_str());
             check_attrs(&block.body, &bctx, &["feature", "values", "batch_size"])?;
             if let Some(nested) = block.body.blocks().next() {
                 return Err(invalid(format!("{bctx}: unexpected block `{}`", nested.identifier.as_str())));
@@ -1962,16 +2415,26 @@ fn retarget_foreign_key(
     }
 }
 
-/// The dual-write trigger for a synced column. Column copies sync both ways; a `sql()` backfill
-/// syncs back only with `reverse`, into the one column it reads.
-fn build_sync(
-    table: &Table,
+/// A synced column of a table being read: its trigger is built once every column is known.
+struct PendingSync {
     column: String,
     source: BackfillSource,
     mode: SyncMode,
     reverse: Option<String>,
+    /// The column's declared default (it has none in the schema until contract).
+    default: Option<String>,
+}
+
+/// The dual-write trigger for a synced column. Column copies sync both ways; a `sql()` backfill
+/// syncs back only with `reverse`, into the one column it reads.
+/// `unique` says whether a unique key covers a column at any stage.
+fn build_sync(
+    table: &Table,
+    pending: PendingSync,
+    unique: &dyn Fn(&str) -> bool,
     ctx: &str,
 ) -> Result<ruin_core::SyncTrigger> {
+    let PendingSync { column, source, mode, reverse, default } = pending;
     let cctx = format!("{ctx}, column {column}");
     // Trigger bodies see the row as NEW, not under the table's name: `p.price` -> `price`.
     let own = |s: String| ruin_core::views::unqualify_table(&s, &table.name).unwrap_or(s);
@@ -1995,13 +2458,16 @@ fn build_sync(
             )));
         }
         (SyncMode::Bidirectional, BackfillSource::Sql(expr), Some(rev)) => {
-            let reads: Vec<String> = ruin_core::views::referenced_columns(expr)
+            let reads: Vec<String> = ruin_core::views::referenced_columns_of(expr, &table.name)
                 .into_iter()
                 .filter(|c| table.columns.contains_key(c) && *c != column)
                 .collect();
             let [target] = reads.as_slice() else {
                 return Err(invalid(format!(
-                    "{cctx}: `reverse` needs a backfill that reads exactly one column (it writes that column)"
+                    "{cctx}: `reverse` needs a backfill that reads exactly one column of this table (it writes that column); \
+                     qualify the table's columns with its name ({}.<column>) and others with their own table or alias, \
+                     so a lookup's columns are not taken for this table's",
+                    table.name
                 )));
             };
             Some((target.clone(), BackfillSource::Sql(rev)))
@@ -2012,13 +2478,16 @@ fn build_sync(
     {
         return Err(invalid(format!("{cctx}: sync source column `{target}` does not exist at this stage")));
     }
-    let name = ruin_core::lifecycle::sync_name(&table.name, &column, &source, reverse.as_ref());
+    let default = both_unset_default(table, &column, &source, default, unique);
+    let name =
+        ruin_core::lifecycle::sync_name(&table.name, &column, &source, reverse.as_ref(), default.as_deref());
     Ok(ruin_core::SyncTrigger {
         name,
         table: table.name.clone(),
         column,
         source: Some(source),
         reverse: reverse.map(|(column, value)| ruin_core::SyncReverse { column, value }),
+        default,
         key: table.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default(),
         columns: table.columns.keys().cloned().collect(),
         rewrite: None,
@@ -2026,6 +2495,23 @@ fn build_sync(
         on_delete: false,
         incomplete: false,
     })
+}
+
+/// The default an insert leaving both columns of a copy pair unset gets (rule 3 of #27); rows
+/// that existed before expand are copied as they are. Only for a plain copy (with a transform, a
+/// NULL result need not mean a NULL source), whose old column has no default (a NULL in one with
+/// a default was written on purpose), and where no unique key covers either column at any stage
+/// (every such row would get the same value).
+fn both_unset_default(
+    table: &Table,
+    column: &str,
+    source: &BackfillSource,
+    default: Option<String>,
+    unique: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let BackfillSource::Column(old) = source else { return None };
+    let old_default = table.columns.get(old).is_some_and(|c| c.default.is_some());
+    default.filter(|_| !old_default && !unique(old) && !unique(column))
 }
 
 /// `column.<name>` or `sql("...")`.
@@ -2792,6 +3278,47 @@ pub(crate) fn is_number_literal(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pairs_count_where_the_feature_retires_the_source() {
+        let src = |sync: &str| {
+            format!(
+                r#"feature "f" {{ lifecycle = true }}
+table "users" {{
+  column "id" {{ type = int }}
+  column "email" {{ type = text }}
+  column "old_name" {{
+    type  = text
+    until = f
+  }}
+  column "email_lower" {{
+    type = text
+    from {{
+      feature  = f
+      backfill = sql("lower(email)")
+    }}
+  }}
+  column "name" {{
+    type = text
+    from {{
+      feature  = f
+      backfill = sql("upper(old_name)")
+      {sync}
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+            )
+        };
+        // email stays, so email_lower loses nothing on a rollback; old_name goes with f.
+        let loaded = parse_str_with(&src(""), &FeatureOverrides::new()).unwrap();
+        let what: Vec<&str> = loaded.pairs.iter().map(|p| p.what.as_str()).collect();
+        assert_eq!(what, ["sql(upper(old_name)) -> users.name"]);
+        assert_eq!(loaded.pairs[0].sync, PairSync::None);
+        let loaded = parse_str_with(&src("sync = \"forward\""), &FeatureOverrides::new()).unwrap();
+        assert_eq!(loaded.pairs[0].sync, PairSync::Forward);
+    }
+
     const BLOG: &str = r#"
 table "users" {
   column "id" {
@@ -2905,6 +3432,12 @@ view "user_posts" {
         assert!(err.to_string().contains("unknown attribute `tpye`"), "{err}");
         let err = parse_str("table \"t\" {\n  column \"a\" { type = intt }\n}").unwrap_err();
         assert!(err.to_string().contains("unknown type `intt`"), "{err}");
+        // An attribute inside a nested block names that block, not just the table.
+        let err = parse_str(
+            "table \"t\" {\n  column \"id\" { type = int }\n  primary_key {\n    columns = [column.id]\n    until = f\n  }\n}",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("table t, primary_key: unknown attribute `until`"), "{err}");
     }
 
     const FLAGGED: &str = r#"
@@ -3074,6 +3607,7 @@ table "users" {
                 source: BackfillSource::Column("email".into()),
                 batch_size: None,
                 across: None,
+                synced: false,
             }]
         );
         let constraint =
@@ -3217,6 +3751,25 @@ table "users" {
             .replace("backfill = column.email", "backfill = sql(\"lower(email)\")");
         let err = parse_str_with(&src, &flags(&[("email_rename", "contract")])).unwrap_err().to_string();
         assert!(err.contains("view user_emails: reads users.email"), "{err}");
+    }
+
+    #[test]
+    fn primary_key_on_a_replacing_column_names_the_lifecycle() {
+        let src = REPLACES.replace("columns = [column.id]", "columns = [column.email_address]");
+        let err = parse_str_with(&src, &flags(&[("email_rename", "off")])).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "table users, primary_key: column `email_address` does not exist at this stage: it `replaces` \
+                 `email`, so it only exists from email_rename's expand stage (now off)"
+            ),
+            "{err}"
+        );
+        let src = REPLACES.replace("columns = [column.id]", "columns = [column.email]");
+        let err = parse_str_with(&src, &flags(&[("email_rename", "contract")])).unwrap_err().to_string();
+        assert!(
+            err.contains("`email_address` `replaces` it, so it is dropped at email_rename's contract"),
+            "{err}"
+        );
     }
 
     const REPLACES: &str = r#"
@@ -3770,7 +4323,7 @@ feature "status_rename" { lifecycle = true }
 
 enum "account_status" {
   values = ["pending", "enabled", "closed"]
-  rename_values {
+  replaces_values {
     feature    = status_rename
     values     = { active = "enabled" }
     batch_size = 50
@@ -3873,14 +4426,41 @@ table "accounts" {
         .to_string();
         assert!(e.contains("which is itself renamed"), "{e}");
 
-        let wrong_form = ENUM_RENAME.replace("rename_values {", "renamed_values {");
+        let wrong_form = ENUM_RENAME.replace("replaces_values {", "renamed_values {");
         let e = parse_str(&wrong_form).unwrap_err().to_string();
         assert!(e.contains("`renamed_values` is an attribute"), "{e}");
         let wrong_form = "enum \"s\" {\n  values = [\"b\"]\n  rename_values = { a = \"b\" }\n}\n";
         let e = parse_str(wrong_form).unwrap_err().to_string();
-        assert!(e.contains("`rename_values` is a block"), "{e}");
-        let both =
-            ENUM_RENAME.replace("rename_values {", "renamed_values = { x = \"enabled\" }\n  rename_values {");
+        assert!(e.contains("`rename_values` is a block") && e.contains("replaces_values {"), "{e}");
+        // The former block name still works, with a deprecation warning.
+        let old_name = ENUM_RENAME.replace("replaces_values {", "rename_values {");
+        let loaded = parse_str_with(&old_name, &flags(&[("status_rename", "expand")])).unwrap();
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("`rename_values` is deprecated; rename the block to `replaces_values`")),
+            "{:?}",
+            loaded.warnings
+        );
+        assert_eq!(
+            loaded.schema.enums["account_status"].renamed_values[0].feature.as_deref(),
+            Some("status_rename")
+        );
+        let twice = ENUM_RENAME.replace("replaces_values {", "rename_values {\n    feature = status_rename\n    values = { a = \"closed\" }\n  }\n  replaces_values {");
+        let e = parse_str(&twice).unwrap_err().to_string();
+        assert!(
+            e.contains("`rename_values` is the deprecated name of `replaces_values`; keep one block"),
+            "{e}"
+        );
+        let twice = ENUM_RENAME.replace(
+            "replaces_values {",
+            "replaces_values {\n    feature = status_rename\n    values = { a = \"closed\" }\n  }\n  replaces_values {",
+        );
+        let e = parse_str(&twice).unwrap_err().to_string();
+        assert!(e.contains("more than one `replaces_values` block"), "{e}");
+        let both = ENUM_RENAME
+            .replace("replaces_values {", "renamed_values = { x = \"enabled\" }\n  replaces_values {");
         let e = parse_str(&both).unwrap_err().to_string();
         assert!(e.contains("not both"), "{e}");
         let flag = ENUM_RENAME.replace("lifecycle = true", "default = false");
@@ -4127,5 +4707,101 @@ table "user_profiles" {
         let view = format!("{SPLIT}\nview \"bios\" {{\n  sql = \"SELECT id, bio FROM users\"\n}}\n");
         let e = parse_str_with(&view, &flags(&[("profile_split", "contract")])).unwrap_err().to_string();
         assert!(e.contains("moves to user_profiles.bio") && e.contains("Declare the view twice"), "{e}");
+    }
+
+    /// A column filled by copying has no default until contract (#21, #27); the sync knows the
+    /// declared one. Differing defaults on a copy pair are warned about.
+    #[test]
+    fn copied_columns_get_their_default_at_contract() {
+        let src = |old_default: &str| {
+            format!(
+                r#"
+feature "f" {{ lifecycle = true }}
+table "t" {{
+  column "id" {{ type = int }}
+  column "a" {{
+    type = text
+    {old_default}
+  }}
+  column "b" {{
+    type    = text
+    default = "d"
+    replaces {{
+      column  = column.a
+      feature = f
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+            )
+        };
+        let same = src("default = \"d\"");
+        for stage in ["expand", "migrate"] {
+            let loaded = parse_str_with(&same, &flags(&[("f", stage)])).unwrap();
+            let t = &loaded.schema.tables["t"];
+            assert_eq!(t.columns["b"].default, None, "{stage}");
+            assert_eq!(t.columns["a"].default.as_deref(), Some("'d'"), "{stage}: the old column keeps it");
+            // a has a default, so a NULL in it was written on purpose: no default for both-unset.
+            let sync = loaded.schema.syncs.values().next().unwrap();
+            assert_eq!(sync.default, None);
+            assert!(loaded.backfills.iter().all(|b| b.synced));
+            assert!(loaded.warnings.iter().all(|w| !w.contains("has default")), "{:?}", loaded.warnings);
+        }
+        let contract = parse_str_with(&same, &flags(&[("f", "contract")])).unwrap();
+        assert_eq!(contract.schema.tables["t"].columns["b"].default.as_deref(), Some("'d'"));
+
+        let differ = parse_str_with(&src("default = \"x\""), &flags(&[("f", "expand")])).unwrap();
+        let warning = differ.warnings.iter().find(|w| w.contains("has default")).expect("warned");
+        assert!(warning.contains("column a has default 'x' and t.b declares 'd'"), "{warning}");
+        assert!(!warning.contains("  "), "{warning}");
+        // No default on the old column: an insert leaving both unset gets the new one's.
+        let none = parse_str_with(&src(""), &flags(&[("f", "expand")])).unwrap();
+        assert!(none.warnings.iter().all(|w| !w.contains("has default")), "{:?}", none.warnings);
+        let warning = none.warnings.iter().find(|w| w.contains("has no default")).expect("warned");
+        assert!(warning.contains("column a has no default and t.b declares 'd'"), "{warning}");
+        assert!(!warning.contains("  "), "{warning}");
+        assert_eq!(none.schema.syncs.values().next().unwrap().default.as_deref(), Some("'d'"));
+    }
+
+    /// A split into a table that already exists: refused while a column of it would block the
+    /// rows the copy inserts, warned about otherwise (#24 review).
+    #[test]
+    fn splits_into_existing_tables_are_checked() {
+        let src = |extra: &str| {
+            format!(
+                r#"
+feature "f" {{ lifecycle = true }}
+table "users" {{
+  column "id" {{ type = int }}
+  primary_key {{ columns = [column.id] }}
+}}
+table "profiles" {{
+  column "user_id" {{ type = int }}
+  {extra}
+  column "bio" {{
+    type = text
+    replaces {{
+      column  = table.users.column.bio
+      feature = f
+    }}
+  }}
+  primary_key {{ columns = [column.user_id] }}
+  foreign_key "profiles_user_fk" {{
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }}
+}}
+"#
+            )
+        };
+        let required = src("column \"avatar\" {\n    type = text\n    null = false\n  }");
+        let e = parse_str_with(&required, &flags(&[("f", "expand")])).unwrap_err().to_string();
+        assert!(e.contains("avatar is NOT NULL without a default"), "{e}");
+        let ok =
+            parse_str_with(&src("column \"avatar\" { type = text }"), &flags(&[("f", "expand")])).unwrap();
+        let warning = ok.warnings.iter().find(|w| w.contains("which already exists")).expect("warned");
+        assert!(warning.contains("conflict") && !warning.contains("  "), "{warning}");
     }
 }

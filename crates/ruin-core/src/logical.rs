@@ -175,11 +175,15 @@ pub enum LogicalOp {
         #[serde(rename = "enum")]
         r#enum: String,
         values: Vec<(String, String)>,
-        key: Vec<String>,
+        key: Vec<crate::steps::KeyColumn>,
         batch_size: u32,
         /// The lifecycle feature the rename moves through; `None` for a one-shot rename.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         feature: Option<String>,
+        /// Rows move back to the old value (a lifecycle rename rolled back to off): the trigger
+        /// turning the old value into the new one must be gone first.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        back: bool,
     },
     CreateView {
         view: View,
@@ -201,7 +205,7 @@ pub enum LogicalOp {
         table: String,
         column: String,
         source: BackfillSource,
-        key: Vec<String>,
+        key: Vec<crate::steps::KeyColumn>,
         batch_size: u32,
     },
     /// Copy moved columns across to the table they move to (a table split or merge, see
@@ -210,6 +214,12 @@ pub enum LogicalOp {
     /// rows whose moved columns are all NULL.
     CopyAcross {
         link: crate::schema::TableLink,
+        /// The key the insert of missing child rows walks `link.from` by (a split only).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        from_key: Vec<crate::steps::KeyColumn>,
+        /// The key the fill of the rows `link.to` has walks it by.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        to_key: Vec<crate::steps::KeyColumn>,
         batch_size: u32,
     },
     /// Install dual-write triggers for a lifecycle migration.
@@ -268,7 +278,7 @@ pub enum LogicalOp {
         key: Cells,
     },
     /// Run a data step and record it (see `steps`). Runs after the rest of the plan has
-    /// committed, from `state::apply`.
+    /// committed (or, `before_ddl`, before its schema changes), from `state::apply`.
     RunStep {
         step: DataStep,
         /// The key a `set` step batches by (primary key or row id); empty for one statement.
@@ -280,6 +290,14 @@ pub enum LogicalOp {
         /// An interrupted run this one resumes: (batches, rows) committed so far.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<(u64, u64)>,
+        /// Runs before the plan's schema changes, not after (`before`: the plan adds a
+        /// constraint the step prepares the data for).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        before_ddl: bool,
+        /// Runs again: it ran ahead of a constraint that then failed to go in (see
+        /// `steps::reopen`), and what that run changed is still changed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rerun: bool,
     },
     /// Abort unless a step's `verify` holds: a lifecycle feature leaving the stage the step is
     /// attached to (`gate`), or a verify-only step due now. `completes`: a verify-only step not
@@ -692,7 +710,7 @@ impl LogicalOp {
             }
             LogicalOp::RenameEnumValue { name, from, to } => vec![Hazard::MayFail(format!(
                 "enum {name}: rows holding {from:?} hold {to:?} at once; app versions still writing {from:?} \
-                 fail from then on (rename_values {{ feature = ... }} lets old and new versions run side by side)"
+                 fail from then on (replaces_values {{ feature = ... }} lets old and new versions run side by side)"
             ))],
             LogicalOp::RewriteValues { table, column, values, batch_size, feature, .. } => {
                 let pairs =
@@ -704,7 +722,7 @@ impl LogicalOp {
                     let old = values.iter().map(|(a, _)| format!("{a:?}")).collect::<Vec<_>>().join(", ");
                     hazards.push(Hazard::MayFail(format!(
                         "{table}.{column}: app versions still writing {old} fail once this plan completes \
-                         (rename_values {{ feature = ... }} lets old and new versions run side by side)"
+                         (replaces_values {{ feature = ... }} lets old and new versions run side by side)"
                     )));
                 }
                 hazards
@@ -882,8 +900,14 @@ impl LogicalOp {
                     .collect(),
             ),
             LogicalOp::DeleteRow { table, key } => (format!("row {}", row_label(table, key)), Vec::new()),
-            LogicalOp::RunStep { step, key, batch_size, resume } => {
+            LogicalOp::RunStep { step, key, batch_size, resume, before_ddl, .. } => {
                 let mut lines: Vec<String> = step.description.iter().map(|d| format!("# {d}")).collect();
+                if *before_ddl {
+                    lines.push(format!(
+                        "runs just before {} is added (the plan commits in parts here)",
+                        step.before.join(", ")
+                    ));
+                }
                 match &step.action {
                     Action::Sql { sql } => lines.extend(sql.trim().lines().map(|l| l.trim_end().to_string())),
                     Action::Set { table, set, filter, .. } => {
@@ -962,7 +986,7 @@ impl LogicalOp {
                     }
                 }],
             ),
-            LogicalOp::CopyAcross { link, batch_size } => {
+            LogicalOp::CopyAcross { link, batch_size, .. } => {
                 let cols: Vec<String> = link.columns.iter().map(|(from, _)| from.clone()).collect();
                 let key = |pairs: &[(String, String)]| {
                     pairs
@@ -971,10 +995,14 @@ impl LogicalOp {
                         .collect::<Vec<_>>()
                 };
                 let how = if link.to_child {
-                    format!("inserts the missing {} rows of {} rows with a value to move", link.to, link.from)
+                    format!(
+                        "inserts the missing {} rows of {} rows with a value to move, then fills each moved column \
+                         that is null in the existing ones",
+                        link.to, link.from
+                    )
                 } else {
                     format!(
-                        "fills the {} rows whose moved columns are all null, from {} rows with a value",
+                        "fills each moved column that is null in the {} rows, from {} rows with a value",
                         link.to, link.from
                     )
                 };
@@ -1289,6 +1317,31 @@ fn pk_text(pk: &Option<PrimaryKey>) -> String {
 }
 
 impl LogicalPlan {
+    /// Whether nothing may be moved out of the plan's transactions that could stay in them (a
+    /// unique constraint's or key's concurrent build, NOT NULL's validation): the plan removes
+    /// something (see [`LogicalOp::removes_something`]), or a data step runs ahead of a
+    /// constraint, whose transaction must roll back what follows the step with the constraint.
+    pub fn keeps_transactions_whole(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.op.removes_something() || matches!(n.op, LogicalOp::RunStep { before_ddl: true, .. }))
+    }
+
+    /// Keeps unique constraints and keys in the plan's transactions where
+    /// [`LogicalPlan::keeps_transactions_whole`] says so.
+    pub fn keep_transactions_whole(&mut self) {
+        if !self.keeps_transactions_whole() {
+            return;
+        }
+        for node in &mut self.nodes {
+            if let LogicalOp::AddUnique { concurrently, .. } | LogicalOp::SetPrimaryKey { concurrently, .. } =
+                &mut node.op
+            {
+                *concurrently = false;
+            }
+        }
+    }
+
     pub fn from_ops(ops: impl IntoIterator<Item = LogicalOp>) -> Self {
         LogicalPlan {
             nodes: ops

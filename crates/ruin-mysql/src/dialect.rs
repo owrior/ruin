@@ -339,77 +339,67 @@ impl SqlWriter for MysqlDialect {
 
     /// MySQL can't `UPDATE ... WHERE key IN (SELECT ... FROM same table LIMIT n)`, but it can
     /// limit a single-table update directly.
-    fn backfill(
+    fn batched_update_unkeyed(
         &self,
+        label: String,
         table: &str,
-        column: &str,
-        source: &BackfillSource,
-        _key: &[String],
+        set: &str,
+        pending: &str,
         batch_size: u32,
     ) -> Statement {
-        let value = match source {
-            BackfillSource::Column(c) => self.quote_ident(c),
-            BackfillSource::Sql(s) => format!("({s})"),
-        };
-        let col = self.quote_ident(column);
+        let t = self.quote_ident(table);
         Statement {
-            sql: format!(
-                "UPDATE {} SET {col} = {value} WHERE {col} IS NULL AND {value} IS NOT NULL LIMIT {batch_size}",
-                self.quote_ident(table)
-            ),
+            sql: format!("UPDATE {t} SET {set} WHERE {pending} LIMIT {batch_size}"),
             transactional: false,
-            kind: StepKind::Batched,
+            kind: StepKind::Batched {
+                label,
+                pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")),
+            },
             locks: Vec::new(),
         }
     }
 
-    /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n` (the subqueries read the other
-    /// table, which MySQL allows).
-    fn copy_into_parent(
-        &self,
-        link: &ruin_core::TableLink,
-        any_value: &str,
-        matching: &str,
-        batch_size: u32,
-    ) -> String {
-        let q = |c: &str| self.quote_ident(c);
-        let (from, to) = (q(&link.from), q(&link.to));
-        let sets: Vec<String> = link
-            .columns
-            .iter()
-            .map(|(f, t)| format!("{} = (SELECT _s.{} FROM {from} AS _s WHERE {matching})", q(t), q(f)))
-            .collect();
-        let empty: Vec<String> = link.columns.iter().map(|(_, t)| format!("{to}.{} IS NULL", q(t))).collect();
-        format!(
-            "UPDATE {to} SET {} WHERE {} AND EXISTS (SELECT 1 FROM {from} AS _s WHERE {matching} AND {any_value}) \
-             LIMIT {batch_size}",
-            sets.join(", "),
-            empty.join(" AND "),
-        )
+    /// `BINARY`/`VARBINARY`/`BLOB` keys are walked as hex. `ENUM` and `SET` keys are not walked:
+    /// MySQL orders them by their index but compares them with a string as text, so a walk would
+    /// skip rows. Nor are `FLOAT`/`DOUBLE` keys: a value read back as text need not compare equal
+    /// to the stored one, so the walk could stall on it.
+    fn key_repr(&self, ty: &LogicalType) -> Option<ruin_core::steps::KeyRepr> {
+        use ruin_core::steps::KeyRepr;
+        match ty {
+            LogicalType::Int { .. } => Some(KeyRepr::Number),
+            LogicalType::Bytes => Some(KeyRepr::Hex),
+            // An approximate value can read back as text MySQL does not compare equal to it.
+            LogicalType::Enum { .. } | LogicalType::Float { .. } => None,
+            LogicalType::Native(native) => {
+                let base = split_type_name(&native.to_ascii_lowercase()).0;
+                let base = base.split_whitespace().next().unwrap_or_default().to_string();
+                match lookup_alias(ALIASES, &base) {
+                    _ if base == "enum" || base == "set" => None,
+                    Some(ruin_core::types::Family::Real | ruin_core::types::Family::Double) => None,
+                    Some(ruin_core::types::Family::Bytes) => Some(KeyRepr::Hex),
+                    Some(
+                        ruin_core::types::Family::SmallInt
+                        | ruin_core::types::Family::Int
+                        | ruin_core::types::Family::BigInt,
+                    ) => Some(KeyRepr::Number),
+                    _ => Some(KeyRepr::Text),
+                }
+            }
+            _ => Some(KeyRepr::Text),
+        }
     }
 
-    /// As for [`SqlWriter::backfill`]: `UPDATE ... LIMIT n`.
-    fn rewrite_value(
-        &self,
-        table: &str,
-        column: &str,
-        from: &str,
-        to: &str,
-        _key: &[String],
-        batch_size: u32,
-    ) -> Statement {
-        let col = self.quote_ident(column);
-        Statement {
-            sql: format!(
-                "UPDATE {} SET {col} = {} WHERE {col} = {} LIMIT {batch_size}",
-                self.quote_ident(table),
-                self.quote_literal(to),
-                self.quote_literal(from)
-            ),
-            transactional: false,
-            kind: StepKind::Batched,
-            locks: Vec::new(),
-        }
+    /// MySQL gets no range scan from a row value comparison: composite keys are spelled out.
+    fn row_value_ranges(&self) -> bool {
+        false
+    }
+
+    /// InnoDB's sampled row count.
+    fn estimate_rows(&self, table: &str) -> Option<String> {
+        Some(format!(
+            "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {}",
+            self.quote_literal(table)
+        ))
     }
 }
 
@@ -1157,7 +1147,26 @@ impl MysqlDialect {
         let value = on_new(source)?;
         let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
 
-        let mut insert = vec![format!("IF {new} IS NULL THEN SET {new} = {value}; END IF;")];
+        // On insert, one rule per pair (#27): a value in the new column came from the new version
+        // (it has no default until contract), so it is mirrored to the old one; otherwise the old
+        // value is copied; if both are unset, the new column's declared default (`sync.default`) applies
+        // to both.
+        let rev = sync.reverse.as_ref().map(|rev| -> Result<String> {
+            Ok(format!("SET NEW.{} = {};", q(&rev.column), on_new(&rev.value)?))
+        });
+        let rev = rev.transpose()?;
+        let mut insert = vec![match &rev {
+            Some(mirror) => format!("IF {new} IS NOT NULL THEN {mirror} ELSE"),
+            None => format!("IF {new} IS NULL THEN"),
+        }];
+        insert.push(format!("SET {new} = {value};"));
+        if let Some(default) = &sync.default {
+            insert.push(format!(
+                "IF {new} IS NULL THEN SET {new} = {default}; {}END IF;",
+                rev.as_ref().map(|m| format!("{m} ")).unwrap_or_default()
+            ));
+        }
+        insert.push("END IF;".into());
         let changed: Vec<String> =
             sync.source_columns().iter().map(|c| format!("NOT (NEW.{0} <=> OLD.{0})", q(c))).collect();
         let mut update = Vec::new();
@@ -1171,7 +1180,6 @@ impl MysqlDialect {
             let target = format!("NEW.{}", q(&rev.column));
             let old_target = format!("OLD.{}", q(&rev.column));
             let rev_value = on_new(&rev.value)?;
-            insert.push(format!("IF {target} IS NULL THEN SET {target} = {rev_value}; END IF;"));
             // Only an independent change: the backfill's own writes match the source.
             let keyword = if update.is_empty() { "IF" } else { "ELSEIF" };
             update.push(format!(
@@ -1249,7 +1257,7 @@ impl MysqlDialect {
                  {first_key} = {first_key}; END IF;",
                 any.join(" OR "),
                 cols.iter().map(|(_, c)| q(c)).collect::<Vec<_>>().join(", "),
-                cols.iter().map(|(f, _)| format!("NEW.{}", q(f))).collect::<Vec<_>>().join(", "),
+                link.insert_values("NEW", q),
             ));
         }
         let unchanged: Vec<String> =
@@ -1259,8 +1267,32 @@ impl MysqlDialect {
             name("_upd"),
             unchanged.join(" AND ")
         )];
-        let insert =
-            format!("CREATE TRIGGER {} AFTER INSERT ON {t} FOR EACH ROW BEGIN {write} END", name("_ins"));
+        // An insert follows the per-pair rules (#27): the new copy's value (written by the new
+        // version) is kept, else the old copy's is taken, else the new column's declared default.
+        // One way only here, so this table's row is never written.
+        let inserted: Vec<(String, String)> = link
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, (f, c))| {
+                let mut parts = vec![format!("{to}.{}", q(c)), format!("NEW.{}", q(f))];
+                parts.extend(link.default_of(i).map(str::to_string));
+                (format!("{to}.{}", q(c)), format!("coalesce({})", parts.join(", ")))
+            })
+            .collect();
+        let mut write_inserted = format!(
+            "UPDATE {to} SET {} WHERE {} AND NOT ({});",
+            inserted.iter().map(|(c, v)| format!("{c} = {v}")).collect::<Vec<_>>().join(", "),
+            row("NEW"),
+            inserted.iter().map(|(c, v)| format!("{c} <=> {v}")).collect::<Vec<_>>().join(" AND ")
+        );
+        if let Some(missing) = write.find(" IF ROW_COUNT() = 0") {
+            write_inserted.push_str(&write[missing..]);
+        }
+        let insert = format!(
+            "CREATE TRIGGER {} AFTER INSERT ON {t} FOR EACH ROW BEGIN {write_inserted} END",
+            name("_ins")
+        );
         if !link.to_child {
             let clear: Vec<String> =
                 link.columns.iter().map(|(_, c)| format!("{to}.{} = NULL", q(c))).collect();

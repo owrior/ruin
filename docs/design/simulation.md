@@ -79,16 +79,24 @@ checks, references to existing parents, now and then a bigint too big for an int
 - **Lifecycle round** (`sim/lifecycle.rs`): starts a lifecycle feature, or moves the one in
   progress a stage. The feature is written as a user would, into the HCL the model prints:
   `replaces` (a column renamed, its old column declared or derived, any constraints on it
-  carried), `replaces` naming another table (a split: the column moves to a new table keyed by
-  the parent's `id`, `ON DELETE CASCADE`; forward sync on MySQL, which refuses two-way), `tighten`
-  (NOT NULL with a `fill`) or `rename_values` (an enum value), with a
+  carried; columns with a default too, except unique ones, where two new-version inserts
+  writing NULL would both get the old default copied), `replaces` naming another table (a split:
+  the column moves to a new table keyed by the parent's `id`, `ON DELETE CASCADE`, or now and
+  then into such a table an earlier split left, with rows of its own; forward sync on MySQL,
+  which refuses two-way), `tighten`
+  (NOT NULL with a `fill`) or `replaces_values` (an enum value), with a
   `batch_size` now and then; `ruin_hcl::parse_str_with` resolves each stage, and planning
   follows the CLI (the one-step rule against the recorded stage, the backfills and NOT NULL
   verifications the move triggers). Moves are what `ruin feature advance` and `set` do (off
-  -> expand -> migrate -> contract, and the expand -> off rollback), `--walk` (expand or off
+  -> expand -> migrate -> contract, and the rollbacks from expand or migrate), `--walk` (expand or off
   to contract, each stage applied in turn), and `ruin feature finish` at contract. Then:
   - declaring the feature at off plans nothing;
-  - skips and backward moves other than expand -> off are refused;
+  - skips are refused; a rollback is applied where the change's sync keeps the new version's
+    writes (two-way `replaces` and splits, `tighten`, an enum rename going to off) and refused
+    otherwise (a forward split, an enum rename from migrate to expand), the migration then going
+    on forward;
+  - the old app version writes at off and expand, the new one from expand on (see "Which app
+    versions run at each stage");
   - the plan is destructive exactly when a column goes (`replaces` at contract or on
     rollback); the executed statements are the plan's; the stage reached is recorded, and a
     crashed apply leaves the previous one, then planning again recovers;
@@ -98,7 +106,8 @@ checks, references to existing parents, now and then a bigint too big for an int
     it, and the apply fails and changes nothing; the user fills the NULLs (the triggers acting
     on that write too) and applies again;
   - re-planning shows no changes and the rows equal the model's, which moves them as the
-    stage says: copied into the new column at expand and again at migrate, NULLs filled,
+    stage says: copied into the new column at expand (synced copies have no catch-up at
+    migrate), into a split's existing child rows too, NULLs filled,
     values renamed on entering migrate and contract (back on rollback), dropped columns'
     values gone;
   - the finished files (`finish_feature`) no longer name the feature and plan no changes.
@@ -106,7 +115,8 @@ checks, references to existing parents, now and then a bigint too big for an int
   While a feature is in progress, edit rounds wait for it, and workload rounds write each row
   of the table it changes as one application version: the old version (the schema at off,
   until contract) or the new one (the schema at contract, from expand). The model applies the
-  triggers to what they write: the replaced column copied both ways, an old enum value written
+  triggers to what they write: the replaced column copied both ways (on insert, by the per-pair
+  rules: the new column's value, else the old one's, its default included), an old enum value written
   from migrate on stored as the new one, a split's child row updated (or inserted, when there is
   a value) from a parent write. The new version also writes a split's child rows directly
   (insert, update, delete), copied back to the parent (cleared on delete), or with forward sync
@@ -120,6 +130,9 @@ checks, references to existing parents, now and then a bigint too big for an int
 - `ruin-sim loop --runs N [--jobs J]`: random seeds in parallel with a progress bar; failures
   print with their replay command and are appended to `ruin-sim-failures.log`.
   `--seeds-from <log>` reruns a log's seeds; `--stop-on-failure` stops at the first.
+  A seed still running after `--seed-timeout` seconds (default 300) is a failure too (a hang,
+  such as a batched step that never finishes): reported with its replay command, and the loop
+  exits without waiting for it.
 - `--url <admin url>` (or `RUIN_SIM_URL`) runs on Postgres or MySQL: each seed creates its own
   database, dropped unless the seed fails (then kept, and named in the report).
   `scripts/sim-server.sh postgres 17 -- loop --runs 100` starts the server in Docker and runs
@@ -189,11 +202,12 @@ servers themselves aren't deterministic.
      database's. Deadlocks and lock timeouts are retried, and any other rejection of a valid write
      fails the run. A failure may need a few reruns of its seed. Next at this level: asserting the
      lock claims (writes the plan says can proceed don't block).
-2. Lifecycle features (**done** for `replaces`, table splits, `tighten` and `rename_values`;
-   see Lifecycle round above). Next: merges (a column moving back into the parent, the child
-   going at contract), splits into an existing table, `replaces` with
-   `using`, sync modes other than bidirectional, application writes at the commit points of a
-   stage's plan (with triggers in the model), and columns with defaults once #21 is fixed.
+2. Lifecycle features (**done** for `replaces`, table splits, `tighten` and `replaces_values`;
+   see Lifecycle round above; splits into an existing table and columns with defaults since
+   #24/#27). Next: merges (a column moving back into the parent, the child going at contract),
+   `replaces` with `using`, sync modes other than bidirectional, application writes at the
+   commit points of a stage's plan (with triggers in the model), and old and new columns with
+   different defaults.
 3. Crash injection (**done**): swarm option `crash_percent` (0 for a quarter of runs) stops an
    apply after a random commit unit, as if ruin or its connection died (a crash inside a unit
    rolls it back, so stopping between units covers every outcome). A plan that is one unit

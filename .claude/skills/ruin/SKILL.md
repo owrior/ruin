@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), ruin feature advance, ruin feature set, ruin feature finish, --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, replaces_values, formerly rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), ruin feature advance, ruin feature set, ruin feature finish, rolling back a lifecycle feature, feature dependencies (requires), --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
 ---
 
 # ruin
@@ -108,8 +108,8 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 
 | Command | Does |
 |---|---|
-| `ruin plan [-v] [-o plan.json] [--non-destructive] [--walk \| --allow-skip] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL), ending with whether the database is behind the files or has objects they don't; optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
-| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--walk \| --allow-skip] [--skip-prechecks] [--lock-timeout 2s] [--lock-retries 5] [--no-state]` | Apply. Refuses data loss unless told how to handle it (or the env is `disposable`). A saved plan refuses to run if the database changed since. Holds an apply lock (Postgres advisory lock, MySQL `GET_LOCK`: from before planning, so a second apply waits and plans after; SQLite write lock: while applying, a stale plan is refused). Postgres: statements whose lock makes reads or writes wait run under `lock_timeout` and are retried after a pause (`--lock-timeout 0` waits as long as it takes). Re-runs the constraint pre-checks first (each step of a walk). `--no-state` removes ruin's own tables afterwards, for a database built from scratch and shipped (refused with lifecycle features or data steps). |
+| `ruin plan [-v] [-o plan.json] [--non-destructive] [--walk \| --allow-skip] [--allow-backward] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL), ending with whether the database is behind the files or has objects they don't; optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
+| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--walk \| --allow-skip] [--allow-backward] [--skip-prechecks] [--lock-timeout 2s] [--lock-retries 5] [--no-state]` | Apply. Refuses data loss unless told how to handle it (or the env is `disposable`). A saved plan refuses to run if the database changed since. Holds an apply lock (Postgres advisory lock, MySQL `GET_LOCK`: from before planning, so a second apply waits and plans after; SQLite write lock: while applying, a stale plan is refused). Postgres: statements whose lock makes reads or writes wait run under `lock_timeout` and are retried after a pause (`--lock-timeout 0` waits as long as it takes). Re-runs the constraint pre-checks first (each step of a walk). `--no-state` removes ruin's own tables afterwards, for a database built from scratch and shipped (refused with lifecycle features or data steps). |
 | `ruin init --from-db URL [--project P] [--dir D] [--table GLOB]... [--exclude GLOB]... [--split table\|prefix\|none] [--force]` | Adopt an existing database: write `ruin.toml` (password as `${VAR}`) and split schema files with an `ignore` block, then check they plan clean (exit 0, else 2). Read-only. See "Adopting an existing database". |
 | `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
 | `ruin dump --data TABLE` | Print a `data` block holding TABLE's current rows (keyed by its primary key, else first unique key), to adopt reference data. Repeatable. |
@@ -140,6 +140,12 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
   envs; elsewhere explicit, since the pause between stages is when app versions roll.
   `--allow-skip` instead jumps straight there, skipping the data steps in between. `plan
   --walk` shows step 1 and lists the rest (can't be saved with `-o`).
+- **Moving backwards** follows the rollback rules below; a refused rollback (one that would lose
+  the new version's writes, or any move back from contract) is forced with `--allow-backward`.
+  `--allow-skip` only lifts forward skips; it used to force rollbacks too and still does, with
+  a deprecation warning. A move breaking a `requires` is refused whatever the flags.
+- `plan`/`apply` refuse to move a feature off → expand when the schema can't reach contract for
+  it (the same check as `ruin validate`); a feature already past off gets a warning instead.
 
 ## Schema syntax
 
@@ -186,6 +192,13 @@ view "active_users" {
   SQL
 }
 ```
+
+Views are created after (and dropped before) the tables and views they read, and dropped and
+recreated around a change to a table they read that the engine would refuse under a view (a
+SQLite rebuild, a column type change). What they read is found by parsing `sql`. When the
+parser can't see a dependency (SQL it can't parse, a set-returning function reading a table),
+name it: `depends_on = [table.users, view.active_users]` (added to what is detected; a
+dependency switched off by a flag is an error naming the flag).
 
 ### Indexes beyond plain columns
 
@@ -367,8 +380,18 @@ data "capabilities" {
 - Values compare canonically per type (`9.90` = `9.9`, `t`/`1` = true, timestamptz in UTC,
   JSON key order), so a plan after apply says "No changes". Decimals with more places than the
   column's scale are refused (they would round). `bytes` columns are not supported.
-- A data block using a column that doesn't exist at the environment's lifecycle stage is
-  refused, naming the feature and stage.
+- A data block on a table a lifecycle feature adds (`from`) or removes (`until`) follows the
+  table: absent with it (e.g. at `off`), written in the plan that creates it. So a feature can
+  introduce a seeded lookup table; don't put `enabled`/`from` on the data block.
+- A data block using a column that doesn't exist at the environment's lifecycle stage (its table
+  does) is refused, naming the feature and stage: leave the column out of the rows until then.
+- Rows a lifecycle transform reads (`using = sql("(SELECT s.id FROM statuses s WHERE s.code =
+  orders.status)")`) are written before the transform is checked and backfilled, which wait for
+  the tables they read. Qualify the replaced table's columns with its name, others with their
+  alias. Full enum → lookup table migration: `examples/enum-to-lookup` (SQLite/MySQL as written;
+  Postgres needs `CAST(orders.status AS TEXT)` / `CAST(s.code AS order_status)`). The expand check
+  only proves the lookup evaluates: seed every enum value, or a missing one shows as NULL only
+  at contract. A table a transform reads that doesn't exist at its stage is noted in the plan.
 - `ruin dump` never writes data blocks; `ruin dump --data plans` prints one from the live rows.
 - MySQL compares keys by collation (case-insensitive by default): keep declared keys distinct
   regardless of case.
@@ -397,6 +420,11 @@ step "backfill_owners" {                  # batched in-place update at a lifecyc
   after      = [step.retire_payments_request]   # otherwise steps run by name
 }
 
+step "dedupe_emails" {                    # ahead of the schema changes that add the key
+  sql    = "UPDATE users SET email = NULL WHERE id NOT IN (SELECT keep FROM (SELECT min(id) AS keep FROM users GROUP BY email) k)"
+  before = [unique.users_email_key]       # or index.x, check.x, foreign_key.x
+}
+
 step "receipts_reissued" {                # verify only: the app does the work
   feature     = receipts_v2.migrate
   verify      = sql("SELECT NOT EXISTS (SELECT 1 FROM receipts WHERE version = 1)")
@@ -408,7 +436,18 @@ step "receipts_reissued" {                # verify only: the app does the work
   apply targets S (entering it, or later while at it), **after** that apply's DDL, backfills and
   data-block rows, so expand's new columns exist. Before that the step is "waiting" (not a
   change). Pending steps are changes: `plan --detailed-exitcode` exits 2.
-- **Once:** a recorded step never runs again. Editing it afterwards prints a warning ("changed
+- **before = [unique.x]:** when the plan adds that constraint (or `index.`, `check.`,
+  `foreign_key.`) to an existing table, the step runs just before the operation adding it:
+  clean-up and constraint in one apply (a short window remains: the step commits on its own),
+  the pre-check reports it as "Checked when applied". Otherwise (new table, constraint already
+  there) it runs after the DDL, as usual. **It waits** while the database lacks all its
+  constraints and the plan adds none (key gated off by a flag or a later stage). Only what the
+  constraint needs runs before it (that part commits first); the rest goes after, with the
+  constraint. If its own constraint then fails, the step is **reopened** and runs again next
+  apply (`! runs again`), over rows it already changed: make before-steps safe to run twice.
+  A `set` step's columns must exist before the constraint (SQLite: add the column in an earlier
+  apply).
+- **Once:** a recorded step never runs again (except a reopened before-step, above). Editing it afterwards prints a warning ("changed
   after it ran ... give it a new name to run the new SQL"); to run new SQL, add a new step.
 - **verify** (one boolean; on Postgres a real boolean): checked after a `sql`/`set` step runs (false
   = apply fails, step not recorded; a `sql` step is rolled back). For a step at a lifecycle stage
@@ -520,7 +559,7 @@ table rewrite, may fail).
   Rows move with it instead of failing the removal: Postgres `ALTER TYPE ... RENAME VALUE`
   (instant, no row touched, defaults follow); MySQL widens the generated check to admit both,
   rewrites the rows in batches, then narrows it; SQLite rewrites the rows and rebuilds with the new
-  check. Hazard: app versions still writing the old value fail afterwards (use `rename_values`
+  check. Hazard: app versions still writing the old value fail afterwards (use `replaces_values`
   below when old and new versions overlap). A hint, not state: once it ran, plans show no changes
   and print `Note: enum x: renamed_values { ... } has run on this database ... delete it once
   every environment has applied it`. Refused: renaming to a value that is still listed, a value
@@ -548,8 +587,8 @@ table rewrite, may fail).
   `FAILS  users: unique users_email_key (email): 2 duplicated values across 5 rows`, then up to
   5 rows by primary key with the offending values (current column names). `ok` lines for those
   that hold. `apply` checks again before changing anything (saved plans too). Fix the rows (by
-  hand, or a data step applied *before* the change: steps run after the DDL of the same apply;
-  for NOT NULL use `tighten { fill }`), or change the constraint. Constraints on rows the plan
+  hand, or a data step with `before = [unique.x]`, which runs ahead of the DDL in the same
+  apply; for NOT NULL use `tighten { fill }`), or change the constraint. Constraints on rows the plan
   changes first (a column it adds, backfills or converts) are listed as "Checked when applied";
   type changes with no safe test (MySQL, Postgres < 16) as "Not pre-checked". Each check is a
   table scan: `--skip-prechecks` (plan, apply, feature set/advance) skips them; the engine still
@@ -606,9 +645,18 @@ The lower-level pieces: `ruin dump > schema/schema.hcl` writes the live schema a
 plan). Both list on stderr what the dump left unmanaged.
 
 Objects ruin does not model yet (partial, expression or non-btree indexes, partitioned tables,
-per-column collations, deferrable or `MATCH FULL` keys, triggers on views, ...) are all reported
-at once, and plan/apply refuse until each is listed in an `ignore` block. `dump` writes that block,
-with a comment per entry saying why:
+per-column collations, deferrable or `MATCH FULL` keys, triggers on views, Postgres materialized
+views, ...) are all reported at once, and plan/apply refuse until each is listed in an `ignore`
+block. An ignored view or materialized view still stops plans from dropping what it reads.
+`dump` writes that block, with a comment per entry saying why (example below).
+
+Postgres extensions are not modelled (create them outside ruin, before the first apply). The
+objects an extension owns (PostGIS's `spatial_ref_sys`, `pg_stat_statements`' views) are
+skipped: they need no `ignore`, `dump` lists them on stderr, and schema files that still
+declare one are refused ("table spatial_ref_sys is owned by extension postgis; remove it from
+the schema files"). Their types appear on columns as `native("...")`.
+
+An `ignore` block:
 
 ```hcl
 ignore {
@@ -681,11 +729,28 @@ column "account_id" {
 }
 ```
 
-`tighten { fill }` runs as a batched backfill at expand and again as the catch-up at migrate;
+Backfills, copies across a table move and enum value rewrites walk their table by primary key
+(SQLite: always the rowid; Postgres/MySQL without a usable key, or a MySQL ENUM key: a repeated
+`UPDATE ... LIMIT`-style statement), `batch_size` rows at a time, each batch committed on its own
+(SQLite: inside the plan's transaction). Rows still pending after a walk (written behind it) get a
+final keyless pass, which stops if a trigger keeps undoing the change; later writes are copied by
+`sync` triggers, or by the migrate catch-up without sync, and contract refuses while NULLs remain. `ruin apply
+--batch-pause 200ms` (or `batch_pause = "200ms"` under `[env.prod]` in ruin.toml, or in
+ruin.local.toml) sleeps between batches to spare replicas (no `max_lag` yet); long-running
+batches print progress to stderr.
+
+`tighten { fill }` runs as a batched backfill at expand and again as the catch-up at migrate
+(also on a `replaces` column, whose own copy has no catch-up when synced);
 rows it leaves NULL (the subquery found nothing) stay NULL, and contract refuses until they're
 fixed. No separate data step is needed for the fill. A standalone `until` column (no
 `replaces`/`from` partner) is relaxed to nullable at expand, so the new app version can stop
 writing it, and dropped at contract with `--allow-destructive=<feature>`.
+
+**Soft delete** (`examples/soft-delete`): add a nullable `deleted_at` with `from { feature = f }`,
+put `until = f` on the full unique key and declare the partial one beside it (`unique = true`,
+`where = sql("deleted_at IS NULL")`): it appears with `deleted_at` at expand, the full key goes
+at contract. Partial indexes: Postgres and SQLite only. A foreign key cannot reference a partial
+unique index (the database refuses it, and ruin doesn't check yet): reference the primary key.
 
 The long form, for full control:
 
@@ -707,16 +772,68 @@ column "email_address" {
 }
 ```
 
+Which app versions may run at each stage (the one definition; `feature advance --plan-only`
+prints it):
+
+| stage | app versions |
+|---|---|
+| off | only the old one |
+| expand | old and new side by side (roll the new one out here) |
+| migrate | only the new one (advance once the rollout is done); the old one can come back only through a rollback the sync allows |
+| contract | only the new one, no longer touching the old structures (advance once no rollback is needed) |
+
+`from` is three different things, told apart by where it appears:
+
+- **`from { feature = f[.stage] }` block** on a column, table, constraint, view or enum: the
+  stage the element appears at (the counterpart of `until = f`).
+- **`backfill = column.x` / `sql(...)` inside that block**: where the new column's data comes
+  from. (`replaces { column = ... }` and `tighten { fill = ... }` say the same without `from`.)
+- **`ruin init --from-db URL`**: the database to adopt; nothing to do with lifecycles.
+
 What each stage does:
 
 - **expand:** adds the new structures. `NOT NULL` is relaxed on both columns, because old and
   new app instances are both writing. Other constraints stay enforced, and they follow their
-  columns' stage. Backfills existing rows and installs sync triggers.
-- **migrate:** a catch-up backfill.
+  columns' stage. Backfills existing rows and installs sync triggers. A column filled by
+  copying is added **without its default** (so the copy sees which rows it has not filled):
+  with sync it gets the default at contract (the triggers fill inserts that leave it out
+  meanwhile), without sync at migrate (a merge: at contract). Into a table the feature creates,
+  it has it from the start. SQLite rebuilds the table to set it.
+- **migrate:** without sync, a catch-up backfill (rows old instances wrote during the rollout)
+  and the copy's default; with sync, nothing to catch up (the triggers copied every write).
+  Columns stay relaxed and triggers stay, so the app can still be rolled back.
+- Insert triggers, per column pair: a value in the new column wins (mirrored back with two-way
+  sync), else the old column's value is copied; for a plain copy whose old column has no default
+  and no unique key on either, an insert leaving both NULL gets the new column's default in
+  both (existing rows are copied as they are). A trigger cannot tell an omitted column from NULL. Validate warns when the two
+  columns' defaults differ; give them the same one where you can.
 - **contract:** checks that tightened columns have no NULLs (refusing otherwise, listing the
   rows), drops the old structures, and switches views to the new columns, keeping the views'
   output names.
   Needs `--allow-destructive=email_rename` (approves only this feature's drops).
+
+Rollbacks (`ruin feature set f off`, or `expand` from migrate) follow the sync mode, not the
+stage: allowed when every pair of the feature (`replaces`/`from { backfill }` column whose source
+the same feature removes, moved column) is `sync = "bidirectional"` (the default for plain-copy `replaces` and moves), refused
+when one is `"forward"` or `"none"` (the new version's writes exist only in the new column; the
+error names the pairs, `--allow-backward` forces it). An enum value rename may roll back to off from
+expand or migrate (rows rewritten back), not migrate -> expand. Features without pairs (`tighten`,
+standalone `until`) may roll back from expand or migrate. Never from contract (unless forced with
+`--allow-backward`, which recreates the removed structures empty). Dropping new
+columns on the way back still needs `--allow-destructive=<feature>`.
+
+**Feature dependencies:** `requires = [feature.f.contract]` in `feature "g"` (next to
+`lifecycle = true`; the stage defaults to contract): g may leave off only once f is there, in each environment. Load
+A move breaking it is refused (plan/apply, `feature advance`/`set`), whatever the flags; files
+already out of order still load, so moves that don't make it worse (advance f, set g off) put it
+right, and `validate` reports it. `--walk` moves f first; `ruin features` shows `off (blocked:
+requires f.contract)` or `expand (out of order: ...)`. Two lifecycle features touching the same
+column (a chained rename `b replaces a` under f then `c replaces b` under g, or a `tighten` under
+g on f's column) are refused unless the later requires the earlier at **contract**. Cycles are
+refused.
+
+`tighten` can sit on a column `replaces` adds (same feature, or an ordered other one): its
+`fill` runs after the copy, for rows whose old value is NULL, so the new column can be NOT NULL.
 - **finish:** once every environment is at contract, `ruin feature finish email_rename`
   rewrites the files into the final shape (carried constraints and moved foreign keys written
   out). `ruin plan` then shows no changes.
@@ -725,17 +842,19 @@ What each stage does:
 (expression rewritten) and foreign key on `email` gets an equivalent on `email_address`, present
 from expand, named by swapping the column name inside the constraint's name
 (`users_email_key` -> `users_email_address_key`, else `<name>_<new column>`; cut with a hash
-past 63 bytes). Keep declaring the old column's constraints as they are: the old ones go at
-contract. Foreign keys in other tables referencing `email` move to `email_address` at contract.
-One declared already on the new column is not duplicated. `carry_constraints = false` opts out,
-and plans then warn about each constraint that would vanish.
+past 63 bytes). The plan that moves the feature to expand lists each carried name
+(`users (f): unique users_email_key -> users_email_address_key`). Keep declaring the old
+column's constraints as they are: the old ones go at contract. Foreign keys in other tables
+referencing `email` move to `email_address` at contract. One declared already on the new column
+is not duplicated. `carry_constraints = false` opts out, and plans then warn about each
+constraint that would vanish.
 
 **Enum value renames as a lifecycle change** (design: `docs/design/enum-value-renames.md`):
 
 ```hcl
 enum "account_status" {
   values = ["pending", "enabled", "closed"]     # final names; "enabled" where "active" was
-  rename_values {
+  replaces_values {
     feature    = status_rename
     values     = { active = "enabled" }
     batch_size = 1000
@@ -743,20 +862,24 @@ enum "account_status" {
 }
 ```
 
+`replaces_values` (lifecycle, like `replaces`) pairs with the one-shot `renamed_values` (like
+`renamed_from`). It was called `rename_values`; that name still works, with a deprecation warning.
+
 - **off:** the old value only. Column defaults naming the new value use the old one until
   contract.
 - **expand:** both values admitted (Postgres `ADD VALUE ... AFTER` the old one; elsewhere the
   check widened). No row changes. Then deploy the app version that reads both as the same
   (writing either is fine once nothing older runs).
-- **migrate** (once every running version reads both): a trigger on each column using the enum
+- **migrate** (once only the new version, reading both, runs): a trigger on each column using the enum
   turns writes of the old value into the new one, then rows are rewritten in batches. Every row
   says the new value from here on; versions still writing the old value keep working.
 - **contract** (once nothing writes the old value): rows rewritten again (stragglers), the old
   value removed, the trigger dropped. On Postgres removing a value recreates the type and
   converts the columns (a table rewrite under ACCESS EXCLUSIVE), the same as any removed value;
   the one-shot `renamed_values` is instant there, at the cost of the overlap.
-- **expand -> off** rewrites rows written with the new value back to the old one. `feature
-  finish` removes the `rename_values` block. Not destructive: no `--allow-destructive` needed.
+- **expand -> off** and **migrate -> off** rewrite rows saying the new value back to the old one;
+  migrate -> expand is refused (rows stay rewritten where the old version may run). `feature
+  finish` removes the `replaces_values` block. Not destructive: no `--allow-destructive` needed.
 
 **Table split and merge** (moving columns between two tables keyed one to one; design:
 `docs/design/table-split-merge.md`): `replaces` names a column of the other table. Files show
@@ -787,6 +910,10 @@ table "user_profiles" {
 }
 ```
 
+- Into a child table that already exists, the copy also fills its existing rows; it inserts rows
+  with only the key and the moved columns, so ruin refuses while another column of it is NOT
+  NULL without a default, and warns that the old version's own inserts into it must upsert and
+  that rolling back leaves the rows it created.
 - A missing child row reads as NULL in every moved column: rows are copied (and created by the
   triggers) only where some moved column has a value. So the new app version inserts the parent,
   then its own child row; it should upsert child rows (`ON CONFLICT` / `ON DUPLICATE KEY`) and
@@ -794,7 +921,7 @@ table "user_profiles" {
 - expand: copy across in batches (`copy bio from users to user_profiles`), triggers on both
   tables (MySQL: on the old side only; it refuses triggers writing back, so `sync =
   "bidirectional"` is refused there with a message). Deleting a child row clears the parent's
-  copies; deleting a parent cascades. migrate: catch-up copy. contract: triggers dropped, old
+  copies; deleting a parent cascades. migrate: catch-up copy without sync only. contract: triggers dropped, old
   columns (split) or the old table (merge, `until`) dropped: `--allow-destructive=<feature>`.
 - Not supported (refused with a message): `using`/`reverse`/`carry_constraints` across tables,
   moving key columns, moving both ways at once, one pair of tables under two features. Views
@@ -836,4 +963,5 @@ Things worth checking in any scenario:
 - **Data survival:** no row or value lost without a `DATA LOSS` hazard.
 - **SQL:** what's shown matches what runs.
 - **Errors:** they name the problem and the fix.
-- **Lifecycle safety:** each stage stays compatible with both app versions.
+- **Lifecycle safety:** each stage stays compatible with the app versions that may run at it
+  (old and new at expand; only new at migrate and contract), and allowed rollbacks lose no writes.

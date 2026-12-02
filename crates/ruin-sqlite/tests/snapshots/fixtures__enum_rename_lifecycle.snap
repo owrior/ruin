@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-sqlite/tests/fixtures.rs
+assertion_line: 12
 expression: "$crate :: enum_rename_lifecycle(& mut * db)"
 ---
 === expand
@@ -45,8 +46,11 @@ CREATE TRIGGER "_ruin_sync_accounts_status_1d69a57b_fwd" AFTER UPDATE OF "status
 
 -- #1
 PRAGMA ignore_check_constraints = ON;
--- (repeated until no rows change)
-UPDATE "accounts" SET "status" = 'enabled' WHERE "id" IN (SELECT "id" FROM "accounts" WHERE "status" = 'active' LIMIT 2);
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
+SELECT rowid FROM "accounts" WHERE rowid > :after ORDER BY rowid LIMIT 2;
+UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND rowid > :after AND rowid <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE rowid IN (SELECT rowid FROM "accounts" WHERE "status" = 'active' LIMIT 2);
 PRAGMA ignore_check_constraints = OFF;
 
 === contract
@@ -72,8 +76,11 @@ Plan: 0 to add, 2 to change, 1 to destroy.
 
 -- #0
 PRAGMA ignore_check_constraints = ON;
--- (repeated until no rows change)
-UPDATE "accounts" SET "status" = 'enabled' WHERE "id" IN (SELECT "id" FROM "accounts" WHERE "status" = 'active' LIMIT 2);
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
+SELECT rowid FROM "accounts" WHERE rowid > :after ORDER BY rowid LIMIT 2;
+UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND rowid > :after AND rowid <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE rowid IN (SELECT rowid FROM "accounts" WHERE "status" = 'active' LIMIT 2);
 PRAGMA ignore_check_constraints = OFF;
 
 -- #1

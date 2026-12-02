@@ -312,6 +312,7 @@ fn unmodelled_objects_are_refused() {
         ("CREATE TABLE p (id int, at date) PARTITION BY RANGE (at)", "table p is partitioned (PARTITION BY)"),
         ("CREATE TABLE u (e text) INHERITS (t)", "table t is inherited by u (INHERITS)"),
         ("CREATE UNLOGGED TABLE u (id int)", "table u is UNLOGGED"),
+        ("CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t", "view mv is a materialized view"),
         (
             "CREATE DOMAIN positive_int AS int CHECK (VALUE > 0); CREATE TABLE u (n positive_int)",
             "column u.n has the domain type positive_int",
@@ -433,6 +434,58 @@ fn unmodelled_objects_can_be_ignored() {
     );
     let indexes = db.query_scalar("SELECT count(*) FROM pg_indexes WHERE tablename = 'shops'").unwrap();
     assert!(indexes.as_deref().is_some_and(|n| n.parse::<i32>().unwrap() >= 5), "{indexes:?}");
+}
+
+/// An extension's own objects (here pg_stat_statements' views, and a table added to bloom) are
+/// the extension's, not the schema's: never read, so never declared or dropped. A materialized
+/// view is refused until ignored, and then keeps plans from dropping what it reads.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn extension_objects_are_skipped_and_materialized_views_refused() {
+    use ruin_core::{PlanOptions, plan};
+    let (db, schema) = introspect_legacy(
+        "CREATE TABLE t (id int PRIMARY KEY, a text);
+         CREATE TABLE gone (id int PRIMARY KEY);
+         CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+         CREATE EXTENSION IF NOT EXISTS bloom;
+         CREATE TABLE ext_owned (id int);
+         ALTER EXTENSION bloom ADD TABLE ext_owned;
+         CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t;",
+    );
+    let current = schema.unwrap();
+    assert_eq!(current.tables.keys().collect::<Vec<_>>(), ["gone", "t"]);
+    assert!(current.views.is_empty(), "{:?}", current.views.keys());
+
+    let err =
+        ruin_core::ignore::isolate_or_err(&mut current.clone(), &Default::default()).unwrap_err().to_string();
+    assert!(err.contains("view mv is a materialized view") && err.contains("views = [\"mv\"]"), "{err}");
+
+    let files = "ignore {\n  views = [\"mv\"]\n}\ntable \"t\" {\n  column \"id\" { type = int }\n  \
+                 column \"a\" { type = text }\n  primary_key { columns = [column.id] }\n}\n";
+    let desired = ruin_hcl::parse_str(files).unwrap();
+    // Dropping `gone` is fine; nothing else is touched.
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    assert_eq!(p.logical.ops().count(), 1, "{}", p.logical.explain());
+    // Dropping what the materialized view reads is refused.
+    let desired = ruin_hcl::parse_str(&files.replace("table \"t\"", "table \"t2\"")).unwrap();
+    let err = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
+    assert!(err.contains("dropping table t would") && err.contains("mv"), "{err}");
+
+    // Files that still declare an extension's object (adopted before ruin skipped them) are
+    // refused, naming the extension, rather than planning a CREATE that fails.
+    let owned =
+        current.extension_objects.iter().map(|o| format!("{} {}", o.kind, o.name)).collect::<Vec<_>>();
+    assert!(owned.contains(&"table ext_owned".to_string()), "{owned:?}");
+    assert!(owned.contains(&"view pg_stat_statements".to_string()), "{owned:?}");
+    let desired = ruin_hcl::parse_str(&format!(
+        "{files}table \"ext_owned\" {{\n  column \"id\" {{ type = int }}\n}}\n"
+    ))
+    .unwrap();
+    let err = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap_err().to_string();
+    assert!(
+        err.contains("table ext_owned is owned by extension bloom; remove it from the schema files"),
+        "{err}"
+    );
 }
 
 /// Changing a primary key drops the constraint by its real name, whatever it is: kept from
@@ -751,7 +804,7 @@ fn declared_locks_match_pg_locks() {
             match step.kind {
                 StepKind::Data { .. } => continue,
                 // Batches, and what can't run in a transaction block: run as the plan would.
-                StepKind::Batched => {
+                StepKind::Batched { .. } => {
                     db.execute(&alone).unwrap();
                     continue;
                 }

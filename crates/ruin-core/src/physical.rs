@@ -36,14 +36,99 @@ pub enum StepKind {
     #[default]
     Exec,
     /// A statement that changes at most a batch of rows: run it repeatedly until it changes none.
-    /// Outside a transaction (`transactional: false`), each batch commits on its own.
-    Batched,
+    /// Outside a transaction (`transactional: false`), each batch commits on its own. The fallback
+    /// for a table with nothing to walk it by (see [`StepKind::Keyset`]).
+    Batched {
+        /// What the batches do, for progress output (`backfill t.c`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
+        /// A query counting the rows still to change, for [`Progress`]: a loop that keeps
+        /// changing rows without the count falling (a trigger undoing each batch) is stopped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<String>,
+    },
+    /// A change walking `table` in key order, `limit` keys at a time (see `batching`): read the
+    /// next batch's keys (`SELECT key FROM table WHERE key > :after ORDER BY key LIMIT limit`),
+    /// then run the step's SQL (which ends in a `WHERE` condition) for the rows after the previous
+    /// batch's last key up to this batch's (`... AND range > :after AND range <= :last`; the last
+    /// batch has no upper bound). Rows the change skips are not read again in the same walk, so
+    /// the work is linear in the table's size. Outside a transaction, each batch commits on its
+    /// own.
+    Keyset {
+        /// What the batches do, for progress output (`backfill t.c`).
+        label: String,
+        /// The walked table, quoted.
+        table: String,
+        /// Its key columns, quoted, to order and compare by.
+        columns: Vec<String>,
+        /// What to select to read each key column back (`hex(k)` for a binary one).
+        reads: Vec<String>,
+        /// The same columns, to write the keys read back as literals.
+        key: Vec<crate::steps::KeyColumn>,
+        /// The key columns as the step's SQL names them (qualified when it reads more than one
+        /// table).
+        range: Vec<String>,
+        /// Compare a composite key as a row value (`(a, b) > (1, 2)`), or spelled out
+        /// (`a > 1 OR (a = 1 AND b > 2)`) where the engine only walks an index for that (MySQL).
+        row_values: bool,
+        limit: u32,
+        /// A query returning the table's (estimated) row count, for progress output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimate: Option<String>,
+        /// A query counting the rows still to change, run after the walk: rows written behind it,
+        /// or put back by a trigger, are then taken by `catch_up` (the keyless form), under the
+        /// guard against a change that never finishes ([`Progress`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catch_up: Option<String>,
+    },
     /// A query that must return `expect` (as text); anything else aborts the apply with
     /// `message`. Checks run before the changes they guard.
     Check { expect: String, message: String },
     /// Part of a data step: shown in the plan, run by `state::apply` (see `steps::run`) after the
     /// rest of the plan, never by `Database::execute`. `note` says how it runs.
     Data { note: String },
+}
+
+/// Guards a [`StepKind::Batched`] loop against running forever: every batch should take rows out
+/// of the pending set, so once more rows have changed than were pending (twice over, plus slack
+/// for rows written meanwhile), the pending count is read again, and the loop fails if it has
+/// not fallen since the last count. Costs one count per that many rows, not one per batch.
+#[derive(Debug, Clone)]
+pub struct Progress {
+    pending: u64,
+    changed: u64,
+    limit: u64,
+}
+
+impl Progress {
+    const SLACK: u64 = 1000;
+
+    /// Starts from the count of pending rows before the first batch.
+    pub fn new(pending: u64) -> Self {
+        Progress { pending, changed: 0, limit: 2 * pending + Self::SLACK }
+    }
+
+    /// After a batch that changed `rows`: whether the pending rows should be counted again.
+    pub fn batch(&mut self, rows: u64) -> bool {
+        self.changed += rows;
+        self.changed > self.limit
+    }
+
+    /// The pending rows counted again: an error if their number has not fallen.
+    pub fn recount(&mut self, pending: u64, sql: &str) -> crate::Result<()> {
+        if pending >= self.pending {
+            return Err(crate::Error::Database(format!(
+                "a batched step has changed {} rows, yet {pending} rows are still pending ({} when last counted): \
+                 something undoes each batch (a trigger?), so it would never finish. Stopped: {sql}",
+                self.changed, self.pending
+            )));
+        }
+        self.pending = pending;
+        self.limit = self.changed + 2 * pending + Self::SLACK;
+        Ok(())
+    }
 }
 
 /// One statement produced when lowering a logical operation.
@@ -133,7 +218,12 @@ impl PhysicalPlan {
             }
             match &step.kind {
                 StepKind::Exec => {}
-                StepKind::Batched => out.push_str("-- (repeated until no rows change)\n"),
+                StepKind::Batched { .. } => out.push_str("-- (repeated until no rows change)\n"),
+                StepKind::Keyset { limit, .. } => writeln!(
+                    out,
+                    "-- (in batches of {limit} rows in key order: each batch's keys, then the change up to the last)"
+                )
+                .unwrap(),
                 StepKind::Check { expect, .. } => writeln!(out, "-- (check: must return {expect})").unwrap(),
                 StepKind::Data { note } => writeln!(out, "-- ({note})").unwrap(),
             }
@@ -145,8 +235,53 @@ impl PhysicalPlan {
                     writeln!(out, "-- lock: {lock}").unwrap();
                 }
             }
-            writeln!(out, "{};", step.sql).unwrap();
+            match &step.kind {
+                StepKind::Keyset { catch_up, .. } => {
+                    let (select, change) = crate::batching::templates(step).expect("a keyset step");
+                    writeln!(out, "{select};\n{change};").unwrap();
+                    if let Some(sql) = catch_up {
+                        writeln!(
+                            out,
+                            "-- (then, if rows are still pending: repeated until no rows change)\n{sql};"
+                        )
+                        .unwrap();
+                    }
+                }
+                _ => writeln!(out, "{};", step.sql).unwrap(),
+            }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::Progress;
+
+    #[test]
+    fn a_loop_whose_pending_count_does_not_fall_is_stopped() {
+        let mut p = Progress::new(10);
+        let mut checks = 0;
+        let mut result = Ok(());
+        for _ in 0..1000 {
+            if p.batch(10) {
+                checks += 1;
+                result = p.recount(10, "UPDATE t");
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
+        assert!(result.unwrap_err().to_string().contains("undoes each batch"));
+        assert_eq!(checks, 1);
+        // Falling counts go on, re-checked rarely.
+        let mut p = Progress::new(5000);
+        let mut pending = 5000u64;
+        while pending > 0 {
+            pending -= 100;
+            if p.batch(100) {
+                p.recount(pending, "UPDATE t").unwrap();
+            }
+        }
     }
 }

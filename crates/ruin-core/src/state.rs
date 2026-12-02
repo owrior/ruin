@@ -392,19 +392,19 @@ pub(crate) fn enum_values(expr: &str, backslash_escapes: bool) -> Option<Vec<Str
 /// with the feature values apps read (`_ruin_features`, see [`crate::features`]; flags turning
 /// off and lifecycle features moving back are written first, before the DDL).
 ///
-/// All of it under the apply lock (see [`Database::lock_apply`]), so two applies never
-/// interleave, and only once the database is checked to be still as the plan was made from
-/// (`Error::StalePlan` otherwise): another apply may have run between planning and taking the
-/// lock, where the lock is not held from before planning (SQLite), or for plans made elsewhere.
-///
 /// The record is written after the DDL commits. If writing it fails, the schema change has still
 /// happened; the next plan may show cosmetic default changes, and applying them re-records. A
 /// failing data step leaves the stages unrecorded, so the next apply makes the same move again
 /// (re-running its backfills, which only fill what is still missing) and resumes the step.
+///
+/// All of it under the apply lock (see [`Database::lock_apply`]), so two applies never
+/// interleave, and only once the database is checked to be still as the plan was made from
+/// (`Error::StalePlan` otherwise): another apply may have run between planning and taking the
+/// lock, where the lock is not held from before planning (SQLite), or for plans made elsewhere.
 pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
-    // Where the lock holds the application's writes (SQLite), data steps run after it is
-    // released, unit by unit as always, letting writes in between and keeping what they finished
-    // through a crash.
+    // Where the lock holds the application's writes (SQLite), data steps after the schema
+    // changes run once it is released, unit by unit as always, letting writes in between and
+    // keeping what they finished through a crash.
     let whole = db.dialect().apply_lock().is_none_or(|l| l.whole_apply);
     db.lock_apply()?;
     let mut result = verify_unchanged(db, plan).and_then(|()| apply_schema(db, plan));
@@ -427,18 +427,34 @@ fn verify_unchanged(db: &mut dyn Database, plan: &Plan) -> Result<()> {
     plan.verify_against(&current)
 }
 
-/// Everything but data steps and the final records: the DDL and what records it.
+/// The schema changes, with the data steps that run ahead of them, and what records them.
 fn apply_schema(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
-    let schema_steps = crate::physical::PhysicalPlan {
-        dialect: plan.physical.dialect.clone(),
-        steps: plan
-            .physical
-            .steps
-            .iter()
-            .filter(|s| !matches!(s.kind, crate::physical::StepKind::Data { .. }))
-            .cloned()
-            .collect(),
-    };
+    use crate::logical::LogicalOp;
+    // The plan's statements, cut where a data step runs ahead of the schema changes (see
+    // `steps`): each part is executed, then the step that follows it.
+    let mut parts: Vec<(crate::physical::PhysicalPlan, Option<&LogicalOp>)> = Vec::new();
+    let mut part =
+        crate::physical::PhysicalPlan { dialect: plan.physical.dialect.clone(), steps: Vec::new() };
+    let mut last_node = None;
+    for step in &plan.physical.steps {
+        let op = plan.logical.nodes.get(step.node).map(|n| &n.op);
+        if let Some(op @ LogicalOp::RunStep { before_ddl: true, .. }) = op {
+            if last_node != Some(step.node) {
+                let done = std::mem::replace(
+                    &mut part,
+                    crate::physical::PhysicalPlan {
+                        dialect: plan.physical.dialect.clone(),
+                        steps: Vec::new(),
+                    },
+                );
+                parts.push((done, Some(op)));
+            }
+        } else if !matches!(step.kind, crate::physical::StepKind::Data { .. }) {
+            part.steps.push(step.clone());
+        }
+        last_node = Some(step.node);
+    }
+    parts.push((part, None));
     // Flags turning off and lifecycle features moving back are published first: apps stop using
     // what the DDL removes before it goes.
     let early: Vec<_> = plan.feature_changes.iter().filter(|c| c.before_ddl()).collect();
@@ -457,7 +473,50 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
         let json = serde_json::to_string(&renames).expect("renames serialize");
         db.write_meta(VALUE_RENAMES_KEY, &json)?;
     }
-    let report = db.execute(&schema_steps)?;
+    let mut report = ExecReport::default();
+    // Steps run ahead of the schema changes so far: if a later part fails on the constraint a
+    // step prepares, the step is reopened, so the next apply runs it again before it. A failure
+    // anywhere else leaves it done: it did its job, and running it twice may not be harmless.
+    let mut ran_early: Vec<&crate::steps::DataStep> = Vec::new();
+    for (part, then) in &parts {
+        let result = (|| -> Result<()> {
+            if !part.steps.is_empty() {
+                let done = db.execute(part)?;
+                report.rows += done.rows;
+                report.batches += done.batches;
+                report.lock_retries += done.lock_retries;
+                report.steps.extend(done.steps);
+            }
+            if let Some(LogicalOp::RunStep { step, key, batch_size, .. }) = then {
+                report.steps.push(crate::steps::run(db, step, key, *batch_size)?);
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let message = e.to_string();
+            // A step with a `verify` says itself whether its work still holds; otherwise the
+            // error has to name the constraint it prepares.
+            let reopen: Vec<&&crate::steps::DataStep> = ran_early
+                .iter()
+                .filter(|s| match &s.verify {
+                    Some(v) => match db.query_scalar(&crate::steps::verify_query(v)) {
+                        Ok(got) => got.as_deref() != Some("1"),
+                        Err(_) => fails_on_prepared(&message, s, plan),
+                    },
+                    None => fails_on_prepared(&message, s, plan),
+                })
+                .collect();
+            for step in reopen {
+                // The original error is what matters; a reopen that fails too (the connection is
+                // gone) leaves the step done, as without this.
+                let _ = crate::steps::reopen(db, &step.name);
+            }
+            return Err(e);
+        }
+        if let Some(LogicalOp::RunStep { step, .. }) = then {
+            ran_early.push(step);
+        }
+    }
     if started {
         db.write_meta(VALUE_RENAMES_KEY, "[]")?;
     }
@@ -469,7 +528,7 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     Ok(report)
 }
 
-/// Data steps, then the stages reached and the feature values apps read.
+/// Data steps after the schema changes, then the stages reached and the feature values apps read.
 fn apply_steps(db: &mut dyn Database, plan: &Plan, mut report: ExecReport) -> Result<ExecReport> {
     use crate::logical::LogicalOp;
     let late: Vec<_> = plan.feature_changes.iter().filter(|c| !c.before_ddl()).collect();
@@ -479,7 +538,7 @@ fn apply_steps(db: &mut dyn Database, plan: &Plan, mut report: ExecReport) -> Re
             LogicalOp::VerifyStep { name, verify, completes: true, .. } => {
                 crate::steps::record_checked(db, name, verify)?
             }
-            LogicalOp::RunStep { step, key, batch_size, .. } => {
+            LogicalOp::RunStep { step, key, batch_size, before_ddl: false, .. } => {
                 report.steps.push(crate::steps::run(db, step, key, *batch_size)?)
             }
             _ => {}
@@ -489,6 +548,78 @@ fn apply_steps(db: &mut dyn Database, plan: &Plan, mut report: ExecReport) -> Re
     let stages = serde_json::to_string(&plan.feature_stages).expect("stages serialize");
     crate::features::write(db, &late, &stages)?;
     Ok(report)
+}
+
+/// Whether an apply error is the failure of a constraint `step` prepares (its `before`): the
+/// engine's message names it as a whole word (`check constraint "p_cents_min"`, `Duplicate
+/// entry ... for key 'users.users_email_key'`), or lists exactly its columns (a SQLite unique
+/// key: `UNIQUE constraint failed: users.a, users.b`, also under a rebuild's temporary
+/// `_ruin_new_` name), or names its foreign key as `table(columns) -> parent` (SQLite's check
+/// at commit).
+fn fails_on_prepared(message: &str, step: &crate::steps::DataStep, plan: &Plan) -> bool {
+    use crate::logical::LogicalOp;
+    // The engine's own words, not the statement the drivers append (which may name every
+    // constraint of a rebuilt table).
+    let engine = message.split("\n  while running").next().unwrap_or(message).to_lowercase();
+    // Every `table.column` the message mentions, the table without a rebuild's prefix.
+    let pairs: std::collections::BTreeSet<(String, String)> = engine
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .filter_map(|word| word.split_once('.'))
+        .filter(|(t, c)| !t.is_empty() && !c.is_empty() && !c.contains('.'))
+        .map(|(t, c)| (t.trim_start_matches("_ruin_new_").to_string(), c.to_string()))
+        .collect();
+    step.before.iter().any(|target| {
+        let name = crate::steps::target_name(target);
+        if contains_word(&engine, &name.to_lowercase()) {
+            return true;
+        }
+        plan.logical.ops().any(|op| {
+            // A unique key by that name: its columns, all of them and nothing else, on its table.
+            let unique = |table: &str, columns: Vec<String>| {
+                let ours: std::collections::BTreeSet<(String, String)> =
+                    columns.iter().map(|c| (table.to_lowercase(), c.to_lowercase())).collect();
+                let theirs: std::collections::BTreeSet<(String, String)> =
+                    pairs.iter().filter(|(t, _)| *t == table.to_lowercase()).cloned().collect();
+                !ours.is_empty() && ours == theirs
+            };
+            // A foreign key by that name, as SQLite's commit check names it.
+            let foreign_key = |table: &str, fk: &crate::schema::ForeignKey| {
+                fk.display_name(table) == name
+                    && engine.contains(
+                        &format!("{table}({}) -> {}", fk.columns.join(", "), fk.ref_table).to_lowercase(),
+                    )
+            };
+            match op {
+                LogicalOp::AddUnique { table, unique: u, .. } if u.name == name => {
+                    unique(table, u.columns.clone())
+                }
+                LogicalOp::CreateIndex { table, index, .. } if index.name == name => {
+                    unique(table, index.columns())
+                }
+                LogicalOp::AddForeignKey { table, fk, .. } => foreign_key(table, fk),
+                LogicalOp::RebuildTable { to, .. } => {
+                    let by_key = match (to.uniques.get(name), to.indexes.get(name)) {
+                        (Some(u), _) => unique(&to.name, u.columns.clone()),
+                        (None, Some(i)) => unique(&to.name, i.columns()),
+                        _ => false,
+                    };
+                    by_key || to.foreign_keys.iter().any(|fk| foreign_key(&to.name, fk))
+                }
+                _ => false,
+            }
+        })
+    })
+}
+
+/// Whether `word` occurs in `text` on its own: not inside a longer identifier (`users_email`
+/// in `users_email_lower_key`).
+fn contains_word(text: &str, word: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + word.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
 }
 
 #[cfg(test)]
@@ -502,6 +633,13 @@ mod tests {
         let mut table = Table::new("t");
         table.columns.insert("code".to_string(), col);
         Schema { tables: BTreeMap::from([("t".to_string(), table)]), ..Default::default() }
+    }
+
+    #[test]
+    fn words_are_whole_identifiers() {
+        assert!(contains_word("key 'users.users_email_key'", "users_email_key"));
+        assert!(!contains_word("key 'users.users_email_lower_key'", "users_email"));
+        assert!(contains_word("check constraint \"c\" of relation", "c"));
     }
 
     #[test]

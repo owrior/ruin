@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
+assertion_line: 102
 expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_renamed))"
 ---
 #0 ~ alter column accounts.status
@@ -11,7 +12,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_renamed))"
 #2 ~ rewrite values of accounts.status  (after #1)
       "active" -> "enabled"
       ! writes data: rewrites rows of accounts.status from "active" to "enabled", 1000 rows per batch
-      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (rename_values { feature = ... } lets old and new versions run side by side)
+      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (replaces_values { feature = ... } lets old and new versions run side by side)
       lock: row locks on accounts: writes to those rows wait while it changes rows of accounts; one batch at a time, each committed on its own
 #3 ± replace check accounts_status_enum_825f0867 on accounts  (after #2, #0)
       `status` IN ('pending', 'active', 'closed', 'enabled') -> `status` IN ('pending', 'enabled', 'closed')
@@ -31,8 +32,11 @@ ALTER TABLE `accounts` MODIFY COLUMN `status` VARCHAR(255) NOT NULL DEFAULT 'ena
 ALTER TABLE `accounts` DROP CHECK `accounts_status_enum_825f0867`, ADD CONSTRAINT `accounts_status_enum_825f0867` CHECK (`status` IN ('pending', 'active', 'closed', 'enabled'));
 
 -- #2
--- (repeated until no rows change)
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
+SELECT `id` FROM `accounts` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
+UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' AND `id` > :after AND `id` <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
 UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 1000;
 
 -- #3

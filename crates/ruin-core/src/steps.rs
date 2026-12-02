@@ -50,6 +50,12 @@ pub struct DataStep {
     /// Steps that must have run first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// Constraints and indexes (`unique.<name>`, `index.<name>`, `check.<name>`,
+    /// `foreign_key.<name>`) the step prepares the data for: when a plan adds one of them to a
+    /// table that already exists, the step runs before the plan's schema changes rather than
+    /// after them (a dedupe before a unique key, say).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,9 +149,24 @@ pub struct KeyColumn {
     /// Compared with bare numbers rather than string literals.
     #[serde(default)]
     pub numeric: bool,
+    /// Binary: read back as hex (`SqlWriter::hex_read`) and written as a hex literal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hex: bool,
     /// The engine's row id (`rowid`), not a declared column: written unquoted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locator: bool,
+}
+
+/// How a key column's values read back are written into the next batch's SQL (see
+/// `SqlWriter::key_repr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRepr {
+    /// A bare number.
+    Number,
+    /// A quoted string the engine converts to the column's type.
+    Text,
+    /// Read as hex, written as a hex literal (binary columns).
+    Hex,
 }
 
 /// What `_ruin_meta` holds about a step on one database.
@@ -172,6 +193,9 @@ pub enum RecordStatus {
     /// Some batches committed; the next apply resumes after `last_key`.
     Running,
     Done,
+    /// Ran ahead of the schema changes, which then failed on the constraint it prepared (see
+    /// [`reopen`]): the next apply runs it again, over the rows it already changed.
+    Reopened,
 }
 
 /// Identifies what a step does: its SQL, or its table, assignments and filter. Not its
@@ -259,6 +283,9 @@ pub enum Status {
     Resume { batches: u64, rows: u64 },
     /// Interrupted, and its definition changed since: this apply starts it over.
     Restart,
+    /// Ran ahead of a constraint that then failed to go in: this apply runs it again, and what
+    /// the first run changed is still changed.
+    Rerun,
     /// A verify-only step checked by this apply, done once it holds.
     Check,
     /// A verify-only step at its stage: checked when the feature leaves it.
@@ -278,7 +305,10 @@ pub enum Status {
 impl Status {
     /// Whether this apply runs or checks the step.
     pub fn is_due(&self) -> bool {
-        matches!(self, Status::Pending | Status::Resume { .. } | Status::Restart | Status::Check)
+        matches!(
+            self,
+            Status::Pending | Status::Resume { .. } | Status::Restart | Status::Rerun | Status::Check
+        )
     }
 }
 
@@ -301,6 +331,10 @@ impl fmt::Display for Status {
                 write!(f, "interrupted after batch {batches} ({rows} rows): the next apply resumes it")
             }
             Status::Restart => f.write_str("interrupted, and changed since: the next apply starts it over"),
+            Status::Rerun => f.write_str(
+                "reopened: ran before a constraint that then failed to go in; the next apply runs it again, \
+                 over the rows its first run changed",
+            ),
             Status::Check => f.write_str("pending: the next apply checks its verify"),
             Status::AwaitingGate => {
                 f.write_str("waiting for its verify, checked when the feature leaves its stage")
@@ -328,10 +362,33 @@ pub fn statuses(
     targets: &Stages,
     recorded: &Stages,
 ) -> std::result::Result<Vec<StepState>, String> {
+    statuses_with(steps, records, targets, recorded, None)
+}
+
+/// [`statuses`], knowing which constraints and indexes (by name) the database has once the plan
+/// ran: a step whose `before` names only constraints it won't have waits for one of them (a
+/// clean-up for a key a flag keeps off must run when the key is added, not now).
+pub fn statuses_with(
+    steps: &BTreeMap<String, DataStep>,
+    records: &BTreeMap<String, StepRecord>,
+    targets: &Stages,
+    recorded: &Stages,
+    constraints: Option<&BTreeSet<String>>,
+) -> std::result::Result<Vec<StepState>, String> {
     let mut out: Vec<StepState> = Vec::new();
     for step in order(steps)? {
         let record = records.get(&step.name);
-        let status = status(step, record, targets, recorded, &out);
+        let mut status = status(step, record, targets, recorded, &out);
+        if let Some(present) = constraints
+            && !step.before.is_empty()
+            && status.is_due()
+            && !step.before.iter().any(|b| present.contains(target_name(b)))
+        {
+            status = Status::Waiting(format!(
+                "runs before {} is added; the database does not have it, and this plan does not add it",
+                step.before.join(" or ")
+            ));
+        }
         out.push(StepState {
             name: step.name.clone(),
             when: step.when.as_ref().map(ToString::to_string),
@@ -356,6 +413,7 @@ fn status(
         };
     }
     let running = record.filter(|r| r.status == RecordStatus::Running);
+    let reopened = record.is_some_and(|r| r.status == RecordStatus::Reopened);
     let mut at_stage = false;
     match &step.when {
         None => {}
@@ -377,6 +435,11 @@ fn status(
                 if have == *stage {
                     return match (&step.action, running) {
                         (Action::Verify, _) => Status::Check,
+                        _ if reopened => Status::Blocked(format!(
+                            "{feature} cannot leave {stage}: step {} ran, but the constraint it prepares failed to go \
+                             in, so it runs again. Apply at {stage} again first",
+                            step.name
+                        )),
                         (_, Some(_)) => Status::Blocked(format!(
                             "{feature} cannot leave {stage}: step {} was interrupted. Apply at {stage} again to \
                              finish it first",
@@ -410,12 +473,19 @@ fn status(
     match (&step.action, running) {
         (Action::Verify, _) if at_stage => Status::AwaitingGate,
         (Action::Verify, _) => Status::Check,
+        _ if reopened => Status::Rerun,
         (_, Some(rec)) if rec.fingerprint == fingerprint(step) => {
             Status::Resume { batches: rec.batches, rows: rec.rows }
         }
         (_, Some(_)) => Status::Restart,
         _ => Status::Pending,
     }
+}
+
+/// The constraint or index name a `before` entry names (`unique.users_email_key` →
+/// `users_email_key`).
+pub fn target_name(target: &str) -> &str {
+    target.split_once('.').map_or(target, |(_, name)| name)
 }
 
 /// Planned step operations: gate checks for the front of the plan, steps to run at its end.
@@ -430,6 +500,7 @@ pub struct Planned {
 /// Plans `desired`'s steps against the records read into `current`. Steps attached to a feature
 /// in `held_back` (its move to contract is not recorded because its drops were deferred) are
 /// deferred too, as are steps that delete data when `defer_destructive`, and steps after those.
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     current: &Schema,
     desired: &Schema,
@@ -438,8 +509,11 @@ pub fn plan(
     recorded: &Stages,
     defer_destructive: bool,
     held_back: &[String],
+    added: &BTreeSet<String>,
+    constraints: &BTreeSet<String>,
 ) -> Result<Planned> {
-    let states = statuses(&desired.steps, &current.step_records, targets, recorded).map_err(Error::Schema)?;
+    let states = statuses_with(&desired.steps, &current.step_records, targets, recorded, Some(constraints))
+        .map_err(Error::Schema)?;
     let blocked: Vec<String> = states
         .iter()
         .filter_map(|s| match &s.status {
@@ -477,7 +551,7 @@ pub fn plan(
                 completes: true,
                 description: step.description.clone(),
             }),
-            Status::Pending | Status::Resume { .. } | Status::Restart => {
+            Status::Pending | Status::Resume { .. } | Status::Restart | Status::Rerun => {
                 let deletes = match &step.action {
                     Action::Sql { sql } => deletes_data(sql),
                     _ => None,
@@ -507,12 +581,36 @@ pub fn plan(
                     out.deferred.push(Deferred::Step { name: step.name.clone(), reason });
                     continue;
                 }
-                let (key, batch_size) = batching(step, current, desired, dialect)?;
+                // Ahead of the schema changes when the plan adds a constraint it prepares for.
+                let before_ddl = step.before.iter().any(|b| added.contains(b));
+                if before_ddl
+                    && let Some(dep) = step.after.iter().find(|d| {
+                        out.runs.iter().any(|r| {
+                            matches!(r, LogicalOp::RunStep { step: s, before_ddl: false, .. } if s.name == **d)
+                        })
+                    })
+                {
+                    return Err(Error::Schema(format!(
+                        "step {}: runs before the schema changes (this plan adds {}), but it runs after step \
+                         {dep}, which runs after them. Give step {dep} the same `before`, or apply them separately",
+                        step.name,
+                        step.before.iter().filter(|b| added.contains(*b)).cloned().collect::<Vec<_>>().join(", ")
+                    )));
+                }
+                let (key, batch_size) = batching(step, current, desired, dialect, before_ddl)?;
                 let resume = match &state.status {
                     Status::Resume { batches, rows } => Some((*batches, *rows)),
                     _ => None,
                 };
-                out.runs.push(LogicalOp::RunStep { step: step.clone(), key, batch_size, resume });
+                let rerun = state.status == Status::Rerun;
+                out.runs.push(LogicalOp::RunStep {
+                    step: step.clone(),
+                    key,
+                    batch_size,
+                    resume,
+                    before_ddl,
+                    rerun,
+                });
             }
             _ => {}
         }
@@ -528,25 +626,19 @@ fn batching(
     current: &Schema,
     desired: &Schema,
     dialect: &dyn Dialect,
+    before_ddl: bool,
 ) -> Result<(Vec<KeyColumn>, Option<u32>)> {
     let Action::Set { table, batch_size, .. } = &step.action else { return Ok((Vec::new(), None)) };
-    let Some(t) = desired.tables.get(table).or_else(|| current.tables.get(table)) else {
+    // A step ahead of the schema changes walks the table as it is.
+    let (first, second) = if before_ddl { (current, desired) } else { (desired, current) };
+    let Some(t) = first.tables.get(table).or_else(|| second.tables.get(table)) else {
         return Err(Error::Schema(format!("step {}: table {table} does not exist", step.name)));
     };
     if let Some(pk) = &t.primary_key {
-        let key = pk
-            .columns
-            .iter()
-            .map(|c| KeyColumn {
-                name: c.clone(),
-                numeric: t.columns.get(c).is_some_and(|col| is_integer(&col.ty)),
-                locator: false,
-            })
-            .collect();
-        return Ok((key, Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
+        return Ok((key_columns(t, &pk.columns), Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
     }
     if let Some(locator) = dialect.stable_row_id() {
-        let key = vec![KeyColumn { name: locator.into(), numeric: true, locator: true }];
+        let key = vec![KeyColumn { name: locator.into(), numeric: true, hex: false, locator: true }];
         return Ok((key, Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
     }
     if batch_size.is_some() {
@@ -557,6 +649,65 @@ fn batching(
         )));
     }
     Ok((Vec::new(), None))
+}
+
+/// `columns` of `table` as a key to walk it by (see `batching`).
+pub fn key_columns(table: &crate::schema::Table, columns: &[String]) -> Vec<KeyColumn> {
+    columns
+        .iter()
+        .map(|c| KeyColumn {
+            name: c.clone(),
+            numeric: table.columns.get(c).is_some_and(|col| is_integer(&col.ty)),
+            hex: false,
+            locator: false,
+        })
+        .collect()
+}
+
+/// The key a batched change filling `filled` walks a table by: its primary key as the database
+/// has it now (`current`), whose columns hold values already, if the plan keeps those columns;
+/// else the wanted one (`desired`), if its columns exist now and do not include `filled`. Each
+/// column is written back as the type it has after the plan's DDL (which runs first). Empty:
+/// nothing to walk by, or a key column the engine cannot walk (see `SqlWriter::key_repr`); the
+/// change then falls back to `SqlWriter::walk_key`'s choice.
+pub fn walk_key<D: SqlWriter + ?Sized>(
+    dialect: &D,
+    current: Option<&crate::schema::Table>,
+    desired: Option<&crate::schema::Table>,
+    filled: &[&str],
+) -> Vec<KeyColumn> {
+    let usable = |t: &crate::schema::Table, other: Option<&crate::schema::Table>| {
+        let pk = t.primary_key.as_ref()?;
+        let ok = pk
+            .columns
+            .iter()
+            .all(|c| !filled.contains(&c.as_str()) && other.is_none_or(|o| o.columns.contains_key(c)));
+        ok.then(|| pk.columns.clone())
+    };
+    let Some(names) =
+        current.and_then(|t| usable(t, desired)).or_else(|| desired.and_then(|t| usable(t, current)))
+    else {
+        return Vec::new();
+    };
+    let typed = |c: &str| {
+        desired
+            .and_then(|t| t.columns.get(c))
+            .or_else(|| current.and_then(|t| t.columns.get(c)))
+            .map(|col| &col.ty)
+    };
+    names
+        .iter()
+        .map(|c| {
+            let repr = dialect.key_repr(typed(c)?)?;
+            Some(KeyColumn {
+                name: c.clone(),
+                numeric: repr == KeyRepr::Number,
+                hex: repr == KeyRepr::Hex,
+                locator: false,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 fn is_integer(ty: &LogicalType) -> bool {
@@ -579,19 +730,25 @@ fn key_expr<D: SqlWriter + ?Sized>(d: &D, key: &[KeyColumn]) -> String {
 
 /// A key read back from the database as a SQL value.
 pub fn key_literal<D: SqlWriter + ?Sized>(d: &D, key: &[KeyColumn], values: &[String]) -> String {
-    let lits: Vec<String> = key
-        .iter()
+    let lits = key_literals(d, key, values);
+    if lits.len() == 1 { lits[0].clone() } else { format!("({})", lits.join(", ")) }
+}
+
+/// A key read back from the database, as one SQL value per column.
+pub fn key_literals<D: SqlWriter + ?Sized>(d: &D, key: &[KeyColumn], values: &[String]) -> Vec<String> {
+    key.iter()
         .zip(values)
         .map(|(k, v)| {
             let integer = v.strip_prefix('-').unwrap_or(v);
-            if k.numeric && !integer.is_empty() && integer.bytes().all(|b| b.is_ascii_digit()) {
+            if k.hex && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                d.hex_literal(v)
+            } else if k.numeric && !integer.is_empty() && integer.bytes().all(|b| b.is_ascii_digit()) {
                 v.clone()
             } else {
                 d.quote_literal(v)
             }
         })
-        .collect();
-    if lits.len() == 1 { lits[0].clone() } else { format!("({})", lits.join(", ")) }
+        .collect()
 }
 
 fn conditions(parts: Vec<String>) -> String {
@@ -734,6 +891,23 @@ pub fn read_records(db: &mut dyn Database) -> Result<BTreeMap<String, StepRecord
         .collect()
 }
 
+/// Reopens a step that ran ahead of the schema changes when the constraint it prepared then
+/// failed to go in: the next apply runs it again before the constraint rather than skipping it
+/// as done. Its rows stay changed, so the step must be safe to run twice (a clean-up finds less
+/// to do the second time); plans say so (`! runs again`).
+pub fn reopen(db: &mut dyn Database, step: &str) -> Result<()> {
+    let Some(mut record) = read_records(db)?.remove(step) else { return Ok(()) };
+    record.status = RecordStatus::Reopened;
+    record.finished_at = None;
+    record.last_key = None;
+    record.rows = 0;
+    record.batches = 0;
+    db.write_meta(
+        &format!("{RECORD_PREFIX}{step}"),
+        &serde_json::to_string(&record).expect("record serializes"),
+    )
+}
+
 /// Marks a verify-only step done (its verify held at a check in this apply).
 pub fn record_checked(db: &mut dyn Database, step: &str, verify: &str) -> Result<()> {
     let now = now();
@@ -745,6 +919,7 @@ pub fn record_checked(db: &mut dyn Database, step: &str, verify: &str) -> Result
             action: Action::Verify,
             verify: Some(verify.into()),
             after: Vec::new(),
+            before: Vec::new(),
         }),
         status: RecordStatus::Done,
         started_at: now.clone(),
@@ -821,6 +996,7 @@ pub fn run(
                     outcome.batches = r.batches;
                     outcome.resumed_after = Some(r.batches);
                 }
+                let label = format!("step {}", step.name);
                 loop {
                     let after = last.as_ref().map(|l| key_literal(db.dialect(), key, l));
                     let select =
@@ -869,9 +1045,20 @@ pub fn run(
                     outcome.rows += changed;
                     outcome.batches += 1;
                     last = Some(end);
-                    if (found.len() as u64) < u64::from(limit) {
+                    let more = found.len() as u64 >= u64::from(limit);
+                    crate::batching::report_progress(&crate::batching::BatchProgress {
+                        label: &label,
+                        batches: outcome.batches,
+                        changed: outcome.rows,
+                        scanned: None,
+                        total: None,
+                        done: !more,
+                    });
+                    if !more {
                         break;
                     }
+                    // Each batch commits with its progress: a pause leaves room for replicas.
+                    crate::batching::sleep_between(true);
                 }
                 let (rows, batches) = (outcome.rows, outcome.batches);
                 let done = |_| record(RecordStatus::Done, rows, batches, None);
@@ -887,6 +1074,76 @@ pub fn run(
 mod tests {
     use super::*;
 
+    struct Plain;
+
+    impl SqlWriter for Plain {
+        fn render_type(&self, ty: &LogicalType) -> String {
+            ty.to_string()
+        }
+    }
+
+    /// Refuses enum keys, as MySQL does.
+    struct NoEnumKeys;
+
+    impl SqlWriter for NoEnumKeys {
+        fn render_type(&self, ty: &LogicalType) -> String {
+            ty.to_string()
+        }
+        fn key_repr(&self, ty: &LogicalType) -> Option<KeyRepr> {
+            if matches!(ty, LogicalType::Enum { .. }) { None } else { Plain.key_repr(ty) }
+        }
+    }
+
+    fn table(columns: &[(&str, LogicalType)], pk: &[&str]) -> crate::schema::Table {
+        let mut t = crate::schema::Table::new("t");
+        for (name, ty) in columns {
+            t.columns.insert(name.to_string(), crate::schema::Column::new(*name, ty.clone()));
+        }
+        t.primary_key =
+            Some(crate::schema::PrimaryKey { columns: pk.iter().map(|c| c.to_string()).collect() });
+        t
+    }
+
+    fn names(key: &[KeyColumn]) -> Vec<(&str, bool, bool)> {
+        key.iter().map(|k| (k.name.as_str(), k.numeric, k.hex)).collect()
+    }
+
+    #[test]
+    fn walk_key_choice() {
+        let int = LogicalType::Int { bits: 64 };
+        let text = LogicalType::Text;
+        // The current key, typed as after the plan's DDL (int -> text in the same plan).
+        let now = table(&[("id", int.clone()), ("c", text.clone())], &["id"]);
+        let want = table(&[("id", text.clone()), ("c", text.clone())], &["id"]);
+        assert_eq!(names(&walk_key(&Plain, Some(&now), Some(&want), &["c"])), [("id", false, false)]);
+        // A key the change fills is not walked by; the current one is.
+        let moved = table(&[("id", int.clone()), ("id2", int.clone())], &["id2"]);
+        let before = table(&[("id", int.clone())], &["id"]);
+        assert_eq!(names(&walk_key(&Plain, Some(&before), Some(&moved), &["id2"])), [("id", true, false)]);
+        // The current key's columns go: the wanted one, unless it is the one being filled.
+        let now = table(&[("old", int.clone()), ("id2", int.clone())], &["old"]);
+        let want = table(&[("id2", int.clone())], &["id2"]);
+        assert_eq!(names(&walk_key(&Plain, Some(&now), Some(&want), &[])), [("id2", true, false)]);
+        assert!(walk_key(&Plain, Some(&now), Some(&want), &["id2"]).is_empty());
+        // Binary keys read back as hex; a key the engine cannot walk: none.
+        let bin = table(&[("k", LogicalType::Bytes)], &["k"]);
+        assert_eq!(names(&walk_key(&Plain, Some(&bin), Some(&bin), &[])), [("k", false, true)]);
+        let e = table(&[("k", LogicalType::Enum { name: "e".into() }), ("id", int)], &["k", "id"]);
+        assert_eq!(walk_key(&Plain, Some(&e), Some(&e), &[]).len(), 2);
+        assert!(walk_key(&NoEnumKeys, Some(&e), Some(&e), &[]).is_empty());
+    }
+
+    #[test]
+    fn key_literals_by_kind() {
+        let key = [
+            KeyColumn { name: "a".into(), numeric: true, hex: false, locator: false },
+            KeyColumn { name: "b".into(), numeric: false, hex: true, locator: false },
+            KeyColumn { name: "c".into(), numeric: false, hex: false, locator: false },
+        ];
+        let values = ["-12".to_string(), "F7FF".to_string(), "o'b".to_string()];
+        assert_eq!(key_literals(&Plain, &key, &values), ["-12", "X'F7FF'", "'o''b'"]);
+    }
+
     fn step(name: &str, after: &[&str]) -> DataStep {
         DataStep {
             name: name.into(),
@@ -895,6 +1152,7 @@ mod tests {
             action: Action::Sql { sql: format!("UPDATE t SET x = '{name}'") },
             verify: None,
             after: after.iter().map(|s| s.to_string()).collect(),
+            before: Vec::new(),
         }
     }
 

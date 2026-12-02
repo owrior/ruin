@@ -116,6 +116,13 @@ out until asked for; requiring the data block keeps the parent's existence check
 3. **Ordering.** Row operations come after every schema change (the table, its new columns and
    constraints exist by then): inserts and updates parents first (foreign keys and `ref()`s
    between data blocks), then deletes, children first. A cycle between data blocks is an error.
+   Except rows something in the plan reads: a lifecycle transform looking values up in another
+   table (`using = sql("(SELECT s.id FROM statuses s WHERE s.code = orders.status)")`) is tried
+   on every row and backfilled after `statuses` is in its final shape (the optimizer orders it
+   after every change to the tables its subqueries name), and the inserts and updates of
+   `statuses`' data block, and of the data blocks those rows need first, go just before the
+   first such operation. If one of those tables still changes after that point, the plan is
+   refused, naming the operation and the change, rather than failing on the rows.
 4. **Lowering**: one parameter-free statement per row through `SqlWriter`
    (`insert_row`, `update_row`, `delete_row`), literals via the dialect's `quote_literal` (MySQL
    doubles backslashes, which it would otherwise read as escapes), numbers bare, booleans
@@ -162,10 +169,16 @@ back the same).
 ## Lifecycle features
 
 - `enabled = feature.x` gates a data block like any element.
-- A data block naming a column (or table) that does not exist at the environment's lifecycle
-  stage is refused, naming the feature and its stage: rows written at expand for a column that
-  only exists from migrate cannot be applied. Split such rows into a block gated on a flag, or
-  wait for the stage.
+- **A data block follows its table.** On a table a lifecycle feature adds (`from`) or removes
+  (`until`), the data block manages nothing while the table is absent, and its rows are written
+  in the plan that creates the table. So a feature can introduce a seeded lookup table: at `off`
+  (say, prod before the feature starts) the block is simply not there, at `expand` the table is
+  created and filled, before any backfill that reads it (above). No `from`/`until` on the data
+  block itself: it would only ever repeat its table's.
+- A data block naming a column that does not exist at the environment's lifecycle stage (on a
+  table that does) is refused, naming the feature and its stage: rows written at expand for a
+  column that only exists from migrate cannot be applied. Leave the column out of the rows until
+  the stage that has it.
 - Columns `renamed_from` are read under their old name, so an instant rename plans no row changes.
 
 ## Dump
