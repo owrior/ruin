@@ -134,41 +134,56 @@ column it moves to.
 - on **entering migrate**, to catch up rows that old app instances wrote in the meantime.
 
 It runs in **batches**, by default 1000 rows; set this with `from { batch_size = 5000 }`.
-Batches walk the table in primary key order (keyset batching): each reads the next batch's last
-key, then fills the rows up to it:
+Batches walk the table in primary key order (keyset batching): each reads the next batch's keys,
+then fills the rows up to the last of them:
 
 ```sql
-SELECT id FROM users WHERE id > :after ORDER BY id LIMIT 1000;   -- this batch's last key
+SELECT id FROM users WHERE id > :after ORDER BY id LIMIT 1000;   -- this batch's keys
 UPDATE users SET email_address = email
 WHERE email_address IS NULL AND email IS NOT NULL AND id > :after AND id <= :last;
--- until a batch finds fewer than 1000 keys
+-- until a batch finds fewer than 1000 keys; that last batch has no upper bound
 ```
 
-- Each batch reads at most `batch_size` rows and no row is read twice, so a backfill is linear
-  in the table's size. (Picking "the next 1000 rows still NULL" instead would rescan the rows
-  already filled, and on Postgres their dead tuples, every batch: quadratic on a large table.)
-- Rows whose source is NULL are left alone, and walking by key, not looked at again.
-- A composite key is walked as a row value (`(a, b) > (...)`). Without a primary key, SQLite
-  walks its `rowid` the same way. Postgres and MySQL have no stable row id to order by, so a table
-  without a primary key falls back to repeating one statement until it changes no rows:
+- Each batch reads about `batch_size` keys, and one walk reads each row once, so a backfill is
+  linear in the table's size. (Picking "the next 1000 rows still NULL" instead would rescan the
+  rows already filled, and on Postgres their dead tuples, every batch: quadratic on a large
+  table.) A walk starts from the beginning each time it runs (a resumed apply walks the table
+  again, filling only what is still NULL).
+- Rows whose source is NULL are left alone, and not looked at again in the same walk.
+- **Keys.** A composite key is compared as a row value (`(a, b) > (...)`) on Postgres and
+  SQLite; on MySQL, which gets no range scan from a row value comparison, it is spelled out
+  (`a > x OR (a = x AND b > y)`). Keys read back as text and are written into the next batch as
+  numbers or quoted literals, by the type the column has after the plan's DDL; binary keys
+  (`bytea`, `BINARY`/`VARBINARY`/`BLOB`) are read as hex and written as hex literals.
+- **SQLite** always walks the `rowid`, which is the table's own b-tree key (the primary key
+  itself for an `INTEGER PRIMARY KEY`): a declared SQLite key may hold NULLs or BLOBs.
+- **Fallback.** A table with no primary key on Postgres or MySQL, or keyed by a MySQL `ENUM` or
+  `SET` column (ordered by its index, but compared with a string as text, so a walk would skip
+  rows), repeats one statement until it changes no rows:
   `UPDATE ... WHERE ctid IN (SELECT ctid ... WHERE <still NULL> LIMIT n)` on Postgres,
   `UPDATE ... WHERE <still NULL> LIMIT n` on MySQL.
+- **Rows written behind the walk.** A row an old app version writes (NULL in the new column)
+  after the walk has passed its key is not caught by that walk; the old repeated statement
+  caught it if it landed before its last run. With `sync`, the trigger fills such rows as they
+  are written. Without it, the migrate backfill catches rows written since expand, and contract
+  refuses to tighten a column that still has NULLs (see "Verification before contract").
 - Copying columns across a table split or merge (`CopyAcross`) and rewriting the rows of a
   renamed enum value batch the same way: the copy walks the parent table (whose primary key is
-  the link's), the rewrite its own table.
+  the link's), the rewrite its own table (not by the column it rewrites).
 - On Postgres and MySQL each batch commits on its own, so a large table isn't locked for the
   whole backfill. SQLite runs the whole plan, batches included, in one transaction: it has a
   single writer anyway, and its table rebuilds need that transaction.
 - **Pausing between batches**: `ruin apply --batch-pause 200ms` (or `batch_pause = "200ms"` on an
-  environment in `ruin.toml`) sleeps between batches that commit on their own (not on SQLite,
-  where a pause would only hold the write lock longer), to leave room for replicas to catch up
-  and for other writers. Batched data steps (`step { set }`) pause the same way. The pause is a
-  setting of the apply, not of the plan: the same plan runs as fast as it can against a
-  development database and gently against production.
+  environment in `ruin.toml`, or in `ruin.local.toml` for one checkout) sleeps between batches
+  that commit on their own (not on SQLite, where a pause would only hold the write lock longer),
+  to leave room for replicas to catch up and for other writers. Batched data steps
+  (`step { set }`) pause the same way. The pause is a setting of the apply, not of the plan: the
+  same plan runs as fast as it can against a development database and gently against
+  production. Pausing on measured replication lag (`max_lag`) is not implemented.
 - **Progress**: a batched change that runs for more than a few seconds prints how far it has got
-  to stderr every few seconds: rows walked of the table's estimated size (Postgres
-  `pg_class.reltuples`, MySQL `information_schema.TABLES.TABLE_ROWS`, SQLite `count(*)`), rows
-  changed, batches and time.
+  to stderr every few seconds: rows walked of the table's estimated size (read once the change
+  has run two seconds: Postgres `pg_class.reltuples`, MySQL `information_schema.TABLES.TABLE_ROWS`,
+  SQLite `count(*)`), rows changed, batches and time.
 - Resuming is free. An interrupted apply leaves the stage unrecorded, so the next apply runs the
   backfill again, and it picks up only the rows still NULL.
 - Backfills run after the plan's DDL, views included: a view recreated by the same plan is back

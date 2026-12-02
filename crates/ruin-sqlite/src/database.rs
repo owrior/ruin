@@ -164,7 +164,7 @@ impl Database for SqliteDatabase {
                     StepKind::Exec => tx.execute_batch(&step.sql).map_err(fail)?,
                     // Inside the plan's transaction: no pause between batches, which would only
                     // hold the write lock longer.
-                    StepKind::Batched | StepKind::Keyset { .. } => ruin_core::batching::run(
+                    StepKind::Batched { .. } | StepKind::Keyset { .. } => ruin_core::batching::run(
                         &self.dialect,
                         &mut Batches { conn: &tx, node: step.node },
                         step,

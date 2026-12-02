@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-sqlite/tests/fixtures.rs
+assertion_line: 12
 expression: "$crate :: table_merge_lifecycle(& mut * db)"
 ---
 === expand
@@ -34,9 +35,9 @@ CREATE TRIGGER "_ruin_sync_users_bio_18290bb1_ins" AFTER INSERT ON "users" BEGIN
 CREATE TRIGGER "_ruin_sync_users_bio_18290bb1_fwd" AFTER UPDATE OF "bio" ON "users" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "user_profiles" SET "bio" = NEW."bio" WHERE "user_id" = NEW."id" AND ("bio" IS NOT NEW."bio"); INSERT INTO "user_profiles" ("user_id", "bio") SELECT NEW."id", NEW."bio" WHERE (NEW."bio" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" WHERE "user_id" = NEW."id"); END;
 
 -- #3
--- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
-SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
-UPDATE "users" SET "bio" = (SELECT _s."bio" FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id") WHERE "users"."bio" IS NULL AND EXISTS (SELECT 1 FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id" AND (_s."bio" IS NOT NULL)) AND "users"."id" > :after AND "users"."id" <= :last;
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
+SELECT rowid FROM "users" WHERE rowid > :after ORDER BY rowid LIMIT 1000;
+UPDATE "users" SET "bio" = (SELECT _s."bio" FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id") WHERE "users"."bio" IS NULL AND EXISTS (SELECT 1 FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id" AND (_s."bio" IS NOT NULL)) AND "users".rowid > :after AND "users".rowid <= :last;
 
 === contract
 #0 - drop sync trigger _ruin_sync_user_profiles_bio_f1ebed92 on user_profiles  [profile_merge]

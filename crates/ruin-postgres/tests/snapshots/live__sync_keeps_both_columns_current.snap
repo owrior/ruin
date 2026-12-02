@@ -53,7 +53,7 @@ $ruin$;
 CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e" BEFORE INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_email_address_321cb93e"();
 
 -- #4
--- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
 UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" > :after AND "id" <= :last;

@@ -32,7 +32,7 @@ ALTER TABLE `accounts` MODIFY COLUMN `status` VARCHAR(255) NOT NULL DEFAULT 'ena
 ALTER TABLE `accounts` DROP CHECK `accounts_status_enum_825f0867`, ADD CONSTRAINT `accounts_status_enum_825f0867` CHECK (`status` IN ('pending', 'active', 'closed', 'enabled'));
 
 -- #2
--- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 SELECT `id` FROM `accounts` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
 UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' AND `id` > :after AND `id` <= :last;

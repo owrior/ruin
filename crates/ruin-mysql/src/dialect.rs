@@ -339,13 +339,52 @@ impl SqlWriter for MysqlDialect {
 
     /// MySQL can't `UPDATE ... WHERE key IN (SELECT ... FROM same table LIMIT n)`, but it can
     /// limit a single-table update directly.
-    fn batched_update_unkeyed(&self, table: &str, set: &str, pending: &str, batch_size: u32) -> Statement {
+    fn batched_update_unkeyed(
+        &self,
+        label: String,
+        table: &str,
+        set: &str,
+        pending: &str,
+        batch_size: u32,
+    ) -> Statement {
         Statement {
             sql: format!("UPDATE {} SET {set} WHERE {pending} LIMIT {batch_size}", self.quote_ident(table)),
             transactional: false,
-            kind: StepKind::Batched,
+            kind: StepKind::Batched { label },
             locks: Vec::new(),
         }
+    }
+
+    /// `BINARY`/`VARBINARY`/`BLOB` keys are walked as hex. `ENUM` and `SET` keys are not walked:
+    /// MySQL orders them by their index but compares them with a string as text, so a walk would
+    /// skip rows.
+    fn key_repr(&self, ty: &LogicalType) -> Option<ruin_core::steps::KeyRepr> {
+        use ruin_core::steps::KeyRepr;
+        match ty {
+            LogicalType::Int { .. } => Some(KeyRepr::Number),
+            LogicalType::Bytes => Some(KeyRepr::Hex),
+            LogicalType::Enum { .. } => None,
+            LogicalType::Native(native) => {
+                let base = split_type_name(&native.to_ascii_lowercase()).0;
+                let base = base.split_whitespace().next().unwrap_or_default().to_string();
+                match lookup_alias(ALIASES, &base) {
+                    _ if base == "enum" || base == "set" => None,
+                    Some(ruin_core::types::Family::Bytes) => Some(KeyRepr::Hex),
+                    Some(
+                        ruin_core::types::Family::SmallInt
+                        | ruin_core::types::Family::Int
+                        | ruin_core::types::Family::BigInt,
+                    ) => Some(KeyRepr::Number),
+                    _ => Some(KeyRepr::Text),
+                }
+            }
+            _ => Some(KeyRepr::Text),
+        }
+    }
+
+    /// MySQL gets no range scan from a row value comparison: composite keys are spelled out.
+    fn row_value_ranges(&self) -> bool {
+        false
     }
 
     /// InnoDB's sampled row count.

@@ -141,7 +141,7 @@ impl Database for MysqlDatabase {
             };
             match &step.kind {
                 StepKind::Exec => run_all(&mut self.conn, &step.sql).map_err(fail)?,
-                StepKind::Batched | StepKind::Keyset { .. } => ruin_core::batching::run(
+                StepKind::Batched { .. } | StepKind::Keyset { .. } => ruin_core::batching::run(
                     &self.dialect,
                     &mut Batches { conn: &mut self.conn, node: step.node },
                     step,

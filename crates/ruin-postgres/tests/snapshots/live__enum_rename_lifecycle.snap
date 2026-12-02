@@ -37,7 +37,7 @@ $ruin$;
 CREATE TRIGGER "_ruin_sync_accounts_status_1d69a57b" BEFORE INSERT OR UPDATE ON "accounts" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_accounts_status_1d69a57b"();
 
 -- #1
--- (in batches of 2 rows in key order: each batch's last key, then the change up to it)
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 SELECT "id" FROM "accounts" WHERE "id" > :after ORDER BY "id" LIMIT 2;
 UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND "id" > :after AND "id" <= :last;
@@ -64,7 +64,7 @@ Linked steps:
 Plan: 0 to add, 3 to change, 1 to destroy.
 
 -- #0
--- (in batches of 2 rows in key order: each batch's last key, then the change up to it)
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 SELECT "id" FROM "accounts" WHERE "id" > :after ORDER BY "id" LIMIT 2;
 UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND "id" > :after AND "id" <= :last;

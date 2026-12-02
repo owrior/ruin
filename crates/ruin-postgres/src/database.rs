@@ -89,7 +89,7 @@ fn run_step(
     };
     match &step.kind {
         StepKind::Exec => client.batch_execute(&step.sql).map_err(fail),
-        StepKind::Batched | StepKind::Keyset { .. } => {
+        StepKind::Batched { .. } | StepKind::Keyset { .. } => {
             let pause = !step.transactional;
             ruin_core::batching::run(dialect, &mut Batches { client, node: step.node }, step, report, pause)
         }

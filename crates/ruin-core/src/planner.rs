@@ -252,26 +252,14 @@ pub fn plan(
         .nodes
         .splice(0..0, LogicalPlan::from_ops(renames.into_iter().chain(value_renames).chain(rewrites)).nodes);
     let key_of = |table: &str, filled: &[&str]| {
-        crate::steps::walk_key(current_n.tables.get(table), desired_n.tables.get(table), filled)
+        crate::steps::walk_key(dialect, current_n.tables.get(table), desired_n.tables.get(table), filled)
     };
     logical.nodes.extend(
         LogicalPlan::from_ops(options.backfills.iter().map(|b| match &b.across {
             Some(link) => LogicalOp::CopyAcross {
                 link: link.clone(),
-                key: {
-                    // The parent's key, as the link names it: the copy walks the parent.
-                    let (parent, columns): (&str, Vec<String>) = if link.to_child {
-                        (&link.from, link.key.iter().map(|(f, _)| f.clone()).collect())
-                    } else {
-                        (&link.to, link.key.iter().map(|(_, t)| t.clone()).collect())
-                    };
-                    current_n
-                        .tables
-                        .get(parent)
-                        .or_else(|| desired_n.tables.get(parent))
-                        .map(|t| crate::steps::key_columns(t, &columns))
-                        .unwrap_or_default()
-                },
+                // The copy walks the parent, by its primary key (the link's).
+                key: key_of(if link.to_child { &link.from } else { &link.to }, &[]),
                 batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
             },
             None => LogicalOp::Backfill {

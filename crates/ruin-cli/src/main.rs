@@ -381,7 +381,8 @@ struct EnvConfig {
 }
 
 /// `ruin.local.toml`: per-checkout settings layered over `ruin.toml`, kept out of version
-/// control. Only what is safe to vary per checkout: feature values and `disposable`.
+/// control. Only what is safe to vary per checkout: feature values, `disposable` and
+/// `batch_pause`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalConfig {
@@ -396,6 +397,9 @@ struct LocalEnv {
     features: BTreeMap<String, toml::Value>,
     #[serde(default)]
     disposable: Option<bool>,
+    /// Overrides the environment's `batch_pause` for this checkout.
+    #[serde(default)]
+    batch_pause: Option<String>,
 }
 
 /// Which file a setting comes from.
@@ -531,9 +535,8 @@ impl Cli {
         self.local_config_path().display().to_string()
     }
 
-    /// Whether the environment in use is disposable, as `[env.dev] is disposable (ruin.toml)`.
-    /// Never with `--url` alone: the environment's settings describe its own database.
-    /// The pause between batches: `--batch-pause`, else the environment's `batch_pause`.
+    /// The pause between batches: `--batch-pause`, else the environment's `batch_pause` in
+    /// ruin.local.toml, else in ruin.toml.
     fn batch_pause(&self, flags: &ApplyFlags) -> Result<std::time::Duration> {
         if let Some(pause) = flags.batch_pause {
             return Ok(pause);
@@ -541,13 +544,18 @@ impl Cli {
         if !self.uses_env() {
             return Ok(std::time::Duration::ZERO);
         }
-        match self.env_config()?.and_then(|e| e.batch_pause) {
+        let Some(env) = self.env_config()? else { return Ok(std::time::Duration::ZERO) };
+        let local = env.local.as_ref().and_then(|l| l.batch_pause.clone());
+        let file = if local.is_some() { self.local_name() } else { self.config.display().to_string() };
+        match local.or(env.batch_pause) {
             Some(raw) => parse_duration(&raw)
-                .map_err(|e| anyhow::anyhow!("[env.{}] batch_pause: {e}", self.env_name())),
+                .map_err(|e| anyhow::anyhow!("[env.{}] batch_pause ({file}): {e}", self.env_name())),
             None => Ok(std::time::Duration::ZERO),
         }
     }
 
+    /// Whether the environment in use is disposable, as `[env.dev] is disposable (ruin.toml)`.
+    /// Never with `--url` alone: the environment's settings describe its own database.
     fn disposable(&self) -> Result<Option<String>> {
         if !self.uses_env() {
             return Ok(None);
@@ -580,6 +588,9 @@ impl Cli {
                 None => format!("{name} = {}", plain(value)),
             })
             .collect();
+        if let Some(p) = &local.batch_pause {
+            items.push(format!("batch_pause = {p}"));
+        }
         if let Some(d) = local.disposable {
             items.push(format!("disposable = {d}"));
         }
@@ -3111,6 +3122,7 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruin_core::{Hazard, LogicalOp};
 
     #[test]
     fn batch_pause_durations() {
@@ -3121,7 +3133,6 @@ mod tests {
         assert!(parse_duration("2").unwrap_err().contains("unit"));
         assert!(parse_duration("fast").is_err());
     }
-    use ruin_core::{Hazard, LogicalOp};
 
     #[test]
     fn config_urls_expand_environment_variables() {

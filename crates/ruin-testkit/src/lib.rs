@@ -562,7 +562,16 @@ pub fn backfill_walks_any_key(db: &mut dyn Database) {
     apply_stage(db, &keyed, "label", Stage::Off).unwrap();
     db.execute_script(rows).unwrap();
     let (plan, report) = apply_stage(db, &keyed, "label", Stage::Expand).unwrap();
-    assert!(plan.physical.to_sql().contains(":last"), "{}", plan.physical.to_sql());
+    let sql = plan.physical.to_sql();
+    assert!(sql.contains(":last"), "{sql}");
+    // MySQL gets no range scan from a row value comparison: spelled out there. SQLite walks rowid.
+    match db.dialect().name() {
+        "mysql" => {
+            assert!(sql.contains("(`tenant` > :after1 OR (`tenant` = :after1 AND `id` > :after2))"), "{sql}")
+        }
+        "postgres" => assert!(sql.contains("(\"tenant\", \"id\") > (:after1, :after2)"), "{sql}"),
+        _ => assert!(sql.contains("rowid > :after"), "{sql}"),
+    }
     assert_eq!(report, ExecReport { rows: 4, batches: 3, ..ExecReport::default() });
     let filled = db.query_scalar("SELECT count(*) FROM accounts WHERE label = name").unwrap();
     assert_eq!(filled.as_deref(), Some("4"));
@@ -578,6 +587,78 @@ pub fn backfill_walks_any_key(db: &mut dyn Database) {
     assert_eq!(filled.as_deref(), Some("4"));
     let empty = db.query_scalar("SELECT count(*) FROM accounts WHERE label IS NULL").unwrap();
     assert_eq!(empty.as_deref(), Some("1"));
+}
+
+/// Backfills walk keys of any type: binary keys (read back as hex), floating point keys and
+/// enum keys (which MySQL orders by index but compares as text, so it falls back to the keyless
+/// form there). Every row with a value to copy is filled, whatever its key.
+pub fn backfill_walks_typed_keys(db: &mut dyn Database) {
+    let engine = db.dialect().name();
+    let binary = |hex: &str| match engine {
+        "postgres" => format!("decode('{hex}', 'hex')"),
+        _ => format!("X'{hex}'"),
+    };
+    let bytes_type = if engine == "mysql" { "native(\"varbinary(4)\")" } else { "bytes" };
+    let cases: Vec<(&str, String, Vec<String>)> = vec![
+        (
+            "binary",
+            bytes_type.to_string(),
+            ["0101", "4141", "F7F7", "FFFF", "00"].iter().map(|h| binary(h)).collect(),
+        ),
+        (
+            "float",
+            "double".to_string(),
+            ["-2.25", "0.1", "1.5", "10000000000", "3.75"].map(String::from).to_vec(),
+        ),
+        ("enum", "enum.k".to_string(), ["'z'", "'a'", "'m'", "'b'", "'y'"].map(String::from).to_vec()),
+    ];
+    for (case, ty, keys) in cases {
+        let schema = format!(
+            r#"
+feature "label" {{ lifecycle = true }}
+
+enum "k" {{
+  values = ["z", "a", "m", "b", "y"]
+}}
+
+table "keyed" {{
+  column "k" {{ type = {ty} }}
+  column "id" {{ type = int }}
+  column "name" {{
+    type = varchar(50)
+    null = true
+  }}
+  column "label" {{
+    type = varchar(50)
+    null = true
+    from {{
+      feature    = label.expand
+      backfill   = column.name
+      batch_size = 2
+    }}
+  }}
+  primary_key {{ columns = [column.k, column.id] }}
+}}
+"#
+        );
+        apply_stage(db, &schema, "label", Stage::Off).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let rows: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let name = if i == 2 { "NULL".to_string() } else { format!("'n{i}'") };
+                format!("({k}, 1, {name})")
+            })
+            .collect();
+        db.execute_script(&format!("INSERT INTO keyed (k, id, name) VALUES {}", rows.join(", "))).unwrap();
+        let (_, report) =
+            apply_stage(db, &schema, "label", Stage::Expand).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(report.rows, 4, "{case}: {report:?}");
+        let filled = db.query_scalar("SELECT count(*) FROM keyed WHERE label = name").unwrap();
+        assert_eq!(filled.as_deref(), Some("4"), "{case}");
+        db.execute_script("DROP TABLE keyed").unwrap();
+        db.execute_script("DELETE FROM _ruin_meta").unwrap();
+    }
 }
 
 /// With `sync = true`, triggers keep both columns current while old and new app versions write,
@@ -2786,6 +2867,13 @@ macro_rules! fixture_tests {
         fn backfill_walks_by_key() {
             let mut db = $db;
             $crate::backfill_walks_by_key(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn backfill_walks_typed_keys() {
+            let mut db = $db;
+            $crate::backfill_walks_typed_keys(&mut *db);
         }
 
         #[test]

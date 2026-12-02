@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-mysql/tests/lowering.rs
+assertion_line: 19
 expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 ~ rewrite values of accounts.status
@@ -18,7 +19,7 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
 Plan: 1 to add, 2 to change, 0 to destroy.
 
 -- #0
--- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 -- lock: row locks on accounts: writes to those rows wait while it changes rows of accounts; one batch at a time, each committed on its own
 SELECT `id` FROM `accounts` WHERE `id` > :after ORDER BY `id` LIMIT 1000;

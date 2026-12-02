@@ -66,7 +66,7 @@ $ruin$;
 CREATE TRIGGER "_ruin_sync_users_bio_4b47bc9b" AFTER INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_bio_4b47bc9b"();
 
 -- #3
--- (in batches of 2 rows in key order: each batch's last key, then the change up to it)
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 2;
 INSERT INTO "user_profiles" ("user_id", "bio", "avatar") SELECT _s."id", _s."bio", _s."avatar" FROM "users" AS _s WHERE (_s."bio" IS NOT NULL OR _s."avatar" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" AS _t WHERE _s."id" = _t."user_id") AND _s."id" > :after AND _s."id" <= :last;

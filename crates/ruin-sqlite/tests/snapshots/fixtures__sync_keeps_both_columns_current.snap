@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-sqlite/tests/fixtures.rs
+assertion_line: 12
 expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
 ---
 === expand
@@ -53,9 +54,9 @@ CREATE TRIGGER "_ruin_sync_users_email_address_321cb93e_rev" AFTER UPDATE OF "em
 CREATE VIEW "user_emails" AS SELECT id, email FROM users;
 
 -- #4
--- (in batches of 1000 rows in key order: each batch's last key, then the change up to it)
-SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
-UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" > :after AND "id" <= :last;
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
+SELECT rowid FROM "users" WHERE rowid > :after ORDER BY rowid LIMIT 1000;
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND rowid > :after AND rowid <= :last;
 
 === contract
 #0 - drop view user_emails  [email_rename]

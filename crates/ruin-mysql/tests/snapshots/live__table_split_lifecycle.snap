@@ -36,7 +36,7 @@ CREATE TRIGGER `_ruin_sync_users_bio_fa88e245_upd` AFTER UPDATE ON `users` FOR E
 CREATE TRIGGER `_ruin_sync_users_bio_fa88e245_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN UPDATE `user_profiles` SET `user_profiles`.`bio` = NEW.`bio`, `user_profiles`.`avatar` = NEW.`avatar` WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> NEW.`bio` AND `user_profiles`.`avatar` <=> NEW.`avatar`); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL OR NEW.`avatar` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`, `avatar`) VALUES (NEW.`id`, NEW.`bio`, NEW.`avatar`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END;
 
 -- #2
--- (in batches of 2 rows in key order: each batch's last key, then the change up to it)
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 2;
 INSERT INTO `user_profiles` (`user_id`, `bio`, `avatar`) SELECT _s.`id`, _s.`bio`, _s.`avatar` FROM `users` AS _s WHERE (_s.`bio` IS NOT NULL OR _s.`avatar` IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM `user_profiles` AS _t WHERE _s.`id` = _t.`user_id`) AND _s.`id` > :after AND _s.`id` <= :last;

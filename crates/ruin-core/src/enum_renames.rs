@@ -160,7 +160,7 @@ pub fn rewrites(
                     column: col.name.clone(),
                     r#enum: want.name.clone(),
                     values: pairs,
-                    key: crate::steps::walk_key(Some(have_table), Some(table), &[]),
+                    key: crate::steps::walk_key(dialect, Some(have_table), Some(table), &[col.name.as_str()]),
                     batch_size: renames.iter().find_map(|r| r.batch_size).unwrap_or(DEFAULT_BATCH_SIZE),
                     feature: renames.iter().find_map(|r| r.feature.clone()),
                 });

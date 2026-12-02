@@ -197,6 +197,19 @@ impl SqlWriter for SqliteDialect {
         Some("rowid")
     }
 
+    /// Batched changes always walk the rowid (the table's own b-tree key, the primary key itself
+    /// for an `INTEGER PRIMARY KEY`): a declared key may hold NULLs (SQLite allows them outside
+    /// `INTEGER PRIMARY KEY`) or values that do not read back as text (BLOBs). Every table ruin
+    /// manages has a rowid (`WITHOUT ROWID` is refused).
+    fn walk_key(&self, _key: &[ruin_core::steps::KeyColumn]) -> Option<Vec<ruin_core::steps::KeyColumn>> {
+        Some(vec![ruin_core::steps::KeyColumn {
+            name: "rowid".into(),
+            numeric: true,
+            hex: false,
+            locator: true,
+        }])
+    }
+
     /// No statistics to read: counted (SQLite counts a table quickly, from its smallest index).
     fn estimate_rows(&self, table: &str) -> Option<String> {
         Some(format!("SELECT count(*) FROM {}", self.quote_ident(table)))

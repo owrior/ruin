@@ -36,26 +36,37 @@ pub enum StepKind {
     #[default]
     Exec,
     /// A statement that changes at most a batch of rows: run it repeatedly until it changes none.
-    /// Outside a transaction (`transactional: false`), each batch commits on its own.
-    Batched,
-    /// A change walking `table` in key order, a batch of at most `limit` rows at a time (see
-    /// `batching`): read the next batch's last key (`SELECT key FROM table WHERE key > :after
-    /// ORDER BY key LIMIT limit`), then run the step's SQL (which ends in a `WHERE` condition) for
-    /// the rows from just after the previous batch up to it (`... AND range > :after AND range <=
-    /// :last`). Each batch reads at most `limit` rows and no row is visited twice, so the work is
-    /// linear in the table's size whatever the change skips. Outside a transaction, each batch
-    /// commits on its own.
+    /// Outside a transaction (`transactional: false`), each batch commits on its own. The fallback
+    /// for a table with nothing to walk it by (see [`StepKind::Keyset`]).
+    Batched {
+        /// What the batches do, for progress output (`backfill t.c`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
+    },
+    /// A change walking `table` in key order, `limit` keys at a time (see `batching`): read the
+    /// next batch's keys (`SELECT key FROM table WHERE key > :after ORDER BY key LIMIT limit`),
+    /// then run the step's SQL (which ends in a `WHERE` condition) for the rows after the previous
+    /// batch's last key up to this batch's (`... AND range > :after AND range <= :last`; the last
+    /// batch has no upper bound). Rows the change skips are not read again in the same walk, so
+    /// the work is linear in the table's size. Outside a transaction, each batch commits on its
+    /// own.
     Keyset {
         /// What the batches do, for progress output (`backfill t.c`).
         label: String,
         /// The walked table, quoted.
         table: String,
-        /// Its key columns, quoted, to select and order by.
+        /// Its key columns, quoted, to order and compare by.
         columns: Vec<String>,
+        /// What to select to read each key column back (`hex(k)` for a binary one).
+        reads: Vec<String>,
         /// The same columns, to write the keys read back as literals.
         key: Vec<crate::steps::KeyColumn>,
-        /// The key as the step's SQL names it (qualified when it reads more than one table).
-        range: String,
+        /// The key columns as the step's SQL names them (qualified when it reads more than one
+        /// table).
+        range: Vec<String>,
+        /// Compare a composite key as a row value (`(a, b) > (1, 2)`), or spelled out
+        /// (`a > 1 OR (a = 1 AND b > 2)`) where the engine only walks an index for that (MySQL).
+        row_values: bool,
         limit: u32,
         /// A query returning the table's (estimated) row count, for progress output.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,10 +164,10 @@ impl PhysicalPlan {
             }
             match &step.kind {
                 StepKind::Exec => {}
-                StepKind::Batched => out.push_str("-- (repeated until no rows change)\n"),
+                StepKind::Batched { .. } => out.push_str("-- (repeated until no rows change)\n"),
                 StepKind::Keyset { limit, .. } => writeln!(
                     out,
-                    "-- (in batches of {limit} rows in key order: each batch's last key, then the change up to it)"
+                    "-- (in batches of {limit} rows in key order: each batch's keys, then the change up to the last)"
                 )
                 .unwrap(),
                 StepKind::Check { expect, .. } => writeln!(out, "-- (check: must return {expect})").unwrap(),
