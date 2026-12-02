@@ -202,9 +202,12 @@ pub enum LogicalOp {
     /// rows whose moved columns are all NULL.
     CopyAcross {
         link: crate::schema::TableLink,
-        /// The parent table's primary key, which the copy walks it by.
+        /// The key the insert of missing child rows walks `link.from` by (a split only).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        key: Vec<crate::steps::KeyColumn>,
+        from_key: Vec<crate::steps::KeyColumn>,
+        /// The key the fill of the rows `link.to` has walks it by.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        to_key: Vec<crate::steps::KeyColumn>,
         batch_size: u32,
     },
     /// Install dual-write triggers for a lifecycle migration.
@@ -940,10 +943,14 @@ impl LogicalOp {
                         .collect::<Vec<_>>()
                 };
                 let how = if link.to_child {
-                    format!("inserts the missing {} rows of {} rows with a value to move", link.to, link.from)
+                    format!(
+                        "inserts the missing {} rows of {} rows with a value to move, then fills each moved column \
+                         that is null in the existing ones",
+                        link.to, link.from
+                    )
                 } else {
                     format!(
-                        "fills the {} rows whose moved columns are all null, from {} rows with a value",
+                        "fills each moved column that is null in the {} rows, from {} rows with a value",
                         link.to, link.from
                     )
                 };

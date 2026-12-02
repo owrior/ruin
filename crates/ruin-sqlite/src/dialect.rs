@@ -619,18 +619,37 @@ impl SqliteDialect {
         let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
         let value = in_row(source);
 
-        let mut sets = vec![format!("{new} = coalesce({new}, {value})")];
-        let mut missing = vec![format!("NEW.{new} IS NULL")];
+        // On insert, one rule per pair (#27): a value in the new column came from the new version
+        // (it has no default until contract), so it is mirrored to the old one; otherwise the old
+        // value is copied; if both are unset, the new column's declared default (`sync.default`) applies
+        // to both.
+        // `NEW` keeps the inserted values throughout, so each statement sees which case it is.
+        let mut body = Vec::new();
+        let fill = match &sync.default {
+            Some(default) => format!("coalesce({value}, {default})"),
+            None => value.clone(),
+        };
         if let Some(rev) = &sync.reverse {
             let target = q(&rev.column);
-            sets.push(format!("{target} = coalesce({target}, {})", in_row(&rev.value)));
-            missing.push(format!("NEW.{target} IS NULL"));
+            body.push(format!(
+                "UPDATE {t} SET {target} = {} WHERE {row} AND NEW.{new} IS NOT NULL;",
+                in_row(&rev.value)
+            ));
         }
+        body.push(format!("UPDATE {t} SET {new} = {fill} WHERE {row} AND NEW.{new} IS NULL;"));
+        if let (Some(rev), Some(_)) = (&sync.reverse, &sync.default) {
+            body.push(format!(
+                "UPDATE {t} SET {} = {} WHERE {row} AND NEW.{new} IS NULL AND {} IS NULL;",
+                q(&rev.column),
+                in_row(&rev.value),
+                on_new(source)?
+            ));
+        }
+        let when = if sync.reverse.is_some() { String::new() } else { format!(" WHEN NEW.{new} IS NULL") };
         let mut sql = vec![format!(
-            "CREATE TRIGGER {} AFTER INSERT ON {t} WHEN {} BEGIN UPDATE {t} SET {} WHERE {row}; END",
+            "CREATE TRIGGER {} AFTER INSERT ON {t}{when} BEGIN {} END",
             name("_ins"),
-            missing.join(" OR "),
-            sets.join(", ")
+            body.join(" ")
         )];
 
         let sources = sync.source_columns();
@@ -638,8 +657,16 @@ impl SqliteDialect {
             let changed: Vec<String> =
                 sources.iter().map(|c| format!("NEW.{0} IS NOT OLD.{0}", q(c))).collect();
             let of: Vec<String> = sources.iter().map(|c| q(c)).collect();
+            // Not the write-back of the new column (by `_rev` or the insert trigger, which fire
+            // this one from inside): with a lossy pair (`cents / 100`) copying it forward again
+            // would clobber the new column's value. An old-version write of exactly that value
+            // is left alone too, which changes nothing it reads.
+            let echo = match &sync.reverse {
+                Some(rev) => format!(" AND NEW.{} IS NOT {}", q(&rev.column), on_new(&rev.value)?),
+                None => String::new(),
+            };
             sql.push(format!(
-                "CREATE TRIGGER {} AFTER UPDATE OF {} ON {t} WHEN ({}) AND NEW.{new} IS OLD.{new} \
+                "CREATE TRIGGER {} AFTER UPDATE OF {} ON {t} WHEN ({}) AND NEW.{new} IS OLD.{new}{echo} \
                  BEGIN UPDATE {t} SET {new} = {value} WHERE {row}; END",
                 name("_fwd"),
                 of.join(", "),
@@ -696,16 +723,62 @@ impl SqliteDialect {
             write.push_str(&format!(
                 " INSERT INTO {to} ({}) SELECT {} WHERE ({}) AND NOT EXISTS (SELECT 1 FROM {to} WHERE {});",
                 cols.iter().map(|(_, c)| q(c)).collect::<Vec<_>>().join(", "),
-                cols.iter().map(|(f, _)| format!("NEW.{}", q(f))).collect::<Vec<_>>().join(", "),
+                link.insert_values("NEW", q),
                 any.join(" OR "),
                 row("NEW")
+            ));
+        }
+        // An insert follows the per-pair rules (#27): the new copy's value wins, else the old
+        // copy's, else the new column's declared default; with two-way sync the inserted row is
+        // then updated to match. An update carries the change over (`write`).
+        let inserted: Vec<(String, String)> = link
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, (f, c))| {
+                let (ours, theirs) = (format!("NEW.{}", q(f)), format!("{to}.{}", q(c)));
+                let mut parts = if link.back { vec![ours, theirs] } else { vec![theirs, ours] };
+                parts.extend(link.default_of(i).map(str::to_string));
+                (q(c), format!("coalesce({})", parts.join(", ")))
+            })
+            .collect();
+        let mut on_insert = format!(
+            "UPDATE {to} SET {} WHERE {} AND ({});",
+            inserted.iter().map(|(c, v)| format!("{c} = {v}")).collect::<Vec<_>>().join(", "),
+            row("NEW"),
+            inserted.iter().map(|(c, v)| format!("{to}.{c} IS NOT {v}")).collect::<Vec<_>>().join(" OR ")
+        );
+        if let Some(missing) = write.find(" INSERT INTO") {
+            on_insert.push_str(&write[missing..]);
+        }
+        if link.both_ways {
+            let own = q(&sync.table);
+            let matched: Vec<String> =
+                link.key.iter().map(|(f, k)| format!("_o.{} = {own}.{}", q(k), q(f))).collect();
+            let pulled: Vec<String> = link
+                .columns
+                .iter()
+                .map(|(f, c)| {
+                    format!("{} = (SELECT _o.{} FROM {to} AS _o WHERE {})", q(f), q(c), matched.join(" AND "))
+                })
+                .collect();
+            let apart: Vec<String> =
+                link.columns.iter().map(|(f, c)| format!("_o.{} IS NOT {own}.{}", q(c), q(f))).collect();
+            let this_row: Vec<String> =
+                link.key.iter().map(|(f, _)| format!("{0} = NEW.{0}", q(f))).collect();
+            on_insert.push_str(&format!(
+                " UPDATE {own} SET {} WHERE {} AND EXISTS (SELECT 1 FROM {to} AS _o WHERE {} AND ({}));",
+                pulled.join(", "),
+                this_row.join(" AND "),
+                matched.join(" AND "),
+                apart.join(" OR ")
             ));
         }
         let of: Vec<String> = link.columns.iter().map(|(f, _)| q(f)).collect();
         let changed: Vec<String> =
             link.columns.iter().map(|(f, _)| format!("NEW.{0} IS NOT OLD.{0}", q(f))).collect();
         let mut sql = vec![
-            format!("CREATE TRIGGER {} AFTER INSERT ON {t} BEGIN {write} END", name("_ins")),
+            format!("CREATE TRIGGER {} AFTER INSERT ON {t} BEGIN {on_insert} END", name("_ins")),
             format!(
                 "CREATE TRIGGER {} AFTER UPDATE OF {} ON {t} WHEN {} BEGIN {write} END",
                 name("_fwd"),

@@ -141,6 +141,12 @@ pub struct SyncTrigger {
     /// Old column and the value for it, from the row.
     #[serde(default)]
     pub reverse: Option<SyncReverse>,
+    /// The new column's declared default, which it is added without until contract: an insert
+    /// that leaves both columns unset gets it (and with `reverse`, so does the old column). Unset
+    /// where the source columns have a default of their own, as a NULL there was written on
+    /// purpose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
     /// Columns identifying a row (primary key), for engines whose triggers update by key.
     #[serde(default)]
     pub key: Vec<String>,
@@ -188,6 +194,15 @@ pub struct TableLink {
     /// Writes go both ways: the other table has a trigger writing back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub both_ways: bool,
+    /// `from` holds the new copies (the link writing back, see [`TableLink::reversed`]): on
+    /// insert, a value there wins over the old copy's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub back: bool,
+    /// The new copy's declared default for each of `columns` (empty: none has one), which an
+    /// insert leaving both copies unset gets where both rows exist; unset where the old copy has
+    /// a default of its own (a NULL there was written on purpose).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defaults: Vec<Option<String>>,
 }
 
 impl TableLink {
@@ -202,7 +217,25 @@ impl TableLink {
             columns: flip(&self.columns),
             to_child: !self.to_child,
             both_ways: self.both_ways,
+            back: !self.back,
+            defaults: self.defaults.clone(),
         }
+    }
+
+    /// The new copy's declared default for the `i`th moved column.
+    pub fn default_of(&self, i: usize) -> Option<&str> {
+        self.defaults.get(i).and_then(Option::as_deref)
+    }
+
+    /// The values a trigger inserts into a missing `to` row from record `rec` (`NEW`): the key,
+    /// then each moved column, with its default where it has one and the value is NULL.
+    pub fn insert_values(&self, rec: &str, quote: impl Fn(&str) -> String) -> String {
+        let key = self.key.iter().map(|(f, _)| format!("{rec}.{}", quote(f)));
+        let cols = self.columns.iter().enumerate().map(|(i, (f, _))| match self.default_of(i) {
+            Some(d) => format!("coalesce({rec}.{}, {d})", quote(f)),
+            None => format!("{rec}.{}", quote(f)),
+        });
+        key.chain(cols).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -226,6 +259,7 @@ impl SyncTrigger {
             column: String::new(),
             source: None,
             reverse: None,
+            default: None,
             key: Vec::new(),
             columns: Vec::new(),
             rewrite: None,

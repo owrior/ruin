@@ -346,8 +346,8 @@ triggers and a careful drop.
   the parent (the child usually `until = f`). The old column is derived when not declared, and
   goes at contract.
 - expand copies rows across by key in batches (`CopyAcross`, resumable), and triggers keep both
-  copies in step (`sync = "bidirectional"` by default, `"forward"`, `"none"`); migrate copies
-  again; contract drops the triggers and the old columns or table (destructive, per feature);
+  copies in step (`sync = "bidirectional"` by default, `"forward"`, `"none"`); without sync,
+  migrate copies again; contract drops the triggers and the old columns or table (destructive, per feature);
   expand -> off drops the new structures. A missing child row reads as NULL: child rows are
   created only where there is a value, so the new app version can insert its own.
 - Postgres: `AFTER` plpgsql triggers with `ON CONFLICT DO NOTHING`; SQLite: `AFTER` triggers per

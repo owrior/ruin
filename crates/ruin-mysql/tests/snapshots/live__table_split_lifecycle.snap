@@ -8,11 +8,11 @@ expression: "$crate :: table_split_lifecycle(& mut * db)"
       user_id int not null
       bio text
       avatar text
-#1 + create sync trigger _ruin_sync_users_bio_fa88e245 on users  (after #0)  [profile_split]
+#1 + create sync trigger _ruin_sync_users_bio_13bc625c on users  (after #0)  [profile_split]
       writes to users.{bio, avatar} are written to the same user_profiles row (inserted if missing and there is a value)
       lock: metadata lock on users: reads and writes wait, briefly
 #2 ~ copy bio, avatar from users to user_profiles  (after #0, #1)  [profile_split]
-      inserts the missing user_profiles rows of users rows with a value to move, 2 rows at a time
+      inserts the missing user_profiles rows of users rows with a value to move, then fills each moved column that is null in the existing ones, 2 rows at a time
       by user_profiles.user_id = users.id
       lock: shared row locks on users: writes to those rows wait while it changes rows of user_profiles; the rows it copies are read with shared locks under REPEATABLE READ
 
@@ -32,17 +32,21 @@ CREATE TABLE `user_profiles` (
 );
 
 -- #1
-CREATE TRIGGER `_ruin_sync_users_bio_fa88e245_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN IF NOT (NEW.`bio` <=> OLD.`bio` AND NEW.`avatar` <=> OLD.`avatar`) THEN UPDATE `user_profiles` SET `user_profiles`.`bio` = NEW.`bio`, `user_profiles`.`avatar` = NEW.`avatar` WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> NEW.`bio` AND `user_profiles`.`avatar` <=> NEW.`avatar`); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL OR NEW.`avatar` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`, `avatar`) VALUES (NEW.`id`, NEW.`bio`, NEW.`avatar`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END IF; END;
-CREATE TRIGGER `_ruin_sync_users_bio_fa88e245_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN UPDATE `user_profiles` SET `user_profiles`.`bio` = NEW.`bio`, `user_profiles`.`avatar` = NEW.`avatar` WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> NEW.`bio` AND `user_profiles`.`avatar` <=> NEW.`avatar`); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL OR NEW.`avatar` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`, `avatar`) VALUES (NEW.`id`, NEW.`bio`, NEW.`avatar`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_bio_13bc625c_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN IF NOT (NEW.`bio` <=> OLD.`bio` AND NEW.`avatar` <=> OLD.`avatar`) THEN UPDATE `user_profiles` SET `user_profiles`.`bio` = NEW.`bio`, `user_profiles`.`avatar` = NEW.`avatar` WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> NEW.`bio` AND `user_profiles`.`avatar` <=> NEW.`avatar`); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL OR NEW.`avatar` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`, `avatar`) VALUES (NEW.`id`, NEW.`bio`, NEW.`avatar`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_bio_13bc625c_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN UPDATE `user_profiles` SET `user_profiles`.`bio` = coalesce(`user_profiles`.`bio`, NEW.`bio`), `user_profiles`.`avatar` = coalesce(`user_profiles`.`avatar`, NEW.`avatar`) WHERE `user_profiles`.`user_id` = NEW.`id` AND NOT (`user_profiles`.`bio` <=> coalesce(`user_profiles`.`bio`, NEW.`bio`) AND `user_profiles`.`avatar` <=> coalesce(`user_profiles`.`avatar`, NEW.`avatar`)); IF ROW_COUNT() = 0 AND (NEW.`bio` IS NOT NULL OR NEW.`avatar` IS NOT NULL) THEN INSERT INTO `user_profiles` (`user_id`, `bio`, `avatar`) VALUES (NEW.`id`, NEW.`bio`, NEW.`avatar`) ON DUPLICATE KEY UPDATE `user_id` = `user_id`; END IF; END;
 
 -- #2
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 2;
 INSERT INTO `user_profiles` (`user_id`, `bio`, `avatar`) SELECT _s.`id`, _s.`bio`, _s.`avatar` FROM `users` AS _s WHERE (_s.`bio` IS NOT NULL OR _s.`avatar` IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM `user_profiles` AS _t WHERE _s.`id` = _t.`user_id`) AND _s.`id` > :after AND _s.`id` <= :last;
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
+-- (runs outside transaction)
+SELECT `user_id` FROM `user_profiles` WHERE `user_id` > :after ORDER BY `user_id` LIMIT 2;
+UPDATE `user_profiles` SET `bio` = coalesce(`user_profiles`.`bio`, (SELECT _s.`bio` FROM `users` AS _s WHERE _s.`id` = `user_profiles`.`user_id`)), `avatar` = coalesce(`user_profiles`.`avatar`, (SELECT _s.`avatar` FROM `users` AS _s WHERE _s.`id` = `user_profiles`.`user_id`)) WHERE EXISTS (SELECT 1 FROM `users` AS _s WHERE _s.`id` = `user_profiles`.`user_id` AND ((`user_profiles`.`bio` IS NULL AND _s.`bio` IS NOT NULL) OR (`user_profiles`.`avatar` IS NULL AND _s.`avatar` IS NOT NULL))) AND `user_profiles`.`user_id` > :after AND `user_profiles`.`user_id` <= :last;
 
 === contract
-#0 - drop sync trigger _ruin_sync_users_bio_fa88e245 on users  [profile_split]
+#0 - drop sync trigger _ruin_sync_users_bio_13bc625c on users  [profile_split]
       lock: metadata lock on users: reads and writes wait, briefly
 #1 - drop column users.bio  (after #0)  [profile_split]
       ! DATA LOSS: drops column users.bio
@@ -58,8 +62,8 @@ Linked steps:
 Plan: 0 to add, 0 to change, 3 to destroy.
 
 -- #0
-DROP TRIGGER IF EXISTS `_ruin_sync_users_bio_fa88e245_ins`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_bio_fa88e245_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_bio_13bc625c_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_bio_13bc625c_upd`;
 
 -- #1
 ALTER TABLE `users` DROP COLUMN `bio`;

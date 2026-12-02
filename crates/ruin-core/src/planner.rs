@@ -258,8 +258,9 @@ pub fn plan(
         LogicalPlan::from_ops(options.backfills.iter().map(|b| match &b.across {
             Some(link) => LogicalOp::CopyAcross {
                 link: link.clone(),
-                // The copy walks the parent, by its primary key (the link's).
-                key: key_of(if link.to_child { &link.from } else { &link.to }, &[]),
+                // Each table is walked by its primary key: the link's columns on its side.
+                from_key: if link.to_child { key_of(&link.from, &[]) } else { Vec::new() },
+                to_key: key_of(&link.to, &[]),
                 batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
             },
             None => LogicalOp::Backfill {

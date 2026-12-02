@@ -253,12 +253,20 @@ pub trait SqlWriter {
         }
     }
 
-    /// Copies a table move's columns across (see `table_moves`), walking the parent table (the
-    /// one whose primary key is the link's) by `key` a batch of `batch_size` rows at a time
-    /// (without a key it can walk by, repeating a statement for a batch of rows still to copy).
-    /// Into a child table: inserts the rows it lacks that have a value in some moved column. Into
-    /// a parent: fills rows whose moved columns are all NULL from a child row with a value.
-    fn copy_across(&self, link: &crate::schema::TableLink, key: &[KeyColumn], batch_size: u32) -> Statement {
+    /// Copies a table move's columns across (see `table_moves`). Each moved column is copied into
+    /// rows where it is NULL and the source has a value; a value already there is kept (#24,
+    /// #27). Into a child table, the rows it lacks that have a value in some moved column are
+    /// inserted first, walking the source (parent) table by `from_key`; then the rows `link.to`
+    /// already has are filled, walking it by `to_key` (both the link's columns, each table's
+    /// primary key). Without a key to walk by, a statement changing a batch of rows still to copy
+    /// is repeated until it changes none (a copied row no longer qualifies).
+    fn copy_across(
+        &self,
+        link: &crate::schema::TableLink,
+        from_key: &[KeyColumn],
+        to_key: &[KeyColumn],
+        batch_size: u32,
+    ) -> Vec<Statement> {
         let q = |c: &str| self.quote_ident(c);
         let (from, to) = (q(&link.from), q(&link.to));
         let matching = |src: &str, dst: &str| {
@@ -268,59 +276,63 @@ pub trait SqlWriter {
                 .collect::<Vec<_>>()
                 .join(" AND ")
         };
-        let any_value = |alias: &str, side: fn(&(String, String)) -> &String| {
-            let cols: Vec<String> =
-                link.columns.iter().map(|c| format!("{alias}.{} IS NOT NULL", q(side(c)))).collect();
-            format!("({})", cols.join(" OR "))
-        };
         let label = format!("copy {} → {}", link.from, link.to);
+        let mut out = Vec::new();
         if link.to_child {
             let cols: Vec<&(String, String)> = link.key.iter().chain(&link.columns).collect();
+            let any_value: Vec<String> =
+                link.columns.iter().map(|(f, _)| format!("_s.{} IS NOT NULL", q(f))).collect();
             let sql = format!(
-                "INSERT INTO {to} ({}) SELECT {} FROM {from} AS _s WHERE {} AND NOT EXISTS (SELECT 1 FROM {to} AS _t WHERE {})",
+                "INSERT INTO {to} ({}) SELECT {} FROM {from} AS _s WHERE ({}) AND NOT EXISTS (SELECT 1 FROM {to} AS _t WHERE {})",
                 cols.iter().map(|(_, t)| q(t)).collect::<Vec<_>>().join(", "),
                 cols.iter().map(|(f, _)| format!("_s.{}", q(f))).collect::<Vec<_>>().join(", "),
-                any_value("_s", |c| &c.0),
+                any_value.join(" OR "),
                 matching("_s", "_t"),
             );
-            match self.walk_key(key) {
-                Some(key) => self.keyset(label, &link.from, key, Some("_s"), sql, batch_size),
-                // Copied rows no longer qualify, so the loop ends.
+            out.push(match self.walk_key(from_key) {
+                Some(key) => self.keyset(label.clone(), &link.from, key, Some("_s"), sql, batch_size),
                 None => Statement {
                     sql: format!("{sql} LIMIT {batch_size}"),
                     transactional: false,
-                    kind: StepKind::Batched { label },
+                    kind: StepKind::Batched { label: label.clone() },
                     locks: Vec::new(),
                 },
-            }
-        } else {
-            let sets: Vec<String> = link
-                .columns
-                .iter()
-                .map(|(f, t)| {
-                    format!("{} = (SELECT _s.{} FROM {from} AS _s WHERE {})", q(t), q(f), matching("_s", &to))
-                })
-                .collect();
-            let empty: Vec<String> =
-                link.columns.iter().map(|(_, t)| format!("{to}.{} IS NULL", q(t))).collect();
-            let pending = format!(
-                "{} AND EXISTS (SELECT 1 FROM {from} AS _s WHERE {} AND {})",
-                empty.join(" AND "),
-                matching("_s", &to),
-                any_value("_s", |c| &c.0),
-            );
-            match self.walk_key(key) {
-                Some(key) => self.keyset(
-                    label,
-                    &link.to,
-                    key,
-                    Some(&to),
-                    format!("UPDATE {to} SET {} WHERE {pending}", sets.join(", ")),
-                    batch_size,
-                ),
-                None => self.batched_update_unkeyed(label, &link.to, &sets.join(", "), &pending, batch_size),
-            }
+            });
         }
+        let pending: Vec<String> = link
+            .columns
+            .iter()
+            .map(|(f, t)| format!("({to}.{} IS NULL AND _s.{} IS NOT NULL)", q(t), q(f)))
+            .collect();
+        let sets: Vec<String> = link
+            .columns
+            .iter()
+            .map(|(f, t)| {
+                format!(
+                    "{0} = coalesce({to}.{0}, (SELECT _s.{1} FROM {from} AS _s WHERE {2}))",
+                    q(t),
+                    q(f),
+                    matching("_s", &to)
+                )
+            })
+            .collect();
+        let exists = format!(
+            "EXISTS (SELECT 1 FROM {from} AS _s WHERE {} AND ({}))",
+            matching("_s", &to),
+            pending.join(" OR ")
+        );
+        out.push(match self.walk_key(to_key) {
+            Some(key) => self.keyset(
+                label,
+                &link.to,
+                key,
+                Some(&to),
+                format!("UPDATE {to} SET {} WHERE {exists}", sets.join(", ")),
+                batch_size,
+            ),
+            None => self.batched_update_unkeyed(label, &link.to, &sets.join(", "), &exists, batch_size),
+        });
+        out
     }
 
     /// Rewrites rows of `column` holding `from` to `to` (an enum value rename), walking the
@@ -679,8 +691,8 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::Backfill { table, column, source, key, batch_size } => {
             return Ok(vec![locked(d.backfill(table, column, source, key, *batch_size))]);
         }
-        LogicalOp::CopyAcross { link, key, batch_size } => {
-            return Ok(vec![locked(d.copy_across(link, key, *batch_size))]);
+        LogicalOp::CopyAcross { link, from_key, to_key, batch_size } => {
+            return Ok(d.copy_across(link, from_key, to_key, *batch_size).into_iter().map(locked).collect());
         }
         LogicalOp::RewriteValues { table, column, values, key, batch_size, .. } => {
             return Ok(values

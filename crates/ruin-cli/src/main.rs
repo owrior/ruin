@@ -1092,6 +1092,9 @@ fn plan_options(
         lifecycle::transitions(&recorded, &desired.stages, current.tables.is_empty(), allow_skip)?;
     let backfills = lifecycle::due_backfills(&transitions, &desired.backfills).into_iter().cloned().collect();
     let verifications = lifecycle::due_verifications(&transitions, &desired.schema, &desired.bindings);
+    for warning in lifecycle::stale_copy_defaults(current, &desired.schema, &desired.backfills) {
+        println!("Warning: {warning}\n");
+    }
     Ok(PlanOptions {
         defer_destructive,
         backfills,

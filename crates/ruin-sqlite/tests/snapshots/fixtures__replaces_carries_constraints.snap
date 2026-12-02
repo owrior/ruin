@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-sqlite/tests/fixtures.rs
-assertion_line: 12
 expression: "$crate :: replaces_carries_constraints(& mut * db)"
 ---
 === expand
@@ -14,7 +13,7 @@ expression: "$crate :: replaces_carries_constraints(& mut * db)"
       ! may fail: users: fails if existing rows have duplicate (email_address)
       ! may fail: users: fails if existing rows violate foreign key (email_address) -> allowed
       lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
-#1 + create sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [er]
+#1 + create sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #0)  [er]
       writes to email fill email_address
       writes to email_address fill email
 #2 ~ backfill users.email_address  (after #0, #1)  [er]
@@ -32,7 +31,7 @@ Plan: 1 to add, 2 to change, 0 to destroy.
 #0 ? verify users.email_address has no NULL rows  [er]
       required before it is tightened
       lock: write lock on the database: writes wait while it scans users (time grows with the table)
-#1 - drop sync trigger _ruin_sync_users_email_address_321cb93e on users  (after #0)  [er]
+#1 - drop sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #0)  [er]
 #2 ± rebuild table users  (after #1, #0)  [er]
       ~ email_address: set not null
       - email

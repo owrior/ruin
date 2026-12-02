@@ -6,13 +6,13 @@ expression: "$crate :: table_merge_lifecycle(& mut * db)"
 === expand
 #0 + add column users.bio  [profile_merge]
       bio text
-#1 + create sync trigger _ruin_sync_user_profiles_bio_f1ebed92 on user_profiles  (after #0)  [profile_merge]
+#1 + create sync trigger _ruin_sync_user_profiles_bio_3b7f927a on user_profiles  (after #0)  [profile_merge]
       writes to user_profiles.{bio} are written to the same users row
       deleting a user_profiles row clears them in users
-#2 + create sync trigger _ruin_sync_users_bio_18290bb1 on users  (after #0)  [profile_merge]
+#2 + create sync trigger _ruin_sync_users_bio_6d23eda3 on users  (after #0)  [profile_merge]
       writes to users.{bio} are written to the same user_profiles row (inserted if missing and there is a value)
 #3 ~ copy bio from user_profiles to users  (after #0, #1, #2)  [profile_merge]
-      fills the users rows whose moved columns are all null, from user_profiles rows with a value, 1000 rows at a time
+      fills each moved column that is null in the users rows, from user_profiles rows with a value, 1000 rows at a time
       by users.id = user_profiles.user_id
       lock: write lock on the database: writes wait while it changes rows of users
 
@@ -26,22 +26,22 @@ Plan: 3 to add, 1 to change, 0 to destroy.
 ALTER TABLE "users" ADD COLUMN "bio" TEXT;
 
 -- #1
-CREATE TRIGGER "_ruin_sync_user_profiles_bio_f1ebed92_ins" AFTER INSERT ON "user_profiles" BEGIN UPDATE "users" SET "bio" = NEW."bio" WHERE "id" = NEW."user_id" AND ("bio" IS NOT NEW."bio"); END;
-CREATE TRIGGER "_ruin_sync_user_profiles_bio_f1ebed92_fwd" AFTER UPDATE OF "bio" ON "user_profiles" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "users" SET "bio" = NEW."bio" WHERE "id" = NEW."user_id" AND ("bio" IS NOT NEW."bio"); END;
-CREATE TRIGGER "_ruin_sync_user_profiles_bio_f1ebed92_rev" AFTER DELETE ON "user_profiles" BEGIN UPDATE "users" SET "bio" = NULL WHERE "id" = OLD."user_id" AND ("bio" IS NOT NULL); END;
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_3b7f927a_ins" AFTER INSERT ON "user_profiles" BEGIN UPDATE "users" SET "bio" = coalesce("users"."bio", NEW."bio") WHERE "id" = NEW."user_id" AND ("users"."bio" IS NOT coalesce("users"."bio", NEW."bio")); UPDATE "user_profiles" SET "bio" = (SELECT _o."bio" FROM "users" AS _o WHERE _o."id" = "user_profiles"."user_id") WHERE "user_id" = NEW."user_id" AND EXISTS (SELECT 1 FROM "users" AS _o WHERE _o."id" = "user_profiles"."user_id" AND (_o."bio" IS NOT "user_profiles"."bio")); END;
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_3b7f927a_fwd" AFTER UPDATE OF "bio" ON "user_profiles" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "users" SET "bio" = NEW."bio" WHERE "id" = NEW."user_id" AND ("bio" IS NOT NEW."bio"); END;
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_3b7f927a_rev" AFTER DELETE ON "user_profiles" BEGIN UPDATE "users" SET "bio" = NULL WHERE "id" = OLD."user_id" AND ("bio" IS NOT NULL); END;
 
 -- #2
-CREATE TRIGGER "_ruin_sync_users_bio_18290bb1_ins" AFTER INSERT ON "users" BEGIN UPDATE "user_profiles" SET "bio" = NEW."bio" WHERE "user_id" = NEW."id" AND ("bio" IS NOT NEW."bio"); INSERT INTO "user_profiles" ("user_id", "bio") SELECT NEW."id", NEW."bio" WHERE (NEW."bio" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" WHERE "user_id" = NEW."id"); END;
-CREATE TRIGGER "_ruin_sync_users_bio_18290bb1_fwd" AFTER UPDATE OF "bio" ON "users" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "user_profiles" SET "bio" = NEW."bio" WHERE "user_id" = NEW."id" AND ("bio" IS NOT NEW."bio"); INSERT INTO "user_profiles" ("user_id", "bio") SELECT NEW."id", NEW."bio" WHERE (NEW."bio" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" WHERE "user_id" = NEW."id"); END;
+CREATE TRIGGER "_ruin_sync_users_bio_6d23eda3_ins" AFTER INSERT ON "users" BEGIN UPDATE "user_profiles" SET "bio" = coalesce(NEW."bio", "user_profiles"."bio") WHERE "user_id" = NEW."id" AND ("user_profiles"."bio" IS NOT coalesce(NEW."bio", "user_profiles"."bio")); INSERT INTO "user_profiles" ("user_id", "bio") SELECT NEW."id", NEW."bio" WHERE (NEW."bio" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" WHERE "user_id" = NEW."id"); UPDATE "users" SET "bio" = (SELECT _o."bio" FROM "user_profiles" AS _o WHERE _o."user_id" = "users"."id") WHERE "id" = NEW."id" AND EXISTS (SELECT 1 FROM "user_profiles" AS _o WHERE _o."user_id" = "users"."id" AND (_o."bio" IS NOT "users"."bio")); END;
+CREATE TRIGGER "_ruin_sync_users_bio_6d23eda3_fwd" AFTER UPDATE OF "bio" ON "users" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "user_profiles" SET "bio" = NEW."bio" WHERE "user_id" = NEW."id" AND ("bio" IS NOT NEW."bio"); INSERT INTO "user_profiles" ("user_id", "bio") SELECT NEW."id", NEW."bio" WHERE (NEW."bio" IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM "user_profiles" WHERE "user_id" = NEW."id"); END;
 
 -- #3
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 SELECT rowid FROM "users" WHERE rowid > :after ORDER BY rowid LIMIT 1000;
-UPDATE "users" SET "bio" = (SELECT _s."bio" FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id") WHERE "users"."bio" IS NULL AND EXISTS (SELECT 1 FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id" AND (_s."bio" IS NOT NULL)) AND "users".rowid > :after AND "users".rowid <= :last;
+UPDATE "users" SET "bio" = coalesce("users"."bio", (SELECT _s."bio" FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id")) WHERE EXISTS (SELECT 1 FROM "user_profiles" AS _s WHERE _s."user_id" = "users"."id" AND (("users"."bio" IS NULL AND _s."bio" IS NOT NULL))) AND "users".rowid > :after AND "users".rowid <= :last;
 
 === contract
-#0 - drop sync trigger _ruin_sync_user_profiles_bio_f1ebed92 on user_profiles  [profile_merge]
-#1 - drop sync trigger _ruin_sync_users_bio_18290bb1 on users  [profile_merge]
+#0 - drop sync trigger _ruin_sync_user_profiles_bio_3b7f927a on user_profiles  [profile_merge]
+#1 - drop sync trigger _ruin_sync_users_bio_6d23eda3 on users  [profile_merge]
 #2 - drop table user_profiles  (after #0, #1)  [profile_merge]
       ! DATA LOSS: drops table user_profiles and all its rows
 
@@ -52,14 +52,14 @@ Linked steps:
 Plan: 0 to add, 0 to change, 3 to destroy.
 
 -- #0
-DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_f1ebed92_ins";
-DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_f1ebed92_fwd";
-DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_f1ebed92_rev";
+DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_3b7f927a_ins";
+DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_3b7f927a_fwd";
+DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_3b7f927a_rev";
 
 -- #1
-DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_18290bb1_ins";
-DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_18290bb1_fwd";
-DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_18290bb1_rev";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_6d23eda3_ins";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_6d23eda3_fwd";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_6d23eda3_rev";
 
 -- #2
 DROP TABLE "user_profiles";

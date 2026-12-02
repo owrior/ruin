@@ -681,8 +681,9 @@ column "account_id" {
 Backfills, copies across a table move and enum value rewrites walk their table by primary key
 (SQLite: always the rowid; Postgres/MySQL without a usable key, or a MySQL ENUM key: a repeated
 `UPDATE ... LIMIT`-style statement), `batch_size` rows at a time, each batch committed on its own
-(SQLite: inside the plan's transaction). Rows an old app writes behind the walk are caught by
-`sync`, or by the migrate backfill; contract refuses while NULLs remain. `ruin apply
+(SQLite: inside the plan's transaction). Rows an old app writes behind the walk are copied by `sync`
+triggers; without sync only the migrate catch-up copies them, and contract refuses while NULLs
+remain. `ruin apply
 --batch-pause 200ms` (or `batch_pause = "200ms"` under `[env.prod]` in ruin.toml, or in
 ruin.local.toml) sleeps between batches to spare replicas (no `max_lag` yet); long-running
 batches print progress to stderr.
@@ -717,8 +718,18 @@ What each stage does:
 
 - **expand:** adds the new structures. `NOT NULL` is relaxed on both columns, because old and
   new app instances are both writing. Other constraints stay enforced, and they follow their
-  columns' stage. Backfills existing rows and installs sync triggers.
-- **migrate:** a catch-up backfill.
+  columns' stage. Backfills existing rows and installs sync triggers. A column filled by
+  copying is added **without its default** (so the copy sees which rows it has not filled):
+  with sync it gets the default at contract (the triggers fill inserts that leave it out
+  meanwhile), without sync at migrate (a merge: at contract). Into a table the feature creates,
+  it has it from the start. SQLite rebuilds the table to set it.
+- **migrate:** without sync, a catch-up backfill (and the copy's default); with sync, nothing to
+  catch up (the triggers copied every write).
+- Insert triggers, per column pair: a value in the new column wins (mirrored back with two-way
+  sync), else the old column's value is copied; for a plain copy whose old column has no default
+  and no unique key on either, an insert leaving both NULL gets the new column's default in
+  both (existing rows are copied as they are). A trigger cannot tell an omitted column from NULL. Validate warns when the two
+  columns' defaults differ; give them the same one where you can.
 - **contract:** checks that tightened columns have no NULLs (refusing otherwise, listing the
   rows), drops the old structures, and switches views to the new columns, keeping the views'
   output names.
@@ -793,6 +804,10 @@ table "user_profiles" {
 }
 ```
 
+- Into a child table that already exists, the copy also fills its existing rows; it inserts rows
+  with only the key and the moved columns, so ruin refuses while another column of it is NOT
+  NULL without a default, and warns that the old version's own inserts into it must upsert and
+  that rolling back leaves the rows it created.
 - A missing child row reads as NULL in every moved column: rows are copied (and created by the
   triggers) only where some moved column has a value. So the new app version inserts the parent,
   then its own child row; it should upsert child rows (`ON CONFLICT` / `ON DUPLICATE KEY`) and
@@ -800,7 +815,7 @@ table "user_profiles" {
 - expand: copy across in batches (`copy bio from users to user_profiles`), triggers on both
   tables (MySQL: on the old side only; it refuses triggers writing back, so `sync =
   "bidirectional"` is refused there with a message). Deleting a child row clears the parent's
-  copies; deleting a parent cascades. migrate: catch-up copy. contract: triggers dropped, old
+  copies; deleting a parent cascades. migrate: catch-up copy without sync only. contract: triggers dropped, old
   columns (split) or the old table (merge, `until`) dropped: `--allow-destructive=<feature>`.
 - Not supported (refused with a message): `using`/`reverse`/`carry_constraints` across tables,
   moving key columns, moving both ways at once, one pair of tables under two features. Views
