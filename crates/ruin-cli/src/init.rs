@@ -731,7 +731,7 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
         format!("the schema files in {}{kept} do not load", shown(&schema_dir))
     })?;
     let current = state::current_state_for(db.as_mut(), &loaded.schema)?;
-    let options = plan_options(db.as_mut(), &current, &loaded, false, false)?;
+    let options = plan_options(db.as_mut(), &current, &loaded, false, crate::StageMoves::default())?;
     let plan = ruin_core::plan(&current, &loaded.schema, db.dialect(), &options)?;
     println!();
     print_warnings(&loaded);

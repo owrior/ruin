@@ -52,6 +52,8 @@ ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE ("email_addr
 -- (runs outside transaction)
 SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
 UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" > :after AND "id" <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === migrate
 #0 ~ backfill users.email_address  [email_rename]
@@ -65,6 +67,8 @@ Plan: 0 to add, 1 to change, 0 to destroy.
 -- (runs outside transaction)
 SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
 UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" > :after AND "id" <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === contract
 #0 ? verify users.email_address has no NULL rows  [email_rename]

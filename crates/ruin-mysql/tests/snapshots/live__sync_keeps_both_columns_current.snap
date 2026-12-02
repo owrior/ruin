@@ -45,6 +45,8 @@ CREATE TRIGGER `_ruin_sync_users_email_address_ed7b8cfa_ins` BEFORE INSERT ON `u
 -- (runs outside transaction)
 SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
 UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL AND `id` > :after AND `id` <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL LIMIT 1000;
 
 === contract
 #0 - drop view user_emails  [email_rename]

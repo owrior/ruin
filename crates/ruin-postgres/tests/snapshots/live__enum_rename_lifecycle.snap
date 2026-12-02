@@ -41,6 +41,8 @@ CREATE TRIGGER "_ruin_sync_accounts_status_1d69a57b" BEFORE INSERT OR UPDATE ON 
 -- (runs outside transaction)
 SELECT "id" FROM "accounts" WHERE "id" > :after ORDER BY "id" LIMIT 2;
 UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND "id" > :after AND "id" <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE ctid IN (SELECT ctid FROM "accounts" WHERE "status" = 'active' LIMIT 2);
 
 === contract
 #0 ~ rewrite values of accounts.status  [status_rename]
@@ -68,6 +70,8 @@ Plan: 0 to add, 3 to change, 1 to destroy.
 -- (runs outside transaction)
 SELECT "id" FROM "accounts" WHERE "id" > :after ORDER BY "id" LIMIT 2;
 UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND "id" > :after AND "id" <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE ctid IN (SELECT ctid FROM "accounts" WHERE "status" = 'active' LIMIT 2);
 
 -- #1
 DROP TRIGGER IF EXISTS "_ruin_sync_accounts_status_1d69a57b" ON "accounts";

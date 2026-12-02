@@ -1250,6 +1250,9 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (CreateSync { sync }, RewriteValues { column, .. }) => {
             sync.rewrite.is_some() && sync.column == *column
         }
+        // Rolling back, rows move to the old value, which the rename's trigger would turn back
+        // into the new one: the table's triggers come out first. (At off it has none left.)
+        (DropSync { sync }, RewriteValues { table, back: true, .. }) => sync.table == *table,
         (ReplaceCheck { widening: true, .. } | DropCheck { .. }, RewriteValues { .. }) => true,
         (RewriteValues { .. }, ReplaceCheck { widening: false, .. } | AddCheck { .. }) => true,
         (RewriteValues { column, values, .. }, RebuildTable { to, .. }) => {

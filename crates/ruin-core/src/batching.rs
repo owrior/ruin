@@ -31,7 +31,7 @@ pub trait BatchConn {
 
 /// How far a batched change has got.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Progress<'a> {
+pub struct BatchProgress<'a> {
     /// What runs (`backfill orders.total`), or the plan node for a fallback batch (`#4`).
     pub label: &'a str,
     pub batches: u64,
@@ -45,7 +45,7 @@ pub struct Progress<'a> {
     pub done: bool,
 }
 
-type Sink = Box<dyn FnMut(&Progress<'_>)>;
+type Sink = Box<dyn FnMut(&BatchProgress<'_>)>;
 
 thread_local! {
     static PAUSE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
@@ -69,7 +69,7 @@ pub fn set_progress(sink: Option<Sink>) {
 }
 
 /// Sends a progress report to the sink, if any.
-pub fn report_progress(progress: &Progress<'_>) {
+pub fn report_progress(progress: &BatchProgress<'_>) {
     SINK.with(|s| {
         if let Some(sink) = s.borrow_mut().as_mut() {
             sink(progress);
@@ -191,41 +191,24 @@ pub fn run(
     pause: bool,
 ) -> Result<()> {
     match &step.kind {
-        StepKind::Batched { label } => {
+        StepKind::Batched { label, pending } => {
             let label = if label.is_empty() { format!("#{}", step.node) } else { label.clone() };
-            let (mut changed, mut batches) = (0, 0);
-            loop {
-                let n = conn.exec(&step.sql)?;
-                if n == 0 {
-                    break;
-                }
-                changed += n;
-                batches += 1;
-                report.rows += n;
-                report.batches += 1;
-                report_progress(&Progress {
-                    label: &label,
-                    batches,
-                    changed,
-                    scanned: None,
-                    total: None,
-                    done: false,
-                });
-                sleep_between(pause);
-            }
-            if batches > 0 {
-                report_progress(&Progress {
-                    label: &label,
-                    batches,
-                    changed,
-                    scanned: None,
-                    total: None,
-                    done: true,
-                });
-            }
+            repeat(conn, &step.sql, pending.as_deref(), &label, report, pause)?;
             Ok(())
         }
-        StepKind::Keyset { label, table, columns, reads, key, range, row_values, limit, estimate } => {
+        StepKind::Keyset {
+            label,
+            table,
+            columns,
+            reads,
+            key,
+            range,
+            row_values,
+            limit,
+            estimate,
+            pending,
+            catch_up,
+        } => {
             let walk = Walk { table, columns, reads, row_values: *row_values, limit: *limit };
             let started = std::time::Instant::now();
             // Read once the change has run a while, and only for show: a failure to read one does
@@ -259,7 +242,7 @@ pub fn run(
                 if total.is_none() && has_sink() && started.elapsed() >= ESTIMATE_AFTER {
                     total = Some(estimate.as_deref().and_then(|q| read_estimate(conn, q)));
                 }
-                report_progress(&Progress {
+                report_progress(&BatchProgress {
                     label,
                     batches,
                     changed,
@@ -273,10 +256,72 @@ pub fn run(
                 after = Some(last);
                 sleep_between(pause);
             }
+            // Rows still pending after the walk: written behind it, or put back by something (a
+            // trigger) undoing the change. The keyless form takes them, under the guard against a
+            // change that never finishes.
+            if let Some(count) = pending.as_deref()
+                && count_rows(conn, count)? > 0
+            {
+                let Some(sql) = catch_up.as_deref() else {
+                    return Err(Error::Database(format!(
+                        "{label}: rows are still pending after the walk: {count}"
+                    )));
+                };
+                repeat(conn, sql, Some(count), label, report, pause)?;
+            }
             Ok(())
         }
         _ => Err(Error::Database(format!("step #{} is not a batched step", step.node))),
     }
+}
+
+/// Runs `sql` until it changes no rows. With `pending` (a query counting the rows still to
+/// change), stops with an error once it has changed far more rows than were pending without their
+/// number falling: something undoes each batch, so it would never finish (`physical::Progress`).
+fn repeat(
+    conn: &mut dyn BatchConn,
+    sql: &str,
+    pending: Option<&str>,
+    label: &str,
+    report: &mut ExecReport,
+    pause: bool,
+) -> Result<()> {
+    let mut guard = match pending {
+        Some(q) => Some(crate::physical::Progress::new(count_rows(conn, q)?)),
+        None => None,
+    };
+    let (mut changed, mut batches) = (0, 0);
+    loop {
+        let n = conn.exec(sql)?;
+        if n == 0 {
+            break;
+        }
+        changed += n;
+        batches += 1;
+        report.rows += n;
+        report.batches += 1;
+        if let (Some(g), Some(q)) = (&mut guard, pending)
+            && g.batch(n)
+        {
+            let now = count_rows(conn, q)?;
+            g.recount(now, sql)?;
+        }
+        report_progress(&BatchProgress { label, batches, changed, scanned: None, total: None, done: false });
+        sleep_between(pause);
+    }
+    if batches > 0 {
+        report_progress(&BatchProgress { label, batches, changed, scanned: None, total: None, done: true });
+    }
+    Ok(())
+}
+
+/// The number a counting query returns.
+fn count_rows(conn: &mut dyn BatchConn, query: &str) -> Result<u64> {
+    let value = conn.rows(query)?.into_iter().next().and_then(|r| r.into_iter().next().flatten());
+    value
+        .as_deref()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .ok_or_else(|| Error::Database(format!("expected a count from: {query}")))
 }
 
 fn read_estimate(conn: &mut dyn BatchConn, query: &str) -> Option<u64> {
@@ -379,21 +424,29 @@ mod tests {
         assert_eq!(compare(&cols[..1], &lits[..1], "<", "<=", false), "a <= 1");
     }
 
-    /// Serves keys from a fixed list, as a table walked by `id` would.
+    /// Serves keys from a fixed list, as a table walked by `id` would; counts from `counts`, and
+    /// each change changes `changed` rows (1 when empty).
+    #[derive(Default)]
     struct Fake {
         selects: Vec<String>,
         changes: Vec<String>,
         keys: Vec<Vec<Vec<Option<String>>>>,
+        counts: Vec<u64>,
+        changed: Vec<u64>,
     }
 
     impl BatchConn for Fake {
         fn rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
             self.selects.push(sql.to_string());
+            if sql.starts_with("SELECT count(*)") {
+                let n = if self.counts.len() > 1 { self.counts.remove(0) } else { self.counts[0] };
+                return Ok(vec![vec![Some(n.to_string())]]);
+            }
             Ok(if self.keys.is_empty() { Vec::new() } else { self.keys.remove(0) })
         }
         fn exec(&mut self, sql: &str) -> Result<u64> {
             self.changes.push(sql.to_string());
-            Ok(1)
+            Ok(if self.changed.is_empty() { 1 } else { self.changed.remove(0) })
         }
     }
 
@@ -413,6 +466,8 @@ mod tests {
                 row_values: true,
                 limit,
                 estimate: None,
+                pending: None,
+                catch_up: None,
             },
             locks: Vec::new(),
         }
@@ -425,8 +480,7 @@ mod tests {
     #[test]
     fn walk_ends_unbounded() {
         let dialect = TestDialect;
-        let mut conn =
-            Fake { selects: Vec::new(), changes: Vec::new(), keys: vec![keys(&["1", "2"]), keys(&["3"])] };
+        let mut conn = Fake { keys: vec![keys(&["1", "2"]), keys(&["3"])], ..Fake::default() };
         let mut report = ExecReport::default();
         run(&dialect, &mut conn, &keyset_step(2), &mut report, false).unwrap();
         assert_eq!(
@@ -442,11 +496,7 @@ mod tests {
     #[test]
     fn walk_that_does_not_advance_stops() {
         let dialect = TestDialect;
-        let mut conn = Fake {
-            selects: Vec::new(),
-            changes: Vec::new(),
-            keys: vec![keys(&["1", "2"]), keys(&["1", "2"])],
-        };
+        let mut conn = Fake { keys: vec![keys(&["1", "2"]), keys(&["1", "2"])], ..Fake::default() };
         let err = run(&dialect, &mut conn, &keyset_step(2), &mut ExecReport::default(), false).unwrap_err();
         assert!(err.to_string().contains("did not advance past (2)"), "{err}");
         assert_eq!(conn.changes.len(), 1);
@@ -455,8 +505,48 @@ mod tests {
     #[test]
     fn null_key_is_an_error() {
         let dialect = TestDialect;
-        let mut conn = Fake { selects: Vec::new(), changes: Vec::new(), keys: vec![vec![vec![None]]] };
+        let mut conn = Fake { keys: vec![vec![vec![None]]], ..Fake::default() };
         let err = run(&dialect, &mut conn, &keyset_step(2), &mut ExecReport::default(), false).unwrap_err();
         assert!(err.to_string().contains("NULL key"), "{err}");
+    }
+
+    fn with_catch_up(mut step: Step) -> Step {
+        if let StepKind::Keyset { pending, catch_up, .. } = &mut step.kind {
+            *pending = Some("SELECT count(*) FROM t WHERE c IS NULL".into());
+            *catch_up = Some("UPDATE t SET c = 1 WHERE c IS NULL LIMIT 2".into());
+        }
+        step
+    }
+
+    #[test]
+    fn rows_left_after_the_walk_are_caught_up() {
+        // The walk (one short batch), 3 rows still pending, the catch-up takes 2 + 1.
+        let mut conn = Fake {
+            keys: vec![keys(&["1"])],
+            counts: vec![3, 3, 0],
+            changed: vec![1, 2, 1, 0],
+            ..Fake::default()
+        };
+        let mut report = ExecReport::default();
+        run(&TestDialect, &mut conn, &with_catch_up(keyset_step(2)), &mut report, false).unwrap();
+        assert_eq!(conn.changes.len(), 4, "{:?}", conn.changes);
+        assert!(conn.changes[1..].iter().all(|c| c.ends_with("LIMIT 2")));
+        assert_eq!((report.rows, report.batches), (4, 3));
+        // Nothing left: no catch-up.
+        let mut conn = Fake { keys: vec![keys(&["1"])], counts: vec![0], ..Fake::default() };
+        run(&TestDialect, &mut conn, &with_catch_up(keyset_step(2)), &mut ExecReport::default(), false)
+            .unwrap();
+        assert_eq!(conn.changes.len(), 1);
+    }
+
+    #[test]
+    fn a_change_undone_each_batch_is_stopped() {
+        // The rows stay pending however many are changed (a trigger puts them back).
+        let mut conn = Fake { keys: vec![keys(&["1"])], counts: vec![5], changed: vec![], ..Fake::default() };
+        conn.changed = std::iter::repeat_n(400, 100).collect();
+        let err =
+            run(&TestDialect, &mut conn, &with_catch_up(keyset_step(2)), &mut ExecReport::default(), false)
+                .unwrap_err();
+        assert!(err.to_string().contains("something undoes each batch"), "{err}");
     }
 }

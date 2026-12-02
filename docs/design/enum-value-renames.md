@@ -21,7 +21,7 @@ enum "account_status" {
 # Lifecycle: old and new app versions run side by side.
 enum "account_status" {
   values = ["pending", "enabled", "closed"]
-  rename_values {
+  replaces_values {
     feature    = status_rename                   # a lifecycle feature, no stage
     values     = { active = "enabled" }
     batch_size = 1000                            # rows per rewrite batch (default 1000)
@@ -30,8 +30,11 @@ enum "account_status" {
 ```
 
 The attribute and the block have different names so that each has one form (as with `from`
-and `until`): `renamed_values { ... }` and `rename_values = { ... }` are refused with a message
-naming the other form, and both on one enum is refused.
+and `until`): `renamed_values { ... }` and `replaces_values = { ... }` are refused with a message
+naming the other form, and both on one enum is refused. The names follow the column pair:
+`renamed_values` is one-shot like `renamed_from`, `replaces_values` a lifecycle change like
+`replaces`. The block was first called `rename_values`, one letter from the attribute; that name
+is still read, with a deprecation warning, and `feature finish` removes either.
 
 Refused when loading (against the values as written): a new name not in `values`; an old name
 still in `values` (both kept and renamed); a value renamed to itself; a chain or swap (a new
@@ -55,7 +58,7 @@ only matters to databases that still have the old value: delete it once every en
 applied it.
 ```
 
-The lifecycle form is cleaned up by `ruin feature finish`, which removes the `rename_values`
+The lifecycle form is cleaned up by `ruin feature finish`, which removes the `replaces_values`
 block (the values already carry the final names).
 
 ## One-shot renames per engine
@@ -98,18 +101,26 @@ rewrites from the database and the stage transition:
 | contract | new | rewritten again, then the old value removed | dropped | new value |
 
 Why rows change at migrate rather than expand: an enum value lives in one column, so unlike a
-column rename there is no second copy for the old app version to keep reading. At expand the old
-version is still running and reading rows, so nothing is rewritten; the version deployed after
-expand must read both values as the same thing. Entering migrate means every running version reads
-both: the trigger and the rewrite make every row say the new value, and versions that still
-*write* the old one keep working through the trigger until contract. Contract requires that
-nothing writes the old value any more; its rewrite catches anything that slipped past (rows
-written with the trigger disabled, say) and makes the removal safe. Defaults keep the old value
-until contract, so an old version inserting with the default never sees the new value before it
-can read it.
+column rename there is no second copy for the old app version to keep reading. The stages mean
+what they mean for every feature (see "Which app versions run at each stage" in
+[expand / migrate / contract](expand-migrate-contract.md)), with "new" being the version that
+reads both values as the same thing:
 
-Rolling back expand -> off rewrites rows the new version wrote with the new value back to the old
-one before the value is removed. migrate -> expand is refused as for any feature.
+- **expand:** the old version (reading only the old value) and the new one run side by side, so
+  nothing is rewritten.
+- **migrate:** only the new version runs, so every running version reads both: the trigger and
+  the rewrite make every row say the new value, and code paths of the new version that still
+  *write* the old one keep working through the trigger until contract.
+- **contract:** nothing writes the old value any more; its rewrite catches anything that slipped
+  past (rows written with the trigger disabled, say) and makes the removal safe.
+
+Defaults keep the old value until contract, so an old version inserting with the default never
+sees the new value before it can read it.
+
+Rolling back to off (from expand or migrate) rewrites rows that say the new value back to the old
+one before the value is removed, so the old version reads every row again. migrate -> expand is
+refused: the rows stay rewritten at expand, where the old version may run and cannot read them
+(see the rollback rules in [expand / migrate / contract](expand-migrate-contract.md)).
 
 Engine details:
 

@@ -201,6 +201,10 @@ pub fn plan(
         )));
     }
 
+    let declared = desired.declared_extension_objects(current);
+    if !declared.is_empty() {
+        return Err(Error::Schema(declared.join("\n")));
+    }
     let mut current_n = current.clone();
     crate::ignore::isolate_or_err(&mut current_n, &desired.ignore)?;
     current_n.normalize();

@@ -49,6 +49,8 @@ PRAGMA ignore_check_constraints = ON;
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 SELECT rowid FROM "accounts" WHERE rowid > :after ORDER BY rowid LIMIT 2;
 UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND rowid > :after AND rowid <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE rowid IN (SELECT rowid FROM "accounts" WHERE "status" = 'active' LIMIT 2);
 PRAGMA ignore_check_constraints = OFF;
 
 === contract
@@ -77,6 +79,8 @@ PRAGMA ignore_check_constraints = ON;
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 SELECT rowid FROM "accounts" WHERE rowid > :after ORDER BY rowid LIMIT 2;
 UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND rowid > :after AND rowid <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE rowid IN (SELECT rowid FROM "accounts" WHERE "status" = 'active' LIMIT 2);
 PRAGMA ignore_check_constraints = OFF;
 
 -- #1

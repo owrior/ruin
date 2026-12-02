@@ -172,6 +172,10 @@ pub enum LogicalOp {
         /// The lifecycle feature the rename moves through; `None` for a one-shot rename.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         feature: Option<String>,
+        /// Rows move back to the old value (a lifecycle rename rolled back to off): the trigger
+        /// turning the old value into the new one must be gone first.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        back: bool,
     },
     CreateView {
         view: View,
@@ -664,7 +668,7 @@ impl LogicalOp {
             }
             LogicalOp::RenameEnumValue { name, from, to } => vec![Hazard::MayFail(format!(
                 "enum {name}: rows holding {from:?} hold {to:?} at once; app versions still writing {from:?} \
-                 fail from then on (rename_values {{ feature = ... }} lets old and new versions run side by side)"
+                 fail from then on (replaces_values {{ feature = ... }} lets old and new versions run side by side)"
             ))],
             LogicalOp::RewriteValues { table, column, values, batch_size, feature, .. } => {
                 let pairs =
@@ -676,7 +680,7 @@ impl LogicalOp {
                     let old = values.iter().map(|(a, _)| format!("{a:?}")).collect::<Vec<_>>().join(", ");
                     hazards.push(Hazard::MayFail(format!(
                         "{table}.{column}: app versions still writing {old} fail once this plan completes \
-                         (rename_values {{ feature = ... }} lets old and new versions run side by side)"
+                         (replaces_values {{ feature = ... }} lets old and new versions run side by side)"
                     )));
                 }
                 hazards

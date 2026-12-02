@@ -73,17 +73,18 @@ and confirmed like its own apply, and runs that stage's constraint pre-checks (a
 contract checks in order. A failing gate or check stops the walk at a stage the database can
 stay at ("The walk stopped at step 3 of 3 ...; run `ruin apply --walk` again to go on").
 
-- `lifecycle::walk(recorded, target)` computes the targets: each step moves every lagging
-  feature one stage; features within one step of their target move in the first step; the last
-  step is the target itself. Backward moves past `expand -> off` are never walked (still an
-  error), and an empty database needs no walk (nothing to migrate).
+- `lifecycle::walk(recorded, target, requires)` computes the targets: each step moves every
+  lagging feature one stage; features within one step of their target move in the first step; a
+  feature whose `requires` the step would not meet waits until it does; the last step is the
+  target itself. Backward moves are not walked: they go in the first step, where the rollback
+  rules decide whether they may, and an empty database needs no walk (nothing to migrate).
 - `ruin plan --walk` shows the first step's plan and lists the rest ("Then step 2: f: expand ->
   migrate; step 3: ..."); later steps can't be planned before earlier ones run, so `plan --walk
   -o` is refused (save one stage at a time instead). `--walk` conflicts with `--allow-skip`.
 - **Default only for disposable environments.** Walking is exactly as safe as running the
   applies one after another, minus the time between them, and that time is the point of the
-  one-step rule on shared environments: deploy the app version that writes the new column
-  before migrate, retire old instances before contract. A walk on prod would make a mistaken
+  one-step rule on shared environments: roll out the app version that writes the new column
+  and retire the old instances before migrate, and stop needing a rollback before contract. A walk on prod would make a mistaken
   commit (`prod = "contract"` while prod is at expand) run straight through; contract's drops
   still need `--allow-destructive=<feature>`, but a `tighten` contract (adding `NOT NULL`) is not
   destructive and would break old instances that still write NULLs. So shared environments keep

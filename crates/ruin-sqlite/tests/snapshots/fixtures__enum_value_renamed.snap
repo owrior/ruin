@@ -6,7 +6,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_renamed))"
 #0 ~ rewrite values of accounts.status
       "active" -> "enabled"
       ! writes data: rewrites rows of accounts.status from "active" to "enabled", 1000 rows per batch
-      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (rename_values { feature = ... } lets old and new versions run side by side)
+      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (replaces_values { feature = ... } lets old and new versions run side by side)
       lock: write lock on the database: writes wait while it changes rows of accounts
 #1 ± rebuild table accounts  (after #0)
       ~ status: default 'active' -> 'enabled'
@@ -28,6 +28,8 @@ PRAGMA ignore_check_constraints = ON;
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 SELECT rowid FROM "accounts" WHERE rowid > :after ORDER BY rowid LIMIT 1000;
 UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND rowid > :after AND rowid <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "accounts" SET "status" = 'enabled' WHERE rowid IN (SELECT rowid FROM "accounts" WHERE "status" = 'active' LIMIT 1000);
 PRAGMA ignore_check_constraints = OFF;
 
 -- #1

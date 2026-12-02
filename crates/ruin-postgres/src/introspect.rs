@@ -5,8 +5,14 @@
 //! partitioned, inherited and unlogged tables, indexes using an access method from an extension
 //! (`bloom`, `rum`, ...), unique constraints with `INCLUDE` or `NULLS NOT DISTINCT` (unique
 //! indexes can have both), deferrable constraints, `MATCH FULL` foreign keys, foreign keys to
-//! other schemas, and exclusion constraints. Planning refuses them unless an
+//! other schemas, exclusion constraints and materialized views. Planning refuses them unless an
 //! `ignore` rule covers them.
+//!
+//! Extensions are not modelled: `CREATE EXTENSION` is the database's setup, not the schema's.
+//! The objects an extension creates in the schema (PostGIS's `spatial_ref_sys`, a view of
+//! `pg_stat_statements`) belong to it, so they are skipped rather than read as tables or views
+//! the files would have to declare or ruin would drop. Types an extension provides (`citext`,
+//! `vector`) appear on columns as `native(...)`.
 //!
 //! Column types that the neutral types can't hold exactly (arrays, `timestamp(3)`, `time with
 //! time zone`, ...) are kept verbatim as `native(...)`.
@@ -45,6 +51,8 @@ WHERE n.nspname = current_schema()
   AND c.relkind IN ('r', 'p')
   AND NOT c.relispartition
   AND c.relname NOT LIKE '\_ruin\_%'
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
 ORDER BY c.relname";
 
 /// `{generated}` is `a.attgenerated <> ''` on 12+ (where generated columns exist), else `false`.
@@ -209,14 +217,39 @@ FROM pg_type t
 JOIN pg_enum e ON e.enumtypid = t.oid
 JOIN pg_namespace n ON n.oid = t.typnamespace
 WHERE n.nspname = current_schema()
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                  WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
 GROUP BY t.typname
 ORDER BY 1";
 
+/// Tables, views and enum types in the schema that an extension owns: skipped by the queries
+/// above and below, and listed so schema files declaring one are refused.
+const EXTENSION_OBJECTS: &str = r"
+SELECT CASE WHEN c.oid IS NULL THEN 'type'
+            WHEN c.relkind = 'v' THEN 'view'
+            WHEN c.relkind = 'm' THEN 'materialized view'
+            ELSE 'table' END,
+       coalesce(c.relname, t.typname)::text,
+       e.extname::text
+FROM pg_depend d
+JOIN pg_extension e ON e.oid = d.refobjid
+LEFT JOIN pg_class c ON d.classid = 'pg_class'::regclass AND c.oid = d.objid
+     AND c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm')
+LEFT JOIN pg_type t ON d.classid = 'pg_type'::regclass AND t.oid = d.objid
+     AND t.typnamespace = current_schema()::regnamespace AND t.typtype = 'e'
+WHERE d.deptype = 'e' AND d.refclassid = 'pg_extension'::regclass
+  AND (c.oid IS NOT NULL OR t.oid IS NOT NULL)
+ORDER BY 1, 2";
+
+/// Views (`v`) and materialized views (`m`, refused: ruin does not model them), not an
+/// extension's.
 const VIEWS: &str = r"
-SELECT c.relname::text, pg_get_viewdef(c.oid)
+SELECT c.relname::text, pg_get_viewdef(c.oid), c.relkind = 'm'
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = current_schema() AND c.relkind = 'v'
+WHERE n.nspname = current_schema() AND c.relkind IN ('v', 'm')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
 ORDER BY c.relname";
 
 const UNIQUES: &str = r"
@@ -300,12 +333,38 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
         let name: String = row.get(0);
         schema.syncs.insert(name.clone(), ruin_core::SyncTrigger::named(name, row.get::<_, String>(1)));
     }
+    let mut materialized = Vec::new();
     for row in client.query(VIEWS, &[]).map_err(pg_err)? {
         let name: String = row.get(0);
         let sql: String = row.get(1);
-        schema.views.insert(name.clone(), View { name, sql, depends_on: Vec::new() });
+        if row.get::<_, bool>(2) {
+            materialized.push((name, sql));
+        } else {
+            schema.views.insert(name.clone(), View { name, sql, depends_on: Vec::new() });
+        }
+    }
+    // Once every relation is read, so the tables and views each reads are known: an ignored
+    // materialized view keeps plans from dropping what it reads.
+    for (name, sql) in materialized {
+        let read = ruin_core::views::referenced_relations(&sql);
+        let reads = schema
+            .tables
+            .keys()
+            .chain(schema.views.keys())
+            .filter(|r| read.iter().any(|x| x.eq_ignore_ascii_case(r)))
+            .cloned()
+            .collect();
+        refused
+            .push(unmodelled(ObjectKind::View, None, &name, "is a materialized view").with_depends_on(reads));
     }
     schema.unmanaged = refused;
+    for row in client.query(EXTENSION_OBJECTS, &[]).map_err(pg_err)? {
+        schema.extension_objects.push(ruin_core::schema::ExtensionObject {
+            kind: row.get(0),
+            name: row.get(1),
+            extension: row.get(2),
+        });
+    }
     Ok(schema)
 }
 

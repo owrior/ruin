@@ -55,6 +55,8 @@ ALTER TABLE "_ruin_new_users" RENAME TO "users";
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 SELECT rowid FROM "users" WHERE rowid > :after ORDER BY rowid LIMIT 1000;
 UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND rowid > :after AND rowid <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE rowid IN (SELECT rowid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === migrate
 #0 ~ backfill users.email_address  [email_rename]
@@ -67,6 +69,8 @@ Plan: 0 to add, 1 to change, 0 to destroy.
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 SELECT rowid FROM "users" WHERE rowid > :after ORDER BY rowid LIMIT 1000;
 UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND rowid > :after AND rowid <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "users" SET "email_address" = "email" WHERE rowid IN (SELECT rowid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === contract
 #0 ? verify users.email_address has no NULL rows  [email_rename]

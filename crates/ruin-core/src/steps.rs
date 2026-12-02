@@ -942,7 +942,7 @@ pub fn run(
                     outcome.batches += 1;
                     last = Some(end);
                     let more = found.len() as u64 >= u64::from(limit);
-                    crate::batching::report_progress(&crate::batching::Progress {
+                    crate::batching::report_progress(&crate::batching::BatchProgress {
                         label: &label,
                         batches: outcome.batches,
                         changed: outcome.rows,

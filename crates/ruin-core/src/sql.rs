@@ -190,9 +190,35 @@ pub trait SqlWriter {
                 row_values: self.row_value_ranges(),
                 limit: batch_size,
                 estimate: self.estimate_rows(table),
+                pending: None,
+                catch_up: None,
             },
             locks: Vec::new(),
         }
+    }
+
+    /// A keyset `walk` of `UPDATE table SET set WHERE pending`, followed by a count of the rows
+    /// still pending and, if any, the keyless form for them (see [`StepKind::Keyset`]); or the
+    /// keyless form alone when there is no key to walk by.
+    fn walk_or_repeat(
+        &self,
+        label: String,
+        table: &str,
+        key: &[KeyColumn],
+        set: &str,
+        pending: &str,
+        batch_size: u32,
+    ) -> Statement {
+        let unkeyed = self.batched_update_unkeyed(label.clone(), table, set, pending, batch_size);
+        let Some(key) = self.walk_key(key) else { return unkeyed };
+        let t = self.quote_ident(table);
+        let mut walk =
+            self.keyset(label, table, key, None, format!("UPDATE {t} SET {set} WHERE {pending}"), batch_size);
+        if let StepKind::Keyset { pending: count, catch_up, .. } = &mut walk.kind {
+            *count = Some(format!("SELECT count(*) FROM {t} WHERE {pending}"));
+            *catch_up = Some(unkeyed.sql);
+        }
+        walk
     }
 
     /// `UPDATE table SET set WHERE pending` for a table with nothing to walk it by: one batch
@@ -214,7 +240,10 @@ pub trait SqlWriter {
                     "UPDATE {t} SET {set} WHERE {l} IN (SELECT {l} FROM {t} WHERE {pending} LIMIT {batch_size})"
                 ),
                 transactional: false,
-                kind: StepKind::Batched { label },
+                kind: StepKind::Batched {
+                    label,
+                    pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")),
+                },
                 locks: Vec::new(),
             },
             None => Statement::non_transactional(format!("UPDATE {t} SET {set} WHERE {pending}")),
@@ -239,18 +268,7 @@ pub trait SqlWriter {
         let col = self.quote_ident(column);
         let set = format!("{col} = {value}");
         let pending = format!("{col} IS NULL AND {value} IS NOT NULL");
-        let label = format!("backfill {table}.{column}");
-        match self.walk_key(key) {
-            Some(key) => self.keyset(
-                label,
-                table,
-                key,
-                None,
-                format!("UPDATE {} SET {set} WHERE {pending}", self.quote_ident(table)),
-                batch_size,
-            ),
-            None => self.batched_update_unkeyed(label, table, &set, &pending, batch_size),
-        }
+        self.walk_or_repeat(format!("backfill {table}.{column}"), table, key, &set, &pending, batch_size)
     }
 
     /// Copies a table move's columns across (see `table_moves`). Each moved column is copied into
@@ -294,7 +312,7 @@ pub trait SqlWriter {
                 None => Statement {
                     sql: format!("{sql} LIMIT {batch_size}"),
                     transactional: false,
-                    kind: StepKind::Batched { label: label.clone() },
+                    kind: StepKind::Batched { label: label.clone(), pending: None },
                     locks: Vec::new(),
                 },
             });
@@ -350,17 +368,7 @@ pub trait SqlWriter {
         let set = format!("{col} = {}", self.quote_literal(to));
         let pending = format!("{col} = {}", self.quote_literal(from));
         let label = format!("rewrite {table}.{column} {from} → {to}");
-        match self.walk_key(key) {
-            Some(key) => self.keyset(
-                label,
-                table,
-                key,
-                None,
-                format!("UPDATE {} SET {set} WHERE {pending}", self.quote_ident(table)),
-                batch_size,
-            ),
-            None => self.batched_update_unkeyed(label, table, &set, &pending, batch_size),
-        }
+        self.walk_or_repeat(label, table, key, &set, &pending, batch_size)
     }
 
     fn verify_filled(&self, table: &str, column: &str) -> Statement {

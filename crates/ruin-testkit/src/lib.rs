@@ -347,7 +347,14 @@ pub fn plan_stage_with(
     let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stage}: {e}"));
     let current = current_state(db)?;
     let recorded = read_feature_stages(db)?;
-    let transitions = lifecycle::transitions(&recorded, &loaded.stages, current.tables.is_empty(), false)?;
+    let transitions = lifecycle::transitions(
+        &recorded,
+        &loaded.stages,
+        &loaded.pairs,
+        &loaded.requires,
+        current.tables.is_empty(),
+        false,
+    )?;
     let options = PlanOptions {
         backfills: lifecycle::due_backfills(&transitions, &loaded.backfills).into_iter().cloned().collect(),
         verifications: lifecycle::due_verifications(&transitions, &loaded.schema, &loaded.bindings),
@@ -479,7 +486,7 @@ pub fn backfill_runs_in_batches(db: &mut dyn Database) {
 /// transform skips (rows whose source is NULL are read once, not again in every batch), with the
 /// configured pause between batches that commit on their own, and progress reports.
 pub fn backfill_walks_by_key(db: &mut dyn Database) {
-    use ruin_core::batching::{self, Progress};
+    use ruin_core::batching::{self, BatchProgress};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -499,7 +506,7 @@ pub fn backfill_walks_by_key(db: &mut dyn Database) {
     type Report = (String, u64, Option<u64>, Option<u64>, bool);
     let seen: Rc<RefCell<Vec<Report>>> = Rc::default();
     let sink = Rc::clone(&seen);
-    batching::set_progress(Some(Box::new(move |p: &Progress<'_>| {
+    batching::set_progress(Some(Box::new(move |p: &BatchProgress<'_>| {
         sink.borrow_mut().push((p.label.to_string(), p.changed, p.scanned, p.total, p.done));
     })));
     batching::set_pause(std::time::Duration::from_millis(30));
@@ -811,13 +818,13 @@ pub fn recipe_tighten(db: &mut dyn Database) -> String {
     format!("=== expand\n{}\n=== contract\n{}", explain(&expand, db), explain(&contract, db))
 }
 
-/// An enum value renamed as a lifecycle change (`rename_values`).
+/// An enum value renamed as a lifecycle change (`replaces_values`).
 pub const ENUM_RENAME: &str = r#"
 feature "status_rename" { lifecycle = true }
 
 enum "account_status" {
   values = ["pending", "enabled", "closed"]
-  rename_values {
+  replaces_values {
     feature    = status_rename
     values     = { active = "enabled" }
     batch_size = 2
@@ -886,8 +893,8 @@ pub fn enum_rename_lifecycle(db: &mut dyn Database) -> String {
     out
 }
 
-/// Rolling an enum value rename back from expand to off moves rows the new app version wrote with
-/// the new value back to the old one, before the type stops admitting it.
+/// Rolling an enum value rename back to off (from expand or migrate) moves rows saying the new
+/// value back to the old one, before the type stops admitting it.
 pub fn enum_rename_rolls_back(db: &mut dyn Database) {
     let stage = |db: &mut dyn Database, s| apply_stage(db, ENUM_RENAME, "status_rename", s).unwrap().0;
     stage(db, Stage::Off);
@@ -904,6 +911,29 @@ pub fn enum_rename_rolls_back(db: &mut dyn Database) {
     let status = db.query_scalar("SELECT status FROM accounts WHERE id = 2").unwrap();
     assert_eq!(status.as_deref(), Some("active"));
     assert!(db.execute_script("INSERT INTO accounts (id, status) VALUES (3, 'enabled')").is_err());
+
+    // From migrate: every row says the new value and the trigger translates the old one. Back to
+    // expand is refused (the old version may run there and can't read the rows); back to off
+    // drops the trigger first, so the rewrite to the old value sticks.
+    stage(db, Stage::Expand);
+    stage(db, Stage::Migrate);
+    db.execute_script("INSERT INTO accounts (id, status) VALUES (3, 'active')").unwrap();
+    let err = plan_stage(db, ENUM_RENAME, "status_rename", Stage::Expand).unwrap_err().to_string();
+    assert!(err.contains("roll back to off instead"), "{err}");
+    let back = stage(db, Stage::Off);
+    let order: Vec<&str> = back
+        .logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::DropSync { .. } => Some("drop sync"),
+            LogicalOp::RewriteValues { back: true, .. } => Some("rewrite back"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["drop sync", "rewrite back"], "{}", back.logical.explain());
+    let active = db.query_scalar("SELECT count(*) FROM accounts WHERE status = 'active'").unwrap();
+    assert_eq!(active.as_deref(), Some("3"));
+    assert!(current_state(db).unwrap().syncs.is_empty());
 }
 
 /// A table split: users.bio and users.avatar move to user_profiles, keyed one to one by users'
@@ -1235,7 +1265,8 @@ pub fn table_merge_lifecycle(db: &mut dyn Database) -> String {
 }
 
 /// Rolling a split back from expand to off drops the new table; with two-way sync the old
-/// columns hold what the new app version wrote.
+/// columns hold what the new app version wrote. With forward sync (MySQL) the rollback would lose
+/// those writes, so it is refused.
 pub fn table_split_rolls_back(db: &mut dyn Database) {
     let (schema, both) = move_sync(db, TABLE_SPLIT);
     let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_split", s).unwrap().0;
@@ -1244,6 +1275,11 @@ pub fn table_split_rolls_back(db: &mut dyn Database) {
     stage(db, Stage::Expand);
     db.execute_script("INSERT INTO users (id, email) VALUES (2, 'b')").unwrap();
     db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (2, 'b')").unwrap();
+    if !both {
+        let err = plan_stage(db, &schema, "profile_split", Stage::Off).unwrap_err().to_string();
+        assert!(err.contains("would lose writes: users.bio -> user_profiles.bio"), "{err}");
+        return;
+    }
     let back = stage(db, Stage::Off);
     assert!(
         back.logical
@@ -2016,6 +2052,42 @@ pub fn rollback_verifies_old_columns(db: &mut dyn Database) {
 
     db.execute_script("UPDATE users SET email = 'b@example.com' WHERE id = 2").unwrap();
     stage(db, Stage::Off).unwrap();
+}
+
+/// With bidirectional sync the old column stays current while only the new app version writes
+/// (migrate), so rolling back from migrate is allowed and keeps those writes; with forward sync
+/// the same rollback, and even expand -> off, is refused, naming the pair.
+pub fn rollbacks_follow_the_sync_mode(db: &mut dyn Database) {
+    let stage = |db: &mut dyn Database, s| apply_stage(db, RECIPE_RENAME, "email_rename", s);
+    stage(db, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@example.com')").unwrap();
+    stage(db, Stage::Expand).unwrap();
+    stage(db, Stage::Migrate).unwrap();
+    // The new version writes only the new column; the triggers fill the old one.
+    db.execute_script("INSERT INTO users (id, email_address) VALUES (2, 'b@example.com')").unwrap();
+    db.execute_script("UPDATE users SET email_address = 'c@example.com' WHERE id = 1").unwrap();
+    stage(db, Stage::Expand).unwrap();
+    stage(db, Stage::Migrate).unwrap();
+    stage(db, Stage::Off).unwrap();
+    let email = |db: &mut dyn Database, id: i32| {
+        db.query_scalar(&format!("SELECT email FROM users WHERE id = {id}")).unwrap()
+    };
+    assert_eq!(email(db, 1).as_deref(), Some("c@example.com"), "the new version's update survives");
+    assert_eq!(email(db, 2).as_deref(), Some("b@example.com"), "the new version's insert survives");
+    assert_eq!(db.query_scalar("SELECT count(*) FROM user_emails").unwrap().as_deref(), Some("2"));
+
+    let forward = RECIPE_RENAME
+        .replace("feature = email_rename\n", "feature = email_rename\n      sync    = \"forward\"\n");
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &forward, "email_rename", s);
+    stage(db, Stage::Expand).unwrap();
+    let err = stage(db, Stage::Off).unwrap_err().to_string();
+    assert!(err.contains("would lose writes: users.email -> users.email_address"), "{err}");
+    stage(db, Stage::Migrate).unwrap();
+    for back in [Stage::Expand, Stage::Off] {
+        let err = stage(db, back).unwrap_err().to_string();
+        assert!(err.contains("rolling back from migrate"), "{err}");
+    }
+    assert_eq!(read_feature_stages(db).unwrap().get("email_rename"), Some(&Stage::Migrate));
 }
 
 /// `--allow-destructive=<feature>` approves only that feature's data loss: at contract, a plan
@@ -3552,6 +3624,13 @@ macro_rules! fixture_tests {
         fn rollback_verifies_old_columns() {
             let mut db = $db;
             $crate::rollback_verifies_old_columns(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn rollbacks_follow_the_sync_mode() {
+            let mut db = $db;
+            $crate::rollbacks_follow_the_sync_mode(&mut *db);
         }
 
         #[test]

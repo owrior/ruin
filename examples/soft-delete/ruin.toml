@@ -1,0 +1,15 @@
+# Each environment is at a different stage of the soft-delete rollout.
+
+[env.dev]
+url    = "sqlite://dev.db"
+schema = "schema"
+
+[env.dev.features]
+soft_delete = "contract"
+
+[env.prod]
+url    = "sqlite://prod.db"
+schema = "schema"
+
+[env.prod.features]
+soft_delete = "off"

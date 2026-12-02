@@ -347,28 +347,35 @@ impl SqlWriter for MysqlDialect {
         pending: &str,
         batch_size: u32,
     ) -> Statement {
+        let t = self.quote_ident(table);
         Statement {
-            sql: format!("UPDATE {} SET {set} WHERE {pending} LIMIT {batch_size}", self.quote_ident(table)),
+            sql: format!("UPDATE {t} SET {set} WHERE {pending} LIMIT {batch_size}"),
             transactional: false,
-            kind: StepKind::Batched { label },
+            kind: StepKind::Batched {
+                label,
+                pending: Some(format!("SELECT count(*) FROM {t} WHERE {pending}")),
+            },
             locks: Vec::new(),
         }
     }
 
     /// `BINARY`/`VARBINARY`/`BLOB` keys are walked as hex. `ENUM` and `SET` keys are not walked:
     /// MySQL orders them by their index but compares them with a string as text, so a walk would
-    /// skip rows.
+    /// skip rows. Nor are `FLOAT`/`DOUBLE` keys: a value read back as text need not compare equal
+    /// to the stored one, so the walk could stall on it.
     fn key_repr(&self, ty: &LogicalType) -> Option<ruin_core::steps::KeyRepr> {
         use ruin_core::steps::KeyRepr;
         match ty {
             LogicalType::Int { .. } => Some(KeyRepr::Number),
             LogicalType::Bytes => Some(KeyRepr::Hex),
-            LogicalType::Enum { .. } => None,
+            // An approximate value can read back as text MySQL does not compare equal to it.
+            LogicalType::Enum { .. } | LogicalType::Float { .. } => None,
             LogicalType::Native(native) => {
                 let base = split_type_name(&native.to_ascii_lowercase()).0;
                 let base = base.split_whitespace().next().unwrap_or_default().to_string();
                 match lookup_alias(ALIASES, &base) {
                     _ if base == "enum" || base == "set" => None,
+                    Some(ruin_core::types::Family::Real | ruin_core::types::Family::Double) => None,
                     Some(ruin_core::types::Family::Bytes) => Some(KeyRepr::Hex),
                     Some(
                         ruin_core::types::Family::SmallInt
