@@ -432,7 +432,34 @@ table "r" {
 }
 "#;
     let err = plan_stage(db, undeclared, "f", Stage::Expand).unwrap_err().to_string();
-    assert!(err.contains("r.g is a generated column, so a `replaces` can't move its values"), "{err}");
+    assert!(
+        err.contains("r.g is a generated column, which the sync trigger keeping r.g2 in step would"),
+        "{err}"
+    );
+
+    // A one-off backfill without a sync is a plain update, and may read it.
+    let backfill = r#"
+feature "f" { lifecycle = true }
+table "r" {
+  column "id" { type = int }
+  column "a" { type = int }
+  column "g" {
+    type = int
+    generated = sql("a + 1")
+  }
+  column "h" {
+    type = int
+    from {
+      feature  = f.expand
+      backfill = sql("g * 2")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    db.execute_script("INSERT INTO r (id, a) VALUES (1, 4)").unwrap();
+    apply_stage(db, backfill, "f", Stage::Expand).unwrap();
+    assert_eq!(db.query_scalar("SELECT h FROM r").unwrap().as_deref(), Some("10"));
 }
 
 /// Invalid generated columns are refused before planning, naming the column.

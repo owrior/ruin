@@ -893,48 +893,54 @@ pub fn legacy_enum_check_name(table: &str, column: &str) -> String {
 /// Adds every table and column that `desired` would drop back into it, so the diff contains no
 /// data loss. Working on the target schema (rather than filtering operations afterwards) keeps
 /// ordering and table rebuilds coherent: a SQLite rebuild simply carries the kept column along.
-/// A lifecycle `replaces` (or table move) whose old column is generated can't work: its backfill
-/// and triggers read the old column before the engine computes it (a Postgres `BEFORE` trigger
-/// sees NULL), and the reverse sync writes it, which engines refuse or ignore. Refused, naming
-/// the column, in the database or the schema files.
+/// A sync trigger (a `replaces`, a table move, or a `from` backfill with `sync`) that reads or
+/// writes a generated column can't work: a `BEFORE` trigger sees a generated column as NULL (the
+/// engine computes it later), and engines refuse or silently ignore writes to one. Refused,
+/// naming the column, whether the schema files or only the database say it is generated. A
+/// one-off backfill without a sync is a plain `UPDATE`, and may read one.
 fn refuse_generated_sources(current: &Schema, desired: &Schema, options: &PlanOptions) -> Result<()> {
-    use crate::lifecycle::BackfillSource;
-    let mut olds: Vec<(String, String, String)> = Vec::new();
-    for b in &options.backfills {
-        match (&b.across, &b.source) {
-            (Some(link), _) => olds
-                .extend(link.columns.iter().map(|(c, _)| (b.feature.clone(), link.from.clone(), c.clone()))),
-            (None, BackfillSource::Column(c)) => olds.push((b.feature.clone(), b.table.clone(), c.clone())),
-            (None, BackfillSource::Sql(sql)) => olds.extend(
-                crate::views::referenced_columns(sql)
-                    .into_iter()
-                    .map(|c| (b.feature.clone(), b.table.clone(), c)),
-            ),
-        }
-    }
     for sync in desired.syncs.values() {
-        let feature = sync.link.as_ref().map(|l| l.feature.clone()).unwrap_or_default();
-        for c in sync.source_columns() {
-            olds.push((feature.clone(), sync.table.clone(), c));
-        }
+        let feature = sync
+            .link
+            .as_ref()
+            .map(|l| l.feature.clone())
+            .or_else(|| {
+                options
+                    .backfills
+                    .iter()
+                    .find(|b| b.table == sync.table && b.column == sync.column)
+                    .map(|b| b.feature.clone())
+            })
+            .unwrap_or_default();
+        // (table, column, what the trigger does with it)
+        let mut touched: Vec<(String, String, &str)> = Vec::new();
+        touched.extend(sync.source_columns().into_iter().map(|c| (sync.table.clone(), c, "read")));
         if let Some(r) = &sync.reverse {
-            olds.push((feature.clone(), sync.table.clone(), r.column.clone()));
+            touched.push((sync.table.clone(), r.column.clone(), "write"));
+        }
+        if !sync.column.is_empty() {
+            touched.push((sync.table.clone(), sync.column.clone(), "write"));
         }
         if let Some(link) = &sync.link {
-            olds.extend(link.columns.iter().map(|(c, _)| (feature.clone(), link.from.clone(), c.clone())));
+            for (from, to) in &link.columns {
+                touched.push((link.from.clone(), from.clone(), "read"));
+                touched.push((link.to.clone(), to.clone(), "write"));
+            }
         }
-    }
-    for (feature, table, column) in olds {
-        let generated = |s: &Schema| {
-            s.tables.get(&table).and_then(|t| t.columns.get(&column)).is_some_and(|c| c.is_generated())
-        };
-        if generated(current) || generated(desired) {
-            let feature = if feature.is_empty() { String::new() } else { format!("feature {feature}: ") };
-            return Err(Error::Schema(format!(
-                "{feature}{table}.{column} is a generated column, so a `replaces` can't move its values: the \
-                 triggers keeping the columns in step read it before the engine computes it and write it, which \
-                 engines refuse. Change or drop the generated column directly instead"
-            )));
+        for (table, column, verb) in touched {
+            let generated = |s: &Schema| {
+                s.tables.get(&table).and_then(|t| t.columns.get(&column)).is_some_and(|c| c.is_generated())
+            };
+            if generated(current) || generated(desired) {
+                let feature = if feature.is_empty() { String::new() } else { format!("feature {feature}: ") };
+                return Err(Error::Schema(format!(
+                    "{feature}{table}.{column} is a generated column, which the sync trigger keeping {}.{} in step \
+                     would {verb}: a trigger sees a generated column as NULL before the engine computes it, and \
+                     engines refuse or ignore writes to one. A `backfill` without `sync` may read it (a one-off \
+                     update); otherwise change or drop the generated column directly",
+                    sync.table, sync.column
+                )));
+            }
         }
     }
     Ok(())

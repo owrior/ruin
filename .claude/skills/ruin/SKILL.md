@@ -303,8 +303,9 @@ column "name_lower" {
 - Stored by default (every engine has it); `virtual = true` for computed-on-read. ruin always
   writes `STORED`/`VIRTUAL` (Postgres 18 would otherwise default to virtual).
 - No `default`, `identity` or primary key on a generated column; its expression reads only its
-  own row's columns; `data` rows can't give it a value; a `replaces` can't go into or out of
-  one (change the expression, or drop `generated`, instead).
+  own row's columns; `data` rows can't give it a value; a `replaces` (or a backfill with
+  `sync`) can't go into or out of one (change the expression, or drop `generated`, instead); a
+  one-off `backfill` without `sync` may read one.
 - Postgres: a generated column can't read another, and virtual columns (18) can't be indexed,
   unique or in a foreign key. MySQL: a generated column can only read generated columns declared
   before it.

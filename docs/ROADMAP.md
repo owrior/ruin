@@ -569,8 +569,8 @@ review of 2026-12-01: generated columns used to be refused (hardening, above).
   every engine has). Postgres `GENERATED ALWAYS AS (...) STORED` from 12 and `VIRTUAL` from 18
   (refused before, naming the version); MySQL and SQLite `VIRTUAL` and `STORED` (SQLite 3.31+).
   ruin always writes the kind. `validate` refuses a default, `identity`, primary key membership,
-  an expression reading an unknown column, `data` rows giving one, and a `replaces` into or out
-  of one;
+  an expression reading an unknown column, `data` rows giving one, and a sync trigger reading
+  or writing one (`replaces` into or out of one; a `backfill` without `sync` may read one);
   on MySQL, the foreign keys it refuses around generated columns (referential actions on a
   stored generated column's base columns, keys on virtual columns; found by `ruin-sim`).
 - Introspection reads them on every engine (Postgres `attgenerated` and `pg_attrdef`, MySQL
@@ -590,7 +590,7 @@ review of 2026-12-01: generated columns used to be refused (hardening, above).
 - Ordering: added after (dropped before) the columns its expression reads change; a type change of
   a column it reads replaces it around the change (Postgres refuses otherwise); MySQL, which
   refuses to rename a column a generated column reads, gets it dropped before the rename and
-  added back after. SQLite rebuilds copy only plain columns. `replaces` into or out of a
+  added back after. SQLite rebuilds copy only plain columns. A sync trigger into or out of a
   generated column is refused; Postgres refuses generated columns reading one another and keys
   or indexes on virtual columns.
 - `ruin dump` / `init --from-db` write them and plan clean (`ignore` entries for them are gone).

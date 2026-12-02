@@ -57,11 +57,12 @@ Refused by `validate`, before planning:
   columns, so the portable rule is "never");
 - an expression naming a column the table does not have (as far as it parses);
 - a `data` block row giving a value for a generated column (engines refuse inserts into one);
-- a lifecycle `replaces` (or table move) into a generated column, or out of one: its backfill
-  and sync triggers write the new column and read the old one (a Postgres `BEFORE` trigger sees a
-  generated column as NULL), and the reverse sync writes the old one, which engines refuse or
-  silently ignore. Checked in the schema files and against the database (an undeclared old
-  column). Change the expression, or turn the column plain, instead;
+- a sync trigger reading or writing a generated column: a lifecycle `replaces` or table move
+  into or out of one, or a `from` backfill with `sync`. The trigger would see the generated
+  column as NULL (engines compute it after `BEFORE` triggers run), and engines refuse or
+  silently ignore writes to one. Checked in the schema files and against the database (an
+  undeclared old column). A `backfill` without `sync` is a one-off `UPDATE` and may read one.
+  Otherwise change the expression, or turn the column plain, instead;
 - `virtual = true` on Postgres before 18 (by the dialect, naming the version);
 - on Postgres, a generated column reading another ("cannot use generated column"), and indexes,
   unique constraints and foreign keys on a virtual column (18 refuses them);
@@ -197,5 +198,8 @@ The `ignore` entries `dump` used to write for generated columns are gone; other 
 - Turning a virtual column plain without losing its values (add a plain column, copy, swap).
 - Turning a column generated without losing what it stored (a lifecycle "materialise" step).
 - Pre-checks of checks and foreign keys on a replaced generated column (checked when applied).
+- An expression ruin can't parse (MySQL's `a div 10`, say) skips the unique and NOT NULL
+  pre-checks of a replaced column: they are checked when applied, and on MySQL, whose DDL commits
+  statement by statement, a failure there leaves the column replaced without its unique.
 - ruin-sim edits that change an expression or turn a column plain.
 - Cross-table derivations: a generated column reads its own row only.
