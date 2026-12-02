@@ -286,18 +286,22 @@ backlog: reviewers had to infer which statements belonged together and what they
 
 Design: [`design/lock-safety.md`](design/lock-safety.md). Issue #31, from the design review of
 2026-12-01, which put these ahead of new engines: they were the "possible refinements" above.
-- **`lock_timeout` with retry** (Postgres): each transaction of a plan takes its declared table
-  locks first under `lock_timeout` (`--lock-timeout`, 2s), then runs without one; a statement
-  outside a transaction whose lock makes reads or writes wait runs under it. A wait longer than
-  that rolls back before anything is done, lets the queued queries through, and runs again after
-  1s, 2s, 4s... (`--lock-retries`, 5), then fails saying why. Concurrent builds, validations and
-  row batches wait as long as it takes: they queue nobody. The plan's lock note says so.
+- **`lock_timeout` with retry** (Postgres): every transaction of a plan runs under
+  `lock_timeout` (`--lock-timeout`, 2s), taking the locks of its statements from the first long
+  one under a blocking lock (a rewrite, a scan under `ACCESS EXCLUSIVE`) just before it, so a
+  retry never repeats it; a statement outside a transaction whose lock makes reads or writes
+  wait runs under it too. A wait longer than that rolls back, lets the queued queries through,
+  and runs again after 1s, 2s, 4s... (`--lock-retries`, 5), then fails saying why. Concurrent
+  builds, validations and row batches wait as long as it takes: they queue nobody. The plan's
+  lock note says so.
 - **NOT NULL without a scan under `ACCESS EXCLUSIVE`** (Postgres 12+): `tighten`, `replaces`
   contracts and any column made NOT NULL on its own add `CHECK (c IS NOT NULL) NOT VALID`
   (`<table>_<column>__ruin_not_null`), validate it outside the transaction, then `SET NOT NULL`
-  (no scan) and drop the check. NULLs fail the apply and drop the check. A plan that removes
-  anything (a view recreated later, a key re-added later) keeps the plain `SET NOT NULL` in its
-  transaction instead, as it keeps unique constraints and keys below.
+  (no scan) and drop the check. NULLs fail the apply and drop the check. A plan that takes
+  something away only for a while (a view recreated, a key re-added around a key change, a
+  replaced check or index, a rebuild) or runs a data step ahead of a constraint keeps the plain
+  `SET NOT NULL` in its transaction instead, as it keeps unique constraints and keys below; a
+  plain drop (a `replaces` contract's old column) doesn't count.
 - **Unique constraints and primary keys from `CREATE UNIQUE INDEX CONCURRENTLY`** + `ADD
   CONSTRAINT ... USING INDEX` on existing tables (the `concurrently` flag on `AddUnique` and
   `SetPrimaryKey`); a new key's index is built beside the old key and swapped in one transaction.
@@ -306,7 +310,7 @@ Design: [`design/lock-safety.md`](design/lock-safety.md). Issue #31, from the de
   against what the first left); SQLite's write lock while the apply changes the schema (data
   steps run after it, with foreign keys enforced). Under it,
   `state::apply` checks the database is still as planned, so a walk, a saved plan or a plan made
-  elsewhere is refused as stale rather than interleaved. Plans show the lock.
+  elsewhere is refused as stale rather than interleaved. `ruin apply` shows the lock.
 - Tested on the live suites (lock timeouts with a long reader, the apply lock with a second
   session, NULLs and duplicates, leftovers of stopped applies), `declared_locks_match_pg_locks`,
   and `ruin-sim` crash injection on Postgres 17.

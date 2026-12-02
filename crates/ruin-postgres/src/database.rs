@@ -216,26 +216,30 @@ impl PostgresDatabase {
     /// Runs `steps` once: in one transaction if they are transactional (then there may be any
     /// number), else the one step on its own.
     ///
-    /// A transaction first takes every table lock its statements declare (see
-    /// [`up_front_locks`]) under `lock_timeout`, then runs its statements with no timeout: a
-    /// timeout can only strike before anything has been done, so trying again never repeats a
-    /// long statement (a rewrite holding `ACCESS EXCLUSIVE` once per attempt). A step outside a
-    /// transaction runs under the timeout if its lock makes others wait (see
-    /// [`LockTimeout::bounds`]), else with none. The timeout is always set, so a role's or
-    /// database's own `lock_timeout` doesn't apply instead. What a step outside a transaction
-    /// changed is committed even when it fails (the batches a backfill finished), so its rows
-    /// count either way.
+    /// The whole transaction runs under `lock_timeout`. Just before its first statement that
+    /// holds others up (see [`LockTimeout::holds_up`]: a rewrite, scan or build under a lock that
+    /// blocks reads or writes) it takes the table locks of that statement and every one after it
+    /// (see [`up_front_locks`]): a timeout can then only strike before that statement, so trying
+    /// again never repeats it, while a scan that lets writes through (a NOT NULL verification)
+    /// still runs before the locks of what follows it are taken. A timeout after it means a lock
+    /// no statement declares: rare, and still bounded. A step outside a transaction runs under
+    /// the timeout if its lock makes others wait (see [`LockTimeout::bounds`]), else with none.
+    /// The timeout is always set, so a role's or database's own `lock_timeout` doesn't apply
+    /// instead. What a step outside a transaction changed is committed even when it fails (the
+    /// batches a backfill finished), so its rows count either way.
     fn run_unit(&mut self, steps: &[Step], report: &mut ExecReport) -> std::result::Result<(), StepError> {
         let ms = self.lock_timeout.timeout.as_millis();
         if steps[0].transactional {
             let mut tx = self.client.transaction().map_err(pg_err)?;
             tx.batch_execute(&format!("SET LOCAL lock_timeout = '{ms}ms'")).map_err(pg_err)?;
-            if let Some(sql) = up_front_locks(&self.dialect, steps) {
-                tx.batch_execute(&sql).map_err(|e| step_error(e, steps[0].node, &sql))?;
-                tx.batch_execute("SET LOCAL lock_timeout = 0").map_err(pg_err)?;
-            }
+            let ahead = steps.iter().position(LockTimeout::holds_up);
             let mut unit = ExecReport::default();
-            for step in steps {
+            for (i, step) in steps.iter().enumerate() {
+                if Some(i) == ahead
+                    && let Some(sql) = up_front_locks(&self.dialect, &steps[i..])
+                {
+                    tx.batch_execute(&sql).map_err(|e| step_error(e, step.node, &sql))?;
+                }
                 run_step(&mut tx, &self.dialect, step, &mut unit)?;
             }
             tx.commit().map_err(pg_err)?;

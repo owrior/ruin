@@ -91,5 +91,4 @@ Linked steps:
 Plan: 0 to add, 1 to change, 1 to replace, 6 to destroy.
 
 Locks held until their transaction commits:
-  #0-#3 share a transaction: ACCESS EXCLUSIVE on invites (from #1; reads and writes wait), ACCESS EXCLUSIVE on users (from #1; reads and writes wait) and ACCESS EXCLUSIVE on allowed (from #3; reads and writes wait) are held while #0 scans users
   #5-#9 share a transaction: ACCESS EXCLUSIVE on invites (from #9; reads and writes wait) is held while #7 scans users

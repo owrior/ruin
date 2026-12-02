@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
-assertion_line: 106
 expression: "$crate :: lifecycle_rename(& mut * db)"
 ---
 === off
@@ -90,7 +89,8 @@ UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "us
 #2 ~ alter column users.email_address  (after #1, #0)  [email_rename]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #3 - drop column users.email  (after #1, #0)  [email_rename]
       ! DATA LOSS: drops column users.email
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
@@ -98,11 +98,10 @@ UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "us
 Linked steps:
   lifecycle email_rename: migrate -> contract (#0, #1, #2, #3)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
+  alter column users.email_address (#2)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
 
 Plan: 0 to add, 1 to change, 2 to destroy.
-
-Locks held until their transaction commits:
-  #0-#3 share a transaction: ACCESS EXCLUSIVE on users (from #1; reads and writes wait) is held while #0 scans users
 
 -- #0
 -- (check: must return 0)
@@ -112,7 +111,15 @@ SELECT count(*) FROM "users" WHERE "email_address" IS NULL;
 ALTER TABLE "users" DROP CONSTRAINT "users_email_key";
 
 -- #2
+ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_email_address__ruin_not_null";
+ALTER TABLE "users" ADD CONSTRAINT "users_email_address__ruin_not_null" CHECK ("email_address" IS NOT NULL) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_email_address__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_email_address__ruin_not_null';
 ALTER TABLE "users" ALTER COLUMN "email_address" SET NOT NULL;
+ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null";
 
 -- #3
 ALTER TABLE "users" DROP COLUMN "email";

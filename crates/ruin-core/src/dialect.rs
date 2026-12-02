@@ -183,7 +183,7 @@ pub trait Dialect: SqlWriter {
     }
 
     /// How this engine keeps two applies to one database apart (see [`Database::lock_apply`]),
-    /// shown under every plan.
+    /// shown under the plan `ruin apply` runs.
     fn apply_lock(&self) -> Option<ApplyLock> {
         None
     }

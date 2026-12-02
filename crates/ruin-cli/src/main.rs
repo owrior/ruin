@@ -1613,9 +1613,6 @@ fn print_plan(plan: &Plan, dialect: &dyn Dialect) {
         {
             println!("Note: {note}\n");
         }
-        if let Some(lock) = dialect.apply_lock() {
-            println!("Apply lock: {lock}.\n");
-        }
         if verbose {
             println!(
                 "SQL ({} {}), with the locks each statement takes:\n",
@@ -2260,6 +2257,9 @@ impl Run<'_> {
         print_migrations(plan, &self.env_flag, source, last);
         print_steps(plan);
         print_plan(plan, db.dialect());
+        if let Some(lock) = db.dialect().apply_lock().filter(|_| !plan.is_empty()) {
+            println!("\nApply lock: {lock}.");
+        }
         print_feature_changes(plan);
         print_atomicity(db.dialect(), plan);
         let hazard = identity.other_checkout_hazard(plan);

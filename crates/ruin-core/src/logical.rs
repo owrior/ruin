@@ -498,28 +498,34 @@ impl LogicalOp {
         cols.into_iter().filter_map(enum_name).collect()
     }
 
-    /// Takes something away that the plan's transaction would otherwise put back, or lose,
-    /// atomically: a drop (of a view or key recreated later, or of data), a rebuild, an enum
-    /// recreated. A plan with one is not split for a step outside its transaction (a concurrent
-    /// build, a validation) that it could do without: committing the removal first would leave
-    /// it in place, recreated items missing or integrity unchecked meanwhile, and for good if
-    /// the later step fails.
-    pub fn removes_something(&self) -> bool {
-        matches!(
-            self,
-            LogicalOp::DropTable { .. }
-                | LogicalOp::DropColumn { .. }
-                | LogicalOp::DropIndex { .. }
-                | LogicalOp::DropForeignKey { .. }
-                | LogicalOp::DropUnique { .. }
-                | LogicalOp::DropCheck { .. }
-                | LogicalOp::DropEnum { .. }
-                | LogicalOp::RecreateEnum { .. }
-                | LogicalOp::DropView { .. }
-                | LogicalOp::DropVirtualTable { .. }
-                | LogicalOp::DropSync { .. }
-                | LogicalOp::RebuildTable { .. }
-        )
+    /// What this operation takes away for a while: the object a later operation of the same
+    /// plan puts back under the same name (a view recreated, a key re-added around a key change,
+    /// a check, unique constraint, index or sync trigger replaced), as (kind, table, name).
+    fn dropped(&self) -> Option<(&'static str, &str, String)> {
+        match self {
+            LogicalOp::DropView { view } => Some(("view", "", view.name.clone())),
+            LogicalOp::DropForeignKey { table, fk } => Some(("foreign key", table, fk.display_name(table))),
+            LogicalOp::DropCheck { table, check } => Some(("check", table, check.name.clone())),
+            LogicalOp::DropUnique { table, unique } => Some(("unique", table, unique.name.clone())),
+            LogicalOp::DropIndex { table, index, .. } => Some(("index", table, index.name.clone())),
+            LogicalOp::DropSync { sync } => Some(("sync", &sync.table, sync.name.clone())),
+            _ => None,
+        }
+    }
+
+    /// What this operation puts in place, in [`LogicalOp::dropped`]'s terms.
+    fn added(&self) -> Option<(&'static str, &str, String)> {
+        match self {
+            LogicalOp::CreateView { view } => Some(("view", "", view.name.clone())),
+            LogicalOp::AddForeignKey { table, fk, .. } => {
+                Some(("foreign key", table, fk.display_name(table)))
+            }
+            LogicalOp::AddCheck { table, check, .. } => Some(("check", table, check.name.clone())),
+            LogicalOp::AddUnique { table, unique, .. } => Some(("unique", table, unique.name.clone())),
+            LogicalOp::CreateIndex { table, index, .. } => Some(("index", table, index.name.clone())),
+            LogicalOp::CreateSync { sync } => Some(("sync", &sync.table, sync.name.clone())),
+            _ => None,
+        }
     }
 
     pub fn table_name(&self) -> &str {
@@ -1318,13 +1324,21 @@ fn pk_text(pk: &Option<PrimaryKey>) -> String {
 
 impl LogicalPlan {
     /// Whether nothing may be moved out of the plan's transactions that could stay in them (a
-    /// unique constraint's or key's concurrent build, NOT NULL's validation): the plan removes
-    /// something (see [`LogicalOp::removes_something`]), or a data step runs ahead of a
-    /// constraint, whose transaction must roll back what follows the step with the constraint.
+    /// unique constraint's or key's concurrent build, NOT NULL's validation): committing early
+    /// would leave something the plan only takes away for a while missing meanwhile, and for
+    /// good if the later step failed. That is: something dropped and put back under the same
+    /// name (a view recreated, a foreign key re-added around a key change, a replaced check,
+    /// unique constraint, index or sync trigger), a table rebuilt, an enum recreated, or a data
+    /// step run ahead of a constraint (what follows it must roll back with the constraint). A
+    /// plain drop is the end state: committing it early loses nothing.
     pub fn keeps_transactions_whole(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|n| n.op.removes_something() || matches!(n.op, LogicalOp::RunStep { before_ddl: true, .. }))
+        let added: Vec<_> = self.nodes.iter().filter_map(|n| n.op.added()).collect();
+        self.nodes.iter().any(|n| match &n.op {
+            LogicalOp::RebuildTable { .. }
+            | LogicalOp::RecreateEnum { .. }
+            | LogicalOp::RunStep { before_ddl: true, .. } => true,
+            op => op.dropped().is_some_and(|d| added.contains(&d)),
+        })
     }
 
     /// Keeps unique constraints and keys in the plan's transactions where

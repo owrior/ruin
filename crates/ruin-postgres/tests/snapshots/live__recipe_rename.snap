@@ -49,4 +49,4 @@ Linked steps:
 Plan: 0 to add, 1 to change, 1 to replace, 2 to destroy.
 
 Locks held until their transaction commits:
-  #0-#5 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) and ACCESS EXCLUSIVE on users (from #2; reads and writes wait) are held while #1 scans users and #3 scans users
+  #0-#5 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) is held while #1 scans users and #3 scans users

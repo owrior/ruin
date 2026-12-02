@@ -343,7 +343,8 @@ impl OptimizerRule for ConcurrentIndexes {
 }
 
 /// Unique constraints and primary keys stay in the plan's transaction (no concurrent build first)
-/// when the plan removes something (see [`LogicalOp::removes_something`]): a foreign key dropped
+/// when the plan takes something away for a while (see
+/// [`LogicalPlan::keeps_transactions_whole`]): a foreign key dropped
 /// around a key change, say, would otherwise be committed gone before the build, and stay gone if
 /// it failed. Runs after the rules that add such removals; the planner applies it again once
 /// data steps that run ahead of the schema changes are placed (see

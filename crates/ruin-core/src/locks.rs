@@ -184,6 +184,16 @@ impl LockTimeout {
     pub fn bounds(step: &Step) -> bool {
         step.locks.iter().any(|l| l.blocks != Blocks::Nothing && l.duration != Duration::Rows)
     }
+
+    /// Whether `step` makes others wait for longer than a moment (a rewrite, a scan or an index
+    /// build under a lock that blocks reads or writes). In a transaction the locks of it and of
+    /// every statement after it are taken just before it (see `Capabilities::locks_up_front`):
+    /// a timeout after it would run it again, multiplying the wait.
+    pub fn holds_up(step: &Step) -> bool {
+        step.locks
+            .iter()
+            .any(|l| l.blocks != Blocks::Nothing && l.duration.is_long() && l.duration != Duration::Rows)
+    }
 }
 
 /// The locks of one operation's statements, for a one-line-per-lock summary: one per lock mode
@@ -250,8 +260,9 @@ pub fn add_schema_locks(
 /// commits: in each run of statements sharing a transaction, the blocking locks earlier
 /// operations took stay held through later long ones (a scan, index build, rewrite or batch of
 /// rows), unless the long one takes as strong a lock on the same target itself. With
-/// `up_front` (apply takes a transaction's locks before its first statement) later operations'
-/// locks are held through earlier long ones too. One line per such transaction. Only for
+/// `up_front` (apply takes the locks of a transaction's statements from its first that holds
+/// others up, see [`LockTimeout::holds_up`], just before that one) later operations' locks are
+/// held through long ones from that point too. One line per such transaction. Only for
 /// engines whose DDL is transactional (`transactional_ddl`); elsewhere each statement commits
 /// on its own.
 pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool, up_front: bool) -> Vec<String> {
@@ -278,6 +289,9 @@ pub fn held_through(physical: &PhysicalPlan, transactional_ddl: bool, up_front: 
 }
 
 fn segment_line(segment: &[&Step], up_front: bool) -> Option<String> {
+    // Where locks are taken ahead (see `held_through`): from the first statement holding others up.
+    let ahead_from =
+        if up_front { segment.iter().find(|s| LockTimeout::holds_up(s)).map(|s| s.node) } else { None };
     // The longest thing each operation in the transaction does, in plan order.
     let mut long: Vec<(NodeId, &Lock)> = Vec::new();
     for step in segment {
@@ -305,7 +319,7 @@ fn segment_line(segment: &[&Step], up_front: bool) -> Option<String> {
     }
     // A long operation that locks the same target at least as strongly itself extends nothing.
     let extends = |node: NodeId, held: &Lock, taken: NodeId| {
-        (node > taken || (up_front && node != taken))
+        (node > taken || ahead_from.is_some_and(|k| taken > k && node >= k && node != taken))
             && !segment
                 .iter()
                 .filter(|s| s.node == node)
@@ -443,5 +457,19 @@ mod tests {
                     .to_string()
             ]
         );
+        // A scan that lets writes through (a NOT NULL verification) goes first, on its own:
+        // what comes after it is locked after it.
+        let plan = PhysicalPlan {
+            dialect: "postgres".into(),
+            steps: vec![
+                step(0, true, vec![Lock::table("p", "ACCESS SHARE", Blocks::Nothing, Duration::Scan)]),
+                step(
+                    1,
+                    true,
+                    vec![Lock::table("p", "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, Duration::Brief)],
+                ),
+            ],
+        };
+        assert!(held_through(&plan, true, true).is_empty());
     }
 }

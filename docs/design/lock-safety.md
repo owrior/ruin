@@ -17,25 +17,32 @@ but four things still let one apply stall a table or race another:
 
 ## 1. `lock_timeout` with retry (Postgres)
 
-Each transaction of a plan first takes every table lock its statements declare, in plan order,
-in one statement (`LOCK TABLE t IN <mode> MODE` for each table that exists when it starts:
-a renamed table under its old name; views are left to their statements, since locking a view
-locks what it reads), under `lock_timeout`; then `SET LOCAL lock_timeout = 0` and its
-statements run. A wait longer than the timeout fails with `55P03 lock_not_available` before
-anything has been done: the driver rolls back, which lets the queued queries through, pauses
-(1s, 2s, 4s, ... at most 30s), and runs the transaction again, up to the retry count. A first
-version bounded every statement instead; a review found that a transaction rewriting one table
-and then timing out on another rewrote the first once per attempt, holding `ACCESS EXCLUSIVE`
-on it each time. Giving up fails the apply with the server's message plus how many attempts were
-made and what to do (find the long transaction in `pg_stat_activity`, or raise the limits).
+Every transaction of a plan runs under `lock_timeout`. Just before its first statement that
+holds others up (`LockTimeout::holds_up`: a rewrite, scan or index build under a lock that
+blocks reads or writes) it takes, in one statement, the table locks of that statement and of
+every one after it (`LOCK TABLE t IN <mode> MODE` for each table that exists then: a renamed
+table under its old name; views are left to their statements, since locking a view locks what
+it reads). A wait longer than the timeout fails with `55P03 lock_not_available`; the driver
+rolls back, which lets the queued queries through, pauses (1s, 2s, 4s, ... at most 30s), and
+runs the transaction again, up to the retry count. Giving up fails the apply with the server's
+message plus how many attempts were made and what to do (find the long transaction in
+`pg_stat_activity`, or raise the limits).
+
+Two reviews shaped this. Bounding every statement as it came rewrote a table once per attempt
+when a later statement timed out (`ACCESS EXCLUSIVE` held through each rewrite). Taking every
+lock before the first statement instead held a `tighten` contract's `ACCESS EXCLUSIVE` through
+its NOT NULL verification scan, which lets writes through. Taking them just before the first
+statement that holds others up does neither: a scan that lets writes through still runs before
+the locks of what follows it, and a timeout can only strike before a long statement under a
+blocking lock. One after it means a lock no statement declares: rare, and still bounded.
 
 A statement outside a transaction runs under the timeout when its lock makes reads or writes
 wait for more than the rows it changes (`LockTimeout::bounds`), else with none. The timeout is
 always set (to 0 too), so a role's or database's own `lock_timeout` doesn't apply instead.
 
-*Cost:* a later statement's lock is now held through earlier statements of the same transaction
-too. Plans say so: with `Capabilities::locks_up_front`, "Locks held until their transaction
-commits" counts later operations' locks held through earlier long ones.
+*Cost:* a later statement's lock is held from the first statement that holds others up. Plans
+say so: with `Capabilities::locks_up_front`, "Locks held until their transaction commits" counts
+later operations' locks held through long statements from that point.
 
 - Defaults: `--lock-timeout 2s`, `--lock-retries 5` (`--lock-timeout 0` waits as long as it
   takes, as before). The flags are on `apply` and on the `feature` commands that apply.
@@ -80,14 +87,17 @@ ALTER TABLE t DROP CONSTRAINT t_c__ruin_not_null;                             --
 This is the existing `add_validated_separately` (checks and foreign keys on existing tables,
 see the enum value renames section of the roadmap) plus the last two statements, which share a
 transaction. It stays one `SET NOT NULL` (scan) in the plan's transaction before 12, when the
-type changes too, and when the plan removes anything (`LogicalOp::removes_something`: a drop of
-a view recreated later, a foreign key re-added later, a column or table, a rebuild): the
-validation runs outside the transaction, so it would commit the removal first, and a failed
-validation would leave a dropped view or key gone. The Postgres dialect lowers a plan knowing
-whether it removes anything (`Dialect::lower` overridden, `explain_lowering_in`). The same holds
-for a plan with a data step that runs ahead of a constraint (`before`): what follows the step
-must roll back with the constraint (`LogicalPlan::keeps_transactions_whole`, applied again by
-the planner once those steps are placed, since the optimizer runs before).
+type changes too, and when the plan keeps its transactions whole
+(`LogicalPlan::keeps_transactions_whole`): it takes something away only for a while (a view
+dropped and recreated, a foreign key dropped and re-added around a key change, a replaced check,
+unique constraint, index or sync trigger), rebuilds a table, recreates an enum, or runs a data
+step ahead of a constraint. The validation runs outside the transaction, so it would commit the
+removal first, and a failed validation would leave the view or key gone; what follows a data
+step ahead of a constraint must roll back with the constraint. A plain drop (the old column at a
+`replaces` contract) is the end state: committing it early loses nothing, so it doesn't count. The
+Postgres dialect lowers a plan knowing this (`Dialect::lower` overridden,
+`explain_lowering_in`); the planner applies the rule again once data steps that run ahead of a
+constraint are placed, since the optimizer runs before.
 
 - NULLs (pre-checks skipped, or written since): the validation drops the check again and the
   apply fails with "t.c holds NULLs, so it was not made NOT NULL". The check is gone; what ran
@@ -139,7 +149,7 @@ ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY USING INDEX t__ruin_pkey;  -- re
 ## 4. An apply lock on every engine
 
 `Database::lock_apply` / `unlock_apply` (reentrant: taken twice, released twice; closing the
-connection releases it), described by `Dialect::apply_lock` and shown under every plan:
+connection releases it), described by `Dialect::apply_lock` and shown under the plan `ruin apply` runs:
 
 | Engine | Lock | Held | Application |
 |---|---|---|---|
@@ -164,12 +174,12 @@ connection releases it), described by `Dialect::apply_lock` and shown under ever
   the lock is released, unit by unit as before: with foreign keys enforced and their actions
   (`ON DELETE CASCADE`) firing, application writes let in between, and progress kept through a
   crash. A first version held the lock through them; a review found cascades no longer fired.
-  Data steps that run ahead of a constraint (`before`, see [data-steps.md](data-steps.md)) are
-  part of the schema change, so they run under the lock with `foreign_keys` off: where it was
-  on, each unit counts foreign key violations before and after and fails if it added any.
-  `ON DELETE` actions don't fire there, so a delete one would follow fails rather than leaving
-  orphans.
-  *Gap:* a second apply planned after the first's schema change commits can take the lock while
+  Data steps that run ahead of a constraint (`before`, see [data-steps.md](data-steps.md)) run
+  between parts of the schema change: the lock is released around each (each part before it
+  has committed, checked for foreign key violations), so it too runs with foreign keys enforced
+  and their `ON DELETE` actions firing, and is taken again after it.
+  *Gap:* a second apply planned after the first's schema change commits (or while a step ahead of
+  a constraint runs) can take the lock while
   the first's data steps run; it is checked against the database as it then is (data step
   records included) like any other.
 - Waiting: Postgres and MySQL first try without waiting (`pg_try_advisory_lock`, `GET_LOCK(...,

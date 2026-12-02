@@ -100,7 +100,7 @@ Linked steps:
 Plan: 0 to add, 1 to change, 1 to replace, 3 to destroy.
 
 Locks held until their transaction commits:
-  #0-#6 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) and ACCESS EXCLUSIVE on users (from #2; reads and writes wait) are held while #1 scans users and #4 scans users
+  #0-#6 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) is held while #1 scans users and #4 scans users
 
 -- #0
 DROP VIEW "user_emails";

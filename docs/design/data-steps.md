@@ -128,7 +128,10 @@ the database recorded, and the step's record (`ruin_core::steps::status`):
   columns of the constraint, say), the checks guarding the plan and the steps it runs after
   stay ahead of the step; everything else in the plan moves after the operation, into one
   transaction with it where DDL is transactional (SQLite, Postgres), so a failing constraint
-  rolls the rest back too. What stays ahead commits first: the plan notes that it commits in
+  rolls the rest back too (on Postgres the constraint is then added in the transaction too,
+  not built concurrently, see [lock-safety.md](lock-safety.md)). On SQLite the apply's write
+  lock is released around the step, so it runs as any data step does, with foreign keys
+  enforced and their `ON DELETE` actions firing. What stays ahead commits first: the plan notes that it commits in
   parts there, and the step's line says so. Its SQL sees the tables as the plan has left them
   up to that point (a `sql` step mentioning a column the plan adds only later gets a note). This is the dedupe-then-unique case:
   one apply. The step commits on its own (a batched `set` batch by batch), so there is a short

@@ -350,19 +350,9 @@ impl Database for SqliteDatabase {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
     }
 
-    /// A data step run ahead of the schema changes runs under the apply lock, where
-    /// `foreign_keys` is off (see [`Database::lock_apply`]): where it was on, a unit that leaves
-    /// more foreign key violations than it found fails, as a statement breaking a key would
-    /// have. `ON DELETE` actions don't fire there, so a delete they would follow fails rather
-    /// than leaving orphans. Steps after the schema changes run outside the lock, as always.
     fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64> {
         self.conn.execute_batch(state::META_DDL).map_err(db_err)?;
-        let enforce = self.apply_locks > 0 && self.foreign_keys;
         let tx = self.conn.savepoint().map_err(db_err)?;
-        let violations = |tx: &rusqlite::Savepoint<'_>| -> Result<i64> {
-            tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).map_err(db_err)
-        };
-        let before = if enforce { violations(&tx)? } else { 0 };
         let fail = |sql: &str| {
             let sql = sql.to_string();
             move |e: rusqlite::Error| Error::Database(format!("{e}\n  while running: {sql}"))
@@ -376,18 +366,6 @@ impl Database for SqliteDatabase {
                 tx.total_changes() - before
             }
         };
-        if enforce {
-            let after = violations(&tx)?;
-            if after > before {
-                return Err(Error::Database(format!(
-                    "FOREIGN KEY constraint failed: the step's SQL leaves {} more foreign key violation(s) (it runs \
-                     ahead of the schema changes, under the apply lock, where SQLite's ON DELETE actions don't \
-                     fire); rolled back\n  while running: {}",
-                    after - before,
-                    unit.sql.unwrap_or_default()
-                )));
-            }
-        }
         if let Some((query, message)) = unit.check {
             let got: Option<Value> = tx.query_row(query, [], |r| r.get(0)).optional().map_err(fail(query))?;
             let got = got.and_then(value_text).unwrap_or_default();

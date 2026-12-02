@@ -119,3 +119,33 @@ fn data_steps_run_with_foreign_keys() {
     apply(&mut db, &with_step("retire", "DELETE FROM p WHERE id = 1")).unwrap();
     assert_eq!(db.query_scalar("SELECT group_concat(id) FROM c").unwrap().as_deref(), Some("2"));
 }
+
+/// A data step that runs ahead of a constraint (`before`) runs outside the write lock too:
+/// deleting the duplicates a new unique constraint needs cascades to their children.
+#[test]
+fn before_steps_run_with_foreign_keys() {
+    let file = temp_file("before");
+    let mut db = SqliteDatabase::open(&file.0).unwrap();
+    db.execute_script("PRAGMA foreign_keys = ON").unwrap();
+    let tables = |unique: &str| {
+        format!(
+            "table \"p\" {{\n  column \"id\" {{ type = int }}\n  column \"code\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{unique}\n}}\n\
+             table \"c\" {{\n  column \"id\" {{ type = int }}\n  column \"p_id\" {{ type = int }}\n  \
+             foreign_key \"c_p_fk\" {{\n    columns    = [column.p_id]\n    references = [table.p.column.id]\n    \
+             on_delete  = cascade\n  }}\n  primary_key {{ columns = [column.id] }}\n}}\n"
+        )
+    };
+    apply_converged(&mut db, &ruin_hcl::parse_str(&tables("")).unwrap(), &PlanOptions::default());
+    db.execute_script("INSERT INTO p VALUES (1, 'a'), (2, 'a'); INSERT INTO c VALUES (1, 1), (2, 2)")
+        .unwrap();
+    let desired = ruin_hcl::parse_str(&format!(
+        "{}step \"dedupe\" {{\n  sql    = \"DELETE FROM p WHERE id = 1\"\n  before = [unique.p_code_key]\n}}\n",
+        tables("\n  unique \"p_code_key\" {\n    columns = [column.code]\n  }")
+    ))
+    .unwrap();
+    let p = plan(&current_state(&mut db).unwrap(), &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    ruin_core::state::apply(&mut db, &p).unwrap();
+    assert_eq!(db.query_scalar("SELECT group_concat(id) FROM c").unwrap().as_deref(), Some("2"));
+    assert_eq!(db.query_scalar("PRAGMA foreign_keys").unwrap().as_deref(), Some("1"));
+}

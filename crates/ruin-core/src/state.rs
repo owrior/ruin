@@ -407,7 +407,7 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     // keeping what they finished through a crash.
     let whole = db.dialect().apply_lock().is_none_or(|l| l.whole_apply);
     db.lock_apply()?;
-    let mut result = verify_unchanged(db, plan).and_then(|()| apply_schema(db, plan));
+    let mut result = verify_unchanged(db, plan).and_then(|()| apply_schema(db, plan, whole));
     if whole {
         result = result.and_then(|report| apply_steps(db, plan, report));
     }
@@ -427,8 +427,13 @@ fn verify_unchanged(db: &mut dyn Database, plan: &Plan) -> Result<()> {
     plan.verify_against(&current)
 }
 
-/// The schema changes, with the data steps that run ahead of them, and what records them.
-fn apply_schema(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
+/// The schema changes, with the data steps that run ahead of them, and what records them. Where
+/// the apply lock isn't held for the whole apply (`whole`: SQLite, whose lock holds the
+/// application's writes, and whose `foreign_keys` is off while it is held, as table rebuilds
+/// need), it is released around each such step, so the step runs as any data step does: foreign
+/// keys enforced, their `ON DELETE` actions firing. The parts before it have committed (each
+/// checked for foreign key violations), as they do on every engine.
+fn apply_schema(db: &mut dyn Database, plan: &Plan, whole: bool) -> Result<ExecReport> {
     use crate::logical::LogicalOp;
     // The plan's statements, cut where a data step runs ahead of the schema changes (see
     // `steps`): each part is executed, then the step that follows it.
@@ -488,7 +493,14 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
                 report.steps.extend(done.steps);
             }
             if let Some(LogicalOp::RunStep { step, key, batch_size, .. }) = then {
-                report.steps.push(crate::steps::run(db, step, key, *batch_size)?);
+                if !whole {
+                    db.unlock_apply()?;
+                }
+                let ran = crate::steps::run(db, step, key, *batch_size);
+                if !whole {
+                    db.lock_apply()?;
+                }
+                report.steps.push(ran?);
             }
             Ok(())
         })();

@@ -52,9 +52,6 @@ Linked steps:
       added NOT VALID (new writes are checked at once), then the existing rows validated outside the plan's transaction without blocking writes; if some fail, it is dropped again and the apply fails
 
 Plan: 7 to add, 2 to change, 0 to destroy.
-
-Locks held until their transaction commits:
-  #0-#7 share a transaction: ACCESS EXCLUSIVE on orders (from #5; reads and writes wait) is held while #4 scans orders
 === migrate
 
 Plan: 0 to add, 0 to change, 0 to destroy.
@@ -67,7 +64,8 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 #2 ~ alter column orders.status_id  (after #1, #0)  [status_lookup]
       set not null
       ! may fail: orders.status_id: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on orders: reads and writes wait while it scans orders (time grows with the table)
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
 #3 - drop column orders.status  (after #1, #0)  [status_lookup]
       ! DATA LOSS: drops column orders.status
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
@@ -76,8 +74,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 Linked steps:
   lifecycle status_lookup: migrate -> contract (#0, #1, #2, #3, #4)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
+  alter column orders.status_id (#2)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
 
 Plan: 0 to add, 1 to change, 3 to destroy.
-
-Locks held until their transaction commits:
-  #0-#4 share a transaction: ACCESS EXCLUSIVE on orders (from #1; reads and writes wait) is held while #0 scans orders

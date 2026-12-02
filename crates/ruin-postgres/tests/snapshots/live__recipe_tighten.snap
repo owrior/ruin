@@ -25,6 +25,3 @@ Linked steps:
       NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
 
 Plan: 0 to add, 1 to change, 0 to destroy.
-
-Locks held until their transaction commits:
-  #0-#1 share a transaction: ACCESS EXCLUSIVE on posts (from #1; reads and writes wait) is held while #0 scans posts

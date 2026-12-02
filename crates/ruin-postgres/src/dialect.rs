@@ -1141,9 +1141,9 @@ impl Dialect for PostgresDialect {
         Some(
             "A lock that makes reads or writes wait first waits for the transactions already using the table, and \
              the table's other queries queue behind it meanwhile: a long transaction can stall a table even for a \
-             brief change. ruin apply takes each transaction's locks first, each wait bounded by lock_timeout \
-             (--lock-timeout, 2s by default); one that times out rolls back before anything is done, lets the queue \
-             through and is tried again after a pause (--lock-retries, 5 by default).",
+             brief change. ruin apply bounds each such wait with lock_timeout (--lock-timeout), taking a \
+             transaction's locks just before its first long statement under a blocking lock; a transaction that times \
+             out rolls back, lets the queue through and is tried again after a pause (--lock-retries).",
         )
     }
 
