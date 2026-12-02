@@ -425,6 +425,12 @@ configured stage against that record:
 - Allowed moves are staying put, one step forward, and the rollbacks below.
 - Skipping a stage is refused unless `--allow-skip` (or `--walk`, which applies each stage in
   turn) is given. Empty databases may skip, since there is nothing to migrate.
+- Moving a feature off → expand is refused when the schema can't reach contract for it (what
+  `ruin validate` checks, e.g. a view reading a column removed at contract with no
+  replacement): the migration would start with no way to finish. A feature already past off
+  gets a warning in the plan instead, so the fix can still be applied. Features that reach
+  contract only together (a view `until = b` reading a column `until = a`) get a warning about
+  the order instead.
 
 ### Rollbacks follow the sync mode
 
@@ -445,14 +451,17 @@ rollback loses nothing.
 
 - With `"forward"` or `"none"`, rows the new version writes from expand on exist only in the new
   structures, so even expand → off would lose them (the old column of those rows is NULL or
-  stale, and the rollback drops the new one). The refusal names the pairs; `--allow-skip` rolls
+  stale, and the rollback drops the new one). The refusal names the pairs; `--allow-backward` rolls
   back anyway.
 - With `"bidirectional"` the old structures stay current whichever version writes, so migrate is
   no different from expand: the old version can come back from either.
 - A feature with no pairs (`tighten`, a standalone `until`, new tables or columns with no source)
   may roll back from expand or migrate. What it drops is new data the old version never read,
   and dropping it is DATA LOSS, so the rollback needs `--allow-destructive=<feature>`.
-- Back from contract is always refused (the old structures are gone), unless `--allow-skip`.
+- Back from contract is always refused (the old structures are gone), unless `--allow-backward`.
+- `--allow-skip` lifts only `Skip`; `--allow-backward` lifts `LossyRollback` and `FromContract`;
+  nothing lifts `Requirement`. (`--allow-skip` used to lift rollbacks too; it still does, with a
+  deprecation warning.)
 - Data steps that ran are not undone by a rollback.
 - `ruin_core::lifecycle::refusals` says why each move is refused (`Skip`, `LossyRollback`,
   `FromContract`, `Requirement`), so the CLI can gate each kind with its own flag;
@@ -580,3 +589,9 @@ bidirectional sync the filled value is written back to the old column too.
 
 - Should reaching contract count as approval for that feature's own drops? For now the approval
   is explicit but can be scoped: `--allow-destructive=<feature>`.
+- `from` means three things: the stage binding (`from { feature = f.expand }`), the backfill
+  source inside it (`backfill = column.x`), and `ruin init --from-db`. They are documented apart
+  (SKILL.md, under the long form). A rename of the binding (`appears { feature = f }` or
+  `since = f`, the counterpart of `until = f`) would read better, but changes the most-used
+  lifecycle syntax; not done until there is a second reason to touch it, and then with the old
+  name kept and a deprecation warning, as for `rename_values`.

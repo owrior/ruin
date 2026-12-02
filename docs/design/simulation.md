@@ -84,7 +84,7 @@ checks, references to existing parents, now and then a bigint too big for an int
   the column moves to a new table keyed by the parent's `id`, `ON DELETE CASCADE`, or now and
   then into such a table an earlier split left, with rows of its own; forward sync on MySQL,
   which refuses two-way), `tighten`
-  (NOT NULL with a `fill`) or `rename_values` (an enum value), with a
+  (NOT NULL with a `fill`) or `replaces_values` (an enum value), with a
   `batch_size` now and then; `ruin_hcl::parse_str_with` resolves each stage, and planning
   follows the CLI (the one-step rule against the recorded stage, the backfills and NOT NULL
   verifications the move triggers). Moves are what `ruin feature advance` and `set` do (off
@@ -202,7 +202,7 @@ servers themselves aren't deterministic.
      database's. Deadlocks and lock timeouts are retried, and any other rejection of a valid write
      fails the run. A failure may need a few reruns of its seed. Next at this level: asserting the
      lock claims (writes the plan says can proceed don't block).
-2. Lifecycle features (**done** for `replaces`, table splits, `tighten` and `rename_values`;
+2. Lifecycle features (**done** for `replaces`, table splits, `tighten` and `replaces_values`;
    see Lifecycle round above; splits into an existing table and columns with defaults since
    #24/#27). Next: merges (a column moving back into the parent, the child going at contract),
    `replaces` with `using`, sync modes other than bidirectional, application writes at the

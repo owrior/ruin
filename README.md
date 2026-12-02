@@ -142,7 +142,7 @@ clean against it.
   writes. MySQL: single-statement check replacement, warnings that its DDL isn't transactional.
 
 See [`examples/`](examples) for runnable projects, including a column rename done both the long
-way and with the shorthand.
+way and with the shorthand, and a soft-delete rollout.
 
 ## Commands
 

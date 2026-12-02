@@ -88,6 +88,10 @@ table "invites" {
 fn finish_writes_out_carried_constraints_and_moved_foreign_keys() {
     let dir = project("finish-carried", &sqlite_toml("off"), CARRIED);
     ok(&dir, &["apply", "--auto-approve"]);
+    // The carried names are shown when they are created, at expand.
+    let out = ok(&dir, &["-F", "f=expand", "plan"]);
+    assert!(out.contains("users (f): unique users_email_key -> users_email_address_key"), "{out}");
+    assert!(out.contains("users (f): check email_has_at -> "), "{out}");
     for _ in 0..3 {
         ok(&dir, &["feature", "advance", "f", "--auto-approve", "--allow-destructive=f"]);
     }
@@ -170,6 +174,100 @@ table "t" {
     ok(&dir, &["-F", "f=contract", "apply", "--auto-approve"]);
     let out = ruin(&dir, &["-F", "f=migrate", "plan"]);
     assert!(stderr(&out).contains("cannot move backwards from contract to migrate"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("pass --allow-backward to force it"), "{}", stderr(&out));
+    // --allow-backward permits it; --allow-skip still does, with a deprecation warning.
+    let deprecated = "--allow-skip permitting a backward stage move is deprecated";
+    let out = ok(&dir, &["-F", "f=migrate", "plan", "--allow-backward"]);
+    assert!(!out.contains(deprecated), "{out}");
+    let out = ok(&dir, &["-F", "f=migrate", "plan", "--allow-skip"]);
+    assert!(out.contains(deprecated), "{out}");
+    // Once per apply.
+    let out = ok(&dir, &["-F", "f=migrate", "apply", "--auto-approve", "--allow-skip"]);
+    assert_eq!(out.matches(deprecated).count(), 1, "{out}");
+    // --allow-backward is not a forward skip.
+    ok(&dir, &["-F", "f=off", "apply", "--auto-approve"]);
+    let out = ruin(&dir, &["-F", "f=contract", "plan", "--allow-backward"]);
+    assert!(stderr(&out).contains("cannot move from off to contract"), "{}", stderr(&out));
+}
+
+#[test]
+fn features_that_cannot_reach_contract_are_not_expanded() {
+    let dir = project(
+        "unreachable-contract",
+        &sqlite_toml("off"),
+        r#"feature "f" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "old" {
+    type  = text
+    until = f
+  }
+  primary_key { columns = [column.id] }
+}
+view "v" { sql = "SELECT id, old FROM t" }
+"#,
+    );
+    ok(&dir, &["apply", "--auto-approve"]);
+    for args in [&["-F", "f=expand", "plan"][..], &["-F", "f=expand", "apply", "--auto-approve"]] {
+        let out = ruin(&dir, args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = stderr(&out);
+        assert!(err.contains("feature f cannot reach contract: "), "{err}");
+        assert!(err.contains("Expanding it would start a migration that can't finish"), "{err}");
+    }
+}
+
+#[test]
+fn features_past_off_that_cannot_reach_contract_get_a_warning() {
+    let schema = r#"feature "f" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "old" {
+    type  = text
+    until = f
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let dir = project("unreachable-contract-warn", &sqlite_toml("expand"), schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    // A view reading the column is added while f is at expand.
+    let broken = format!("{schema}view \"v\" {{ sql = \"SELECT id, old FROM t\" }}\n");
+    std::fs::write(dir.join("schema/s.hcl"), broken).unwrap();
+    let out = ok(&dir, &["plan"]);
+    assert!(
+        out.contains("Warning: feature f cannot reach contract until the schema is fixed: view v"),
+        "{out}"
+    );
+}
+
+#[test]
+fn features_that_reach_contract_only_in_order_are_not_refused() {
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n[env.dev.features]\na = \"off\"\nb = \"off\"\n";
+    let dir = project(
+        "contract-in-order",
+        toml,
+        r#"feature "a" { lifecycle = true }
+feature "b" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "old" {
+    type  = text
+    until = a
+  }
+  primary_key { columns = [column.id] }
+}
+view "v" {
+  sql   = "SELECT id, old FROM t"
+  until = b
+}
+"#,
+    );
+    ok(&dir, &["apply", "--auto-approve"]);
+    let out = ok(&dir, &["-F", "a=expand", "-F", "b=expand", "plan"]);
+    assert!(out.contains("Warning: feature a reaches contract only once b reach(es) contract too"), "{out}");
+    let out = ok(&dir, &["-F", "a=expand", "-F", "b=expand", "validate"]);
+    assert!(out.contains("Note: feature a reaches contract only once b"), "{out}");
 }
 
 #[test]
@@ -2035,12 +2133,18 @@ fn rollbacks_follow_the_sync_mode() {
     assert!(
         err.contains("rolling back from expand to off would lose writes: users.email -> users.email_address")
     );
-    assert!(err.contains("--allow-skip to roll back anyway"), "{err}");
+    assert!(err.contains("--allow-backward to roll back anyway"), "{err}");
     assert!(read(dir.join("ruin.toml")).contains("er = \"expand\""));
-    // Forced.
+    // --allow-skip still lifts it, with a deprecation warning.
     let out = ok(
         &dir,
-        &["feature", "set", "er", "off", "--auto-approve", "--allow-destructive=er", "--allow-skip"],
+        &["feature", "set", "er", "off", "--plan-only", "--allow-destructive=er", "--allow-skip"],
+    );
+    assert!(out.contains("--allow-skip permitting a backward stage move is deprecated"), "{out}");
+    // Forced, through `feature set`.
+    let out = ok(
+        &dir,
+        &["feature", "set", "er", "off", "--auto-approve", "--allow-destructive=er", "--allow-backward"],
     );
     assert!(out.contains("rolled back from expand"), "{out}");
 }
@@ -2242,4 +2346,17 @@ table "t" {
     ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
     ok(&dir, &["feature", "set", "g", "off", "--auto-approve", "--allow-destructive=g"]);
     ok(&dir, &["validate"]);
+}
+
+#[test]
+fn examples_are_valid_in_every_environment() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    for entry in std::fs::read_dir(&examples).unwrap() {
+        let dir = entry.unwrap().path();
+        let config = std::fs::read_to_string(dir.join("ruin.toml")).unwrap();
+        let envs = config.lines().filter_map(|l| l.strip_prefix("[env.")?.strip_suffix(']'));
+        for env in envs.filter(|e| !e.contains('.')) {
+            ok(&dir, &["validate", "-e", env]);
+        }
+    }
 }

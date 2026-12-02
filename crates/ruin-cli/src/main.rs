@@ -58,10 +58,13 @@ enum Command {
         /// Leave destructive changes out of the plan.
         #[arg(long)]
         non_destructive: bool,
-        /// Allow lifecycle features to move more than one stage at once, or to roll back where
-        /// their sync would lose the new app version's writes.
+        /// Allow lifecycle features to move forward more than one stage at once.
         #[arg(long)]
         allow_skip: bool,
+        /// Allow lifecycle features to roll back where their sync would lose the new app version's
+        /// writes, or from contract (which recreates the removed structures empty).
+        #[arg(long)]
+        allow_backward: bool,
         /// Move lifecycle features more than one stage behind through each stage in turn (the
         /// plan shows the first step). Implied for a disposable environment.
         #[arg(long, conflicts_with = "allow_skip")]
@@ -210,10 +213,13 @@ struct ApplyFlags {
     /// Apply only the non-destructive changes; defer the rest.
     #[arg(long)]
     apply_non_destructive: bool,
-    /// Allow lifecycle features to move more than one stage at once, or to roll back where
-    /// their sync would lose the new app version's writes.
+    /// Allow lifecycle features to move forward more than one stage at once.
     #[arg(long)]
     allow_skip: bool,
+    /// Allow lifecycle features to roll back where their sync would lose the new app version's
+    /// writes, or from contract (which recreates the removed structures empty).
+    #[arg(long)]
+    allow_backward: bool,
     /// Move lifecycle features more than one stage behind through each stage in turn, as
     /// successive applies would (each stage's backfills, data steps and checks, in order).
     /// Implied for a disposable environment.
@@ -746,6 +752,29 @@ fn print_warnings(loaded: &Loaded) {
     }
 }
 
+/// The constraints `replaces` carries to new columns, for features this plan moves past off (to
+/// expand, or further with a skip), where they are created: their names (derived from the old ones, hashed when too long) are
+/// otherwise first seen at `ruin feature finish`, which writes them into the files.
+fn print_carried(loaded: &Loaded, recorded: &lifecycle::Stages) {
+    let entering = |f: &str| {
+        loaded.stages.get(f).is_some_and(|s| *s > Stage::Off)
+            && recorded.get(f).copied().unwrap_or(Stage::Off) == Stage::Off
+    };
+    let lines: Vec<String> = loaded
+        .carried
+        .iter()
+        .filter(|c| entering(&c.feature))
+        .map(|c| format!("  {} ({}): {} {} -> {}", c.table, c.feature, c.kind, c.source, c.name))
+        .collect();
+    if !lines.is_empty() {
+        println!(
+            "Constraints carried to the new columns (created at expand; `ruin feature finish` writes them \
+             into the files under these names):\n{}\n",
+            lines.join("\n")
+        );
+    }
+}
+
 /// Data steps that this plan does not run, and why: waiting for their stage, a gate, skipped, or
 /// changed after they ran (a warning: they never run again). Steps that run are in the plan.
 fn print_steps(plan: &Plan) {
@@ -992,6 +1021,104 @@ fn print_divergence(plan: &Plan, steps: &[lifecycle::Stages], recorded: &lifecyc
     println!("To match these files: {fix}");
 }
 
+/// Refuses to expand a lifecycle feature whose schema can't reach contract (what `ruin validate`
+/// checks): the migration would start and have no way to finish. A feature already past off
+/// gets a warning instead, so the fix can still be planned.
+fn check_reaches_contract(cli: &Cli, recorded: &lifecycle::Stages, desired: &Loaded) -> Result<()> {
+    for (feature, &to) in &desired.stages {
+        if to == Stage::Off || to == Stage::Contract {
+            continue;
+        }
+        match contract_reach(cli, feature, desired)? {
+            ContractReach::Alone => {}
+            ContractReach::WithOthers(others) => println!(
+                "Warning: feature {feature} reaches contract only once {} reach(es) contract too: contract \
+                 them first, or together.\n",
+                others.join(", ")
+            ),
+            ContractReach::Never(e) if recorded.get(feature).copied().unwrap_or(Stage::Off) == Stage::Off => {
+                bail!(
+                    "feature {feature} cannot reach contract: {e}\nExpanding it would start a migration that \
+                     can't finish; fix the schema first (`ruin validate` checks every lifecycle feature)."
+                );
+            }
+            ContractReach::Never(e) => {
+                println!("Warning: feature {feature} cannot reach contract until the schema is fixed: {e}\n")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a lifecycle feature's schema loads at contract.
+enum ContractReach {
+    /// On its own, the other features at their configured stages.
+    Alone,
+    /// Only with these other features (every one short of contract) at contract too: a view
+    /// `until` one of them reading a column `until` this one, say.
+    WithOthers(Vec<String>),
+    /// Not even then; the error at contract on its own.
+    Never(anyhow::Error),
+}
+
+/// Loads the schema with `feature` at contract, with the features it requires (transitively),
+/// which must be there first; the other features keep their configured stages (ruin.toml,
+/// ruin.local.toml or `-F`). Then with every lifecycle feature short of contract at contract too.
+fn contract_reach(cli: &Cli, feature: &str, desired: &Loaded) -> Result<ContractReach> {
+    let mut alone = lifecycle::Stages::new();
+    let mut todo = vec![feature.to_string()];
+    while let Some(f) = todo.pop() {
+        if alone.insert(f.clone(), Stage::Contract).is_none() {
+            todo.extend(desired.requires.get(&f).into_iter().flatten().map(|(o, _)| o.clone()));
+        }
+    }
+    let Err(e) = cli.desired_at(&alone) else { return Ok(ContractReach::Alone) };
+    let others: Vec<String> = desired
+        .stages
+        .iter()
+        .filter(|(f, s)| !alone.contains_key(*f) && **s < Stage::Contract)
+        .map(|(f, _)| f.clone())
+        .collect();
+    if others.is_empty() {
+        return Ok(ContractReach::Never(e));
+    }
+    let mut all = alone;
+    all.extend(others.iter().map(|f| (f.clone(), Stage::Contract)));
+    Ok(match cli.desired_at(&all) {
+        Ok(_) => ContractReach::WithOthers(others),
+        Err(_) => ContractReach::Never(e),
+    })
+}
+
+/// `--allow-skip` and `--allow-backward` as given.
+#[derive(Clone, Copy, Default)]
+struct StageMoves {
+    /// Lifts [`lifecycle::Refusal::Skip`]: forward more than one stage.
+    skip: bool,
+    /// Lifts [`lifecycle::Refusal::LossyRollback`] and [`lifecycle::Refusal::FromContract`].
+    backward: bool,
+}
+
+impl StageMoves {
+    /// The overrides for `transitions`. `--allow-skip` used to lift backward refusals too; it
+    /// still does, with a deprecation warning, when one of them is what it lifts. A
+    /// `requires` refusal is never lifted.
+    fn overrides(self, recorded: &lifecycle::Stages, desired: &Loaded) -> lifecycle::Overrides {
+        use lifecycle::Refusal;
+        let backward_refused = lifecycle::refusals(recorded, &desired.stages, &desired.pairs, &desired.requires)
+            .iter()
+            .any(|r| matches!(r.kind, Refusal::LossyRollback | Refusal::FromContract));
+        let deprecated = backward_refused && self.skip && !self.backward;
+        if deprecated {
+            println!(
+                "Warning: --allow-skip permitting a backward stage move is deprecated; pass --allow-backward \
+                 instead.\n"
+            );
+        }
+        lifecycle::Overrides { skip: self.skip, backward: self.backward || deprecated }
+    }
+}
+
 /// Planning inputs for lifecycle features: enforces the one-step rule against the stages the
 /// database recorded, and picks the backfills the transitions trigger.
 fn plan_options(
@@ -999,16 +1126,18 @@ fn plan_options(
     current: &Schema,
     desired: &Loaded,
     defer_destructive: bool,
-    allow_skip: bool,
+    moves: StageMoves,
 ) -> Result<PlanOptions> {
     let recorded = state::read_feature_stages(db)?;
+    let empty = current.tables.is_empty();
+    let overrides = if empty { lifecycle::Overrides::default() } else { moves.overrides(&recorded, desired) };
     let transitions = lifecycle::transitions(
         &recorded,
         &desired.stages,
         &desired.pairs,
         &desired.requires,
-        current.tables.is_empty(),
-        allow_skip,
+        empty,
+        overrides,
     )?;
     let backfills = lifecycle::due_backfills(&transitions, &desired.backfills).into_iter().cloned().collect();
     let verifications = lifecycle::due_verifications(&transitions, &desired.schema, &desired.bindings);
@@ -1291,6 +1420,18 @@ fn check_identity(
 
 /// What `ruin dump` left out of the schema and put in its `ignore` block, on stderr.
 fn print_unmanaged(schema: &Schema) {
+    let owned: Vec<String> = schema
+        .extension_objects
+        .iter()
+        .map(|o| format!("  - {} {} (extension {})", o.kind, o.name, o.extension))
+        .collect();
+    if !owned.is_empty() {
+        eprintln!(
+            "ruin dump: {} object(s) owned by extensions are left out (the extension manages them):\n{}",
+            owned.len(),
+            owned.join("\n")
+        );
+    }
     let refused: Vec<String> =
         schema.unmanaged.iter().filter(|u| u.refused).map(|u| format!("  - {u}")).collect();
     if refused.is_empty() {
@@ -1464,6 +1605,7 @@ fn main() -> Result<()> {
             out,
             non_destructive,
             allow_skip,
+            allow_backward,
             walk,
             detailed_exitcode,
             allow_empty_schema,
@@ -1477,6 +1619,7 @@ fn main() -> Result<()> {
             let identity = check_identity(&cli, db.as_mut(), &current, *reclaim, "plan")?;
             guard_empty_schema(&cli, &desired.schema, &current, *allow_empty_schema)?;
             let recorded = state::read_feature_stages(db.as_mut())?;
+            check_reaches_contract(&cli, &recorded, &desired)?;
             let steps = walk_steps(&recorded, &desired, &current, *allow_skip, *walk || disposable.is_some());
             let first = match steps.first() {
                 Some(stages) if steps.len() > 1 => {
@@ -1498,7 +1641,8 @@ fn main() -> Result<()> {
                 }
                 _ => desired,
             };
-            let options = plan_options(db.as_mut(), &current, &first, *non_destructive, *allow_skip)?;
+            let moves = StageMoves { skip: *allow_skip, backward: *allow_backward };
+            let options = plan_options(db.as_mut(), &current, &first, *non_destructive, moves)?;
             let mut plan = ruin_core::plan(&current, &first.schema, db.dialect(), &options)?;
             plan.identity = identity.plan_identity();
             if let Some(note) = missing {
@@ -1506,6 +1650,7 @@ fn main() -> Result<()> {
             }
             print_features(&first.features);
             print_warnings(&first);
+            print_carried(&first, &recorded);
             for note in ruin_core::enum_renames::applied_hints(&current, &first.schema, db.dialect()) {
                 println!("Note: {note}\n");
             }
@@ -1707,22 +1852,17 @@ fn main() -> Result<()> {
                 bail!("features out of order in {}:\n  - {}", cli.env_name(), unmet.join("\n  - "));
             }
             // Every lifecycle feature must be able to reach contract (e.g. views switchable).
+            // Some features only reach contract together (or in order); that is reported, not refused.
             for (feature, value) in &desired.features {
                 if matches!(value, FeatureValue::Stage(s) if *s < Stage::Contract) {
-                    let mut overrides = cli.feature_overrides()?;
-                    // With the features it requires there too.
-                    let mut todo = vec![feature.clone()];
-                    let mut seen = std::collections::BTreeSet::new();
-                    while let Some(f) = todo.pop() {
-                        if seen.insert(f.clone()) {
-                            todo.extend(
-                                desired.requires.get(&f).into_iter().flatten().map(|(o, _)| o.clone()),
-                            );
-                            overrides.insert(f, Stage::Contract.to_string());
-                        }
-                    }
-                    if let Err(e) = ruin_hcl::load(&cli.schema_path()?, &overrides) {
-                        bail!("feature {feature} cannot reach contract: {e}");
+                    match contract_reach(&cli, feature, &desired)? {
+                        ContractReach::Alone => {}
+                        ContractReach::WithOthers(others) => println!(
+                            "Note: feature {feature} reaches contract only once {} reach(es) contract too: \
+                             contract them first, or together.",
+                            others.join(", ")
+                        ),
+                        ContractReach::Never(e) => bail!("feature {feature} cannot reach contract: {e}"),
                     }
                 }
             }
@@ -1896,6 +2036,7 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     let desired = cli.desired()?;
     guard_empty_schema(cli, &desired.schema, &current, flags.allow_empty_schema)?;
     let recorded = state::read_feature_stages(db.as_mut())?;
+    check_reaches_contract(cli, &recorded, &desired)?;
     let steps =
         walk_steps(&recorded, &desired, &current, flags.allow_skip, flags.walk || disposable.is_some());
     let walking = Walk::new(&steps, &recorded, disposable.as_deref());
@@ -1923,8 +2064,9 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         if let Some(w) = &walking {
             w.print_header(i);
         }
-        let options =
-            plan_options(db.as_mut(), &current, &step, flags.apply_non_destructive, flags.allow_skip)?;
+        let moves = StageMoves { skip: flags.allow_skip, backward: flags.allow_backward };
+        let options = plan_options(db.as_mut(), &current, &step, flags.apply_non_destructive, moves)?;
+        print_carried(&step, &options.recorded_stages);
         let mut plan = ruin_core::plan(&current, &step.schema, db.dialect(), &options)?;
         plan.identity = identity.plan_identity();
         let source = |f: &str| walk_source(cli, walking.as_ref(), i, f);

@@ -268,9 +268,11 @@ fn clean(
         report.made_permanent.push(path.to_string());
     }
     // An enum's lifecycle rename: `values` already lists the new names.
-    if shorthand_binds(body, "rename_values", feature) {
-        body.remove_blocks("rename_values");
-        report.made_permanent.push(path.to_string());
+    for block in [crate::LIFECYCLE_VALUE_RENAME, crate::DEPRECATED_VALUE_RENAME] {
+        if shorthand_binds(body, block, feature) {
+            body.remove_blocks(block);
+            report.made_permanent.push(path.to_string());
+        }
     }
 
     let mut remove = Vec::new();
@@ -755,7 +757,7 @@ table "users" {
 # Account states.
 enum "account_status" {
   values = ["pending", "enabled", "closed"]
-  rename_values {
+  replaces_values {
     feature = status_rename
     values  = { active = "enabled" }
   }
@@ -763,6 +765,10 @@ enum "account_status" {
 "#;
         let (out, report) = finish_feature(src, "status_rename", &FinishInputs::default()).unwrap();
         assert_eq!(report.made_permanent, ["enum account_status"]);
+        assert!(!out.contains("replaces_values") && !out.contains("feature"), "{out}");
+        // The deprecated name is finished the same way.
+        let old_name = src.replace("replaces_values {", "rename_values {");
+        let (out, _) = finish_feature(&old_name, "status_rename", &FinishInputs::default()).unwrap();
         assert!(!out.contains("rename_values") && !out.contains("feature"), "{out}");
         assert!(out.contains("# Account states.\nenum \"account_status\""), "{out}");
         let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));

@@ -11,7 +11,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (enum_value_renamed))"
 #2 ~ rewrite values of accounts.status  (after #1)
       "active" -> "enabled"
       ! writes data: rewrites rows of accounts.status from "active" to "enabled", 1000 rows per batch
-      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (rename_values { feature = ... } lets old and new versions run side by side)
+      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (replaces_values { feature = ... } lets old and new versions run side by side)
       lock: row locks on accounts: writes to those rows wait while it changes rows of accounts; one batch at a time, each committed on its own
 #3 ± replace check accounts_status_enum_825f0867 on accounts  (after #2, #0)
       `status` IN ('pending', 'active', 'closed', 'enabled') -> `status` IN ('pending', 'enabled', 'closed')

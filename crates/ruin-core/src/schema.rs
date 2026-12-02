@@ -71,6 +71,42 @@ pub struct Schema {
     /// [`crate::enum_renames`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub value_renames_started: Vec<StartedValueRename>,
+    /// Current state: tables, views and types an extension owns (Postgres), which introspection
+    /// skips: they are the extension's, not the schema's. Schema files may not declare them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_objects: Vec<ExtensionObject>,
+}
+
+/// An object created by an extension (`CREATE EXTENSION`), in the managed schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionObject {
+    /// `table`, `view`, `materialized view` or `type`.
+    pub kind: String,
+    pub name: String,
+    pub extension: String,
+}
+
+impl Schema {
+    /// Extension-owned objects the schema files (`self`, the desired state) declare, as errors:
+    /// planning would try to create, change or drop what the extension manages.
+    pub fn declared_extension_objects(&self, current: &Schema) -> Vec<String> {
+        current
+            .extension_objects
+            .iter()
+            .filter(|o| match o.kind.as_str() {
+                "table" => self.tables.contains_key(&o.name),
+                "view" | "materialized view" => self.views.contains_key(&o.name),
+                _ => self.enums.contains_key(&o.name),
+            })
+            .map(|o| {
+                format!(
+                    "{} {} is owned by extension {}; remove it from the schema files (ruin leaves an \
+                     extension's objects to the extension)",
+                    o.kind, o.name, o.extension
+                )
+            })
+            .collect()
+    }
 }
 
 /// A one-shot rename of an enum column's value, recorded before the apply that runs it and
@@ -294,7 +330,7 @@ pub struct Enum {
     pub name: String,
     pub values: Vec<String>,
     /// Renamed values (desired state only, like `renamed_from`): `renamed_values` (one-shot) or
-    /// `rename_values { feature = ... }` (a lifecycle change). See [`crate::enum_renames`].
+    /// `replaces_values { feature = ... }` (a lifecycle change). See [`crate::enum_renames`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renamed_values: Vec<ValueRename>,
 }

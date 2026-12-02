@@ -287,6 +287,7 @@ fn resolve(
     parser.warn_differing_defaults();
     parser.carry_constraints();
     parser.inherit_lifecycle();
+    parser.check_primary_key_lifecycle()?;
     parser.switch_views()?;
     parser.enum_rename_columns();
     parser.check_disabled_references()?;
@@ -722,8 +723,15 @@ impl Parser<'_> {
                 if table.primary_key.is_some() {
                     return Err(invalid(format!("{ctx}: more than one primary_key")));
                 }
-                check_attrs(&child.body, &ctx, &["columns"])?;
-                table.primary_key = Some(PrimaryKey { columns: column_list(&child.body, &ctx)? });
+                let pctx = format!("{ctx}, primary_key");
+                check_attrs(&child.body, &pctx, &["columns"])?;
+                if let Some(nested) = child.body.blocks().next() {
+                    return Err(invalid(format!(
+                        "{pctx}: unexpected block `{}`",
+                        nested.identifier.as_str()
+                    )));
+                }
+                table.primary_key = Some(PrimaryKey { columns: column_list(&child.body, &pctx)? });
                 continue;
             }
             if kind == "dialect" {
@@ -1702,20 +1710,22 @@ impl Parser<'_> {
     fn enumeration(&mut self, block: &Block, file: &str) -> Result<()> {
         let name = label(block)?;
         let ctx = format!("enum {name}");
-        if attr(&block.body, "rename_values").is_some() {
+        if let Some(key) =
+            ["replaces_values", "rename_values"].into_iter().find(|k| attr(&block.body, k).is_some())
+        {
             return Err(invalid(format!(
-                "{ctx}: `rename_values` is a block (a lifecycle rename): rename_values {{ feature = <f>, values = \
+                "{ctx}: `{key}` is a block (a lifecycle rename): replaces_values {{ feature = <f>, values = \
                  {{ old = \"new\" }} }}. For a one-shot rename, use the attribute renamed_values = {{ old = \"new\" }}"
             )));
         }
         check_attrs(&block.body, &ctx, &["values", "enabled", "from", "until", "renamed_values"])?;
-        if let Some(nested) =
-            block.body.blocks().find(|b| !["from", "rename_values"].contains(&b.identifier.as_str()))
-        {
+        if let Some(nested) = block.body.blocks().find(|b| {
+            !["from", LIFECYCLE_VALUE_RENAME, DEPRECATED_VALUE_RENAME].contains(&b.identifier.as_str())
+        }) {
             return Err(invalid(match nested.identifier.as_str() {
                 "renamed_values" => format!(
                     "{ctx}: `renamed_values` is an attribute (a one-shot rename): renamed_values = {{ old = \"new\" }}. \
-                     For a rename old and new app versions run through, use rename_values {{ feature = <f>, \
+                     For a rename old and new app versions run through, use replaces_values {{ feature = <f>, \
                      values = {{ old = \"new\" }} }}"
                 ),
                 other => format!("{ctx}: unexpected block `{other}`"),
@@ -1723,7 +1733,7 @@ impl Parser<'_> {
         }
         let presence = self.features.presence(&block.body, &ctx, None)?;
         self.bind(&presence, Element::Enum { name: name.clone() });
-        let renames = enum_renames(&block.body, &ctx, self.features)?;
+        let renames = enum_renames(&block.body, &ctx, self.features, &mut self.warnings)?;
         for r in &renames {
             if let Some(feature) = &r.feature {
                 self.pairs.push(Pair {
@@ -1759,7 +1769,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// For enums with `rename_values` (a lifecycle rename), what the stage needs of the columns
+    /// For enums with `replaces_values` (a lifecycle rename), what the stage needs of the columns
     /// using them: until contract, a default naming a new value names the old one (app versions
     /// that know only the old value may insert relying on it); at migrate, a trigger on each
     /// column turns writes of an old value into the new one (see `ruin_core::enum_renames`).
@@ -1995,6 +2005,51 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// A primary key naming a column absent at this stage would surface as a bare "unknown
+    /// column" from validation; say which lifecycle feature removes it, and why.
+    fn check_primary_key_lifecycle(&self) -> Result<()> {
+        let mut problems = Vec::new();
+        for table in self.schema.tables.values() {
+            let t = &table.name;
+            for col in table.primary_key.iter().flat_map(|pk| &pk.columns) {
+                let key = format!("{t}.{col}");
+                if !self.lifecycle_absent.contains(&key) {
+                    continue;
+                }
+                let stage_of = |f: &str| self.features.stage(f).unwrap_or(Stage::Off);
+                let why = if let Some(r) = self.replacements.iter().find(|r| r.table == *t && r.new == *col) {
+                    format!(
+                        "it `replaces` `{}`, so it only exists from {}'s expand stage (now {})",
+                        r.old,
+                        r.feature,
+                        stage_of(&r.feature)
+                    )
+                } else if let Some(r) = self.replacements.iter().find(|r| r.table == *t && r.old == *col) {
+                    format!(
+                        "`{}` `replaces` it, so it is dropped at {}'s contract stage (now {})",
+                        r.new,
+                        r.feature,
+                        stage_of(&r.feature)
+                    )
+                } else {
+                    let features: Vec<String> = self
+                        .column_features
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .map(|f| format!("{f} (now {})", stage_of(f)))
+                        .collect();
+                    format!("its `from` / `until` leaves it out at this stage of {}", features.join(", "))
+                };
+                problems.push(format!(
+                    "table {t}, primary_key: column `{col}` does not exist at this stage: {why}. A primary key \
+                     cannot follow a column's lifecycle; name columns that exist at every stage"
+                ));
+            }
+        }
+        if problems.is_empty() { Ok(()) } else { Err(invalid(problems.join("\n"))) }
+    }
+
     fn check_disabled_references(&self) -> Result<()> {
         let mut problems = BTreeSet::new();
         let mut check = |owner: &str, what: &str, key: String| {
@@ -2084,14 +2139,45 @@ fn pair_sync(sync: Option<SyncMode>) -> PairSync {
     }
 }
 
-/// An enum's renamed values: `renamed_values = { old = "new" }` (one-shot), or
-/// `rename_values { feature = f, values = { old = "new" }, batch_size = n }` (a lifecycle
-/// change). Old values are object keys, bare or quoted.
-fn enum_renames(body: &Body, ctx: &str, features: &Features) -> Result<Vec<ValueRename>> {
-    let block = body.blocks().find(|b| b.identifier.as_str() == "rename_values");
+/// The block naming an enum's lifecycle value renames, as `replaces` names a column's.
+pub(crate) const LIFECYCLE_VALUE_RENAME: &str = "replaces_values";
+/// Its former name, one letter from the one-shot `renamed_values`: still read, with a warning.
+pub(crate) const DEPRECATED_VALUE_RENAME: &str = "rename_values";
+
+/// An enum's renamed values: `renamed_values = { old = "new" }` (one-shot, like `renamed_from`),
+/// or `replaces_values { feature = f, values = { old = "new" }, batch_size = n }` (a lifecycle
+/// change, like `replaces`; formerly `rename_values`). Old values are object keys, bare or quoted.
+fn enum_renames(
+    body: &Body,
+    ctx: &str,
+    features: &Features,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ValueRename>> {
+    let blocks: Vec<&Block> = body
+        .blocks()
+        .filter(|b| [LIFECYCLE_VALUE_RENAME, DEPRECATED_VALUE_RENAME].contains(&b.identifier.as_str()))
+        .collect();
+    if blocks.len() > 1 {
+        let names: BTreeSet<&str> = blocks.iter().map(|b| b.identifier.as_str()).collect();
+        return Err(invalid(if names.len() > 1 {
+            format!(
+                "{ctx}: `{DEPRECATED_VALUE_RENAME}` is the deprecated name of `{LIFECYCLE_VALUE_RENAME}`; keep \
+                 one block, named `{LIFECYCLE_VALUE_RENAME}`, listing every renamed value"
+            )
+        } else {
+            format!("{ctx}: more than one `{}` block", blocks[0].identifier.as_str())
+        }));
+    }
+    let block = blocks.first().copied();
+    if block.is_some_and(|b| b.identifier.as_str() == DEPRECATED_VALUE_RENAME) {
+        warnings.push(format!(
+            "{ctx}: `{DEPRECATED_VALUE_RENAME}` is deprecated; rename the block to `{LIFECYCLE_VALUE_RENAME}` \
+             (same contents), which reads apart from the one-shot `renamed_values`"
+        ));
+    }
     match (attr(body, "renamed_values"), block) {
         (Some(_), Some(_)) => Err(invalid(format!(
-            "{ctx}: use either `renamed_values` (one-shot) or `rename_values {{ feature = ... }}` (a lifecycle \
+            "{ctx}: use either `renamed_values` (one-shot) or `replaces_values {{ feature = ... }}` (a lifecycle \
              change), not both"
         ))),
         (Some(expr), None) => Ok(value_map(expr, &format!("{ctx}, renamed_values"))?
@@ -2099,7 +2185,7 @@ fn enum_renames(body: &Body, ctx: &str, features: &Features) -> Result<Vec<Value
             .map(|(from, to)| ValueRename { from, to, feature: None, batch_size: None })
             .collect()),
         (None, Some(block)) => {
-            let bctx = format!("{ctx}, rename_values");
+            let bctx = format!("{ctx}, {}", block.identifier.as_str());
             check_attrs(&block.body, &bctx, &["feature", "values", "batch_size"])?;
             if let Some(nested) = block.body.blocks().next() {
                 return Err(invalid(format!("{bctx}: unexpected block `{}`", nested.identifier.as_str())));
@@ -3311,6 +3397,12 @@ view "user_posts" {
         assert!(err.to_string().contains("unknown attribute `tpye`"), "{err}");
         let err = parse_str("table \"t\" {\n  column \"a\" { type = intt }\n}").unwrap_err();
         assert!(err.to_string().contains("unknown type `intt`"), "{err}");
+        // An attribute inside a nested block names that block, not just the table.
+        let err = parse_str(
+            "table \"t\" {\n  column \"id\" { type = int }\n  primary_key {\n    columns = [column.id]\n    until = f\n  }\n}",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("table t, primary_key: unknown attribute `until`"), "{err}");
     }
 
     const FLAGGED: &str = r#"
@@ -3624,6 +3716,25 @@ table "users" {
             .replace("backfill = column.email", "backfill = sql(\"lower(email)\")");
         let err = parse_str_with(&src, &flags(&[("email_rename", "contract")])).unwrap_err().to_string();
         assert!(err.contains("view user_emails: reads users.email"), "{err}");
+    }
+
+    #[test]
+    fn primary_key_on_a_replacing_column_names_the_lifecycle() {
+        let src = REPLACES.replace("columns = [column.id]", "columns = [column.email_address]");
+        let err = parse_str_with(&src, &flags(&[("email_rename", "off")])).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "table users, primary_key: column `email_address` does not exist at this stage: it `replaces` \
+                 `email`, so it only exists from email_rename's expand stage (now off)"
+            ),
+            "{err}"
+        );
+        let src = REPLACES.replace("columns = [column.id]", "columns = [column.email]");
+        let err = parse_str_with(&src, &flags(&[("email_rename", "contract")])).unwrap_err().to_string();
+        assert!(
+            err.contains("`email_address` `replaces` it, so it is dropped at email_rename's contract"),
+            "{err}"
+        );
     }
 
     const REPLACES: &str = r#"
@@ -4177,7 +4288,7 @@ feature "status_rename" { lifecycle = true }
 
 enum "account_status" {
   values = ["pending", "enabled", "closed"]
-  rename_values {
+  replaces_values {
     feature    = status_rename
     values     = { active = "enabled" }
     batch_size = 50
@@ -4280,14 +4391,41 @@ table "accounts" {
         .to_string();
         assert!(e.contains("which is itself renamed"), "{e}");
 
-        let wrong_form = ENUM_RENAME.replace("rename_values {", "renamed_values {");
+        let wrong_form = ENUM_RENAME.replace("replaces_values {", "renamed_values {");
         let e = parse_str(&wrong_form).unwrap_err().to_string();
         assert!(e.contains("`renamed_values` is an attribute"), "{e}");
         let wrong_form = "enum \"s\" {\n  values = [\"b\"]\n  rename_values = { a = \"b\" }\n}\n";
         let e = parse_str(wrong_form).unwrap_err().to_string();
-        assert!(e.contains("`rename_values` is a block"), "{e}");
-        let both =
-            ENUM_RENAME.replace("rename_values {", "renamed_values = { x = \"enabled\" }\n  rename_values {");
+        assert!(e.contains("`rename_values` is a block") && e.contains("replaces_values {"), "{e}");
+        // The former block name still works, with a deprecation warning.
+        let old_name = ENUM_RENAME.replace("replaces_values {", "rename_values {");
+        let loaded = parse_str_with(&old_name, &flags(&[("status_rename", "expand")])).unwrap();
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("`rename_values` is deprecated; rename the block to `replaces_values`")),
+            "{:?}",
+            loaded.warnings
+        );
+        assert_eq!(
+            loaded.schema.enums["account_status"].renamed_values[0].feature.as_deref(),
+            Some("status_rename")
+        );
+        let twice = ENUM_RENAME.replace("replaces_values {", "rename_values {\n    feature = status_rename\n    values = { a = \"closed\" }\n  }\n  replaces_values {");
+        let e = parse_str(&twice).unwrap_err().to_string();
+        assert!(
+            e.contains("`rename_values` is the deprecated name of `replaces_values`; keep one block"),
+            "{e}"
+        );
+        let twice = ENUM_RENAME.replace(
+            "replaces_values {",
+            "replaces_values {\n    feature = status_rename\n    values = { a = \"closed\" }\n  }\n  replaces_values {",
+        );
+        let e = parse_str(&twice).unwrap_err().to_string();
+        assert!(e.contains("more than one `replaces_values` block"), "{e}");
+        let both = ENUM_RENAME
+            .replace("replaces_values {", "renamed_values = { x = \"enabled\" }\n  replaces_values {");
         let e = parse_str(&both).unwrap_err().to_string();
         assert!(e.contains("not both"), "{e}");
         let flag = ENUM_RENAME.replace("lifecycle = true", "default = false");

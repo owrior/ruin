@@ -662,7 +662,7 @@ impl LogicalOp {
             }
             LogicalOp::RenameEnumValue { name, from, to } => vec![Hazard::MayFail(format!(
                 "enum {name}: rows holding {from:?} hold {to:?} at once; app versions still writing {from:?} \
-                 fail from then on (rename_values {{ feature = ... }} lets old and new versions run side by side)"
+                 fail from then on (replaces_values {{ feature = ... }} lets old and new versions run side by side)"
             ))],
             LogicalOp::RewriteValues { table, column, values, batch_size, feature, .. } => {
                 let pairs =
@@ -674,7 +674,7 @@ impl LogicalOp {
                     let old = values.iter().map(|(a, _)| format!("{a:?}")).collect::<Vec<_>>().join(", ");
                     hazards.push(Hazard::MayFail(format!(
                         "{table}.{column}: app versions still writing {old} fail once this plan completes \
-                         (rename_values {{ feature = ... }} lets old and new versions run side by side)"
+                         (replaces_values {{ feature = ... }} lets old and new versions run side by side)"
                     )));
                 }
                 hazards
