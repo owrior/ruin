@@ -1,5 +1,5 @@
 //! Enum value renames: `renamed_values = { active = "enabled" }` (one-shot) and
-//! `rename_values { feature = f, values = { ... } }` (a lifecycle change).
+//! `replaces_values { feature = f, values = { ... } }` (a lifecycle change).
 //!
 //! Like `renamed_from`, a rename is a planning hint, not state: the desired enum lists its final
 //! values, and the hint says which old value each new one takes over from, so rows move with

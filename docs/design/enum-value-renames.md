@@ -21,7 +21,7 @@ enum "account_status" {
 # Lifecycle: old and new app versions run side by side.
 enum "account_status" {
   values = ["pending", "enabled", "closed"]
-  rename_values {
+  replaces_values {
     feature    = status_rename                   # a lifecycle feature, no stage
     values     = { active = "enabled" }
     batch_size = 1000                            # rows per rewrite batch (default 1000)
@@ -30,8 +30,11 @@ enum "account_status" {
 ```
 
 The attribute and the block have different names so that each has one form (as with `from`
-and `until`): `renamed_values { ... }` and `rename_values = { ... }` are refused with a message
-naming the other form, and both on one enum is refused.
+and `until`): `renamed_values { ... }` and `replaces_values = { ... }` are refused with a message
+naming the other form, and both on one enum is refused. The names follow the column pair:
+`renamed_values` is one-shot like `renamed_from`, `replaces_values` a lifecycle change like
+`replaces`. The block was first called `rename_values`, one letter from the attribute; that name
+is still read, with a deprecation warning, and `feature finish` removes either.
 
 Refused when loading (against the values as written): a new name not in `values`; an old name
 still in `values` (both kept and renamed); a value renamed to itself; a chain or swap (a new
@@ -55,7 +58,7 @@ only matters to databases that still have the old value: delete it once every en
 applied it.
 ```
 
-The lifecycle form is cleaned up by `ruin feature finish`, which removes the `rename_values`
+The lifecycle form is cleaned up by `ruin feature finish`, which removes the `replaces_values`
 block (the values already carry the final names).
 
 ## One-shot renames per engine

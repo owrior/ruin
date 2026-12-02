@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), ruin feature advance, ruin feature set, ruin feature finish, rolling back a lifecycle feature, feature dependencies (requires), --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, replaces_values, formerly rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), ruin feature advance, ruin feature set, ruin feature finish, rolling back a lifecycle feature, feature dependencies (requires), --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
 ---
 
 # ruin
@@ -108,8 +108,8 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 
 | Command | Does |
 |---|---|
-| `ruin plan [-v] [-o plan.json] [--non-destructive] [--walk \| --allow-skip] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL), ending with whether the database is behind the files or has objects they don't; optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
-| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--walk \| --allow-skip] [--skip-prechecks] [--no-state]` | Apply. Refuses data loss unless told how to handle it (or the env is `disposable`). A saved plan refuses to run if the database changed since. Re-runs the constraint pre-checks first (each step of a walk). `--no-state` removes ruin's own tables afterwards, for a database built from scratch and shipped (refused with lifecycle features or data steps). |
+| `ruin plan [-v] [-o plan.json] [--non-destructive] [--walk \| --allow-skip] [--allow-backward] [--detailed-exitcode] [--reclaim] [--skip-prechecks]` | Show changes (and SQL), ending with whether the database is behind the files or has objects they don't; optionally save the plan. `--detailed-exitcode`: exit 0 no changes, 2 changes (including a stage to record or an unclaimed database to claim), 1 error (CI drift checks; also when existing rows violate a constraint the plan adds, see "Constraint pre-checks"). |
+| `ruin apply [plan.json] [--auto-approve] [--allow-destructive[=FEATURE,...] \| --apply-non-destructive] [--walk \| --allow-skip] [--allow-backward] [--skip-prechecks] [--no-state]` | Apply. Refuses data loss unless told how to handle it (or the env is `disposable`). A saved plan refuses to run if the database changed since. Re-runs the constraint pre-checks first (each step of a walk). `--no-state` removes ruin's own tables afterwards, for a database built from scratch and shipped (refused with lifecycle features or data steps). |
 | `ruin init --from-db URL [--project P] [--dir D] [--table GLOB]... [--exclude GLOB]... [--split table\|prefix\|none] [--force]` | Adopt an existing database: write `ruin.toml` (password as `${VAR}`) and split schema files with an `ignore` block, then check they plan clean (exit 0, else 2). Read-only. See "Adopting an existing database". |
 | `ruin dump [--check]` | Print the live schema as HCL (to adopt an existing database). `--check` plans the dump against the same database instead: exit 0 clean, 2 otherwise. |
 | `ruin dump --data TABLE` | Print a `data` block holding TABLE's current rows (keyed by its primary key, else first unique key), to adopt reference data. Repeatable. |
@@ -140,6 +140,12 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
   envs; elsewhere explicit, since the pause between stages is when app versions roll.
   `--allow-skip` instead jumps straight there, skipping the data steps in between. `plan
   --walk` shows step 1 and lists the rest (can't be saved with `-o`).
+- **Moving backwards** follows the rollback rules below; a refused rollback (one that would lose
+  the new version's writes, or any move back from contract) is forced with `--allow-backward`.
+  `--allow-skip` only lifts forward skips; it used to force rollbacks too and still does, with
+  a deprecation warning. A move breaking a `requires` is refused whatever the flags.
+- `plan`/`apply` refuse to move a feature off → expand when the schema can't reach contract for
+  it (the same check as `ruin validate`); a feature already past off gets a warning instead.
 
 ## Schema syntax
 
@@ -186,6 +192,13 @@ view "active_users" {
   SQL
 }
 ```
+
+Views are created after (and dropped before) the tables and views they read, and dropped and
+recreated around a change to a table they read that the engine would refuse under a view (a
+SQLite rebuild, a column type change). What they read is found by parsing `sql`. When the
+parser can't see a dependency (SQL it can't parse, a set-returning function reading a table),
+name it: `depends_on = [table.users, view.active_users]` (added to what is detected; a
+dependency switched off by a flag is an error naming the flag).
 
 ### Indexes beyond plain columns
 
@@ -517,7 +530,7 @@ table rewrite, may fail).
   Rows move with it instead of failing the removal: Postgres `ALTER TYPE ... RENAME VALUE`
   (instant, no row touched, defaults follow); MySQL widens the generated check to admit both,
   rewrites the rows in batches, then narrows it; SQLite rewrites the rows and rebuilds with the new
-  check. Hazard: app versions still writing the old value fail afterwards (use `rename_values`
+  check. Hazard: app versions still writing the old value fail afterwards (use `replaces_values`
   below when old and new versions overlap). A hint, not state: once it ran, plans show no changes
   and print `Note: enum x: renamed_values { ... } has run on this database ... delete it once
   every environment has applied it`. Refused: renaming to a value that is still listed, a value
@@ -603,9 +616,18 @@ The lower-level pieces: `ruin dump > schema/schema.hcl` writes the live schema a
 plan). Both list on stderr what the dump left unmanaged.
 
 Objects ruin does not model yet (partial, expression or non-btree indexes, partitioned tables,
-per-column collations, deferrable or `MATCH FULL` keys, triggers on views, ...) are all reported
-at once, and plan/apply refuse until each is listed in an `ignore` block. `dump` writes that block,
-with a comment per entry saying why:
+per-column collations, deferrable or `MATCH FULL` keys, triggers on views, Postgres materialized
+views, ...) are all reported at once, and plan/apply refuse until each is listed in an `ignore`
+block. An ignored view or materialized view still stops plans from dropping what it reads.
+`dump` writes that block, with a comment per entry saying why (example below).
+
+Postgres extensions are not modelled (create them outside ruin, before the first apply). The
+objects an extension owns (PostGIS's `spatial_ref_sys`, `pg_stat_statements`' views) are
+skipped: they need no `ignore`, `dump` lists them on stderr, and schema files that still
+declare one are refused ("table spatial_ref_sys is owned by extension postgis; remove it from
+the schema files"). Their types appear on columns as `native("...")`.
+
+An `ignore` block:
 
 ```hcl
 ignore {
@@ -685,6 +707,12 @@ fixed. No separate data step is needed for the fill. A standalone `until` column
 `replaces`/`from` partner) is relaxed to nullable at expand, so the new app version can stop
 writing it, and dropped at contract with `--allow-destructive=<feature>`.
 
+**Soft delete** (`examples/soft-delete`): add a nullable `deleted_at` with `from { feature = f }`,
+put `until = f` on the full unique key and declare the partial one beside it (`unique = true`,
+`where = sql("deleted_at IS NULL")`): it appears with `deleted_at` at expand, the full key goes
+at contract. Partial indexes: Postgres and SQLite only. A foreign key cannot reference a partial
+unique index (the database refuses it, and ruin doesn't check yet): reference the primary key.
+
 The long form, for full control:
 
 ```hcl
@@ -715,6 +743,14 @@ prints it):
 | migrate | only the new one (advance once the rollout is done); the old one can come back only through a rollback the sync allows |
 | contract | only the new one, no longer touching the old structures (advance once no rollback is needed) |
 
+`from` is three different things, told apart by where it appears:
+
+- **`from { feature = f[.stage] }` block** on a column, table, constraint, view or enum: the
+  stage the element appears at (the counterpart of `until = f`).
+- **`backfill = column.x` / `sql(...)` inside that block**: where the new column's data comes
+  from. (`replaces { column = ... }` and `tighten { fill = ... }` say the same without `from`.)
+- **`ruin init --from-db URL`**: the database to adopt; nothing to do with lifecycles.
+
 What each stage does:
 
 - **expand:** adds the new structures. `NOT NULL` is relaxed on both columns, because old and
@@ -741,9 +777,10 @@ Rollbacks (`ruin feature set f off`, or `expand` from migrate) follow the sync m
 stage: allowed when every pair of the feature (`replaces`/`from { backfill }` column whose source
 the same feature removes, moved column) is `sync = "bidirectional"` (the default for plain-copy `replaces` and moves), refused
 when one is `"forward"` or `"none"` (the new version's writes exist only in the new column; the
-error names the pairs, `--allow-skip` forces it). An enum value rename may roll back to off from
+error names the pairs, `--allow-backward` forces it). An enum value rename may roll back to off from
 expand or migrate (rows rewritten back), not migrate -> expand. Features without pairs (`tighten`,
-standalone `until`) may roll back from expand or migrate. Never from contract. Dropping new
+standalone `until`) may roll back from expand or migrate. Never from contract (unless forced with
+`--allow-backward`, which recreates the removed structures empty). Dropping new
 columns on the way back still needs `--allow-destructive=<feature>`.
 
 **Feature dependencies:** `requires = [feature.f.contract]` in `feature "g"` (next to
@@ -766,23 +803,28 @@ refused.
 (expression rewritten) and foreign key on `email` gets an equivalent on `email_address`, present
 from expand, named by swapping the column name inside the constraint's name
 (`users_email_key` -> `users_email_address_key`, else `<name>_<new column>`; cut with a hash
-past 63 bytes). Keep declaring the old column's constraints as they are: the old ones go at
-contract. Foreign keys in other tables referencing `email` move to `email_address` at contract.
-One declared already on the new column is not duplicated. `carry_constraints = false` opts out,
-and plans then warn about each constraint that would vanish.
+past 63 bytes). The plan that moves the feature to expand lists each carried name
+(`users (f): unique users_email_key -> users_email_address_key`). Keep declaring the old
+column's constraints as they are: the old ones go at contract. Foreign keys in other tables
+referencing `email` move to `email_address` at contract. One declared already on the new column
+is not duplicated. `carry_constraints = false` opts out, and plans then warn about each
+constraint that would vanish.
 
 **Enum value renames as a lifecycle change** (design: `docs/design/enum-value-renames.md`):
 
 ```hcl
 enum "account_status" {
   values = ["pending", "enabled", "closed"]     # final names; "enabled" where "active" was
-  rename_values {
+  replaces_values {
     feature    = status_rename
     values     = { active = "enabled" }
     batch_size = 1000
   }
 }
 ```
+
+`replaces_values` (lifecycle, like `replaces`) pairs with the one-shot `renamed_values` (like
+`renamed_from`). It was called `rename_values`; that name still works, with a deprecation warning.
 
 - **off:** the old value only. Column defaults naming the new value use the old one until
   contract.
@@ -798,7 +840,7 @@ enum "account_status" {
   the one-shot `renamed_values` is instant there, at the cost of the overlap.
 - **expand -> off** and **migrate -> off** rewrite rows saying the new value back to the old one;
   migrate -> expand is refused (rows stay rewritten where the old version may run). `feature
-  finish` removes the `rename_values` block. Not destructive: no `--allow-destructive` needed.
+  finish` removes the `replaces_values` block. Not destructive: no `--allow-destructive` needed.
 
 **Table split and merge** (moving columns between two tables keyed one to one; design:
 `docs/design/table-split-merge.md`): `replaces` names a column of the other table. Files show

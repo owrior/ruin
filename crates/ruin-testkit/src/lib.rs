@@ -632,13 +632,13 @@ pub fn recipe_tighten(db: &mut dyn Database) -> String {
     format!("=== expand\n{}\n=== contract\n{}", explain(&expand, db), explain(&contract, db))
 }
 
-/// An enum value renamed as a lifecycle change (`rename_values`).
+/// An enum value renamed as a lifecycle change (`replaces_values`).
 pub const ENUM_RENAME: &str = r#"
 feature "status_rename" { lifecycle = true }
 
 enum "account_status" {
   values = ["pending", "enabled", "closed"]
-  rename_values {
+  replaces_values {
     feature    = status_rename
     values     = { active = "enabled" }
     batch_size = 2

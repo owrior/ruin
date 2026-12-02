@@ -1,5 +1,5 @@
 //! Lifecycle features (expand/migrate/contract) in the simulator. A migration starts on one
-//! table or enum, written as a user would write it (`replaces`, `tighten`, `rename_values` in
+//! table or enum, written as a user would write it (`replaces`, `tighten`, `replaces_values` in
 //! the HCL the model prints), and moves through its stages one apply at a time, as `ruin feature
 //! advance` / `set` / `--walk` / `finish` would. Between stages, old and new versions of the
 //! application write rows shaped as they know the schema (see `docs/design/simulation.md`).
@@ -15,7 +15,7 @@ pub(super) enum Change {
     Replace { table: String, old: String, new: String, declared: bool },
     /// `tighten`: `column` becomes NOT NULL; NULLs are filled with `fill` (as read back).
     Tighten { table: String, column: String, fill: String },
-    /// `rename_values`: enum value `from` becomes `to`.
+    /// `replaces_values`: enum value `from` becomes `to`.
     RenameValue { name: String, from: String, to: String },
     /// A table split: `column` moves from `parent` to a `child` table keyed one to one (its `id`
     /// a foreign key to the parent's, `ON DELETE CASCADE`), with `replaces` naming the parent's
@@ -83,7 +83,7 @@ impl Migration {
     }
 
     /// Whether rolling back from `from` to `to` keeps the new version's writes where the old one
-    /// reads them, so `ruin feature set` allows it without --allow-skip: every pair synced both
+    /// reads them, so `ruin feature set` allows it without --allow-backward: every pair synced both
     /// ways (a tighten has none), or an enum rename going to off (which rewrites rows back).
     fn rollback_allowed(&self, from: Stage, to: Stage) -> bool {
         match &self.change {
@@ -360,7 +360,7 @@ impl Sim<'_> {
                 let hcl = ruin_hcl::to_hcl(&schema);
                 let (s, e) = block_range(&hcl, "", &format!("enum \"{name}\"")).expect("enum printed");
                 let block = format!(
-                    "{}  rename_values {{\n    feature = {feature}\n    values  = {{ \"{from}\" = \"{to}\" }}{}\n  }}\n}}\n",
+                    "{}  replaces_values {{\n    feature = {feature}\n    values  = {{ \"{from}\" = \"{to}\" }}{}\n  }}\n}}\n",
                     hcl[s..e].strip_suffix("}\n").expect("block ends"),
                     batch_at("    "),
                 );

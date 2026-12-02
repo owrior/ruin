@@ -5,7 +5,7 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
 #0 ~ rewrite values of accounts.status
       "active" -> "enabled"
       ! writes data: rewrites rows of accounts.status from "active" to "enabled", 1000 rows per batch
-      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (rename_values { feature = ... } lets old and new versions run side by side)
+      ! may fail: accounts.status: app versions still writing "active" fail once this plan completes (replaces_values { feature = ... } lets old and new versions run side by side)
       lock: row locks on accounts: writes to those rows wait while it changes rows of accounts; one batch at a time, each committed on its own
 #1 ~ alter column accounts.status
       default 'active' -> 'enabled'

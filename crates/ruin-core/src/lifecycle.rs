@@ -408,6 +408,32 @@ pub enum Refusal {
     Requirement,
 }
 
+/// Which kinds of [`Refusal`] the caller lifts: `--allow-skip` and `--allow-backward`. A plain
+/// `bool` lifts every kind but [`Refusal::Requirement`], which nothing lifts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Overrides {
+    /// [`Refusal::Skip`] (`--allow-skip`).
+    pub skip: bool,
+    /// [`Refusal::LossyRollback`] and [`Refusal::FromContract`] (`--allow-backward`).
+    pub backward: bool,
+}
+
+impl Overrides {
+    pub fn lifts(self, kind: Refusal) -> bool {
+        match kind {
+            Refusal::Skip => self.skip,
+            Refusal::LossyRollback | Refusal::FromContract => self.backward,
+            Refusal::Requirement => false,
+        }
+    }
+}
+
+impl From<bool> for Overrides {
+    fn from(all: bool) -> Self {
+        Overrides { skip: all, backward: all }
+    }
+}
+
 /// One refused move, with the message to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
@@ -417,7 +443,7 @@ pub struct Refused {
 }
 
 /// Every reason the moves from `recorded` to `target` are refused (see [`transitions`]), before
-/// any flag allows them. The messages name `--allow-skip` as the override for the kinds it lifts.
+/// any flag allows them. The messages name the flag that lifts each kind (see [`Overrides`]).
 pub fn refusals(recorded: &Stages, target: &Stages, pairs: &[Pair], requires: &Requires) -> Vec<Refused> {
     let mut out = Vec::new();
     for (feature, &to) in target {
@@ -432,7 +458,7 @@ pub fn refusals(recorded: &Stages, target: &Stages, pairs: &[Pair], requires: &R
                 format!(
                     "feature {feature}: cannot move backwards from contract to {to}: the old structures were \
                      removed at contract, so going back would recreate them empty. Set {feature} back to \
-                     \"contract\", or pass --allow-skip to force it"
+                     \"contract\", or pass --allow-backward to force it"
                 ),
             ));
         } else if to < from {
@@ -452,7 +478,7 @@ pub fn refusals(recorded: &Stages, target: &Stages, pairs: &[Pair], requires: &R
                     format!(
                         "feature {feature}: rolling back from {from} to {to} would lose writes: {}: {why}. A \
                          rollback is safe when every pair is synced both ways (sync = \"bidirectional\"). Set \
-                         {feature} back to \"{from}\", or pass --allow-skip to roll back anyway",
+                         {feature} back to \"{from}\", or pass --allow-backward to roll back anyway",
                         lossy.join(", ")
                     ),
                 ));
@@ -481,17 +507,19 @@ pub fn refusals(recorded: &Stages, target: &Stages, pairs: &[Pair], requires: &R
 /// step forward, and rolling back (from expand or migrate, to off or from migrate to expand)
 /// where the feature's sync keeps every write of the new app version where the old one reads it
 /// (see [`Stage::app_versions`]): every pair synced both ways, or an enum rename going to off.
-/// Skips and other rollbacks need `allow_skip`, except on an empty database, where there is
-/// nothing to migrate or lose. A move breaking a `requires` is always refused.
+/// Skips need `overrides.skip` and other rollbacks `overrides.backward`, except on an empty
+/// database, where there is nothing to migrate or lose. A move breaking a `requires` is always
+/// refused.
 pub fn transitions<'a>(
     recorded: &Stages,
     target: &'a Stages,
     pairs: &[Pair],
     requires: &Requires,
     database_empty: bool,
-    allow_skip: bool,
+    overrides: impl Into<Overrides>,
 ) -> Result<Vec<Transition<'a>>> {
-    let lifted = |kind: Refusal| kind != Refusal::Requirement && (allow_skip || database_empty);
+    let overrides = overrides.into();
+    let lifted = |kind: Refusal| overrides.lifts(kind) || (database_empty && kind != Refusal::Requirement);
     if let Some(r) = refusals(recorded, target, pairs, requires).into_iter().find(|r| !lifted(r.kind)) {
         return Err(Error::Schema(r.message));
     }
@@ -864,9 +892,36 @@ mod tests {
             for lossy in [&forward[..], &none[..]] {
                 let err = back(from, to, lossy).unwrap_err().to_string();
                 assert!(err.contains("would lose writes: t.a -> t.b"), "{err}");
-                assert!(err.contains("--allow-skip"), "{err}");
+                assert!(err.contains("--allow-backward"), "{err}");
             }
         }
+        // --allow-backward lifts a lossy rollback; --allow-skip alone does not, nor a skip.
+        let lossy = |o: Overrides| {
+            transitions(
+                &stages(&[("f", Stage::Migrate)]),
+                &stages(&[("f", Stage::Off)]),
+                &forward,
+                &Requires::new(),
+                false,
+                o,
+            )
+            .is_ok()
+        };
+        assert!(lossy(Overrides { backward: true, skip: false }));
+        assert!(!lossy(Overrides { backward: false, skip: true }));
+        let skip = |o: Overrides| {
+            transitions(
+                &stages(&[("f", Stage::Off)]),
+                &stages(&[("f", Stage::Contract)]),
+                &[],
+                &Requires::new(),
+                false,
+                o,
+            )
+            .is_ok()
+        };
+        assert!(skip(Overrides { skip: true, backward: false }));
+        assert!(!skip(Overrides { skip: false, backward: true }));
         // Other features' pairs don't count.
         assert!(back(Stage::Expand, Stage::Off, &[pair("g", PairSync::Forward)]).is_ok());
         // An enum rename rewrites rows back on the way to off, but not to expand.
