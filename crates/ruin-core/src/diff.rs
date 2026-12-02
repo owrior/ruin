@@ -148,7 +148,11 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
             // A generated column (or one turning generated or plain) is dropped and added again:
             // see docs/design/generated-columns.md.
             Some(old) if replaced.contains(&col.name) => {
-                ops.push(LogicalOp::DropColumn { table: table.clone(), column: old.clone() });
+                // A generated column turning plain here loses its values (the engine can't keep
+                // them in place): dropped as the plain column it becomes, which is DATA LOSS.
+                let dropped =
+                    if col.is_generated() { old.clone() } else { Column { generated: None, ..old.clone() } };
+                ops.push(LogicalOp::DropColumn { table: table.clone(), column: dropped });
                 ops.push(LogicalOp::AddColumn { table: table.clone(), column: col.clone() });
             }
             Some(old) if !columns_equivalent(old, col, dialect) => {
@@ -288,16 +292,21 @@ fn diff_table(have: &Table, want: &Table, dialect: &dyn Dialect, ops: &mut Vec<L
 }
 
 /// Columns in both tables that are dropped and added again rather than altered: a generated
-/// column whose definition changes in any way, a column turning generated or plain, and a kept
-/// generated column reading a column whose type changes (Postgres refuses to retype a column a
-/// generated column uses).
+/// column whose definition changes in any way, a column turning generated, one turning plain
+/// where the engine can't keep its values (`Dialect::keeps_values_turning_plain`; where it can,
+/// it is altered), a kept generated column reading a column whose type changes (Postgres refuses
+/// to retype a column a generated column uses), and, transitively, generated columns reading a
+/// replaced one (MySQL refuses to drop a column a generated column reads).
 fn replaced_columns(have: &Table, want: &Table, dialect: &dyn Dialect) -> Vec<String> {
     let mut replaced: Vec<String> = want
         .columns
         .values()
         .filter(|c| {
             have.columns.get(&c.name).is_some_and(|old| {
-                (old.is_generated() || c.is_generated()) && !columns_equivalent(old, c, dialect)
+                let materialized = !c.is_generated() && dialect.keeps_values_turning_plain(old);
+                (old.is_generated() || c.is_generated())
+                    && !materialized
+                    && !columns_equivalent(old, c, dialect)
             })
         })
         .map(|c| c.name.clone())
@@ -308,17 +317,25 @@ fn replaced_columns(have: &Table, want: &Table, dialect: &dyn Dialect) -> Vec<St
         .filter(|c| have.columns.get(&c.name).is_some_and(|old| !dialect.types_equivalent(&old.ty, &c.ty)))
         .map(|c| &c.name)
         .collect();
-    for col in want.columns.values() {
-        let Some(g) = &col.generated else { continue };
-        if replaced.contains(&col.name) || !have.columns.contains_key(&col.name) {
-            continue;
+    loop {
+        let mut more = Vec::new();
+        for col in want.columns.values() {
+            let Some(g) = &col.generated else { continue };
+            if replaced.contains(&col.name) || !have.columns.contains_key(&col.name) {
+                continue;
+            }
+            let reads = crate::views::referenced_columns(g.expr.as_str());
+            let reads_any =
+                |names: &[&String]| names.iter().any(|r| reads.iter().any(|c| c.eq_ignore_ascii_case(r)));
+            if reads_any(&retyped) || reads_any(&replaced.iter().collect::<Vec<_>>()) {
+                more.push(col.name.clone());
+            }
         }
-        let reads = crate::views::referenced_columns(g.expr.as_str());
-        if retyped.iter().any(|r| reads.iter().any(|c| c.eq_ignore_ascii_case(r))) {
-            replaced.push(col.name.clone());
+        if more.is_empty() {
+            return replaced;
         }
+        replaced.extend(more);
     }
-    replaced
 }
 
 /// Whether any of `columns` is one of `replaced`.
@@ -545,6 +562,20 @@ mod tests {
         let t = current.tables.get_mut("lines").unwrap();
         t.columns.get_mut("total").unwrap().generated = None;
         let desired = lines(int, "price * qty");
+        let p = plan(&current, &desired, &Plain, &PlanOptions::default()).unwrap();
+        assert!(p.is_destructive(), "{}", p.logical.explain());
+        let p = plan(&current, &desired, &Plain, &PlanOptions::non_destructive()).unwrap();
+        assert!(p.is_empty(), "{}", p.logical.explain());
+        assert_eq!(p.deferred.len(), 1, "{:?}", p.deferred);
+    }
+
+    #[test]
+    fn a_generated_column_turning_plain_loses_its_values_where_the_engine_cant_keep_them() {
+        // `Plain` keeps no values (the default `keeps_values_turning_plain`).
+        let int = LogicalType::Int { bits: 32 };
+        let current = lines(int.clone(), "price * qty");
+        let mut desired = lines(int, "price * qty");
+        desired.tables.get_mut("lines").unwrap().columns.get_mut("total").unwrap().generated = None;
         let p = plan(&current, &desired, &Plain, &PlanOptions::default()).unwrap();
         assert!(p.is_destructive(), "{}", p.logical.explain());
         let p = plan(&current, &desired, &Plain, &PlanOptions::non_destructive()).unwrap();

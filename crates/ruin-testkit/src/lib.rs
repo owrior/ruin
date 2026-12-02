@@ -46,6 +46,8 @@ pub const FIXTURES: &[&str] = &[
     "expression_default",
     "foreign_key_cycle",
     "generated_columns",
+    "generated_columns_turn_plain",
+    "generated_unique_precheck",
     "identity_on_existing_rows",
     "index_expression_rename",
     "index_on_dependent_table",
@@ -301,6 +303,136 @@ table "gen" {{
     assert!(!p.is_empty(), "b's expression changed");
     assert_eq!(db.query_scalar("SELECT b FROM gen WHERE id = 1").unwrap().as_deref(), Some("12"));
     assert_eq!(db.query_scalar("SELECT l FROM gen WHERE id = 1").unwrap().as_deref(), Some("mixed"));
+}
+
+/// A generated column reading another: Postgres refuses it before planning; elsewhere, changing
+/// the one read replaces the one reading it too (MySQL refuses to drop a column a generated
+/// column reads), and the values follow.
+pub fn generated_columns_reading_generated(db: &mut dyn Database) {
+    let schema = |b: &str| {
+        format!(
+            r#"
+table "gg" {{
+  column "id" {{ type = int }}
+  column "a" {{ type = int }}
+  column "b" {{
+    type = int
+    generated = sql("{b}")
+  }}
+  column "c" {{
+    type = int
+    generated = sql("b + 1")
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+        )
+    };
+    if db.dialect().name() == "postgres" {
+        let current = current_state(db).unwrap();
+        let err = plan(&current, &load_str(&schema("a * 2")), db.dialect(), &PlanOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gg.c: reads generated column b"), "{err}");
+        return;
+    }
+    apply_converged(db, &load_str(&schema("a * 2")), &PlanOptions::default());
+    db.execute_script("INSERT INTO gg (id, a) VALUES (1, 5)").unwrap();
+    let p = apply_converged(db, &load_str(&schema("a * 3")), &PlanOptions::default());
+    assert!(!p.is_destructive(), "{}", p.logical.explain());
+    assert_eq!(db.query_scalar("SELECT c FROM gg").unwrap().as_deref(), Some("16"));
+}
+
+/// A generated column turning plain keeps its values where the engine can (stored columns on
+/// Postgres 13+ and MySQL, any column on SQLite); a virtual one on Postgres 18 or MySQL can't, so
+/// it is dropped and added again empty: DATA LOSS, deferred by `--apply-non-destructive`.
+pub fn generated_columns_turning_plain(db: &mut dyn Database) {
+    let dialect = db.dialect();
+    let virtual_ok = dialect.name() != "postgres" || dialect.version() >= ruin_core::Version::new(18, 0, 0);
+    if !virtual_ok {
+        return;
+    }
+    let schema = |v: &str| {
+        format!(
+            r#"
+table "tp" {{
+  column "id" {{ type = int }}
+  column "a" {{ type = int }}
+  column "v" {{
+    type = int{v}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+        )
+    };
+    apply_converged(
+        db,
+        &load_str(&schema("\n    generated = sql(\"a + 1\")\n    virtual = true")),
+        &PlanOptions::default(),
+    );
+    db.execute_script("INSERT INTO tp (id, a) VALUES (1, 5)").unwrap();
+    let plain = load_str(&schema(""));
+    let current = current_state(db).unwrap();
+    let p = plan(&current, &plain, db.dialect(), &PlanOptions::default()).unwrap();
+    let keeps = db.dialect().name() == "sqlite";
+    assert_eq!(p.is_destructive(), !keeps, "{}", p.logical.explain());
+    if !keeps {
+        let deferred = plan(&current, &plain, db.dialect(), &PlanOptions::non_destructive()).unwrap();
+        assert!(deferred.is_empty() && deferred.deferred.len() == 1, "{}", deferred.logical.explain());
+    }
+    apply_converged(db, &plain, &PlanOptions::default());
+    let v = db.query_scalar("SELECT v FROM tp").unwrap();
+    assert_eq!(v.as_deref(), if keeps { Some("6") } else { None });
+}
+
+/// A `replaces` whose old column is generated is refused: its triggers would read the old column
+/// before the engine computes it and write it, which engines refuse or ignore.
+pub fn replaces_from_generated_is_refused(db: &mut dyn Database) {
+    let declared = r#"
+feature "f" { lifecycle = true }
+table "r" {
+  column "id" { type = int }
+  column "a" { type = int }
+  column "g" {
+    type = int
+    generated = sql("a + 1")
+    until = f
+  }
+  column "g2" {
+    type = int
+    replaces {
+      column  = column.g
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let err = ruin_hcl::parse_str(declared).unwrap_err().to_string();
+    assert!(err.contains("column `g` is generated, so a `replaces` can't move its values"), "{err}");
+
+    db.execute_script(
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, a INTEGER, g INTEGER GENERATED ALWAYS AS (a + 1) STORED)",
+    )
+    .unwrap();
+    let undeclared = r#"
+feature "f" { lifecycle = true }
+table "r" {
+  column "id" { type = int }
+  column "a" { type = int }
+  column "g2" {
+    type = int
+    replaces {
+      column  = column.g
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let err = plan_stage(db, undeclared, "f", Stage::Expand).unwrap_err().to_string();
+    assert!(err.contains("r.g is a generated column, so a `replaces` can't move its values"), "{err}");
 }
 
 /// Invalid generated columns are refused before planning, naming the column.
@@ -3979,6 +4111,8 @@ macro_rules! fixture_tests {
             expression_default,
             foreign_key_cycle,
             generated_columns,
+            generated_columns_turn_plain,
+            generated_unique_precheck,
             identity_on_existing_rows,
             index_expression_rename,
             index_on_dependent_table,
@@ -4027,6 +4161,27 @@ macro_rules! fixture_tests {
         fn generated_columns_round_trip() {
             let mut db = $db;
             $crate::generated_columns_round_trip(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn generated_columns_reading_generated() {
+            let mut db = $db;
+            $crate::generated_columns_reading_generated(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn generated_columns_turning_plain() {
+            let mut db = $db;
+            $crate::generated_columns_turning_plain(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn replaces_from_generated_is_refused() {
+            let mut db = $db;
+            $crate::replaces_from_generated_is_refused(&mut *db);
         }
 
         #[test]

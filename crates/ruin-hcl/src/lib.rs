@@ -709,6 +709,17 @@ impl Parser<'_> {
                          over from"
                     )));
                 }
+                let old_generated = block.body.blocks().any(|b| {
+                    b.identifier.as_str() == "column"
+                        && label(b).ok().as_deref() == Some(old.as_str())
+                        && attr(&b.body, "generated").is_some()
+                });
+                if old_generated {
+                    return Err(invalid(format!(
+                        "{rctx}: column `{old}` is generated, so a `replaces` can't move its values (the triggers \
+                         keeping the columns in step would read and write it); change or drop it directly instead"
+                    )));
+                }
                 if replaced_by.insert(old.clone(), feature.clone()).is_some() {
                     return Err(invalid(format!(
                         "{ctx}: column `{old}` is replaced by more than one column; each old column can be \

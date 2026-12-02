@@ -556,6 +556,12 @@ impl Dialect for MysqlDialect {
         }
     }
 
+    /// `MODIFY` turns a stored generated column plain, keeping its values; MySQL refuses it for a
+    /// virtual one ("Changing the STORED status").
+    fn keeps_values_turning_plain(&self, column: &Column) -> bool {
+        column.is_stored_generated()
+    }
+
     fn validate_schema(&self, schema: &Schema) -> Result<()> {
         if let Some(role) = schema.roles.values().find(|r| r.name.chars().count() > 32) {
             return Err(Error::Schema(format!(
@@ -572,6 +578,24 @@ impl Dialect for MysqlDialect {
         }
         self.validate_moves(schema)?;
         validate_generated_foreign_keys(schema)?;
+        // "Generated column can refer only to generated columns defined prior to it."
+        for table in schema.tables.values() {
+            let cols: Vec<&Column> = table.columns.values().collect();
+            for (i, col) in cols.iter().enumerate() {
+                let Some(g) = &col.generated else { continue };
+                let reads = ruin_core::views::referenced_columns(&g.expr);
+                if let Some(later) = cols[i..]
+                    .iter()
+                    .find(|c| c.is_generated() && reads.iter().any(|r| r.eq_ignore_ascii_case(&c.name)))
+                {
+                    return Err(Error::Schema(format!(
+                        "{}.{}: reads generated column {}, declared after it; MySQL needs a generated column \
+                         declared before the generated columns reading it",
+                        table.name, col.name, later.name
+                    )));
+                }
+            }
+        }
         for table in schema.tables.values() {
             // MySQL refuses a check on a column a foreign key's referential action writes
             // (ERROR 3823), and only when the statement runs: by then earlier DDL has committed.
@@ -776,6 +800,15 @@ impl Dialect for MysqlDialect {
             hazards.push(Hazard::TableRewrite(format!(
                 "{table}.{}: adding a column with an expression default copies the table",
                 column.name
+            )));
+        }
+        if let LogicalOp::AlterColumn { table, from, to } = op
+            && from.is_generated()
+            && !to.is_generated()
+        {
+            hazards.push(Hazard::TableRewrite(format!(
+                "{table}.{}: turning a generated column plain copies the table",
+                to.name
             )));
         }
         // A longer VARCHAR is often a metadata change (see `modify_lock`).
@@ -1051,9 +1084,6 @@ fn online(table: &str, duration: Duration) -> Lock {
     Lock::table(table, "ALGORITHM=INPLACE, LOCK=NONE", Blocks::Nothing, duration)
 }
 
-/// Whether `col`'s default is written as an expression, in parentheses: anything but a literal
-/// (which TEXT/BLOB/JSON columns can't take bare), `NOW()`, `CURRENT_TIMESTAMP` or `NULL`.
-/// MySQL adds a column with such a default only by copying the table.
 /// MySQL's limits on foreign keys around generated columns, refused when the statement runs
 /// (ERROR 1215, 3104, 3733) and by then earlier DDL has committed:
 /// - a key on a column a stored generated column reads can't `CASCADE`, `SET NULL` or
@@ -1118,6 +1148,9 @@ fn validate_generated_foreign_keys(schema: &Schema) -> Result<()> {
     Ok(())
 }
 
+/// Whether `col`'s default is written as an expression, in parentheses: anything but a literal
+/// (which TEXT/BLOB/JSON columns can't take bare), `NOW()`, `CURRENT_TIMESTAMP` or `NULL`.
+/// MySQL adds a column with such a default only by copying the table.
 fn default_is_expression(col: &Column) -> bool {
     let Some(d) = &col.default else { return false };
     let value = split_on_update(d).map_or(d.as_str(), |(value, _)| value);
@@ -1137,7 +1170,8 @@ impl MysqlDialect {
     /// in place, a longer `VARCHAR` with the same length prefix is a metadata change, and any
     /// other type or `AUTO_INCREMENT` change copies the table.
     fn modify_lock(&self, table: &str, from: &Column, to: &Column) -> Lock {
-        if from.identity != to.identity {
+        // A stored generated column turning plain (MySQL refuses INPLACE).
+        if from.identity != to.identity || from.generated != to.generated {
             return copy(table);
         }
         if !self.types_equivalent(&from.ty, &to.ty) {

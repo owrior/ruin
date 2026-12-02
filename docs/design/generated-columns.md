@@ -57,9 +57,15 @@ Refused by `validate`, before planning:
   columns, so the portable rule is "never");
 - an expression naming a column the table does not have (as far as it parses);
 - a `data` block row giving a value for a generated column (engines refuse inserts into one);
-- a lifecycle `replaces` into a generated column (its backfill and sync trigger would write
-  it; change the expression instead, which is safe since nothing is lost);
+- a lifecycle `replaces` (or table move) into a generated column, or out of one: its backfill
+  and sync triggers write the new column and read the old one (a Postgres `BEFORE` trigger sees a
+  generated column as NULL), and the reverse sync writes the old one, which engines refuse or
+  silently ignore. Checked in the schema files and against the database (an undeclared old
+  column). Change the expression, or turn the column plain, instead;
 - `virtual = true` on Postgres before 18 (by the dialect, naming the version);
+- on Postgres, a generated column reading another ("cannot use generated column"), and indexes,
+  unique constraints and foreign keys on a virtual column (18 refuses them);
+- on MySQL, a generated column reading a generated column declared after it;
 - on MySQL, which refuses these only when the statement runs (ERROR 1215, 3104, 3733), after
   earlier DDL has committed: a foreign key on a column a stored generated column reads with
   `cascade`, `set_null` or `set_default` (on delete or on update); a foreign key on a stored
@@ -108,8 +114,15 @@ are compared through `Dialect::normalize_check`, so a database adopted without a
 - **Drop**: `DROP COLUMN`. Not DATA LOSS: the values are computed from the rest of the row, so
   nothing is lost that re-adding the column would not bring back. `--apply-non-destructive`
   does not defer it.
-- **Change**: any change to a generated column (its expression after normalization, stored vs.
-  virtual, type, nullability), and a column turning generated or plain, is a **drop and re-add**
+- **Turning plain** keeps the values where the engine can: Postgres 13+ `ALTER COLUMN ... DROP
+  EXPRESSION` and MySQL `MODIFY` (stored columns only; MySQL copies the table), and a SQLite
+  rebuild, which copies the values into the plain column (`Dialect::keeps_values_turning_plain`).
+  Then it is an `~ alter column` like any other, with the other changes (type, `null`) after.
+  A virtual column on Postgres 18 or MySQL, and a stored one on Postgres 12, can't: it is dropped
+  and added again empty, which is **DATA LOSS** (`--apply-non-destructive` keeps it generated
+  and lists it as deferred).
+- **Change**: any other change to a generated column (its expression after normalization, stored
+  vs. virtual, type, nullability), and a column turning generated, is a **drop and re-add**
   (`± replace column`). Postgres 17's `SET EXPRESSION` and MySQL's `MODIFY` could change some of
   these in place, but drop-and-add is one rule on every engine, loses nothing for a generated
   column, and engines restrict in-place changes differently. What uses the column is carried
@@ -118,8 +131,21 @@ are compared through `Dialect::normalize_check`, so a database adopted without a
   recreated (as for any dropped column). A plain column turning generated loses its stored
   values, which is DATA LOSS as any column drop: `--apply-non-destructive` keeps it plain and
   lists it as deferred.
+- **Column order**: a replaced column is added back at the end of the table, so `SELECT *` lists
+  it last afterwards (a SQLite rebuild follows the order of the schema files instead). ruin
+  doesn't compare column order, so this plans clean.
+- **Dependents**: a generated column reading a replaced one (MySQL, SQLite) is replaced too,
+  transitively: dropped first, added after it (MySQL needs the generated column it reads
+  declared first, and refuses to drop a column a generated column reads).
+- **Pre-checks**: a unique constraint or NOT NULL on a generated column the plan adds or
+  replaces is checked before anything changes, by computing the new expression over today's
+  rows (`GROUP BY (expr) HAVING count(*) > 1`, `(expr) IS NULL`), when the expression reads only
+  columns the plan leaves alone. Otherwise it is checked when applied. MySQL, whose DDL commits
+  statement by statement, would else fail after the column was replaced, without its unique.
 - **Ordering**: a generated column is added after the columns its expression reads are added or
-  changed, and dropped before they are dropped or changed. A column whose type changes while a
+  changed, and dropped before they are dropped or changed. A generated column is never part of a
+  key, so its drop and re-add don't wait on a primary key change (which closed cycles ruin-sim
+  found). A column whose type changes while a
   generated column reads it gets the generated column replaced around the change (Postgres
   refuses `ALTER COLUMN TYPE` on a column a generated column uses).
 - **Renames**: `RENAME COLUMN` rewrites generation expressions on every engine that allows the
@@ -148,8 +174,17 @@ The `ignore` entries `dump` used to write for generated columns are gone; other 
   written by hand then change an expression, apply, and plan clean through the `_ruin_meta`
   record. `generated_columns_are_validated` covers the refusals; a CLI test adopts a SQLite
   database with `init --from-db` (including SQLite's short `AS (...)` form) and applies a change.
+- Fixture `generated_columns_turn_plain`: a stored column turning plain (and NOT NULL) keeps
+  its values on every engine. Fixture `generated_unique_precheck`: an expression change under a
+  unique constraint whose new values collide is reported by the pre-checks on every engine, which
+  refuse the apply.
+- Kit tests: `generated_columns_reading_generated` (refused on Postgres; elsewhere replaced
+  transitively), `generated_columns_turning_plain` (a virtual column: values kept on SQLite,
+  DATA LOSS and deferred on Postgres 18 and MySQL), `replaces_from_generated_is_refused`
+  (declared, and undeclared from the database).
 - Unit tests: the diff (replace, carried index, retype of a column it reads, a respelled
-  expression is no change), the record, HCL parsing and writing, Postgres version checks.
+  expression is no change, turning plain where values can't be kept), the record, HCL parsing
+  and writing, Postgres and MySQL validation.
 - ruin-sim: an `AddGeneratedColumn` edit (`<int column> + n`, stored or, where the engine has
   them, virtual). The model computes its values when comparing rows; drops, renames and widenings
   of the column it reads happen around it.
@@ -157,6 +192,10 @@ The `ignore` entries `dump` used to write for generated columns are gone; other 
 ## Not yet
 
 - In-place expression changes (Postgres 17 `ALTER COLUMN ... SET EXPRESSION`, MySQL `MODIFY`
-  for virtual columns) as an optimization of the drop and re-add.
+  for virtual columns) as an optimization of the drop and re-add, which would also keep the
+  column's place in the table.
+- Turning a virtual column plain without losing its values (add a plain column, copy, swap).
 - Turning a column generated without losing what it stored (a lifecycle "materialise" step).
+- Pre-checks of checks and foreign keys on a replaced generated column (checked when applied).
+- ruin-sim edits that change an expression or turn a column plain.
 - Cross-table derivations: a generated column reads its own row only.

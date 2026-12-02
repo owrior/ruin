@@ -234,6 +234,8 @@ pub fn plan(
         }
     }
 
+    refuse_generated_sources(&current_n, &desired_n, options)?;
+
     let mut deferred = if options.defer_destructive {
         retain_destructive(&current_n, &mut desired_n, dialect)
     } else {
@@ -891,6 +893,53 @@ pub fn legacy_enum_check_name(table: &str, column: &str) -> String {
 /// Adds every table and column that `desired` would drop back into it, so the diff contains no
 /// data loss. Working on the target schema (rather than filtering operations afterwards) keeps
 /// ordering and table rebuilds coherent: a SQLite rebuild simply carries the kept column along.
+/// A lifecycle `replaces` (or table move) whose old column is generated can't work: its backfill
+/// and triggers read the old column before the engine computes it (a Postgres `BEFORE` trigger
+/// sees NULL), and the reverse sync writes it, which engines refuse or ignore. Refused, naming
+/// the column, in the database or the schema files.
+fn refuse_generated_sources(current: &Schema, desired: &Schema, options: &PlanOptions) -> Result<()> {
+    use crate::lifecycle::BackfillSource;
+    let mut olds: Vec<(String, String, String)> = Vec::new();
+    for b in &options.backfills {
+        match (&b.across, &b.source) {
+            (Some(link), _) => olds
+                .extend(link.columns.iter().map(|(c, _)| (b.feature.clone(), link.from.clone(), c.clone()))),
+            (None, BackfillSource::Column(c)) => olds.push((b.feature.clone(), b.table.clone(), c.clone())),
+            (None, BackfillSource::Sql(sql)) => olds.extend(
+                crate::views::referenced_columns(sql)
+                    .into_iter()
+                    .map(|c| (b.feature.clone(), b.table.clone(), c)),
+            ),
+        }
+    }
+    for sync in desired.syncs.values() {
+        let feature = sync.link.as_ref().map(|l| l.feature.clone()).unwrap_or_default();
+        for c in sync.source_columns() {
+            olds.push((feature.clone(), sync.table.clone(), c));
+        }
+        if let Some(r) = &sync.reverse {
+            olds.push((feature.clone(), sync.table.clone(), r.column.clone()));
+        }
+        if let Some(link) = &sync.link {
+            olds.extend(link.columns.iter().map(|(c, _)| (feature.clone(), link.from.clone(), c.clone())));
+        }
+    }
+    for (feature, table, column) in olds {
+        let generated = |s: &Schema| {
+            s.tables.get(&table).and_then(|t| t.columns.get(&column)).is_some_and(|c| c.is_generated())
+        };
+        if generated(current) || generated(desired) {
+            let feature = if feature.is_empty() { String::new() } else { format!("feature {feature}: ") };
+            return Err(Error::Schema(format!(
+                "{feature}{table}.{column} is a generated column, so a `replaces` can't move its values: the \
+                 triggers keeping the columns in step read it before the engine computes it and write it, which \
+                 engines refuse. Change or drop the generated column directly instead"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dialect) -> Vec<Deferred> {
     let mut deferred = Vec::new();
     for (name, have) in &current.tables {
@@ -905,6 +954,23 @@ fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dial
                     // plain column turning generated loses its values, and is kept as it is.
                     let wanted_generated = want.columns.get(&col.name).is_some_and(Column::is_generated);
                     if col.is_generated() {
+                        // Turning plain where the engine can't keep the values drops them: it
+                        // stays generated.
+                        if want.columns.contains_key(&col.name)
+                            && !wanted_generated
+                            && !dialect.keeps_values_turning_plain(col)
+                        {
+                            want.columns.insert(col.name.clone(), col.clone());
+                            deferred.push(Deferred::DropColumn {
+                                table: name.clone(),
+                                column: col.name.clone(),
+                                warning: Some(
+                                    "kept generated; it becomes a plain column (empty: its computed values are not \
+                                     kept) once applied with --allow-destructive"
+                                        .into(),
+                                ),
+                            });
+                        }
                         continue;
                     }
                     if wanted_generated {

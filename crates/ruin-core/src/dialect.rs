@@ -63,6 +63,14 @@ pub trait Dialect: SqlWriter {
         a == b
     }
 
+    /// Whether a generated column turning plain keeps its values in place (Postgres 13+
+    /// `DROP EXPRESSION` and MySQL `MODIFY`, for stored columns; a SQLite rebuild copying them).
+    /// Otherwise it is dropped and added again, empty: DATA LOSS. See
+    /// docs/design/generated-columns.md.
+    fn keeps_values_turning_plain(&self, _column: &crate::schema::Column) -> bool {
+        false
+    }
+
     /// Canonical form of a default expression, so `(0)` and `0` compare equal.
     fn normalize_default(&self, expr: &str) -> String {
         expr.trim().to_string()

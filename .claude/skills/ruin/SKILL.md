@@ -303,12 +303,21 @@ column "name_lower" {
 - Stored by default (every engine has it); `virtual = true` for computed-on-read. ruin always
   writes `STORED`/`VIRTUAL` (Postgres 18 would otherwise default to virtual).
 - No `default`, `identity` or primary key on a generated column; its expression reads only its
-  own row's columns; `data` rows can't give it a value, and a `replaces` can't target it.
+  own row's columns; `data` rows can't give it a value; a `replaces` can't go into or out of
+  one (change the expression, or drop `generated`, instead).
+- Postgres: a generated column can't read another, and virtual columns (18) can't be indexed,
+  unique or in a foreign key. MySQL: a generated column can only read generated columns declared
+  before it.
 - MySQL: a foreign key on a column a **stored** generated column reads can only be
   `no_action`/`restrict`; foreign keys can't use virtual columns. ruin refuses these when planning.
-- Any change (expression, stored/virtual, type, `null`) drops and re-adds the column, carrying
-  its indexes, unique constraints, checks and foreign keys (`± replace`); views reading it are
-  recreated. Dropping one is not DATA LOSS; turning a plain column generated is (its values go).
+- Removing `generated` keeps the values where the engine can (a stored column on Postgres 13+ or
+  MySQL; any column on SQLite): `~ alter column`. A virtual column on Postgres 18/MySQL can't:
+  it is dropped and re-added empty, DATA LOSS.
+- Any other change (expression, stored/virtual, type, `null`) drops and re-adds the column (and
+  generated columns reading it), carrying its indexes, unique constraints, checks and foreign
+  keys (`± replace`); views reading it are recreated. The column moves to the end of the table
+  (except on SQLite). Uniques and NOT NULL on it are pre-checked against the new expression.
+  Dropping one is not DATA LOSS; turning a plain column generated is (its values go).
 - Adding a **stored** column to a table with rows computes every row: a `table rewrite` hazard
   (Postgres rewrites under `ACCESS EXCLUSIVE`, MySQL copies, SQLite rebuilds). A virtual one is
   metadata only. Prefer virtual on a large busy table where the engine has it.

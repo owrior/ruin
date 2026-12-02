@@ -69,6 +69,8 @@ enum Feature {
     GeneratedColumns,
     /// `GENERATED ALWAYS AS (...) VIRTUAL` columns.
     VirtualGeneratedColumns,
+    /// `ALTER COLUMN ... DROP EXPRESSION`.
+    DropExpression,
 }
 
 const FEATURES: FeatureTable<Feature> = FeatureTable(&[
@@ -79,6 +81,7 @@ const FEATURES: FeatureTable<Feature> = FeatureTable(&[
     (Feature::GrantLocksTable, Version::new(18, 0, 0)),
     (Feature::GeneratedColumns, Version::new(12, 0, 0)),
     (Feature::VirtualGeneratedColumns, Version::new(18, 0, 0)),
+    (Feature::DropExpression, Version::new(13, 0, 0)),
 ]);
 
 #[derive(Debug, Clone, Copy)]
@@ -493,6 +496,10 @@ impl PostgresDialect {
         let brief = |sql: String| Statement::from(sql).lock(exclusive(table, Duration::Brief));
         let retype = !self.types_equivalent(&from.ty, &to.ty);
         let mut default_cleared = false;
+        // A stored generated column turning plain keeps its values (13+).
+        if from.generated.is_some() && to.generated.is_none() {
+            out.push(brief(self.drop_column_expression(table, col)));
+        }
         if from.identity && !to.identity {
             out.push(brief(format!("{} DROP IDENTITY IF EXISTS", self.alter_column(table, col))));
             out.push(brief(self.set_column_default(table, col, None)));
@@ -642,8 +649,12 @@ impl Dialect for PostgresDialect {
         }
     }
 
-    /// Everything but prefix lengths; `INCLUDE` from 11, `NULLS NOT DISTINCT` from 15. Only
-    /// b-trees enforce uniqueness.
+    /// `DROP EXPRESSION` (13+) turns a stored generated column plain, keeping its values; not a
+    /// virtual one.
+    fn keeps_values_turning_plain(&self, column: &Column) -> bool {
+        column.is_stored_generated() && self.supports(Feature::DropExpression)
+    }
+
     /// Generated columns need 12, virtual ones 18.
     fn validate_schema(&self, schema: &Schema) -> Result<()> {
         for table in schema.tables.values() {
@@ -662,11 +673,27 @@ impl Dialect for PostgresDialect {
                         table.name, col.name, self.version
                     )));
                 }
+                // "cannot use generated column ... in column generation expression"
+                let reads = ruin_core::views::referenced_columns(&g.expr);
+                if let Some(other) = table
+                    .columns
+                    .values()
+                    .find(|c| c.is_generated() && c.name != col.name && reads.iter().any(|r| r == &c.name))
+                {
+                    return Err(Error::Schema(format!(
+                        "{}.{}: reads generated column {}; Postgres doesn't allow a generated column to read another \
+                         (repeat its expression instead)",
+                        table.name, col.name, other.name
+                    )));
+                }
             }
+            virtual_columns_unused(schema, table)?;
         }
         Ok(())
     }
 
+    /// Everything but prefix lengths; `INCLUDE` from 11, `NULLS NOT DISTINCT` from 15. Only
+    /// b-trees enforce uniqueness.
     fn index_support(&self) -> ruin_core::indexes::IndexSupport {
         use ruin_core::IndexMethod::*;
         ruin_core::indexes::IndexSupport {
@@ -1364,6 +1391,44 @@ impl PostgresDialect {
                 .with_note("rewrites the table instead if the default is volatile"),
         }
     }
+}
+
+/// Postgres 18 refuses indexes, unique constraints and foreign keys on virtual generated columns
+/// (a primary key is refused for every generated column, before this).
+fn virtual_columns_unused(schema: &Schema, table: &ruin_core::Table) -> Result<()> {
+    let is_virtual = |t: &str, c: &str| {
+        schema
+            .tables
+            .get(t)
+            .and_then(|t| t.columns.get(c))
+            .is_some_and(|c| c.is_generated() && !c.is_stored_generated())
+    };
+    let refuse = |what: String, col: &str, t: &str| {
+        Err(Error::Schema(format!(
+            "{}: {what} uses {t}.{col}, a virtual generated column; Postgres doesn't support that (make it stored)",
+            table.name
+        )))
+    };
+    for index in table.indexes.values() {
+        if let Some(c) = index.referenced_columns().iter().find(|c| is_virtual(&table.name, c)) {
+            return refuse(format!("index {}", index.name), c, &table.name);
+        }
+    }
+    for unique in table.uniques.values() {
+        if let Some(c) = unique.columns.iter().find(|c| is_virtual(&table.name, c)) {
+            return refuse(format!("unique {}", unique.name), c, &table.name);
+        }
+    }
+    for fk in &table.foreign_keys {
+        let name = format!("foreign key {}", fk.display_name(&table.name));
+        if let Some(c) = fk.columns.iter().find(|c| is_virtual(&table.name, c)) {
+            return refuse(name, c, &table.name);
+        }
+        if let Some(c) = fk.ref_columns.iter().find(|c| is_virtual(&fk.ref_table, c)) {
+            return refuse(name, c, &fk.ref_table);
+        }
+    }
+    Ok(())
 }
 
 /// Postgres silently truncates identifiers to this many bytes.

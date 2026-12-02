@@ -1,0 +1,28 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (generated_unique_precheck))"
+---
+#0 ± rebuild table people
+      ~ handle: set not null
+      ~ handle: generated (substr(name, 1, 50)) stored -> generated (substr(name, 1, 1)) stored
+      ! table rewrite: people is recreated and its rows copied
+      ! may fail: people.handle is NOT NULL: fails if its expression is NULL for an existing row
+      lock: write lock on the database: writes wait while it rewrites people (time grows with the table)
+
+Linked steps:
+  rebuild table people (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_people" (
+  "id" INTEGER NOT NULL,
+  "name" VARCHAR(50),
+  "handle" VARCHAR(50) GENERATED ALWAYS AS (substr(name, 1, 1)) STORED NOT NULL,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "people_handle_key" UNIQUE ("handle")
+);
+INSERT INTO "_ruin_new_people" ("id", "name") SELECT "id", "name" FROM "people";
+DROP TABLE "people";
+ALTER TABLE "_ruin_new_people" RENAME TO "people";

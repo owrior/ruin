@@ -556,10 +556,10 @@ fn replacement(
                     "the column turns generated: it is dropped, with its values, and added again as generated"
                         .into()
                 }
-                _ => {
-                    "the column stops being generated: it is dropped and added again as a plain column, empty"
-                        .into()
-                }
+                _ => format!(
+                    "{engine} can't turn this generated column plain in place (a virtual column, or Postgres before \
+                     13): it is dropped, with its computed values, and added again as a plain column, empty"
+                ),
             };
             (format!("replace column {table}.{}", new.name), why, cause)
         }

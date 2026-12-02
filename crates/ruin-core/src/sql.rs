@@ -431,6 +431,15 @@ pub trait SqlWriter {
         )
     }
 
+    /// Turns a stored generated column plain, keeping its values (Postgres 13+).
+    fn drop_column_expression(&self, table: &str, column: &str) -> String {
+        format!(
+            "ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION",
+            self.quote_ident(table),
+            self.quote_ident(column)
+        )
+    }
+
     fn add_column(&self, table: &str, col: &Column) -> String {
         format!("ALTER TABLE {} ADD COLUMN {}", self.quote_ident(table), self.column_def(col))
     }
@@ -756,6 +765,12 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
                 now = next;
                 (sql, Some(change))
             };
+            // A generated column turning plain keeps its values (see
+            // `Dialect::keeps_values_turning_plain`).
+            if from.generated.is_some() && to.generated.is_none() {
+                let next = Column { generated: None, ..from.clone() };
+                out.push(part(d.drop_column_expression(table, &to.name), next));
+            }
             if !d.types_equivalent(&from.ty, &to.ty) {
                 let next = Column { ty: to.ty.clone(), ..from.clone() };
                 out.push(part(d.alter_column_type(table, to), next));

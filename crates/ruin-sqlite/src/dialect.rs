@@ -310,6 +310,11 @@ impl Dialect for SqliteDialect {
         }
     }
 
+    /// A rebuild copies a generated column's values into the plain column it becomes.
+    fn keeps_values_turning_plain(&self, _column: &Column) -> bool {
+        true
+    }
+
     fn validate_schema(&self, schema: &Schema) -> Result<()> {
         if !self.supports(Feature::GeneratedColumns)
             && let Some((t, c)) = schema
@@ -543,11 +548,12 @@ impl Dialect for SqliteDialect {
         let tmp = format!("{REBUILD_PREFIX}{}", to.name);
         let brief = |sql: String| Statement::from(sql).lock(write_lock(&to.name, Duration::Brief));
         let mut sql = vec![brief(self.create_table(to, &tmp)?)];
-        // Generated columns are computed as the rows go in (an insert can't give them).
+        // Generated columns are computed as the rows go in (an insert can't give them). A
+        // generated column turning plain is copied: it keeps its values.
         let shared: Vec<String> = to
             .columns
             .values()
-            .filter(|c| !c.is_generated() && from.columns.get(&c.name).is_some_and(|f| !f.is_generated()))
+            .filter(|c| !c.is_generated() && from.columns.contains_key(&c.name))
             .map(|c| c.name.clone())
             .collect();
         if !shared.is_empty() {
