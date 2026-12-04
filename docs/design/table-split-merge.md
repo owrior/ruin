@@ -186,6 +186,10 @@ existing SQLite snapshot, nothing else).
 
 ## Views
 
+> A redesign is proposed in [view switching](view-switching.md) (#36): a correlated scalar
+> subquery on the one-to-one key derives the other stage's shape, and a one-block `before`
+> override replaces declaring the view twice. This section describes current behaviour.
+
 Views are not rewritten across tables: turning `SELECT id, bio FROM users` into a join changes
 the query's shape (join type, duplicate handling, other column references) in ways ruin cannot
 check. A view reading a moved column at a stage that lacks it fails to load with a message
