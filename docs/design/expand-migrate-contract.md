@@ -645,6 +645,11 @@ Afterwards, `ruin plan` in each environment shows no changes.
 
 Done: `replaces` naming a column of another table, see [table split and merge](table-split-merge.md).
 
+### Splitting and merging columns
+
+Proposed: `replaces` over several columns (`name` → `first` + `last`, and back), see
+[multi-column replaces](multi-column-replaces.md).
+
 ### E5: versioned view schemas (optional, Postgres only)
 
 pgroll-style: each app version connects with a `search_path` pointing at a view schema that
