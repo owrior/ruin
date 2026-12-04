@@ -1,16 +1,22 @@
 # Multi-column `replaces`: splitting and merging columns
 
-Status: **proposed**, issue #34. Built on the copy and trigger rules of #46 (the implementation
-of #27). Views follow #39 ([view switching](view-switching.md)).
+Status: **accepted design**, issue #34. The owner settled the open questions; their answers are
+recorded where they apply, and in [Decisions](#decisions). Built on the copy and trigger rules of
+#46 (the implementation of #27), as merged. Views follow #39 ([view switching](view-switching.md)).
 
-Delivery is in two parts:
+**Wording.** "Derived" means anything ruin generates (an old column's definition, a view's SQL
+at an earlier stage, a trigger). `before` is only for blocks the user writes.
 
-1. **The scope-aware column resolver** ([Reading the row](#reading-the-row-the-relaxed-parse)).
-   It is small, depends on neither #46 nor #39, fixes lookups in single-column `replaces`, and
-   #39 needs it. Proposed to ship now as its own PR.
-2. **Groups.** They follow #46 and #39's `using` derivation.
+**Build order** (across #38, #39 and #41):
 
-Questions for the owner are collected at the [end](#owner-questions).
+1. The scope-aware column resolver plus the single-row lookup rule
+   ([Reading the row](#reading-the-row-the-relaxed-parse)), shipped first on its own. It fixes
+   lookups in single-column `replaces`, and #39 builds on it.
+2. #39 slice 1.
+3. #41 rename mode.
+4. **#38 groups** (this doc).
+5. #39 phase 2.
+6. #41 copy mode (`rebuild`).
 
 ## Problem
 
@@ -59,9 +65,6 @@ be valid for the engine.
 feature "name_merge" { lifecycle = true }
 
 table "users" {
-  column "first" { type = text }    # see owner question 2: declared, or `before`
-  column "last"  { type = text }
-
   column "full_name" {
     type = text
     null = false
@@ -73,12 +76,25 @@ table "users" {
         first = sql("split_part(full_name, ' ', 1)")
         last  = sql("nullif(substr(full_name, length(split_part(full_name, ' ', 1)) + 2), '')")
       }
+      before {                      # the old columns, as they are until contract
+        column "first" { type = text }
+        column "last"  { type = text }
+      }
     }
   }
 }
 ```
 
 - `columns` replaces `column`. A block has one or the other.
+- **The old columns are written in `before`, not as normal columns** (owner decision), so the
+  files show only the final shape. This matches #39's and #41's `before`. Their definitions
+  can't be derived from `full_name`, unlike a single-column plain copy's.
+  - `before` holds exactly one `column` block per entry in `columns`, with the same names, and
+    nothing else.
+  - Declaring one of them as a normal column of the table as well is an error.
+  - Constraints on the old columns (a `unique`, `index`, `check` or `foreign_key` on `first`)
+    are declared at table level as today. They leave at contract with the columns, as for a
+    derived old column.
 - `using` is required: there is no plain copy of several columns.
 - `reverse` is a map with exactly one entry per column in `columns`. Leave it out to sync
   forward only (`sync` defaults to `"forward"` without it, `"bidirectional"` with it, as today).
@@ -90,12 +106,6 @@ table "users" {
 
   These rules let a trigger make every assignment in one pass without temporaries. Nothing a
   pass writes is read by the same pass.
-
-- **The old columns must be declared** in the files. Unlike a single-column plain copy, their
-  definitions can't be derived from `full_name`. This is the one place the files don't show the
-  final shape alone. The alternative is a `before { column "first" { ... } column "last" { ... }
-  }` inside `replaces`, the form #41 proposes for table copies and #39 for views. That is owner
-  question 2.
 
 ### Split: one old column into several
 
@@ -128,8 +138,12 @@ table "users" {
 }
 ```
 
-- This is today's single-column block, unchanged. A split is several blocks naming the same old
-  column, and together they form one group.
+- Each new column has its own `replaces` block naming the old column (owner decision). This is
+  today's single-column block, unchanged. A split is several blocks naming the same old column,
+  and together they form one group.
+- The old column stays declared, as for any single-column `using` today. Moving it into a
+  `before` is not part of this design: a split's blocks share one old column, so it is unclear
+  which block would hold it.
 - The "replaced by more than one column" error is lifted when every block in the group has
   `using`. It still applies when any block is a plain copy, with the hint "a split needs `using`
   on every column".
@@ -141,11 +155,6 @@ table "users" {
 - What each expression may read:
   - Each `using` must read `name` and must not read any sibling new column.
   - `reverse` must read at least one new column of the group and must not read `name`.
-- **Alternative** (owner question 1): one `replaced_by { columns = [...], using = { first =
-  ..., last = ... }, reverse = sql(...) }` block on the old column. It mirrors the merge form
-  exactly and states `reverse` once. But it adds a keyword, and nothing on `first` or `last`
-  would show that they are lifecycle columns. The per-column form is recommended. Whichever form
-  the owner picks, the other is dropped from this doc.
 
 ### Rules for both forms
 
@@ -165,7 +174,7 @@ table "users" {
 
 The trigger, backfill and view code needs to know which of the table's columns an expression
 reads. Today `views::referenced_columns` collects every identifier, subqueries included, and
-`build_sync` keeps those that are columns of the table. The proposal is a scope-aware resolver,
+`build_sync` keeps those that are columns of the table. The design adds a scope-aware resolver,
 `row_columns(expr, table, schema)`:
 
 - **Outer level** (outside any subquery): an unqualified name, or one qualified by the table's
@@ -215,9 +224,14 @@ So the subquery must be **provably single-row**:
   constraint or unique index of that table (`s.code = orders.status_code` needs `unique(code)`
   on `statuses`).
 
-Anything else is refused, naming the missing key. This is the argument #39 makes for its
-cross-table subqueries. It applies to single-column `replaces` too, so it ships with the
-resolver (owner question 5).
+Anything else is refused at plan time, naming the missing key. This holds on every engine, with
+no override (owner decision):
+
+- SQLite no longer silently picks a row;
+- Postgres and MySQL fail at plan time instead of inside the app's writes.
+
+This is the argument #39 makes for its cross-table subqueries. It applies to single-column
+`replaces` too, so it ships with the resolver.
 
 ### Unique constraints on new columns
 
@@ -249,17 +263,23 @@ so **NULL in a new column is the not-yet-copied marker**. There is no other mark
 1. **Some column of the new side has a value**: the new version wrote the row. Set each old
    column from its `reverse` (bidirectional only), overriding the old columns' defaults (#46
    rule 1). New columns the new version left NULL stay NULL, since it may have meant that.
-2. **Otherwise copy forward:** set each new column from its `using`.
-3. **If that leaves the whole new side NULL, and no old-side column has a default of its
-   own:** give each new column its declared default (none declared: it stays NULL), then set
-   the old side from `reverse` of those values (bidirectional only).
+2. **Otherwise, if some old-side column has a value:** copy forward, setting each new column
+   from its `using`.
+3. **Otherwise** (neither side set): give each new column its declared default (none declared:
+   it stays NULL), then set the old side from `reverse` of those values (bidirectional only).
 
-   This is #46 rule 3, lifted to a side. #46 applies the default only where the old column has
-   no default, because a NULL in a column with a default was written on purpose. For a side,
-   the proposal is "*no* old-side column has a default". An insert that left out an old column
-   with a default would have stored that default, not NULL. So an all-NULL old side that
-   includes a defaulted column was written on purpose, and is copied as NULL. "Any" is the
-   alternative (owner question 3).
+   Rule 3 applies only when **no old-side column has a default of its own** (owner decision,
+   consistent with #46). A NULL in a column with a default was written on purpose: an insert
+   leaving the column out would have stored the default. So an all-NULL old side that includes
+   a defaulted column is left as written, and the new side stays NULL.
+
+   As merged, #46 limits rule 3 to plain copies, "with a transform a NULL result need not mean a
+   NULL source". Groups always have `using`. They meet that concern by testing the **old side
+   itself** for NULL, never `using`'s result: rule 3 fires only when every old-side column is
+   NULL. #46's other two limits carry over unchanged:
+   - rule 3 doesn't apply where a unique key covers a column of either side, counting keys
+     declared for any stage;
+   - rule 3 is for inserts only: rows from before expand are copied as they are.
 
 **Update.** As in #46, an update carries a changed side over. A side is *changed* if any of its
 columns is distinct from its old value.
@@ -304,12 +324,10 @@ every write since expand.
 IF TG_OP = 'INSERT' THEN
   IF NEW.full_name IS NOT NULL THEN
     NEW.first := <reverse.first>; NEW.last := <reverse.last>;
-  ELSE
+  ELSIF NEW.first IS NOT NULL OR NEW.last IS NOT NULL THEN
     NEW.full_name := <using>;
-    -- rule 3, only when neither first nor last has a default
-    IF NEW.full_name IS NULL AND <full_name has a default> THEN
-      NEW.full_name := <default>; NEW.first := <reverse.first>; NEW.last := <reverse.last>;
-    END IF;
+  ELSE  -- rule 3: emitted only when it can apply (see below)
+    NEW.full_name := <default>; NEW.first := <reverse.first>; NEW.last := <reverse.last>;
   END IF;
 ELSIF (NEW.first IS DISTINCT FROM OLD.first OR NEW.last IS DISTINCT FROM OLD.last)
       AND NEW.full_name IS NOT DISTINCT FROM OLD.full_name THEN
@@ -322,8 +340,8 @@ END IF;
 RETURN NEW;
 ```
 
-The rule 3 branch is emitted only when it can apply: a declared default on the new side and no
-default on the old side.
+The rule 3 branch is emitted only when it can apply: a default declared on the new side, no
+default on the old side, and no unique key covering a column of either side.
 
 ### SQLite
 
@@ -343,26 +361,31 @@ expand/migrate/contract design says triggers don't re-fire. That holds only for 
 trigger.) With a lossy round-trip, the write-back from one trigger fires the other and
 overwrites what the app wrote.
 
-This is in #46 as built. Verified with the statements it generates for `cents` ←
-`price`, `using = sql("price * 100")`, `reverse = sql("cents / 100")`:
+Before #46, both of these happened with `cents` ← `price`, `using = sql("price * 100")`,
+`reverse = sql("cents / 100")`:
 
-- **insert** `cents = 150`, `price` omitted: `_ins` sets `price = 1`, then `_fwd` fires and sets
+- **insert** `cents = 150`, `price` omitted: `_ins` set `price = 1`, then `_fwd` fired and set
   `cents = 100`;
-- **update** `cents = 250` on a row `(price 1, cents 100)`: `_rev` sets `price = 2`, then `_fwd`
-  fires and sets `cents = 200`.
+- **update** `cents = 250` on a row `(price 1, cents 100)`: `_rev` set `price = 2`, then `_fwd`
+  fired and set `cents = 200`.
 
-The fix is the forward guard: skip when the old side already equals `reverse(new side)`. After
-either write-back, the old side was just computed by `reverse` from the new side, so `_fwd`
-becomes a no-op. The reviewer of this design has asked #46 to add it. Groups use the same guard.
+#46, as merged, adds the **forward guard** to SQLite's `_fwd`: `AND NEW.<old> IS NOT
+reverse(NEW)`, so an old value equal to the reverse of the new one is skipped. Groups use the
+same guard, lifted to the side: `_fwd` skips when *every* old-side column equals its `reverse`
+entry. After a write-back the old side was just computed by `reverse` from the new side, so
+`_fwd` is a no-op.
 
-The guard has a cost. An old-version update that sets the old side to exactly `reverse(new
-side)` is then not carried forward, so the new side keeps its value. That is the intended
-outcome when the update came from a write-back. For a real write, the new side still maps to
-that same old value; only a lossy transform can make them disagree.
+**What it skips.** An old-version update whose old side, after the write, equals exactly
+`reverse(new side)` is not carried forward, so the new side keeps its value. For example, with
+`cents = 150` and `price = 1`, the old version runs `UPDATE ... SET price = 1`, or sets `price`
+from 2 to 1 while `cents` is 150. `cents` stays 150 and isn't recomputed to 100. For a
+write-back that is the intended outcome. For a real old-version write, the new side still maps
+to the value the old version wrote, so the old version reads back what it wrote. Only the new
+version sees the more precise value it already held.
 
-The guard is needed only where triggers nest, which is SQLite. Postgres and MySQL set `NEW` in a
-`BEFORE` trigger, so nothing nests there, and the guard would only drop such writes. The
-proposal is SQLite only (owner question 4).
+The guard is **SQLite only** (owner decision; as merged in #46). Postgres and MySQL set `NEW` in
+a `BEFORE` trigger, so nothing nests there, and on those engines the guard would only drop such
+writes.
 
 **#46's SQLite caveat applies.** `AFTER` triggers run after the row is stored, so the old
 columns' defaults are checked by the old side's constraints before rule 1 replaces them. A
@@ -415,15 +438,18 @@ A rebuild drops the table's triggers, and ruin recreates them afterwards, as tod
 ## Backfill
 
 There is one batched backfill per group. It sets every column of the new side in one `UPDATE`,
-so a row is never half copied:
+so a row is never half copied. It uses main's keyset walk, with the per-side pending predicate:
 
 ```sql
+SELECT id FROM users WHERE id > :after ORDER BY id LIMIT 1000;      -- this batch's keys
 UPDATE users SET first = <using.first>, last = <using.last>
-WHERE id IN (SELECT id FROM users
-             WHERE first IS NULL AND last IS NULL                           -- new side not copied
-               AND (<using.first> IS NOT NULL OR <using.last> IS NOT NULL)  -- something to copy
-             LIMIT 1000)
+WHERE first IS NULL AND last IS NULL                                -- new side not copied
+  AND (<using.first> IS NOT NULL OR <using.last> IS NOT NULL)       -- something to copy
+  AND id > :after AND id <= :last;
 ```
+
+The keys, the SQLite `rowid` walk, the fallback, and the after-walk count with its "never
+finishes" guard are all as for single-column backfills.
 
 - **The pending predicate is per side, not per column.** A row is pending only while *every*
   new column is NULL. This differs from #46's per-column copies (`col IS NULL AND value IS NOT
@@ -433,14 +459,12 @@ WHERE id IN (SELECT id FROM users
   version already wrote. A row where the new version set `first` and left `last` NULL on purpose
   is not pending under the per-side rule. A per-column rule would fill `last` from `using`,
   overwriting that NULL, the same harm #46 removed from the migrate catch-up.
-- Rows where every `using` is NULL are skipped. A copied row then has a new-side value, so the
-  loop terminates.
+- Rows where every `using` is NULL are left alone, and aren't looked at again in the same walk.
 - Stored NULLs are copied as they are, with no default applied (#46).
 - No catch-up at migrate for synced groups (#46). With `sync = "none"`, the catch-up runs with
   the same per-side predicate.
 - `Backfill` gets the same optional `group` as the trigger: the new column and `using` for each
-  member. The driver, its batching and the progress report (rows, batches) don't change.
-  MySQL keeps its `UPDATE ... LIMIT n` form.
+  member. The driver, its keyset batching and the progress report (rows, batches) don't change.
 - **Pre-checks**, before any trigger is installed:
   - the existing check that a transform doesn't fail (`SELECT count((expr)) * 0 FROM t` over
     every row), once per `using`;
@@ -495,10 +519,9 @@ column it stands in for. A group adds four entries to #39's table of derived exp
 
 ## `ruin feature finish`
 
-- **Merge:** removes the `replaces` block from `full_name` and deletes the declared old columns
-  (`first`, `last`) and the constraints on them, including composite ones that also cover other
-  columns (those were already warned about). If owner question 2 lands on `before`, the old
-  columns go with the block.
+- **Merge:** removes the `replaces` block from `full_name`, `before` included, which takes the
+  old columns with it. It also deletes the constraints on them, including composite ones that
+  also cover other columns (those were already warned about).
 - **Split:** removes every `replaces` block in the group and deletes the old column (`name`) and
   its constraints.
 - **Views:** as #39 says for `using` / `reverse`:
@@ -511,15 +534,17 @@ column it stands in for. A group adds four entries to #39's table of derived exp
 
 ## Implementation plan
 
-1. **Now, on its own:**
+Step 1 is build-order item 1. Steps 2 to 6 are item 4 (after #39 slice 1 and #41 rename mode).
+
+1. **First, on its own:**
    - the scope-aware column resolver (`row_columns`, scope-aware `qualify_columns` /
      `unqualify_table`), used by `build_sync`, `source_columns` and the trigger emitters;
    - the single-row lookup rule;
    - tests for single-column lookups on all three engines.
 
    #39 builds its "`U` over `t`" on this.
-2. **HCL** (`ruin-hcl`), after #46 and once #39's derivation exists:
-   - `columns` and the `reverse` map in `replaces_spec`;
+2. **HCL** (`ruin-hcl`):
+   - `columns`, the `reverse` map and the merge's `before` in `replaces_spec`;
    - grouping sibling blocks by old column in the table pass;
    - the agreement, read-rule, disjointness and carry checks;
    - `Presence` gains the group membership.
@@ -538,18 +563,17 @@ column it stands in for. A group adds four entries to #39's table of derived exp
    - an example in `examples/`;
    - groups added to ruin-sim's lifecycle generator (`crates/ruin-sim/src/sim/lifecycle.rs`).
 
-## Owner questions
+## Decisions
 
-1. **Split syntax:** per-column `replaces` blocks (recommended), or one `replaced_by` block on
-   the old column? The other is dropped from this doc once decided.
-2. **A merge's old columns:** declared in the files (as drafted), or a `before { column ... }`
-   inside `replaces`, like #41's table copies and #39's views? `before` keeps the files in final
-   shape. If chosen, the same question applies to the split's old column and to single-column
-   `using`.
-3. **Rule 3's default:** apply the new side's defaults when *no* old-side column has a default
-   (recommended, conservative), or when *any* old-side column lacks one?
-4. **The forward guard:** SQLite only (recommended: only SQLite nests triggers), or on every
-   engine for uniform behaviour, at the cost of dropping old-version writes that equal
-   `reverse(new)`?
-5. **Lookups:** require a unique key on the matched columns of every lookup subquery
-   (recommended), or allow an override?
+Settled by the owner:
+
+1. **Split syntax:** each new column has its own `replaces` block naming the old column. A
+   `replaced_by` block on the old column was considered and dropped.
+2. **A merge's old columns** go in `before { column ... }` inside `replaces`, not as normal
+   columns, so the files show only the final shape (as with #39's and #41's `before`).
+3. **Rule 3 for groups:** an insert that sets neither side gets the new columns' defaults only
+   when no old-side column has a default of its own (consistent with #46).
+4. **The forward guard is SQLite only**, as merged in #46. What it skips is described under
+   [SQLite](#sqlite).
+5. **Lookup subqueries** in `using` / `reverse` require a unique key on the matched columns, on
+   every engine, with no override.
