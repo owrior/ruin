@@ -377,9 +377,9 @@ Two same-named blocks are an error when loading (see [`before`](#the-before-over
 `finish` never meets them.
 
 For old-form views, `finish` re-renders the statement as today. A later step could splice the new
-text into the original at the spans of the replaced identifiers instead (deferred; see
-[Slices](#slices)). sqlparser 0.63 (the version in `Cargo.lock`) carries source spans on
-identifiers, so formatting and comments outside the changed references would survive. This
+text into the original at the spans of the replaced identifiers instead (deferred; see [Build
+order and slices](#build-order-and-slices)). sqlparser 0.63 (the version in `Cargo.lock`)
+carries source spans on identifiers, so formatting and comments outside the changed references would survive. This
 hasn't been prototyped. Plans and `validate` also show a note for old-form views
 (`view user_emails is written against users.email; finish will rewrite it. Write it against
 email_address to keep it as written`).

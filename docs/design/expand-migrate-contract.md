@@ -650,6 +650,12 @@ Done: `replaces` naming a column of another table, see [table split and merge](t
 Proposed: `replaces` over several columns (`name` → `first` + `last`, and back), see
 [multi-column replaces](multi-column-replaces.md).
 
+### Renaming and rebuilding tables
+
+Proposed: table-level `replaces` (a rename with a compatibility view under the old name), see
+[table-level `replaces`](table-replaces.md), and `rebuild` (a shadow-table copy for key changes
+and widening), see [table rebuild](table-copy.md).
+
 ### E5: versioned view schemas (optional, Postgres only)
 
 pgroll-style: each app version connects with a `search_path` pointing at a view schema that

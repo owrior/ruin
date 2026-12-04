@@ -4,19 +4,21 @@ Status: **accepted design**, issue #34. The owner settled the open questions; th
 recorded where they apply, and in [Decisions](#decisions). Built on the copy and trigger rules of
 #46 (the implementation of #27), as merged. Views follow #39 ([view switching](view-switching.md)).
 
-**Wording.** "Derived" means anything ruin generates (an old column's definition, a view's SQL
-at an earlier stage, a trigger). `before` is only for blocks the user writes.
+**Wording** (shared with #39 and #41). "Derived" means anything ruin generates (an old column's
+definition, a view's SQL at another stage, #41's compatibility view, a trigger). `before` is only
+for blocks the user writes.
 
 **Build order** (across #38, #39 and #41):
 
 1. The scope-aware column resolver plus the single-row lookup rule
    ([Reading the row](#reading-the-row-the-relaxed-parse)), shipped first on its own. It fixes
    lookups in single-column `replaces`, and #39 builds on it.
-2. #39 slice 1.
-3. #41 rename mode.
+2. #39 slice 1: switch after the backfill, `ReplaceView` with the shared rule, `CAST`/`COLLATE`
+   derivation, `validate`, the `SELECT *` error ([view switching](view-switching.md)).
+3. #41 rename mode ([table-level `replaces`](table-replaces.md)).
 4. **#38 groups** (this doc).
-5. #39 phase 2.
-6. #41 copy mode (`rebuild`).
+5. #39 phase 2: `before`, cross-table derivation, the two-blocks pattern removed.
+6. #41 `rebuild` ([table rebuild](table-copy.md)).
 
 ## Problem
 
@@ -141,9 +143,9 @@ table "users" {
 - Each new column has its own `replaces` block naming the old column (owner decision). This is
   today's single-column block, unchanged. A split is several blocks naming the same old column,
   and together they form one group.
-- The old column stays declared, as for any single-column `using` today. Moving it into a
-  `before` is not part of this design: a split's blocks share one old column, so it is unclear
-  which block would hold it.
+- **The old column stays declared** as a normal column (owner decision), as for any
+  single-column `using` today. A `before` has no natural home when several new columns share one
+  old column, so moving it into one is not part of this design.
 - The "replaced by more than one column" error is lifted when every block in the group has
   `using`. It still applies when any block is a plain copy, with the hint "a split needs `using`
   on every column".
@@ -161,10 +163,11 @@ table "users" {
 - A column belongs to at most one group or pair: it can't be the old or new side of two
   `replaces`, and can't be both moved and replaced.
 - A group's `using` and `reverse` may not read a column that another pair or group in a
-  *different* feature replaces. That chain would have one feature's trigger reading a column
-  another feature is rewriting. This answers the open question in
-  [expand-migrate-contract.md](expand-migrate-contract.md) ("two lifecycle features touching
-  the same column? probably reject") for groups.
+  *different* feature replaces, unless `requires` (#43) orders the two features, one waiting for
+  the other's contract. Unordered, that chain would have one feature's trigger reading a column
+  another feature is rewriting. This is main's rule for [two features touching one
+  column](expand-migrate-contract.md#feature-dependencies), applied to the columns a group
+  reads.
 - Primary key columns can't be in a group: contract would drop or rewrite the key while rows
   reference it.
 - `carry_constraints = true` is refused on a group (see [Constraints](#constraints)).
@@ -255,8 +258,9 @@ each sees the row half-updated by the others, and two of them write the same col
 
 The rules are #46's per-pair rules, lifted from "the column" to "the side". The **old side** is
 `name` for a split, or `first` and `last` for a merge. The **new side** is `first` and `last`
-for a split, or `full_name` for a merge. Under #46, new columns have no default until contract,
-so **NULL in a new column is the not-yet-copied marker**. There is no other marker.
+for a split, or `full_name` for a merge. Under #46, a synced copy's new columns have no default
+until contract (without sync, until migrate), so **NULL in a new column is the not-yet-copied
+marker**. There is no other marker.
 
 **Insert.** Exactly one rule applies, checked in this order:
 
@@ -275,8 +279,8 @@ so **NULL in a new column is the not-yet-copied marker**. There is no other mark
 
    As merged, #46 limits rule 3 to plain copies, "with a transform a NULL result need not mean a
    NULL source". Groups always have `using`. They meet that concern by testing the **old side
-   itself** for NULL, never `using`'s result: rule 3 fires only when every old-side column is
-   NULL. #46's other two limits carry over unchanged:
+   itself** for NULL, never `using`'s result (owner decision): rule 3 fires only when every
+   old-side column is NULL. #46's other two limits carry over unchanged:
    - rule 3 doesn't apply where a unique key covers a column of either side, counting keys
      declared for any stage;
    - rule 3 is for inserts only: rows from before expand are copied as they are.
@@ -309,6 +313,10 @@ gets `name = reverse(first, NULL)`, so write `reverse` to tolerate NULLs (`conca
 
 No catch-up backfill runs at migrate for synced groups (#46). The trigger has already copied
 every write since expand.
+
+**Rollbacks** follow #43's rules, with the group as one pair: allowed from expand or migrate
+with `sync = "bidirectional"`, refused with `"forward"` or `"none"` unless `--allow-backward`,
+and back from contract only with `--allow-backward`.
 
 ### Postgres
 
@@ -514,8 +522,11 @@ column it stands in for. A group adds four entries to #39's table of derived exp
   A lookup subquery inside `using` keeps its own aliases.
 - With no `reverse` (forward-only groups), old-form views at contract are an error, as in #39.
   Its message names the fixes: the final shape, `reverse`, or `before`.
+- The derived columns are casts, so #39's read-only warning applies: on Postgres, each such
+  column of a derived view can't be written through it during the window (plain renames stay
+  writable).
 - Anything #39 can't derive takes #39's `before` override. The two-blocks-one-name pattern is
-  deprecated there and isn't recommended here.
+  removed there (an error pointing at `before`).
 
 ## `ruin feature finish`
 
@@ -577,3 +588,7 @@ Settled by the owner:
    [SQLite](#sqlite).
 5. **Lookup subqueries** in `using` / `reverse` require a unique key on the matched columns, on
    every engine, with no override.
+6. **A split's old column stays declared** as a normal column, as single-column `using` does
+   today. A `before` has no natural home when several new columns share one old column.
+7. **Group rule 3 tests the old-side columns for NULL**, never `using`'s result, with #46's other
+   limits: no unique key covering either side, and inserts only.

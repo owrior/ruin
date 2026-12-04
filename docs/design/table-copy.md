@@ -54,12 +54,16 @@ Each refusal comes with its reason:
 
 - **The old table has no primary key.** Batches and trigger matching need one.
 - **Another lifecycle feature is in flight on the table** (a column `replaces`, `tighten`, a split
-  or merge, a rename). The shadow would have to follow their stages.
+  or merge, a rename). The shadow would have to follow their stages. For the rebuild, "in
+  flight" lasts until `feature finish`, since its reverse triggers run until then; order the
+  features with `requires` (#43).
 - **Postgres: objects the swap would not carry and ruin doesn't model:** RLS policies, triggers
   ruin doesn't manage, publication membership. They are listed in the refusal.
 - **The new key is not unique on existing data.** The plan checks with `SELECT <new key> FROM t
   GROUP BY <new key> HAVING count(*) > 1 LIMIT 1` *before* installing anything. The same check
-  runs for every unique constraint new to the shape.
+  runs for every unique constraint new to the shape. A data step with `before` naming such a
+  constraint (#42) runs ahead of the check and of the shadow's creation, so it can clear the
+  duplicates in the same apply.
 
 ## Stages
 
@@ -78,7 +82,7 @@ Each refusal comes with its reason:
 - **Contract swaps but keeps the old table** as `_ruin_old_users` until `feature finish`. It is
   the rollback path (see [After the swap](#after-the-swap-the-rollback-path)). Contract itself drops
   nothing, so it is not gated as destructive, except on MySQL when child tables are rewritten
-  (above). `--apply-non-destructive` defers the whole swap only in that case.
+  (below). `--apply-non-destructive` defers the whole swap only in that case.
 - **The plan shows the table's size** (`pg_total_relation_size`, `data_length + index_length`).
   The copy needs that much disk again, plus WAL or binlog for every row.
 
@@ -157,9 +161,11 @@ ruin writes the shadow, so there is no reverse direction.
 
 ## Batched copy
 
-Batches walk the old key in order. Each locks the rows it reads in share mode. Without that, a
-batch that read a row before a concurrent delete committed would insert it into the shadow
-after the delete's trigger had removed it:
+Batches walk the old key in order, with main's keyset batching (#45): composite keys compare as
+row values on Postgres (spelled out as `a > x OR (a = x AND b > y)` on MySQL), and keys are read
+back and written into the next batch as for backfills. Each locks the rows it reads in share
+mode. Without that, a batch that read a row before a concurrent delete committed would insert it
+into the shadow after the delete's trigger had removed it:
 
 ```sql
 -- Postgres
@@ -178,14 +184,15 @@ ON DUPLICATE KEY UPDATE id = _ruin_copy_users.id;
   warnings.
 - Each batch commits on its own.
 
-**Resuming.** The cursor (the last old key copied) is stored in `_ruin_meta`, under the feature,
-**in the same transaction as the batch** on Postgres, and right after it on MySQL. On MySQL,
-after a crash the stored cursor can lag by one batch, which is harmless, since the copy is
-idempotent. Resuming from the shadow's highest key would lose rows: from expand on, the
-triggers insert new high keys into the shadow, so after a crash its maximum is far ahead of
-the copy. As a second line, `VerifyCopied` below finds any key range the copy skipped. Migrate
-then re-copies it with an anti-join (`... WHERE NOT EXISTS (SELECT 1 FROM shadow WHERE <old
-key>)`), batched the same way.
+**Resuming.** Unlike a backfill, whose walk starts again from the beginning, the copy keeps its
+cursor, as batched data steps do. The cursor (the last old key copied) is stored in
+`_ruin_meta`, under the feature, **in the same transaction as the batch** on Postgres, and right
+after it on MySQL. On MySQL, after a crash the stored cursor can lag by one batch, which is
+harmless, since the copy is idempotent. Resuming from the shadow's highest key would lose rows:
+from expand on, the triggers insert new high keys into the shadow, so after a crash its maximum
+is far ahead of the copy. As a second line, `VerifyCopied` below finds any key range the copy
+skipped. Migrate then re-copies it with an anti-join (`... WHERE NOT EXISTS (SELECT 1 FROM
+shadow WHERE <old key>)`), batched the same way.
 
 **`VerifyCopied`** runs in migrate, and again at the start of contract outside the lock. It
 compares the two tables in key ranges of `batch_size`, both ways: `NOT EXISTS` on the key, and
@@ -196,11 +203,11 @@ writer's transaction, so one statement's snapshot sees them consistent.
 
 ### Postgres
 
-One transaction (verified: held for 11 ms on a 5,000-row table, with four writers running):
+One transaction (verified: held for 11 ms on a 5,000-row table, with four writers running),
+under the plan's `lock_timeout` (#44):
 
 ```sql
-SET LOCAL lock_timeout = '2s';
-LOCK TABLE users, _ruin_copy_users IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE users, _ruin_copy_users, orders IN ACCESS EXCLUSIVE MODE;     -- and each referencing table
 DROP TRIGGER _ruin_copy_users_... ON users;
 ALTER TABLE users RENAME TO _ruin_old_users;
 ALTER INDEX users_pkey RENAME TO _ruin_old_users_pkey;                    -- frees the names
@@ -227,17 +234,29 @@ ALTER TABLE orders VALIDATE CONSTRAINT orders_user_id_fkey;               -- SHA
   `max(id)` alone is used.
 - **Locks.** `AccessExclusiveLock` on `users`, the shadow, each referencing table (for `DROP
   CONSTRAINT`) and each dependent view, observed in `pg_locks`. They are held only for catalog
-  changes: `max(id)` uses the index, and the foreign keys are `NOT VALID`. On `lock_timeout` the
-  transaction rolls back and is retried with backoff (default 5 tries), then the apply fails.
-  The triggers are still running, so the next apply tries again. The plan declares these locks,
-  checked by `declared_locks_match_pg_locks`.
+  changes: `max(id)` uses the index, and the foreign keys are `NOT VALID`. The swap takes its
+  tables' locks itself, in one `LOCK TABLE` before its first statement. That goes beyond #44's
+  rule, which locks up front only before a statement that holds others up (none here does): it
+  keeps writers from slipping in between the renames, and makes a timeout strike before
+  anything is done. Views are left to their statements, as in #44 (locking a view locks what it
+  reads). On `lock_timeout` the transaction rolls back and is retried after a pause, as #44 does
+  for every transaction (`--lock-timeout`, 2s by default; `--lock-retries`, 5 by default), then
+  the apply fails. The triggers are still running, so the next apply tries again. The plan
+  declares these locks, checked by `declared_locks_match_pg_locks`.
+- **Kept whole.** The swap drops and recreates views and foreign keys, so under #44's
+  `keeps_transactions_whole` all of it is one transaction. Only `VALIDATE CONSTRAINT` runs after
+  the commit, and it takes nothing away: every row of the new `users` was a row of the old one,
+  which the old key already held. Should it fail anyway, the swap keeps the `NOT VALID` key
+  (still enforced on writes) and fails the apply naming it, rather than dropping it as main's
+  validation of a new constraint does.
 - **Dependent views, transitively.** Views bind to the old table's OID, so each must be
   recreated, and dropping a view requires dropping the views built on it. ruin takes the
   closure of views depending on the table (through `pg_depend`/`pg_rewrite`, which
   `views::resolve_dependencies` mirrors from the files). It drops them from the outermost in, then
   creates them from the innermost out, restoring each one's privileges, column privileges
-  included. `CREATE OR REPLACE` is used where #39's rule allows it (existing columns unchanged
-  in name, type and collation; columns may be appended). A widened column changes the type, so a
+  included. `CREATE OR REPLACE` is used where the `ReplaceView` rule shared with
+  [#39](view-switching.md#create-or-replace-view) allows it (existing columns unchanged in name,
+  type, collation and order; columns may be appended). A widened column changes the type, so a
   view exposing it fails that rule ("cannot change data type of view column", verified) and is
   dropped and created.
 - **Everything else the old table carried**, copied in the transaction:
@@ -285,7 +304,9 @@ DROP TRIGGER _ruin_copy_users_ins; ...
   statements, and the child is unchecked for a moment in between. That is a known gap: MySQL
   cannot rename a foreign key.
 - **Lock.** `RENAME TABLE` takes exclusive metadata locks on both tables, so `lock_wait_timeout`
-  is short and the swap is retried as on Postgres.
+  is short and the swap is retried as on Postgres. main's lock safety (#44) is Postgres only, so
+  this is new for the swap; it is safe to retry because each step is recognised and resumed
+  (below).
 - **Views** name tables by name, and **privileges** stay on the name, so neither needs work.
   **`AUTO_INCREMENT`** on the shadow has already moved past every id the triggers inserted
   (verified). It is set to `greatest(current, the old table's AUTO_INCREMENT)` before the
@@ -308,14 +329,14 @@ step. A `_ruin_*` table that no feature in flight explains is reported, not touc
 
 ### After the swap: the rollback path
 
-`_ruin_old_users` is kept until `feature finish` (decided by the owner), and **reverse
-triggers** keep it current: the same trigger machinery as the forward copy, with the roles
+`_ruin_old_users` is kept until `feature finish`, and **reverse triggers** keep it current
+(both decided by the owner): the same trigger machinery as the forward copy, with the roles
 swapped (`users -> _ruin_old_users`, matching rows by the old key). So, until finish:
 
-- **Rolling back contract -> migrate** (`ruin feature set <feature> migrate --allow-skip`, as for
-  any backward move) runs the swap in reverse, with the same lock: `_ruin_old_users` becomes
-  `users` again, the new table becomes the shadow, and the forward triggers come back. No
-  writes are lost.
+- **Rolling back contract -> migrate** (`ruin feature set <feature> migrate --allow-backward`, as
+  for any move back from contract, #43) runs the swap in reverse, with the same lock:
+  `_ruin_old_users` becomes `users` again, the new table becomes the shadow, and the forward
+  triggers come back. No writes are lost.
 - **A write that the old shape cannot take** (an id past `integer`'s range, a duplicate of the
   old key) must not fail the app's write to the real table. The reverse trigger skips that row
   and records the old table as *diverged* in `_ruin_meta`: Postgres catches the error in the
@@ -328,7 +349,7 @@ swapped (`users -> _ruin_old_users`, matching rows by the old key). So, until fi
 - **SQLite** keeps `_ruin_old_users` as well, but without triggers: its rebuild runs in one
   transaction and nothing writes the old copy afterwards. Rolling back there restores the old
   table and loses the writes since contract, so the plan says so and gates it with
-  `--allow-destructive`.
+  `--allow-destructive` as well as `--allow-backward`.
 - **`feature finish`** removes the block. The next plan then drops the reverse triggers and
   `_ruin_old_users`, gated as DATA LOSS (`--allow-destructive`), since the old copy goes for good.
 - `_ruin_old_users` holds disk until then. The plan at contract shows its size, and `ruin
@@ -398,9 +419,14 @@ Decided by the owner in review:
 1. **Spelled `rebuild { feature = f, ... }`**, a separate block, not `replaces { mode = "copy" }`:
    the table keeps its name, and the risk differs from a rename.
 2. **`_ruin_old_<table>` is kept after the swap until `feature finish`**, as the rollback path.
-   The reverse triggers and the divergence record above are how this design makes it one.
-3. **MySQL foreign keys between differing types:** warn and require `--allow-destructive`. The
+3. **Reverse sync after the swap is kept.** Reverse triggers keep `_ruin_old_<table>` current
+   after contract, so a rollback from contract to migrate swaps back without losing writes. A
+   write the old shape can't take is skipped and marks it diverged, after which rollback is
+   refused. SQLite keeps no reverse triggers, so a rollback on SQLite loses writes and needs
+   `--allow-destructive`. The alternative, a stale copy only, was not chosen.
+4. **MySQL foreign keys between differing types:** warn and require `--allow-destructive`. The
    same plan widens the referencing columns by dropping and re-adding the foreign keys and copying
    each child table, and shows those rewrites. No refusal, and no coordinated multi-table copy
    beyond this.
-4. **Build order:** last of the six steps in [table-replaces.md](table-replaces.md#build-order).
+5. **Build order:** last of the six steps in [table-replaces.md](table-replaces.md#build-order):
+   #38's resolver, #39 slice 1, #41 rename mode, #38 groups, #39 phase 2, then this.
