@@ -1,7 +1,8 @@
-# Table copy: rebuilding a table with both app versions live
+# Table rebuild: copying a table with both app versions live
 
-Issue #28, second part. A proposal for review, **not for the first slice**: build [rename
-mode](table-replaces.md) first. This was split out of `table-replaces.md` after review. It
+Issue #28, second part. Reviewed design, **not for the first slice**: it comes last in the
+[build order](table-replaces.md#build-order), after rename mode. The owner's decisions are
+recorded under [Decisions](#decisions). This was split out of `table-replaces.md` after review. It
 covers what a shadow-table copy needs that a rename doesn't: resumable batches, constraints on
 live writes, sequences, and a swap that carries everything the old table had. The SQL was
 checked on Postgres 17 and MySQL 8.4 (see [Verification](#verification)).
@@ -19,35 +20,25 @@ pg-osc and pt-online-schema-change. It covers:
   referencing a partitioned table from 12. MySQL partitioned tables cannot have foreign keys at
   all, so there it is refused while any foreign key involves the table.
 
-Copy mode changes storage, not what the app sees: column names stay the same, and types may only
+A rebuild changes storage, not what the app sees: column names stay the same, and types may only
 widen. The name stays too: rename in its own feature.
 
 ## Syntax
 
-The spelling is an open question for the owner (see [Open questions](#open-questions)). Either:
+A separate block, `rebuild`, not a mode of `replaces` (decided by the owner). The table keeps its
+name, and the risk differs from a rename's, so the two read differently in the files and in
+review:
 
 ```hcl
 table "users" {
-  replaces {                      # (a) the issue's spelling
-    table   = table.users         # must be the table itself
-    feature = widen_user_id
-    mode    = "copy"
-    before { column "id" { type = integer } }
-  }
-  ...
-}
-```
-
-or:
-
-```hcl
-table "users" {
-  rebuild {                       # (b) the review's preference
+  rebuild {
     feature    = widen_user_id
     batch_size = 5000             # default 1000, as for backfills
     before { column "id" { type = integer } }
   }
-  ...
+  column "id"    { type = bigint }
+  column "email" { type = text }
+  primary_key { columns = [column.id] }
 }
 ```
 
@@ -64,10 +55,6 @@ Each refusal comes with its reason:
 - **The old table has no primary key.** Batches and trigger matching need one.
 - **Another lifecycle feature is in flight on the table** (a column `replaces`, `tighten`, a split
   or merge, a rename). The shadow would have to follow their stages.
-- **MySQL: a type change on a column that foreign keys reference, or that is a foreign key.**
-  MySQL refuses `INT` referencing `BIGINT` (`ERROR 3780`), even with `foreign_key_checks = 0`
-  (verified), so a parent and its children cannot be widened one at a time with the key in place.
-  Postgres accepts `integer` referencing `bigint` (verified).
 - **Postgres: objects the swap would not carry and ruin doesn't model:** RLS policies, triggers
   ruin doesn't manage, publication membership. They are listed in the refusal.
 - **The new key is not unique on existing data.** The plan checks with `SELECT <new key> FROM t
@@ -81,17 +68,43 @@ Each refusal comes with its reason:
 | off | as `before` | absent | | |
 | expand | as `before` | created in the new shape | forward triggers on `users` | copied in batches |
 | migrate | as expand | as expand | in place | verified (`VerifyCopied`) |
-| contract | swapped: the shadow becomes `users`, the old one is dropped | | dropped | |
+| contract | swapped: the shadow becomes `users`; the old one is kept as `_ruin_old_users` | | forward triggers dropped; reverse triggers `users -> _ruin_old_users` | |
+| after `feature finish` | as contract | | dropped, with `_ruin_old_users` (gated) | |
 
 - **The app sees the new shape only from contract,** and only as widened types. Deploy the app
   version that handles them (64-bit ids) before contract.
 - **Rolling back expand -> off** drops the triggers and the shadow. The shadow is derived, so
   nothing is lost and it is not gated as destructive.
-- **Contract drops the old table,** gated like any drop (`--allow-destructive=<feature>`).
-  `--apply-non-destructive` defers the whole swap, so the feature stays at migrate with the
-  triggers running.
+- **Contract swaps but keeps the old table** as `_ruin_old_users` until `feature finish`. It is
+  the rollback path (see [After the swap](#after-the-swap-the-rollback-path)). Contract itself drops
+  nothing, so it is not gated as destructive, except on MySQL when child tables are rewritten
+  (above). `--apply-non-destructive` defers the whole swap only in that case.
 - **The plan shows the table's size** (`pg_total_relation_size`, `data_length + index_length`).
   The copy needs that much disk again, plus WAL or binlog for every row.
+
+### MySQL: widening a key that foreign keys reference
+
+MySQL refuses an `INT` column referencing a `BIGINT` key (`ERROR 3780`), even with
+`foreign_key_checks = 0` (verified). Postgres accepts it (verified), so this applies to MySQL
+only. A rebuild that widens a key while other tables reference it at the old type is **not
+refused** (decided by the owner). Instead, the plan widens the referencing columns too:
+
+- It **warns** and requires `--allow-destructive=<feature>`, since it rewrites tables the
+  feature doesn't declare. `--apply-non-destructive` defers the whole swap.
+- At contract, before the swap, for each referencing table, with `foreign_key_checks = 0`, it
+  1. drops the foreign key,
+  2. widens the column (`ALTER TABLE orders MODIFY user_id BIGINT`), which MySQL can only do by
+     **copying the child table** (`ALGORITHM=COPY`, blocking writes to that child while it
+     runs), and
+  3. adds the foreign key back, against the shadow, as in the re-pointing step below.
+- The plan lists each child rewrite with the table's size, so its write-blocking time is visible
+  before approval.
+- Each child is unchecked from step 1 to step 3, for the length of its copy. That is longer than
+  the moment in the ordinary re-pointing step below, and the warning says so.
+- Nothing beyond this: no coordinated multi-table shadow copy. A child whose rewrite is too
+  slow to block writes for should get its own `rebuild` first.
+- The child column's declared type in the files must say `bigint` too, so the final shape is
+  consistent. If it doesn't, the plan stops and names the column.
 
 ### The new shape's constraints apply to live writes from expand
 
@@ -201,9 +214,9 @@ ALTER TABLE orders ADD CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id)
   REFERENCES users (id) ON DELETE CASCADE NOT VALID;
 -- dependent views, transitively (below), with their grants
 -- everything else the old table carried (below)
+-- reverse triggers on the new users -> _ruin_old_users (see After the swap)
 -- after commit:
 ALTER TABLE orders VALIDATE CONSTRAINT orders_user_id_fkey;               -- SHARE UPDATE EXCLUSIVE
-DROP TABLE _ruin_old_users;                                                -- destructive, gated
 ```
 
 - **Sequences.** `setval` uses `greatest(max(id), the old sequence's last_value)`. Ids handed
@@ -258,7 +271,7 @@ ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id)
 SET SESSION foreign_key_checks = 1;
 RENAME TABLE users TO _ruin_old_users, _ruin_copy_users TO users;           -- atomic
 DROP TRIGGER _ruin_copy_users_ins; ...
-DROP TABLE _ruin_old_users;                                                -- destructive, gated
+-- create the reverse triggers on users -> _ruin_old_users (see After the swap)
 -- then rename the shadow's own foreign keys to their declared names (drop + add, checks off)
 ```
 
@@ -285,25 +298,56 @@ recognise each state in between and carry on from it:
 |---|---|---|
 | some re-pointed keys | a mix of keys referencing `users` and `_ruin_copy_users` | Treated as expected while the feature is at migrate with contract pending: the shadow is in sync, so either target is correct. It re-points the rest. |
 | a key's `DROP`, before its `ADD` | the key missing on `orders` | Adds it (against the shadow). |
-| the `RENAME` | `users` is the new shape, `_ruin_old_users` exists with the copy triggers on it | Drops the triggers, then the old table (still gated), then renames the shadow's keys. |
+| the `RENAME` | `users` is the new shape, `_ruin_old_users` exists with the copy triggers on it | Drops the forward triggers, creates the reverse ones, then renames the shadow's keys. |
+| a child's `MODIFY` (widening, above) | the child's foreign key missing, its column already `BIGINT` or still `INT` | Widens it if needed, then adds the key against the shadow. |
 | renaming the shadow's own keys | a key under its temporary name | Finishes the renames. |
 
 Recognition keys on names ruin reserves (`_ruin_copy_*`, `_ruin_old_*`) together with the
 feature's recorded stage and a `_ruin_meta` record of the swap's progress, written before each
 step. A `_ruin_*` table that no feature in flight explains is reported, not touched.
 
+### After the swap: the rollback path
+
+`_ruin_old_users` is kept until `feature finish` (decided by the owner), and **reverse
+triggers** keep it current: the same trigger machinery as the forward copy, with the roles
+swapped (`users -> _ruin_old_users`, matching rows by the old key). So, until finish:
+
+- **Rolling back contract -> migrate** (`ruin feature set <feature> migrate --allow-skip`, as for
+  any backward move) runs the swap in reverse, with the same lock: `_ruin_old_users` becomes
+  `users` again, the new table becomes the shadow, and the forward triggers come back. No
+  writes are lost.
+- **A write that the old shape cannot take** (an id past `integer`'s range, a duplicate of the
+  old key) must not fail the app's write to the real table. The reverse trigger skips that row
+  and records the old table as *diverged* in `_ruin_meta`: Postgres catches the error in the
+  trigger function, MySQL uses a `CONTINUE HANDLER`. From then on, rollback is refused with the
+  reason ("_ruin_old_users missed writes since <time>"). Finish still works.
+- **On MySQL, after child columns were widened,** rolling back would put `BIGINT` children under
+  an `INT` key, which MySQL refuses. The rollback narrows them back the same way (drop the key,
+  copy each child, re-add the key) only if every value fits. Otherwise it is refused, naming the
+  column.
+- **SQLite** keeps `_ruin_old_users` as well, but without triggers: its rebuild runs in one
+  transaction and nothing writes the old copy afterwards. Rolling back there restores the old
+  table and loses the writes since contract, so the plan says so and gates it with
+  `--allow-destructive`.
+- **`feature finish`** removes the block. The next plan then drops the reverse triggers and
+  `_ruin_old_users`, gated as DATA LOSS (`--allow-destructive`), since the old copy goes for good.
+- `_ruin_old_users` holds disk until then. The plan at contract shows its size, and `ruin
+  features` shows it under "ready to finish".
+
 ### SQLite
 
 A copy is the table rebuild ruin already does (create, copy, drop, rename, with `PRAGMA
-foreign_keys` off around it), **at contract**, and expand and migrate do nothing. SQLite has one
+foreign_keys` off around it), **at contract**, keeping the old table as `_ruin_old_users`
+instead of dropping it. Expand and migrate do nothing. SQLite has one
 writer and runs each plan in one transaction, so a shadow filled at expand would hold the same
 write lock for the same copy, only earlier. Foreign keys name tables by text, so nothing needs
 re-pointing.
 
 ## `feature finish`
 
-Deletes the block (`replaces` or `rebuild`), `before` included, with the feature, as for every
-feature.
+Deletes the `rebuild` block, `before` included, with the feature, as for every feature. The next
+plan then drops `_ruin_old_users` and its reverse triggers (DATA LOSS, gated). As for every
+feature, finish refuses unless every environment is at contract.
 
 ## Plan output
 
@@ -317,7 +361,19 @@ feature.
 ```
 ~ swap _ruin_copy_users in as users                       [widen_user_id]  lock: users, orders, user_emails (ACCESS EXCLUSIVE, catalog only, lock_timeout 2s)
   ! users.id changes type: server-side prepared statements returning it fail once per connection
-- drop table _ruin_old_users                              [widen_user_id]  DATA LOSS (gated)
++ reverse triggers users -> _ruin_old_users (kept until feature finish, ~ 2.1 GB)  [widen_user_id]
+```
+
+On MySQL, with children referencing the key at the old type:
+
+```
+! widen orders.user_id int -> bigint: copies orders (~ 800 MB), writes to orders blocked meanwhile; foreign key unchecked until re-added  [widen_user_id]  (needs --allow-destructive=widen_user_id)
+```
+
+After `feature finish`:
+
+```
+- drop table _ruin_old_users                              DATA LOSS (gated)
 ```
 
 ## Verification
@@ -335,11 +391,16 @@ feature.
 | Sequence vs `max(id)` after deleting the top rows | `last_value` 10, `max(id)` 5 | (n/a) |
 | `AUTO_INCREMENT` after the swap | (n/a) | Continues past the copied maximum |
 
-## Open questions
+## Decisions
 
-- **Spelling.** `replaces { mode = "copy" }` names the table twice; `rebuild { feature, before }`
-  doesn't. The review leans towards `rebuild`.
-- **Keep `_ruin_old_users`** for a while after the swap, as a manual escape hatch? It would be
-  stale (there is no reverse sync), so it is only useful for forensics.
-- **MySQL foreign keys between differing types.** Refuse, as above, or a coordinated multi-table
-  copy, with the children's columns and the parent's key swapped in one `RENAME TABLE`?
+Decided by the owner in review:
+
+1. **Spelled `rebuild { feature = f, ... }`**, a separate block, not `replaces { mode = "copy" }`:
+   the table keeps its name, and the risk differs from a rename.
+2. **`_ruin_old_<table>` is kept after the swap until `feature finish`**, as the rollback path.
+   The reverse triggers and the divergence record above are how this design makes it one.
+3. **MySQL foreign keys between differing types:** warn and require `--allow-destructive`. The
+   same plan widens the referencing columns by dropping and re-adding the foreign keys and copying
+   each child table, and shows those rewrites. No refusal, and no coordinated multi-table copy
+   beyond this.
+4. **Build order:** last of the six steps in [table-replaces.md](table-replaces.md#build-order).

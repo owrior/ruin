@@ -1,9 +1,9 @@
 # Table-level `replaces`: renaming a table with both app versions live
 
-Issue #28. A proposal for review: nothing here is built yet. Where it describes current
+Issue #28. Reviewed design; the owner's decisions are recorded under [Decisions](#decisions). Nothing here is built yet. Where it describes current
 behaviour, it says so. This doc covers the **rename mode**, the first slice. Rebuilding a table
-(key changes, `int` -> `bigint`, partitioning) is in [Table copy](table-copy.md), a later
-slice. The SQL was checked on Postgres 17, MySQL 8.4 and SQLite 3.53 (see
+(key changes, `int` -> `bigint`, partitioning) is a separate `rebuild` block, specified in
+[Table rebuild](table-copy.md), a later slice. The SQL was checked on Postgres 17, MySQL 8.4 and SQLite 3.53 (see
 [Verification](#verification)).
 
 ## Problem
@@ -19,7 +19,7 @@ None of these can be done today with old and new app versions live:
 - **Converting a table to a partitioned one** (once partitions are modelled).
 
 The README promises "compatibility views"; today that means only view switching. This doc
-solves the first problem. [Table copy](table-copy.md) covers the others.
+solves the first problem. [Table rebuild](table-copy.md) covers the others.
 
 ## Scope
 
@@ -42,7 +42,6 @@ table "accounts" {
   replaces {
     table   = table.users
     feature = rename_users
-    mode    = "rename"            # the default
   }
   column "id"    { type = bigint }
   column "email" { type = text }
@@ -57,9 +56,10 @@ As everywhere else, the files show the final shape.
   stage before expand, as `renamed_from` already does (`renames.rs`, `rename_table`).
 - **The old table** must not be declared. It must exist whenever the new one does not, or the plan
   stops: as with a derived old column, a missing one is almost certainly a typo.
-- **`mode` is explicit**, not inferred from the names, so a plan never guesses between a cheap
-  rename and a table copy. `"copy"` (or a separate `rebuild` block, an open question) is
-  specified in [Table copy](table-copy.md).
+- **A table-level `replaces` always renames.** There is no `mode`: rebuilding a table keeps
+  its name and carries a different risk, so it is a separate block, `rebuild { feature = f, ...
+  }` ([Table rebuild](table-copy.md)). The two blocks never mean the same thing, so a plan never
+  has to guess between a cheap rename and a table copy.
 - **One table-level `replaces` per table.** A table cannot be replaced twice, and an old name
   cannot be replaced by two tables. `renamed_from` and `replaces` on one table are refused, since
   they say the same thing two ways.
@@ -76,9 +76,10 @@ As everywhere else, the files show the final shape.
 - **Migrate changes nothing,** since nothing is copied or backfilled. It is kept so every feature
   has the same stages and `feature advance` reads the same.
 - **Rolling back expand -> off** drops the view and renames the table back.
-- **Contract drops only a view,** so it loses no data. It is still gated, because whatever reads
-  the old name stops working. Whether the gate says DATA LOSS or "breaks readers" is an open
-  question.
+- **Contract drops only a view,** so it loses no data, but whatever still reads the old name
+  stops working. It is gated by the existing mechanism, `--allow-destructive=<feature>` (plain
+  `apply` refuses it, `--apply-non-destructive` defers it). The hazard reads **"breaks readers of
+  the old name"** (`breaks readers of users`), not DATA LOSS. No new flag.
 
 **The view's columns.** The view lists **every column the table has at the current stage**, in
 table order: `SELECT id, email FROM accounts`. It is not `*`, because engines differ on what `*`
@@ -188,8 +189,15 @@ END;
 ```
 
 A table without a primary key is refused on SQLite: a trigger on a view has no `OLD.rowid`, so
-updates and deletes could not find their row. Most SQLite deployments run one app version per
-file, and the instant `renamed_from` remains for those.
+updates and deletes could not find their row.
+
+**Why a view at all.** None of Postgres, MySQL or SQLite has table synonyms, so a view is the
+closest stand-in for "one table, two names". On Postgres and MySQL a simple view is
+automatically updatable, with correct row counts, so no triggers are needed there. SQLite needs
+`INSTEAD OF` triggers, which don't report row counts (see the limits below). **Rename mode ships
+on SQLite with plan warnings** for those limits. SQLite databases are usually embedded and deploy
+with the app, so two app versions rarely share a file, and the instant `renamed_from` remains for
+those that never do.
 
 ## Limits of the view
 
@@ -207,9 +215,8 @@ for the engine in the expand step:
 | Constraint errors | Name `accounts` | Name `accounts` | Name `accounts` |
 | Row-level security | The view runs as its owner (below) | (none) | (none) |
 
-All entries were verified. Whether SQLite
-should ship with these limits as warnings, or allow rename mode only for tables the old app
-version only reads, is an open question.
+All entries were verified. On SQLite these limits are warnings, not refusals (see
+[Decisions](#decisions)).
 
 ## What the rename does to everything else
 
@@ -288,11 +295,9 @@ changes and drops them, so:
 - **Declared views stay declared.** A user view named after the old table is a conflict, refused
   when loading.
 
-**Wording with #39.** #39 describes the compatibility view as having "`before` semantics". It is
-never in the files, so this doc calls it a *derived view* instead: one ruin generates for an
-earlier stage's shape, diffed like any view, with no `before` block. The wording should match
-in both docs. Proposed: "derived views" for anything ruin generates, and "`before`" only for the
-block a user writes.
+**Wording, shared with #39.** *Derived* means anything ruin generates: this compatibility view,
+and #39's derived views. `before` means only a block the user writes. The compatibility view is
+never in the files, so it is a derived view, with no `before` block. #39 uses the same wording.
 
 ## Interactions
 
@@ -400,6 +405,12 @@ This design agrees with that order and doesn't build E5 itself.
   ! sqlite: writes through users report 0 changed rows; RETURNING and last_insert_rowid() don't work; UPSERT is refused
 ```
 
+At contract:
+
+```
+- drop compatibility view users                          [rename_users]  breaks readers of users (needs --allow-destructive=rename_users)
+```
+
 ## Implementation (slice 1)
 
 1. **Sync trigger naming:** the table name leaves the hash, and introspection matches by table,
@@ -445,17 +456,35 @@ connections looping on `INSERT` throughout the DDL.
 | The view owner's rights | Grants on the view suffice; with `security_invoker` the base table needs them too | Grants on the view suffice (`SQL SECURITY DEFINER`) | (n/a) |
 | Locks for rename and view | `AccessExclusiveLock` on the table, both names | (metadata locks) | (transaction) |
 
-## Open questions for the owner
+## Decisions
 
-- **Copy-mode spelling.** `replaces { mode = "copy" }` names the table twice, inside its own
-  block; a separate `rebuild { feature, before }` doesn't. The review leans towards `rebuild`.
-  (See [Table copy](table-copy.md).)
-- **The rename contract's gate.** It loses no data, but whatever reads `users` breaks. Reuse
-  DATA LOSS with `--allow-destructive=<feature>`, or a separate "breaks readers" hazard, as
-  revokes carry a non-data-loss hazard today?
-- **SQLite rename mode.** Ship it with the warnings above, or allow it only for tables the old app
-  version only reads?
-- **Keep `_ruin_old_*` after a copy swap,** as a stale escape hatch, or drop it in the same
-  apply? (Table copy.)
-- **MySQL foreign keys between differing types.** Refuse, or a coordinated multi-table copy?
-  (Table copy.)
+Decided by the owner in review:
+
+1. **Rebuilding is spelled `rebuild { feature = f, ... }`**, a separate block, not `replaces {
+   mode = "copy" }`. The table keeps its name, and the risk differs from a rename. A table-level
+   `replaces` therefore always renames and takes no `mode`.
+2. **The rename contract is gated by `--allow-destructive=<feature>`**, the existing mechanism,
+   with the hazard wording "breaks readers of the old name". No new flag.
+3. **SQLite rename mode ships with plan warnings.** `INSTEAD OF` triggers don't report row
+   counts, and the other limits are in the table above. None of the three engines has table
+   synonyms, so a view is the closest stand-in. Postgres and MySQL views are auto-updatable with
+   correct row counts. SQLite databases are usually embedded and rarely shared by two app
+   versions.
+4. **`_ruin_old_<table>` is kept after a rebuild's swap until `feature finish`.** It is the
+   rollback path ([Table rebuild](table-copy.md)).
+5. **MySQL foreign keys between differing types** warn and require `--allow-destructive`. The
+   same plan widens the referencing columns: it drops and re-adds those foreign keys and copies
+   each child table ([Table rebuild](table-copy.md)).
+6. **Wording:** *derived* is anything ruin generates; `before` is only a block the user writes.
+   #39 adopts the same.
+
+## Build order
+
+Across the three lifecycle designs (#38 multi-column `replaces`, #39 view switching, this one):
+
+1. #38's resolver
+2. #39 slice 1
+3. **#41 rename mode** (this doc)
+4. #38 groups
+5. #39 phase 2
+6. **#41 `rebuild`** ([Table rebuild](table-copy.md))
