@@ -190,7 +190,13 @@ WHERE email_address IS NULL AND email IS NOT NULL AND id > :after AND id <= :las
   and, if any are left (written behind the walk, or put back by a trigger undoing the change),
   runs the keyless repeated statement for them, under the guard against a change that never
   finishes: it stops with an error once it has changed far more rows than were pending without
-  their number falling. Rows written after that are not copied by this apply: with sync, the
+  their number falling. When a statement changes no rows, the pending rows are counted once more;
+  any left get one more statement (they may have been written since), and if that changes none
+  either the apply fails the same way: MySQL counts only rows whose values changed, so a
+  `BEFORE UPDATE` trigger setting each row back (`SET NEW.c = NULL`) makes the first statement
+  report 0, which otherwise ended the loop with the rows unfilled and no error (#50). The keyless
+  fallback above, which counts the same pending rows, is checked the same way. Rows written
+  after that are not copied by this apply: with sync, the
   triggers copy them as they are written (which is why a synced copy has no catch-up at
   migrate); without sync, the migrate catch-up takes those written since expand, and contract
   refuses to tighten a column that still has NULLs (see "Verification before contract"). Copies

@@ -131,7 +131,10 @@ the database recorded, and the step's record (`ruin_core::steps::status`):
   rolls the rest back too (on Postgres the constraint is then added in the transaction too,
   not built concurrently, see [lock-safety.md](lock-safety.md)). On SQLite the apply's write
   lock is released around the step, so it runs as any data step does, with foreign keys
-  enforced and their `ON DELETE` actions firing. What stays ahead commits first: the plan notes that it commits in
+  enforced and their `ON DELETE` actions firing; once the lock is retaken the schema is checked
+  again, and a change made meanwhile (another apply, or DDL the step itself leaves behind, such as
+  a helper table) refuses the rest of the plan and reopens the step (see
+  [lock-safety.md](lock-safety.md)). What stays ahead commits first: the plan notes that it commits in
   parts there, and the step's line says so. Its SQL sees the tables as the plan has left them
   up to that point (a `sql` step mentioning a column the plan adds only later gets a note). This is the dedupe-then-unique case:
   one apply. The step commits on its own (a batched `set` batch by batch), so there is a short

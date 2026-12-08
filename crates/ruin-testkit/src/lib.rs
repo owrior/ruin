@@ -860,6 +860,67 @@ pub fn backfill_walks_any_key(db: &mut dyn Database) {
     assert_eq!(empty.as_deref(), Some("1"));
 }
 
+/// A trigger that puts each backfilled row back (here: sets the new column to NULL again) makes
+/// the backfill fail, saying so, rather than finish with the rows unfilled (#50). SQLite and
+/// Postgres count the rows an `UPDATE` matched, so the keyless catch-up keeps changing rows and
+/// the guard against a change that never finishes stops it; MySQL counts only rows whose values
+/// changed, so the catch-up sees 0, and the pending rows counted after it stop it.
+pub fn backfill_undone_by_a_trigger_fails(db: &mut dyn Database) {
+    let schema = format!("{LIFECYCLE_RENAME}\nignore {{\n  triggers = [\"users.users_undo\"]\n}}\n");
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "email_rename", s);
+    stage(db, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@example.com'), (2, 'b@example.com')")
+        .unwrap();
+    stage(db, Stage::Expand).unwrap();
+    // An old app instance writes only the old column: the migrate backfill has rows to fill.
+    db.execute_script("INSERT INTO users (id, email) VALUES (3, 'c@example.com'), (4, 'd@example.com')")
+        .unwrap();
+    let engine = db.dialect().name();
+    match engine {
+        "postgres" => {
+            db.execute_script(
+                "CREATE FUNCTION users_undo() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN NEW.email_address := NULL; RETURN NEW; END $$",
+            )
+            .unwrap();
+            db.execute_script(
+                "CREATE TRIGGER users_undo BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION users_undo()",
+            )
+            .unwrap();
+        }
+        "mysql" => db
+            .execute_script(
+                "CREATE TRIGGER users_undo BEFORE UPDATE ON users FOR EACH ROW SET NEW.email_address = NULL",
+            )
+            .unwrap(),
+        _ => db
+            .execute_script(
+                "CREATE TRIGGER users_undo AFTER UPDATE OF email_address ON users \
+                 WHEN NEW.email_address IS NOT NULL \
+                 BEGIN UPDATE users SET email_address = NULL WHERE id = NEW.id; END",
+            )
+            .unwrap(),
+    }
+
+    let err = stage(db, Stage::Migrate).unwrap_err().to_string();
+    assert!(err.contains("something undoes each batch"), "{engine}: {err}");
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM users WHERE email_address IS NULL").unwrap().as_deref(),
+        Some("2")
+    );
+    assert_eq!(read_feature_stages(db).unwrap().get("email_rename"), Some(&Stage::Expand));
+
+    // Without the trigger the same move fills them.
+    let drop =
+        if engine == "postgres" { "DROP TRIGGER users_undo ON users" } else { "DROP TRIGGER users_undo" };
+    db.execute_script(drop).unwrap();
+    stage(db, Stage::Migrate).unwrap();
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM users WHERE email_address IS NULL").unwrap().as_deref(),
+        Some("0")
+    );
+}
+
 /// Backfills walk keys of any type: binary keys (read back as hex), floating point keys and
 /// enum keys (which MySQL orders by index but compares as text, so it falls back to the keyless
 /// form there). Every row with a value to copy is filled, whatever its key.
@@ -3409,6 +3470,84 @@ pub fn steps_run_before_constraints(db: &mut dyn Database) {
     assert!(matches!(last, Some(LogicalOp::RunStep { before_ddl: false, .. })), "{}", plan.logical.explain());
 }
 
+/// Where the apply lock is released around a step that runs ahead of the schema changes
+/// (SQLite), the schema is checked again once it is retaken, and a change made meanwhile refuses
+/// the rest of the plan, naming it (#49). Another apply in that window is stood in for by the
+/// step itself creating a table. Where the lock is held throughout (Postgres, MySQL), no other
+/// apply can get in, and nothing is checked.
+pub fn before_steps_recheck_the_schema(db: &mut dyn Database) {
+    let table = |unique: &str| {
+        format!(
+            "table \"users\" {{\n  column \"id\" {{ type = int }}\n  column \"email\" {{ type = varchar(100) }}\n  \
+             primary_key {{ columns = [column.id] }}\n{unique}}}\n"
+        )
+    };
+    let with_key = |sql: &str| {
+        format!(
+            "{}\nstep \"dedupe_emails\" {{\n  sql = \"{sql}\"\n  before = [unique.users_email_key]\n}}\n",
+            table("  unique \"users_email_key\" { columns = [column.email] }\n")
+        )
+    };
+    apply_converged(db, &load_str(&table("")), &PlanOptions::default());
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x'), (2, 'a@x'), (3, 'b@x')").unwrap();
+
+    let intrude = "UPDATE users SET email = NULL WHERE id = 2; CREATE TABLE intruder (id INT)";
+    let result = plan_and_apply(db, &load_str(&with_key(intrude)));
+    let released = db.dialect().apply_lock().is_some_and(|l| !l.whole_apply);
+    if !released {
+        result.unwrap();
+        return;
+    }
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("the schema changed while the apply lock was released for step dedupe_emails"),
+        "{err}"
+    );
+    assert!(err.contains("tables.intruder added"), "{err}");
+    // The step ran, but the key it prepares was not added: the step is reopened, so it runs again.
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM users WHERE email IS NULL").unwrap().as_deref(),
+        Some("1")
+    );
+    assert!(
+        step_record(db, "dedupe_emails")
+            .is_some_and(|r| r.status == ruin_core::steps::RecordStatus::Reopened)
+    );
+    // Without the key, a duplicate arrives meanwhile.
+    db.execute_script("INSERT INTO users (id, email) VALUES (4, 'b@x')").unwrap();
+
+    // Planned again against the database as it is now: the step runs again, then the key goes in.
+    db.execute_script("DROP TABLE intruder").unwrap();
+    let dedupe = "UPDATE users SET email = NULL WHERE id IN (2, 4)";
+    let plan = apply_converged(db, &load_str(&with_key(dedupe)), &PlanOptions::default());
+    assert!(
+        plan.logical.ops().any(|op| matches!(op, LogicalOp::RunStep { before_ddl: true, .. })),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM users WHERE email IS NULL").unwrap().as_deref(),
+        Some("2")
+    );
+    assert!(db.execute_script("INSERT INTO users (id, email) VALUES (5, 'b@x')").is_err());
+
+    // A step that changes only rows passes the check.
+    db.execute_script("DROP TABLE users").unwrap();
+    let key = db.dialect().quote_ident("key");
+    db.execute_script(&format!(
+        "DELETE FROM {} WHERE {key} = 'step:dedupe_emails'",
+        ruin_core::state::META_TABLE
+    ))
+    .unwrap();
+    apply_converged(db, &load_str(&table("")), &PlanOptions::default());
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x'), (2, 'a@x')").unwrap();
+    apply_converged(
+        db,
+        &load_str(&with_key("UPDATE users SET email = NULL WHERE id = 2")),
+        &PlanOptions::default(),
+    );
+}
+
 /// Plans `desired` against the database (with its rows and step records) and applies it.
 fn plan_and_apply(db: &mut dyn Database, desired: &Schema) -> ruin_core::Result<Plan> {
     let current = current_state_for(db, desired)?;
@@ -4414,6 +4553,13 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn backfill_undone_by_a_trigger_fails() {
+            let mut db = $db;
+            $crate::backfill_undone_by_a_trigger_fails(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn sync_keeps_both_columns_current() {
             let mut db = $db;
             ::insta::assert_snapshot!("sync_keeps_both_columns_current", $crate::sync_keeps_both_columns_current(&mut *db));
@@ -4728,6 +4874,13 @@ macro_rules! fixture_tests {
         fn steps_run_before_constraints() {
             let mut db = $db;
             $crate::steps_run_before_constraints(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn before_steps_recheck_the_schema() {
+            let mut db = $db;
+            $crate::before_steps_recheck_the_schema(&mut *db);
         }
 
         #[test]

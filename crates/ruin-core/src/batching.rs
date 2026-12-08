@@ -278,6 +278,11 @@ pub fn run(
 /// Runs `sql` until it changes no rows. With `pending` (a query counting the rows still to
 /// change), stops with an error once it has changed far more rows than were pending without their
 /// number falling: something undoes each batch, so it would never finish (`physical::Progress`).
+/// And counts them once more when a statement changes none: an engine that counts only rows whose
+/// values changed (MySQL) reports 0 when a `BEFORE` trigger puts each row back as it was, which
+/// would otherwise end the loop with the rows unfilled and no error. Rows still pending get one
+/// more statement (they may have been written since the last one); if it changes none either,
+/// that is an error.
 fn repeat(
     conn: &mut dyn BatchConn,
     sql: &str,
@@ -291,11 +296,39 @@ fn repeat(
         None => None,
     };
     let (mut changed, mut batches) = (0, 0);
+    // Rows counted as pending after a statement changed none: the next statement must change
+    // some (rows written in between it takes, and goes on), or, if they are still pending once
+    // counted again, they are being put back.
+    let mut stuck: Option<u64> = None;
     loop {
         let n = conn.exec(sql)?;
         if n == 0 {
-            break;
+            if stuck.is_some()
+                && let Some(q) = pending
+            {
+                // Counted again: another writer may have filled or deleted them meanwhile.
+                let left = count_rows(conn, q)?;
+                if left == 0 {
+                    break;
+                }
+                return Err(Error::Database(format!(
+                    "{label}: a batched step stopped changing rows after {changed}, yet {left} rows are \
+                     still pending: something undoes each batch (a trigger?), so it would never finish. \
+                     Stopped: {sql}"
+                )));
+            }
+            match pending {
+                Some(q) => match count_rows(conn, q)? {
+                    0 => break,
+                    left => {
+                        stuck = Some(left);
+                        continue;
+                    }
+                },
+                None => break,
+            }
         }
+        stuck = None;
         changed += n;
         batches += 1;
         report.rows += n;
@@ -538,6 +571,46 @@ mod tests {
         run(&TestDialect, &mut conn, &with_catch_up(keyset_step(2)), &mut ExecReport::default(), false)
             .unwrap();
         assert_eq!(conn.changes.len(), 1);
+    }
+
+    #[test]
+    fn rows_still_pending_when_nothing_changes_fail() {
+        // MySQL counts only rows whose values changed: a BEFORE trigger putting each row back
+        // makes the catch-up's first statement report 0, with the rows still pending.
+        let mut conn = Fake {
+            keys: vec![keys(&["1"])],
+            counts: vec![3, 3, 3],
+            changed: vec![1, 0, 0],
+            ..Fake::default()
+        };
+        let err =
+            run(&TestDialect, &mut conn, &with_catch_up(keyset_step(2)), &mut ExecReport::default(), false)
+                .unwrap_err();
+        assert!(err.to_string().contains("something undoes each batch"), "{err}");
+        assert!(err.to_string().contains("3 rows are still pending"), "{err}");
+        assert_eq!(conn.changes.len(), 3, "{:?}", conn.changes);
+
+        // Rows another writer fills after they were counted: the extra statement changes none,
+        // and the count after it finds nothing left.
+        let mut conn = Fake {
+            keys: vec![keys(&["1"])],
+            counts: vec![3, 3, 2, 0],
+            changed: vec![1, 1, 0, 0],
+            ..Fake::default()
+        };
+        run(&TestDialect, &mut conn, &with_catch_up(keyset_step(2)), &mut ExecReport::default(), false)
+            .unwrap();
+
+        // Rows written after the statement that changed none: the next one takes them.
+        let mut conn = Fake {
+            keys: vec![keys(&["1"])],
+            counts: vec![3, 3, 2, 0],
+            changed: vec![1, 3, 0, 2, 0],
+            ..Fake::default()
+        };
+        let mut report = ExecReport::default();
+        run(&TestDialect, &mut conn, &with_catch_up(keyset_step(2)), &mut report, false).unwrap();
+        assert_eq!((report.rows, report.batches), (6, 3));
     }
 
     #[test]
