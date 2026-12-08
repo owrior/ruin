@@ -356,6 +356,10 @@ Enforcing early on Postgres is a possible later refinement.
 
 ## Views switch automatically
 
+> A redesign is proposed in [view switching](view-switching.md) (#36): views in final shape,
+> derived earlier shapes for `using` and cross-table moves, a `before` override, switching
+> after the backfill and `CREATE OR REPLACE VIEW`. This section describes current behaviour.
+
 A view may be written against either column of a column-copy pair (`backfill = column.email`,
 with `email` marked `until`). ruin rewrites it to read whichever column exists at each stage,
 and keeps the view's output names, so its readers are unaffected:
@@ -641,10 +645,23 @@ Afterwards, `ruin plan` in each environment shows no changes.
 
 Done: `replaces` naming a column of another table, see [table split and merge](table-split-merge.md).
 
+### Splitting and merging columns
+
+Proposed: `replaces` over several columns (`name` → `first` + `last`, and back), see
+[multi-column replaces](multi-column-replaces.md).
+
+### Renaming and rebuilding tables
+
+Proposed: table-level `replaces` (a rename with a compatibility view under the old name), see
+[table-level `replaces`](table-replaces.md), and `rebuild` (a shadow-table copy for key changes
+and widening), see [table rebuild](table-copy.md).
+
 ### E5: versioned view schemas (optional, Postgres only)
 
 pgroll-style: each app version connects with a `search_path` pointing at a view schema that
-shows its own shape, so apps don't need to know about both columns.
+shows its own shape, so apps don't need to know about both columns. [View
+switching](view-switching.md#e5-versioned-view-schemas) proposes moving its first step,
+table-level `replaces` in rename mode, up.
 
 ## Feature dependencies
 
