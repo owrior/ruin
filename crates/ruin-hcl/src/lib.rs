@@ -89,9 +89,9 @@ pub struct Loaded {
     pub bindings: Vec<Binding>,
     /// `backfill` declarations on present columns.
     pub backfills: Vec<Backfill>,
-    /// Old columns that `replaces` derives without a declaration, while present, as
-    /// `(feature, table, column)`: they must already exist in the database.
-    pub existing_columns: Vec<(String, String, String)>,
+    /// Old columns that `replaces` derives without a declaration, while present: they must
+    /// already exist in the database.
+    pub existing_columns: Vec<ruin_core::ExistingColumn>,
     /// Things that are allowed but probably not what was meant (e.g. a constraint on a replaced
     /// column with no counterpart on the new one).
     pub warnings: Vec<String>,
@@ -383,7 +383,7 @@ struct Parser<'a> {
     backfills: Vec<Backfill>,
     /// (feature, table, new column, old column) for every `backfill = column.<old>`, at any stage.
     column_copies: Vec<(String, String, String, String)>,
-    existing_columns: Vec<(String, String, String)>,
+    existing_columns: Vec<ruin_core::ExistingColumn>,
     warnings: Vec<String>,
     /// Every `replaces` of a present table, at any stage.
     replacements: Vec<Replacement>,
@@ -968,8 +968,14 @@ impl Parser<'_> {
         if !self.admit(&presence, format!("{t}.{old}"), &new.body) {
             return Ok(());
         }
-        self.existing_columns.push((feature.to_string(), t.clone(), old.to_string()));
         let mut col = parse_column(new, ctx)?;
+        self.existing_columns.push(ruin_core::ExistingColumn {
+            feature: feature.to_string(),
+            table: t.clone(),
+            column: old.to_string(),
+            new_table: t.clone(),
+            new_column: col.name.clone(),
+        });
         col.name = old.to_string();
         col.renamed_from.clear();
         if presence.relax_not_null && !col.identity {
@@ -1054,11 +1060,13 @@ impl Parser<'_> {
                             col.nullable = true;
                         }
                         table.columns.insert(col.name.clone(), col);
-                        self.existing_columns.push((
-                            m.feature.clone(),
-                            m.from.clone(),
-                            m.from_column.clone(),
-                        ));
+                        self.existing_columns.push(ruin_core::ExistingColumn {
+                            feature: m.feature.clone(),
+                            table: m.from.clone(),
+                            column: m.from_column.clone(),
+                            new_table: m.to.clone(),
+                            new_column: m.to_column.clone(),
+                        });
                     }
                 } else {
                     self.lifecycle_absent.insert(key);
@@ -4121,7 +4129,13 @@ table "users" {
 
         // A derived old column must already exist; the planner checks against the database.
         let loaded = parse_str_with(REPLACED, &flags(&[("f", "expand")])).unwrap();
-        assert_eq!(loaded.existing_columns, [("f".to_string(), "users".to_string(), "email".to_string())]);
+        let existing: Vec<_> = loaded
+            .existing_columns
+            .iter()
+            .map(|e| (&*e.table, &*e.column, &*e.new_table, &*e.new_column))
+            .collect();
+        assert_eq!(existing, [("users", "email", "users", "email_address")]);
+        assert_eq!(loaded.existing_columns[0].feature, "f");
         let loaded = parse_str_with(REPLACED, &flags(&[("f", "contract")])).unwrap();
         assert!(loaded.existing_columns.is_empty());
     }
@@ -4711,7 +4725,13 @@ table "user_profiles" {
         let link = expand.backfills[0].across.as_ref().expect("a copy across");
         assert!(link.to_child);
         assert_eq!(link.key, vec![("id".to_string(), "user_id".to_string())]);
-        assert_eq!(expand.existing_columns, vec![("profile_split".into(), "users".into(), "bio".into())]);
+        let existing = &expand.existing_columns;
+        assert_eq!(existing.len(), 1);
+        assert_eq!(
+            (&*existing[0].feature, &*existing[0].table, &*existing[0].column),
+            ("profile_split", "users", "bio")
+        );
+        assert_eq!((&*existing[0].new_table, &*existing[0].new_column), ("user_profiles", "bio"));
         assert!(
             expand.warnings.iter().any(|w| w.contains("users_bio_idx") && w.contains("another table")),
             "{:?}",

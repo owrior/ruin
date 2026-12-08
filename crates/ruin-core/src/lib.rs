@@ -52,7 +52,7 @@ pub use error::{Error, Result};
 pub use ignore::{Ignore, ObjectKind, Unmanaged};
 pub use logical::{Hazard, LogicalOp, LogicalPlan, NodeId};
 pub use physical::{ExecReport, PhysicalPlan, Statement, Step, StepKind};
-pub use planner::{Deferred, DestructiveChange, Plan, PlanOptions, plan};
+pub use planner::{Deferred, DestructiveChange, ExistingColumn, Plan, PlanOptions, plan};
 pub use schema::{
     Check, Column, Enum, ForeignKey, Generated, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder,
     PrimaryKey, ReferentialAction, Role, Schema, SyncReverse, SyncTrigger, Table, TableLink, Unique,

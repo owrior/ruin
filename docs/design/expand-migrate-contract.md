@@ -567,6 +567,29 @@ rollback loses nothing.
   may roll back from expand or migrate. What it drops is new data the old version never read,
   and dropping it is DATA LOSS, so the rollback needs `--allow-destructive=<feature>`.
 - Back from contract is always refused (the old structures are gone), unless `--allow-backward`.
+  Forced, it recreates them empty: a `replaces`'s old column (declared or derived) and a moved
+  column's old copy come back with NULL in every existing row, an enum's old value is admitted
+  again (rows keep the new one). The check that a derived old column exists in the database is
+  skipped for a feature recorded at contract, since contract dropped it (#52). No backfill runs
+  backwards; with `"bidirectional"` sync the triggers fill the old column only for rows written
+  from then on. Going further back to off restores the old column's `NOT NULL` (if it had one),
+  which the empty rows fail: the constraint pre-check refuses it until they are filled (a data
+  step, say).
+- **`tighten { fill }` on a column a `"bidirectional"` `replaces` adds** writes the fill into the
+  new column, and the reverse sync carries it into the old one, like any write the new version
+  makes. A rollback keeps it: the old column then holds the fill where it held NULL (in one
+  repro, 4,286 NULLs read `'none'` afterwards). This is not treated as a lossy rollback, so it
+  needs no `--allow-backward`: nothing the old version wrote is lost or overwritten (only its
+  NULLs are filled), the rollback cannot tell fill writes from the new version's own, and
+  refusing would make every rollback of such a feature need the force flag, hiding the
+  rollbacks that do lose writes. Where the old version must keep seeing NULL (it treats NULL as
+  "unset", say), use `sync = "forward"` on the `replaces` (rollbacks are then refused as lossy).
+  Or put the `tighten` under a second feature that `requires` the first at contract, so the
+  fill runs once contract has dropped the old column and nothing carries it back (rolling the
+  second feature back keeps the fill, but no old column or old version is left to see it). A
+  data step does not help: at migrate the reverse sync carries what it writes into the old column
+  just the same, and at contract it runs after the DDL, so the `NOT NULL` pre-check refuses the
+  unfilled rows first (`before` does not take `NOT NULL`).
 - `--allow-skip` lifts only `Skip`; `--allow-backward` lifts `LossyRollback` and `FromContract`;
   nothing lifts `Requirement`. (`--allow-skip` used to lift rollbacks too; it still does, with a
   deprecation warning.)
@@ -600,7 +623,9 @@ Going from the database's record rather than the file means a move that was defe
 applied is not skipped. It refuses at contract, pointing at `ruin feature finish`.
 
 `ruin feature set email_rename <stage>` writes a given stage instead, so it can also roll back;
-backwards moves follow the rules above, with the same messages. Either way, if the apply fails or
+backwards moves follow the rules above, with the same messages. Further NAME VALUE pairs (`ruin
+feature set g off f migrate`) set several features in one apply, checked together: for moves
+`requires` allows only together. Either way, if the apply fails or
 is declined, `ruin.toml` is put back as it was, so the file never claims a stage the database
 did not reach.
 
@@ -684,6 +709,13 @@ feature "email_trim" {
   `email_trim` back to off) go ahead, so the state can be put right. `validate` reports it as an
   error, and so does a load that fails because of it (a feature ahead of one it requires may name
   columns the other has not added).
+- **Emergency rollback of a feature and one requiring it** goes in one apply: `ruin feature set
+  g off f migrate --allow-backward` (further NAME VALUE pairs) writes both values, checks the
+  moves together and applies them at once (#53). One feature at a time is refused for f while g is
+  past off, so it would take two applies, dependent first. `ruin apply -F g=off -F f=migrate`
+  also moves both but leaves ruin.toml saying otherwise, and recording the stages there one
+  `feature set` at a time is refused (or applies the other feature's stale value), so it is not
+  the way.
 - `--walk` holds a feature at its stage until the step meets its requirements: walking both to
   contract from off takes `email_rename` through expand and migrate first, then moves it to
   contract and `email_trim` to expand in one step.
@@ -704,7 +736,8 @@ replaces b` under g) with g ahead of f failed on the missing `b`.
 `tighten` may also sit on a column that `replaces` adds, under the same feature or another one
 waiting for its contract: its `fill` runs as a second backfill after the copy, for the rows whose old value is
 NULL, so the new column can be `NOT NULL` at contract although the old one was not. With
-bidirectional sync the filled value is written back to the old column too.
+bidirectional sync the filled value is written back to the old column too, and a rollback keeps
+it there (see "Rollbacks follow the sync mode").
 
 ## Open questions
 

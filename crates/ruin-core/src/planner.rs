@@ -110,12 +110,24 @@ pub struct PlanOptions {
     /// Stages the database had recorded when planning; a saved plan is stale if they change.
     pub recorded_stages: Stages,
     /// Columns that must already exist in the database when their table does: the old columns a
-    /// `replaces` derives without declaring them, as `(feature, table, column)`. A missing one is
+    /// `replaces` derives without declaring them (see [`ExistingColumn`]). A missing one is
     /// almost certainly a typo, and planning on would add an empty column and drop the real one.
-    pub existing_columns: Vec<(String, String, String)>,
+    pub existing_columns: Vec<ExistingColumn>,
     /// Value of each on/off feature, published to `_ruin_features` on apply with the lifecycle
     /// stages (see [`crate::features`]).
     pub flags: std::collections::BTreeMap<String, bool>,
+}
+
+/// An old column a `replaces` derives without declaring it, which must already exist in the
+/// database (see [`PlanOptions::existing_columns`]), with the column replacing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingColumn {
+    pub feature: String,
+    pub table: String,
+    pub column: String,
+    /// The replacing column's table: `table`, or another one for a column moving there.
+    pub new_table: String,
+    pub new_column: String,
 }
 
 impl PlanOptions {
@@ -223,8 +235,16 @@ pub fn plan(
     let (mut current_n, renames) = resolve_renames(&current_n, &desired_n)?;
     // Enum values renamed in place, likewise (see `enum_renames`).
     let value_renames = crate::enum_renames::rename_in_place(&mut current_n, &desired_n, dialect)?;
-    for (feature, table, column) in &options.existing_columns {
-        if let Some(have) = current_n.tables.get(table)
+    for ExistingColumn { feature, table, column, new_table, new_column } in &options.existing_columns {
+        // Past contract the old column was dropped, so a forced move back (`--allow-backward`,
+        // which `lifecycle::transitions` has already checked) recreates it empty. Only where the
+        // replacing column is there, as contract left it: a stale record (a finished feature's
+        // name reused) must not let a typo through.
+        let has = |t: &str, c: &str| current_n.tables.get(t).is_some_and(|t| t.columns.contains_key(c));
+        let dropped = options.recorded_stages.get(feature) == Some(&crate::lifecycle::Stage::Contract)
+            && has(new_table, new_column);
+        if !dropped
+            && let Some(have) = current_n.tables.get(table)
             && !have.columns.contains_key(column)
         {
             return Err(Error::Schema(format!(

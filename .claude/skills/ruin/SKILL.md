@@ -119,7 +119,7 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 | `ruin features --json [-e ENV] [--live]` | The same values as JSON (format 1, stable; see "Feature values for applications"). |
 | `ruin features -e ENV --env-exports [--prefix APP_] [--live]` | `export APP_NAME=true\|false\|<stage>` lines for a deploy script; `-e` required. |
 | `ruin feature advance NAME [-e ENV] [apply flags]` | Move a lifecycle feature one stage past what the env's database recorded: writes it into ruin.toml, then applies. |
-| `ruin feature set NAME VALUE [-e ENV] [apply flags]` | Set a stage (or on/off) in ruin.toml, then apply. ruin.toml is restored if the apply fails or is declined. |
+| `ruin feature set NAME VALUE [NAME VALUE ...] [-e ENV] [apply flags]` | Set a stage (or on/off) in ruin.toml, then apply. Several pairs move together in one apply (e.g. rolling back a feature and one that `requires` it). ruin.toml is restored if the apply fails or is declined. |
 | `ruin feature advance/set ... --plan-only` | Preview the move: plan, checks and the approval it needs (`--allow-destructive=NAME`); nothing applied, ruin.toml unchanged. For pipelines' review step. |
 | `ruin feature advance/set ... --local` | Write the stage into ruin.local.toml (this checkout's database only) instead of ruin.toml. |
 | `ruin feature finish NAME [--yes] [--force] [--check-db]` | Clean up a lifecycle feature once it is at contract everywhere. |
@@ -866,15 +866,25 @@ when one is `"forward"` or `"none"` (the new version's writes exist only in the 
 error names the pairs, `--allow-backward` forces it). An enum value rename may roll back to off from
 expand or migrate (rows rewritten back), not migrate -> expand. Features without pairs (`tighten`,
 standalone `until`) may roll back from expand or migrate. Never from contract (unless forced with
-`--allow-backward`, which recreates the removed structures empty). Dropping new
+`--allow-backward`, which recreates the removed structures empty: the old column NULL in every
+existing row, an enum's old value admitted again; going on to off then fails the pre-check if
+the old column was NOT NULL, until the rows are filled). Dropping new
 columns on the way back still needs `--allow-destructive=<feature>`.
+`tighten { fill }` on a column a bidirectional `replaces` adds: the fill reaches the old column
+through the reverse sync, and a rollback keeps it (old NULLs now read the fill value). Not
+refused as lossy (nothing the old version wrote is lost); if the old version must keep its NULLs,
+use `sync = "forward"`, or put the `tighten` under a second feature with `requires =
+[feature.<first>.contract]` (the fill runs after the old column is gone). Not a data step: the
+reverse sync carries its writes back at migrate, and at contract the NOT NULL pre-check runs first.
 
 **Feature dependencies:** `requires = [feature.f.contract]` in `feature "g"` (next to
 `lifecycle = true`; the stage defaults to contract): g may leave off only once f is there, in each environment. Load
 A move breaking it is refused (plan/apply, `feature advance`/`set`), whatever the flags; files
 already out of order still load, so moves that don't make it worse (advance f, set g off) put it
 right, and `validate` reports it. `--walk` moves f first; `ruin features` shows `off (blocked:
-requires f.contract)` or `expand (out of order: ...)`. Two lifecycle features touching the same
+requires f.contract)` or `expand (out of order: ...)`. Emergency rollback of both in one apply: `ruin feature set g off f migrate --allow-backward`
+(more NAME VALUE pairs, checked together); f alone is refused while g is past off. Prefer it to
+`apply -F`, which leaves ruin.toml saying otherwise. Two lifecycle features touching the same
 column (a chained rename `b replaces a` under f then `c replaces b` under g, or a `tighten` under
 g on f's column) are refused unless the later requires the earlier at **contract**. Cycles are
 refused.
