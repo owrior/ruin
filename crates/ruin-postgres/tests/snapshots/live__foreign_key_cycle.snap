@@ -22,12 +22,12 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (foreign_key_cycle))"
       id bigint not null
       account_id bigint not null
       email varchar(255) not null
-#6 + create index users_account_idx on users (account_id)  (after #5)
-#7 + create table sessions  (after #0, #5, #6)
+#6 + create table sessions  (after #0, #5)
       id bigint not null
       user_id bigint not null
       account_id bigint
-#8 + add foreign key accounts_owner_fk on accounts(owner_user_id) -> users(id)  (after #0, #5, #6)
+#7 + create index users_account_idx on users (account_id)  (after #5)
+#8 + add foreign key accounts_owner_fk on accounts(owner_user_id) -> users(id)  (after #0, #5)
 #9 + add foreign key members_project_fk on members(project_id) -> projects(id)  (after #2, #4)
 
 Linked steps:
@@ -87,9 +87,6 @@ CREATE TABLE "users" (
 );
 
 -- #6
-CREATE INDEX "users_account_idx" ON "users" ("account_id");
-
--- #7
 CREATE TABLE "sessions" (
   "id" bigint NOT NULL,
   "user_id" bigint NOT NULL,
@@ -98,6 +95,9 @@ CREATE TABLE "sessions" (
   CONSTRAINT "sessions_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE CASCADE,
   CONSTRAINT "sessions_account_fk" FOREIGN KEY ("account_id") REFERENCES "accounts" ("id") ON DELETE SET NULL
 );
+
+-- #7
+CREATE INDEX "users_account_idx" ON "users" ("account_id");
 
 -- #8
 ALTER TABLE "accounts" ADD CONSTRAINT "accounts_owner_fk" FOREIGN KEY ("owner_user_id") REFERENCES "users" ("id");

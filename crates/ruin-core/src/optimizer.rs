@@ -1005,11 +1005,12 @@ fn phase(op: &LogicalOp, put_back: &[(&'static str, &str, String)]) -> u8 {
         }
         // Indexes dropped and built concurrently, outside the transaction, where they commit
         // nothing taken away for a while (see `LogicalPlan::keep_transactions_whole`): drops not
-        // put back before anything else, new builds after everything is back (with the
-        // backfills, which also run outside it).
+        // put back before anything else, new builds after everything is back.
         LogicalOp::DropIndex { concurrently: true, .. } if !returns(op) => 1,
-        LogicalOp::CreateIndex { concurrently: true, .. } if !returns(op) => 2 + 8,
-        _ => 2 + change_phase(op),
+        // After the views come back (7), before the backfills (8): an index replacing one
+        // dropped under another name isn't missing through a long backfill.
+        LogicalOp::CreateIndex { concurrently: true, .. } if !returns(op) => 2 + 2 * 7 + 1,
+        _ => 2 + 2 * change_phase(op),
     }
 }
 
@@ -1097,6 +1098,28 @@ fn referenced_tables(op: &LogicalOp) -> Vec<&str> {
     .into_iter()
     .filter(|t| *t != op.table_name())
     .collect()
+}
+
+/// The columns of `table` that foreign keys `op` adds reference, one list per key.
+fn referenced_columns_of<'a>(op: &'a LogicalOp, table: &str) -> Vec<&'a [String]> {
+    let keys: Vec<&crate::schema::ForeignKey> = match op {
+        LogicalOp::CreateTable { table: t } => t.foreign_keys.iter().collect(),
+        LogicalOp::RebuildTable { to, .. } => to.foreign_keys.iter().collect(),
+        LogicalOp::AddForeignKey { fk, .. } => vec![fk],
+        _ => Vec::new(),
+    };
+    keys.into_iter().filter(|fk| fk.ref_table == table).map(|fk| fk.ref_columns.as_slice()).collect()
+}
+
+/// Whether `index` can back a foreign key referencing `columns`: its leading keys are those
+/// columns, in any order. That covers Postgres (a unique index on exactly them) and MySQL (any
+/// index leading with them).
+fn index_leads_with(index: &crate::schema::Index, columns: &[String]) -> bool {
+    !columns.is_empty()
+        && index.keys.len() >= columns.len()
+        && index.keys[..columns.len()]
+            .iter()
+            .all(|k| k.column().is_some_and(|c| columns.iter().any(|r| r.eq_ignore_ascii_case(c))))
 }
 
 /// Other tables an operation reads rows of: those a transform's subqueries read (a lookup,
@@ -1258,6 +1281,8 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         let first = match b {
             DropView { view: other } => view.depends_on.contains(&other.name),
             CreateView { view: other } => other.name == view.name,
+            // An index never changes what a view reads.
+            CreateIndex { .. } | DropIndex { .. } => false,
             _ => view.depends_on.iter().any(|d| d == b.table_name()),
         };
         if first {
@@ -1266,8 +1291,11 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     }
     if let CreateView { view } = b {
         let after = match a {
-            // Backfills change rows, not shape: the view can be back before they start.
-            DropView { .. } | Backfill { .. } | CopyAcross { .. } => false,
+            // Backfills change rows, not shape: the view can be back before they start; an index
+            // never changes what a view reads.
+            DropView { .. } | Backfill { .. } | CopyAcross { .. } | CreateIndex { .. } | DropIndex { .. } => {
+                false
+            }
             _ => view.depends_on.iter().any(|d| d == a.table_name()),
         };
         if after {
@@ -1287,10 +1315,17 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
             | AddColumn { .. }
             | AlterColumn { .. }
             | SetPrimaryKey { .. }
-            | CreateIndex { .. }
             | AddUnique { .. }
     );
     if a_shapes_table && referenced_tables(b).contains(&a.table_name()) {
+        return true;
+    }
+    // A foreign key is added after an index its referenced columns need (Postgres: a unique one
+    // on exactly them; MySQL: any one leading with them), not after every index on that table.
+    if let CreateIndex { table, index, .. } = a
+        && referenced_tables(b).contains(&table.as_str())
+        && referenced_columns_of(b, table).iter().any(|cols| index_leads_with(index, cols))
+    {
         return true;
     }
 
@@ -1303,15 +1338,15 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
 
     // Constraint and key changes on a referenced table wait for referencing FKs to be dropped.
     if let DropForeignKey { fk, .. } = a
-        && matches!(
-            b,
-            SetPrimaryKey { .. }
-                | DropColumn { .. }
-                | DropIndex { .. }
-                | AlterColumn { .. }
-                | DropUnique { .. }
-        )
+        && matches!(b, SetPrimaryKey { .. } | DropColumn { .. } | AlterColumn { .. } | DropUnique { .. })
         && fk.ref_table == b.table_name()
+    {
+        return true;
+    }
+    // An index is dropped after the keys it backs on its table (see `index_leads_with`).
+    if let (DropForeignKey { fk, .. }, DropIndex { table, index, .. }) = (a, b)
+        && fk.ref_table == *table
+        && index_leads_with(index, &fk.ref_columns)
     {
         return true;
     }

@@ -1314,4 +1314,22 @@ fn views_are_locked_up_front_without_what_they_read() {
     db.set_lock_timeout(LockTimeout::default());
     db.execute(&p).unwrap();
     assert_eq!(db.query_scalar("SELECT to_regclass('v')::text").unwrap(), None);
+
+    // An event trigger refusing ALTER VIEW: the view is left to its own statement, as before
+    // views were locked up front, and the plan still applies.
+    db.execute_script(
+        "CREATE VIEW v AS SELECT id FROM t; \
+         CREATE FUNCTION no_alter_view() RETURNS event_trigger LANGUAGE plpgsql AS \
+         $$ BEGIN IF tg_tag = 'ALTER VIEW' THEN RAISE EXCEPTION 'no ALTER VIEW here'; END IF; END $$; \
+         CREATE EVENT TRIGGER no_alter_view ON ddl_command_start EXECUTE FUNCTION no_alter_view()",
+    )
+    .unwrap();
+    let check = "SELECT (SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND relation = 't'::regclass \
+                 AND mode <> 'AccessShareLock') || '/0'";
+    let mut p = p;
+    p.steps[0].sql = "ALTER TABLE s ALTER COLUMN n TYPE int".into();
+    p.steps[1] =
+        step(1, check, StepKind::Check { expect: "0/0".into(), message: "skipped".into() }, Vec::new());
+    db.execute(&p).unwrap();
+    assert_eq!(db.query_scalar("SELECT to_regclass('v')::text").unwrap(), None);
 }

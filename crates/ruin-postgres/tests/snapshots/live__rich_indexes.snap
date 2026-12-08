@@ -3,12 +3,13 @@ source: crates/ruin-postgres/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (rich_indexes))"
 ---
 #0 - drop index users_name_idx on users
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue; waits for transactions already using the table
 #1 + add column users.prefs
       prefs native("jsonb")
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #2 + create index users_name_idx on users (name desc)  (after #1, #0)
-      lock: SHARE on users: writes wait while it builds an index on users (time grows with the table)
+      concurrently, without blocking writes
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
 #3 + create index users_created_brin on users (created_at) using brin  (after #1)
       concurrently, without blocking writes
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
@@ -37,6 +38,8 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (rich_indexes))"
 Linked steps:
   replace index users_name_idx on users (#0, #2)
       its definition changed: an index can't be altered, so it is dropped and created again
+  create index users_name_idx on users (name desc) (#2)
+      built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
   create index users_created_brin on users (created_at) using brin (#3)
       built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
   create index users_created_nulls_first on users (created_at nulls first) (#4)
@@ -56,17 +59,18 @@ Linked steps:
 
 Plan: 9 to add, 0 to change, 1 to replace, 0 to destroy.
 
-Locks held until their transaction commits:
-  #0-#2 share a transaction: ACCESS EXCLUSIVE on users (from #0; reads and writes wait) is held while #2 builds an index on users
-
 -- #0
-DROP INDEX "users_name_idx";
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY "users_name_idx";
 
 -- #1
 ALTER TABLE "users" ADD COLUMN "prefs" jsonb;
 
 -- #2
-CREATE INDEX "users_name_idx" ON "users" ("name" DESC);
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "users_name_idx";
+-- (runs outside transaction)
+CREATE INDEX CONCURRENTLY "users_name_idx" ON "users" ("name" DESC);
 
 -- #3
 -- (runs outside transaction)

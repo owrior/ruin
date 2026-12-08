@@ -83,8 +83,11 @@ fn step_error(e: postgres::Error, node: ruin_core::NodeId, sql: &str) -> StepErr
 /// relations it reads in the same mode too, which for `ACCESS EXCLUSIVE` (a `DROP VIEW`) would
 /// stop reads of tables the plan doesn't touch. `ACCESS EXCLUSIVE` on a view alone is taken by
 /// `ALTER VIEW ... OWNER TO` its current owner, which changes nothing (Postgres skips an owner
-/// change to the same role) but takes the lock any `ALTER VIEW` does, on the view only; it needs
-/// the ownership `DROP VIEW` needs anyway. Weaker view locks (`ACCESS SHARE`, a `GRANT` on 18)
+/// change to the same role) but takes the lock any `ALTER VIEW` does, on the view only. It is a
+/// DDL command all the same: event triggers fire for it (an audit log or DDL replication sees an
+/// `ALTER VIEW` on every attempt). Refused (not the view's owner, or an event trigger raising),
+/// the view is left to its own statement, as before: the refusal rolls back only its
+/// subtransaction. A lock timeout is not caught. Weaker view locks (`ACCESS SHARE`, a `GRANT` on 18)
 /// use `LOCK TABLE`: the same mode on what the view reads makes nothing wait but `ACCESS
 /// EXCLUSIVE`.
 fn up_front_locks(d: &PostgresDialect, steps: &[Step]) -> Option<String> {
@@ -103,7 +106,8 @@ fn up_front_locks(d: &PostgresDialect, steps: &[Step]) -> Option<String> {
         .map(|(table, mode)| {
             let t = d.quote_ident(table);
             let view = if *mode == "ACCESS EXCLUSIVE" {
-                "EXECUTE format('ALTER VIEW %s OWNER TO %I', r.oid::regclass, pg_get_userbyid(r.relowner));"
+                "BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', r.oid::regclass, pg_get_userbyid(r.relowner)); \
+                 EXCEPTION WHEN insufficient_privilege OR raise_exception THEN NULL; END;"
                     .to_string()
             } else {
                 format!("LOCK TABLE {t} IN {mode} MODE;")

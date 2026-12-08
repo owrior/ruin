@@ -1395,40 +1395,74 @@ impl LogicalPlan {
     /// Keeps unique constraints and keys in the plan's transactions where
     /// [`LogicalPlan::keeps_transactions_whole`] says so, and index builds and drops where they
     /// would otherwise run while something is taken away for a while: a `CREATE`/`DROP INDEX
-    /// CONCURRENTLY` runs outside the transaction, committing what came before it (a view or an
-    /// index dropped around a column replace, say), which would stay gone if a later step failed.
-    /// That is an index operation from the drop of something put back to its return (both
-    /// included), or anywhere in a plan that keeps its transactions whole for a reason that has
-    /// no place in it (a table rebuilt, an enum recreated, a data step ahead of a constraint).
-    /// Elsewhere (a new index built after everything is back, see `optimizer::DependencyOrder`)
-    /// committing early loses nothing. Expects the plan in order.
+    /// CONCURRENTLY` runs outside the transaction, committing what came before it (a view
+    /// dropped around a column replace, say), which would stay gone if a later step failed.
+    ///
+    /// The windows: from the drop of something put back under the same name (a view, foreign
+    /// key, check, unique constraint or sync trigger) to its return, from a column's drop to its
+    /// return under the same name (a replace), and from a data step run ahead of a constraint to
+    /// that constraint, each end included. An index operation in one stays in the transaction,
+    /// and so do both halves of an index dropped and put back whose span overlaps one (the index
+    /// of a replaced column). An index dropped and built again on its own opens no window: its
+    /// drop and build stay concurrent, as a non-concurrent drop would hold `ACCESS EXCLUSIVE`
+    /// through the build; if the build fails, the index is missing until the next apply. A table
+    /// rebuilt or an enum recreated is one operation, which nothing runs in the middle of.
+    /// Expects the plan in order.
     pub fn keep_transactions_whole(&mut self) {
         if !self.keeps_transactions_whole() {
             return;
         }
-        let everywhere = self.nodes.iter().any(|n| {
-            matches!(
-                n.op,
-                LogicalOp::RebuildTable { .. }
-                    | LogicalOp::RecreateEnum { .. }
-                    | LogicalOp::RunStep { before_ddl: true, .. }
-            )
-        });
-        // From each drop of something put back to its return.
-        let mut gaps: Vec<(usize, usize)> = Vec::new();
-        for (i, node) in self.nodes.iter().enumerate() {
-            let Some(dropped) = node.op.dropped() else { continue };
-            if let Some(j) = self.nodes.iter().rposition(|n| n.op.added().is_some_and(|a| a == dropped)) {
-                gaps.push((i.min(j), i.max(j)));
+        let ops: Vec<&LogicalOp> = self.nodes.iter().map(|n| &n.op).collect();
+        // What `op` takes away and puts back: put-backs other than indexes, and column replaces.
+        let away = |op: &LogicalOp| -> Option<(&'static str, String, String)> {
+            match op {
+                LogicalOp::DropColumn { table, column } => {
+                    Some(("column", table.clone(), column.name.clone()))
+                }
+                op => op.dropped().filter(|d| d.0 != "index").map(|(k, t, n)| (k, t.to_string(), n)),
+            }
+        };
+        let back = |op: &LogicalOp| -> Option<(&'static str, String, String)> {
+            match op {
+                LogicalOp::AddColumn { table, column } => {
+                    Some(("column", table.clone(), column.name.clone()))
+                }
+                op => op.added().filter(|a| a.0 != "index").map(|(k, t, n)| (k, t.to_string(), n)),
+            }
+        };
+        let mut windows: Vec<(usize, usize)> = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            if let Some(key) = away(op)
+                && let Some(j) = ops.iter().rposition(|o| back(o).as_ref() == Some(&key))
+                && j > i
+            {
+                windows.push((i, j));
+            }
+            // A data step ahead of a constraint: the planner places it just before.
+            if matches!(op, LogicalOp::RunStep { before_ddl: true, .. }) {
+                windows.push((i, (i + 1).min(ops.len() - 1)));
             }
         }
+        // Indexes dropped and put back, with a span overlapping a window.
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            if let Some(d) = op.dropped().filter(|d| d.0 == "index")
+                && let Some(j) = ops.iter().rposition(|o| o.added().is_some_and(|a| a == d))
+                && windows.iter().any(|&(a, b)| a <= j.max(i) && i.min(j) <= b)
+            {
+                pairs.push((i, j));
+            }
+        }
+        let inside = |k: usize| {
+            windows.iter().any(|&(i, j)| i <= k && k <= j) || pairs.iter().any(|&(i, j)| k == i || k == j)
+        };
         for (k, node) in self.nodes.iter_mut().enumerate() {
             match &mut node.op {
                 LogicalOp::AddUnique { concurrently, .. } | LogicalOp::SetPrimaryKey { concurrently, .. } => {
                     *concurrently = false;
                 }
                 LogicalOp::CreateIndex { concurrently, .. } | LogicalOp::DropIndex { concurrently, .. }
-                    if everywhere || gaps.iter().any(|&(i, j)| i <= k && k <= j) =>
+                    if inside(k) =>
                 {
                     *concurrently = false;
                 }
