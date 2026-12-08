@@ -1204,30 +1204,61 @@ pub fn enum_rename_rolls_back(db: &mut dyn Database) {
 /// removed, empty: the old column a `replaces` derives (#52), a moved column's old copy, and an
 /// enum's old value. Advancing again removes them once more.
 pub fn forced_back_from_contract(db: &mut dyn Database) {
-    forced_back(
-        db,
-        RECIPE_RENAME,
-        "email_rename",
-        "INSERT INTO users (id, email) VALUES (1, 'a')",
-        Some(("users", "email")),
-    );
+    let insert = "INSERT INTO users (id, email) VALUES (1, 'a')";
+    forced_back(db, RECIPE_RENAME, "email_rename", insert, Some(("users", "email")), |db| {
+        // The sync triggers are back, both ways.
+        db.execute_script("INSERT INTO users (id, email_address) VALUES (2, 'b')").unwrap();
+        assert_eq!(value(db, "SELECT email FROM users WHERE id = 2").as_deref(), Some("b"));
+        db.execute_script("UPDATE users SET email = 'a2' WHERE id = 1").unwrap();
+        assert_eq!(value(db, "SELECT email_address FROM users WHERE id = 1").as_deref(), Some("a2"));
+        db.execute_script("UPDATE users SET email_address = 'a3' WHERE id = 1").unwrap();
+        assert_eq!(value(db, "SELECT email FROM users WHERE id = 1").as_deref(), Some("a3"));
+    });
 }
 
 /// [`forced_back_from_contract`] for a table split: the moved column's old copy.
 pub fn table_split_forced_back_from_contract(db: &mut dyn Database) {
-    let (split, _) = move_sync(db, TABLE_SPLIT);
+    let (split, both) = move_sync(db, TABLE_SPLIT);
     let insert = "INSERT INTO users (id, email, bio) VALUES (1, 'a', 'a')";
-    forced_back(db, &split, "profile_split", insert, Some(("users", "bio")));
+    forced_back(db, &split, "profile_split", insert, Some(("users", "bio")), |db| {
+        // The sync triggers are back: forward always, back too where the engine allows it.
+        db.execute_script("UPDATE users SET bio = 'x' WHERE id = 1").unwrap();
+        assert_eq!(value(db, "SELECT bio FROM user_profiles WHERE user_id = 1").as_deref(), Some("x"));
+        db.execute_script("INSERT INTO users (id, email, bio) VALUES (2, 'b', 'b')").unwrap();
+        assert_eq!(value(db, "SELECT bio FROM user_profiles WHERE user_id = 2").as_deref(), Some("b"));
+        if both {
+            db.execute_script("UPDATE user_profiles SET bio = 'y' WHERE user_id = 1").unwrap();
+            assert_eq!(value(db, "SELECT bio FROM users WHERE id = 1").as_deref(), Some("y"));
+        }
+    });
 }
 
 /// [`forced_back_from_contract`] for an enum value rename: the old value is admitted again, and
 /// rows keep the new one.
 pub fn enum_rename_forced_back_from_contract(db: &mut dyn Database) {
     let insert = "INSERT INTO accounts (id, status) VALUES (1, 'active')";
-    forced_back(db, ENUM_RENAME, "status_rename", insert, None);
+    forced_back(db, ENUM_RENAME, "status_rename", insert, None, |db| {
+        assert_eq!(value(db, "SELECT status FROM accounts WHERE id = 1").as_deref(), Some("enabled"));
+        // Writes of the old value are translated again, as at migrate.
+        db.execute_script("INSERT INTO accounts (id, status) VALUES (2, 'active')").unwrap();
+        assert_eq!(value(db, "SELECT status FROM accounts WHERE id = 2").as_deref(), Some("enabled"));
+    });
 }
 
-fn forced_back(db: &mut dyn Database, schema: &str, feature: &str, insert: &str, old: Option<(&str, &str)>) {
+fn value(db: &mut dyn Database, sql: &str) -> Option<String> {
+    db.query_scalar(sql).unwrap()
+}
+
+/// Takes `feature` to contract, forces it back to migrate, checks the old column (if any) is back
+/// and empty, runs `after`, and advances to contract again.
+fn forced_back(
+    db: &mut dyn Database,
+    schema: &str,
+    feature: &str,
+    insert: &str,
+    old: Option<(&str, &str)>,
+    after: impl Fn(&mut dyn Database),
+) {
     let stage = |db: &mut dyn Database, s, force| {
         apply_stage_forced(db, schema, feature, s, force).unwrap_or_else(|e| panic!("{feature} {s}: {e}")).0
     };
@@ -1245,13 +1276,10 @@ fn forced_back(db: &mut dyn Database, schema: &str, feature: &str, insert: &str,
             current_state(db).unwrap().tables[table].columns.contains_key(column),
             "{table}.{column} not recreated"
         );
-        let value = db.query_scalar(&format!("SELECT {column} FROM {table} WHERE id = 1")).unwrap();
-        assert_eq!(value, None, "{table}.{column} recreated with data");
-    } else {
-        let value = db.query_scalar("SELECT status FROM accounts WHERE id = 1").unwrap();
-        assert_eq!(value.as_deref(), Some("enabled"));
-        db.execute_script("INSERT INTO accounts (id, status) VALUES (2, 'active')").unwrap();
+        let found = value(db, &format!("SELECT {column} FROM {table} WHERE id = 1"));
+        assert_eq!(found, None, "{table}.{column} recreated with data");
     }
+    after(db);
     // Advancing again removes them once more.
     stage(db, Stage::Contract, false);
     if let Some((table, column)) = old {

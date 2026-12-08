@@ -324,8 +324,9 @@ impl ApplyFlags {
 
 #[derive(Subcommand)]
 enum FeatureAction {
-    /// Set a feature's value for an environment in ruin.toml (`[env.X.features]`), then apply
-    /// it, as `ruin apply` would. ruin.toml is restored if the apply fails or is declined.
+    /// Set one or more features' values for an environment in ruin.toml (`[env.X.features]`),
+    /// then apply them together, as `ruin apply` would. ruin.toml is restored if the apply fails
+    /// or is declined.
     Set {
         name: String,
         /// A stage (off, expand, migrate, contract) for a lifecycle feature; on or off otherwise.
@@ -3116,10 +3117,6 @@ fn print_diff(path: &Path, old: &str, new: &str) {
     );
 }
 
-/// `ruin feature set` (`value` given) and `ruin feature advance` (`value` is `None`: one stage
-/// past what the database recorded). Writes the value into `[env.X.features]` of ruin.toml (or,
-/// `local`, of ruin.local.toml), then applies like `ruin apply`; the file is put back if that
-/// fails or is declined.
 /// `ruin feature set` (each value given) and `ruin feature advance` (one feature, value `None`:
 /// the stage after the one the database recorded): writes the values into ruin.toml (or
 /// ruin.local.toml) and applies them together, restoring the file if the apply fails or is
@@ -3213,11 +3210,31 @@ fn set_features(cli: &Cli, moves: &[(&str, Option<&str>)], local: bool, flags: &
         .into_iter()
         .next()
     {
-        let hint = if moves.len() == 1 {
-            " (to move both features in one apply, give both: `ruin feature set <feature> <value> <other> \
-             <value>`)"
-        } else {
-            ""
+        // A single move another feature blocks: suggest moving both, naming it and the stage
+        // that meets the requirement (off for one requiring this feature).
+        let hint = match moves {
+            [(name, Some(value))] => {
+                let at = |f: &str| stages.get(f).copied().unwrap_or(Stage::Off);
+                let mut also = Vec::new();
+                for (feature, needs) in &desired.requires {
+                    for (other, needed) in needs {
+                        if other == name && at(feature) > Stage::Off && at(name) < *needed {
+                            also.push(format!("{feature} off"));
+                        } else if feature == name && at(name) > Stage::Off && at(other) < *needed {
+                            also.push(format!("{other} {needed}"));
+                        }
+                    }
+                }
+                if also.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " (to move them together in one apply: `ruin feature set {name} {value} {}{rerun_env}{local_flag}`)",
+                        also.join(" ")
+                    )
+                }
+            }
+            _ => String::new(),
         };
         bail!("{unmet} (in {env}){hint}");
     }

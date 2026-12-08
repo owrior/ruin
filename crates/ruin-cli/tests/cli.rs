@@ -2170,6 +2170,40 @@ fn forced_back_from_contract_recreates_the_old_column() {
     assert!(out.contains("Apply complete!"), "{out}");
 }
 
+/// A finished feature's stage record outlives it; a new `replaces` reusing its name must still
+/// have its typo'd old column caught, not recreated empty while the real one is dropped.
+#[test]
+fn stale_contract_record_keeps_the_typo_check() {
+    let dir =
+        project("stale-contract", COMMENTED_TOML, &RENAME.replace("column \"legacy\"", "column \"phone\""));
+    ok(&dir, &["apply", "--auto-approve"]);
+    for _ in 0..3 {
+        ok(&dir, &["feature", "advance", "er", "--auto-approve", "--allow-destructive=er"]);
+    }
+    ok(&dir, &["feature", "finish", "er", "--yes", "--force"]);
+    ok(&dir, &["apply", "--auto-approve"]);
+    let reused = r#"feature "er" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "email_address" {
+    type = varchar(255)
+    null = false
+  }
+  column "phone_number" {
+    type = text
+    replaces {
+      column  = column.phnoe
+      feature = er
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    std::fs::write(dir.join("schema/s.hcl"), reused).unwrap();
+    let out = ruin(&dir, &["plan", "--allow-backward"]);
+    assert!(stderr(&out).contains("users.phnoe is the column a `replaces` replaces"), "{}", stderr(&out));
+}
+
 /// #53: rolling back a feature and one that requires it takes one `feature set`.
 #[test]
 fn feature_set_moves_several_features_together() {
@@ -2204,7 +2238,7 @@ table "users" {
     let out = ruin(&dir, &["feature", "set", "f", "migrate", "--auto-approve", "--allow-backward"]);
     let err = stderr(&out);
     assert!(err.contains("requires f at contract"), "{err}");
-    assert!(err.contains("give both"), "{err}");
+    assert!(err.contains("in one apply: `ruin feature set f migrate g off`"), "{err}");
     let out = ruin(&dir, &["feature", "set", "g", "off", "f"]);
     assert!(stderr(&out).contains("takes NAME VALUE pairs; `f` has no value"), "{}", stderr(&out));
     let out = ruin(&dir, &["feature", "set", "g", "off", "g", "expand"]);
@@ -2218,6 +2252,24 @@ table "users" {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
+    assert_eq!(read(dir.join("ruin.toml")), before);
+    // --plan-only plans both and leaves ruin.toml as it was.
+    let out = ok(
+        &dir,
+        &[
+            "feature",
+            "set",
+            "g",
+            "off",
+            "f",
+            "migrate",
+            "--plan-only",
+            "--allow-backward",
+            "--allow-destructive=g",
+        ],
+    );
+    assert!(out.contains("drop column users.nick") && out.contains("add column users.email"), "{out}");
+    assert!(out.contains("Run `ruin feature set g off f migrate` to apply"), "{out}");
     assert_eq!(read(dir.join("ruin.toml")), before);
     // Together, in one apply.
     let out = ok(

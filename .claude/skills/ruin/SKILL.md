@@ -873,7 +873,9 @@ columns on the way back still needs `--allow-destructive=<feature>`.
 `tighten { fill }` on a column a bidirectional `replaces` adds: the fill reaches the old column
 through the reverse sync, and a rollback keeps it (old NULLs now read the fill value). Not
 refused as lossy (nothing the old version wrote is lost); if the old version must keep its NULLs,
-use `sync = "forward"` or fill in a data step after the old version is gone.
+use `sync = "forward"`, or put the `tighten` under a second feature with `requires =
+[feature.<first>.contract]` (the fill runs after the old column is gone). Not a data step: the
+reverse sync carries its writes back at migrate, and at contract the NOT NULL pre-check runs first.
 
 **Feature dependencies:** `requires = [feature.f.contract]` in `feature "g"` (next to
 `lifecycle = true`; the stage defaults to contract): g may leave off only once f is there, in each environment. Load

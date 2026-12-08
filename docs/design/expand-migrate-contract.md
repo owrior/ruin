@@ -583,8 +583,13 @@ rollback loses nothing.
   NULLs are filled), the rollback cannot tell fill writes from the new version's own, and
   refusing would make every rollback of such a feature need the force flag, hiding the
   rollbacks that do lose writes. Where the old version must keep seeing NULL (it treats NULL as
-  "unset", say), use `sync = "forward"` on the `replaces` (rollbacks are then refused as lossy)
-  or fill the column in a data step after the old version is gone.
+  "unset", say), use `sync = "forward"` on the `replaces` (rollbacks are then refused as lossy).
+  Or put the `tighten` under a second feature that `requires` the first at contract, so the
+  fill runs once contract has dropped the old column and nothing carries it back (rolling the
+  second feature back keeps the fill, but no old column or old version is left to see it). A
+  data step does not help: at migrate the reverse sync carries what it writes into the old column
+  just the same, and at contract it runs after the DDL, so the `NOT NULL` pre-check refuses the
+  unfilled rows first (`before` does not take `NOT NULL`).
 - `--allow-skip` lifts only `Skip`; `--allow-backward` lifts `LossyRollback` and `FromContract`;
   nothing lifts `Requirement`. (`--allow-skip` used to lift rollbacks too; it still does, with a
   deprecation warning.)
