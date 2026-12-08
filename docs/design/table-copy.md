@@ -238,8 +238,9 @@ ALTER TABLE orders VALIDATE CONSTRAINT orders_user_id_fkey;               -- SHA
   tables' locks itself, in one `LOCK TABLE` before its first statement. That goes beyond #44's
   rule, which locks up front only before a statement that holds others up (none here does): it
   keeps writers from slipping in between the renames, and makes a timeout strike before
-  anything is done. Views are left to their statements, as in #44 (locking a view locks what it
-  reads). On `lock_timeout` the transaction rolls back and is retried after a pause, as #44 does
+  anything is done. Views go in it too, each on its own (since #55: `LOCK TABLE` on a view would
+  lock what it reads, so `ACCESS EXCLUSIVE` on a view is taken by a no-op `ALTER VIEW ... OWNER
+  TO`; see [lock-safety.md](lock-safety.md)). On `lock_timeout` the transaction rolls back and is retried after a pause, as #44 does
   for every transaction (`--lock-timeout`, 2s by default; `--lock-retries`, 5 by default), then
   the apply fails. The triggers are still running, so the next apply tries again. The plan
   declares these locks, checked by `declared_locks_match_pg_locks`.

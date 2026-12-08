@@ -75,10 +75,18 @@ fn step_error(e: postgres::Error, node: ruin_core::NodeId, sql: &str) -> StepErr
     if timed_out { StepError::LockTimeout(e) } else { StepError::Other(e) }
 }
 
-/// One statement taking, in plan order, every table lock `steps` declare on tables that exist
-/// when the transaction starts (a table the plan renames is locked under its old name; one it
-/// creates doesn't exist yet). Views are left to their statements: `LOCK TABLE` on a view locks
-/// the tables it reads too. `None` when they declare none.
+/// One statement taking, in plan order, every table and view lock `steps` declare on relations
+/// that exist when the transaction starts (a table the plan renames is locked under its old name;
+/// one it creates doesn't exist yet). `None` when they declare none.
+///
+/// A view is found by its OID and locked without what it reads: `LOCK TABLE` on a view locks the
+/// relations it reads in the same mode too, which for `ACCESS EXCLUSIVE` (a `DROP VIEW`) would
+/// stop reads of tables the plan doesn't touch. `ACCESS EXCLUSIVE` on a view alone is taken by
+/// `ALTER VIEW ... OWNER TO` its current owner, which changes nothing (Postgres skips an owner
+/// change to the same role) but takes the lock any `ALTER VIEW` does, on the view only; it needs
+/// the ownership `DROP VIEW` needs anyway. Weaker view locks (`ACCESS SHARE`, a `GRANT` on 18)
+/// use `LOCK TABLE`: the same mode on what the view reads makes nothing wait but `ACCESS
+/// EXCLUSIVE`.
 fn up_front_locks(d: &PostgresDialect, steps: &[Step]) -> Option<String> {
     use ruin_core::sql::SqlWriter;
     let mut taken: Vec<(&str, &str)> = Vec::new();
@@ -94,14 +102,21 @@ fn up_front_locks(d: &PostgresDialect, steps: &[Step]) -> Option<String> {
         .iter()
         .map(|(table, mode)| {
             let t = d.quote_ident(table);
+            let view = if *mode == "ACCESS EXCLUSIVE" {
+                "EXECUTE format('ALTER VIEW %s OWNER TO %I', r.oid::regclass, pg_get_userbyid(r.relowner));"
+                    .to_string()
+            } else {
+                format!("LOCK TABLE {t} IN {mode} MODE;")
+            };
             format!(
-                " IF EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass({}) AND relkind IN ('r', 'p')) THEN \
-                 LOCK TABLE {t} IN {mode} MODE; END IF;",
+                " SELECT oid, relkind, relowner INTO r FROM pg_class WHERE oid = to_regclass({}); \
+                 IF r.relkind IN ('r', 'p') THEN LOCK TABLE {t} IN {mode} MODE; \
+                 ELSIF r.relkind = 'v' THEN {view} END IF;",
                 d.quote_literal(&t)
             )
         })
         .collect();
-    Some(format!("DO $ruin$ BEGIN{body} END $ruin$"))
+    Some(format!("DO $ruin$ DECLARE r record; BEGIN{body} END $ruin$"))
 }
 
 /// A batched step's connection: the client, or the plan's transaction.

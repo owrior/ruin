@@ -287,3 +287,55 @@ fn generated_unique_precheck() {
     assert!(add[0].transactional, "{}", plan.physical.to_sql());
     assert!(!plan.physical.to_sql().contains("CONCURRENTLY"), "{}", plan.physical.to_sql());
 }
+
+/// Index builds and drops run concurrently, outside the plan's transaction, only where they
+/// commit nothing the plan takes away for a while (#55): a view and an index dropped around a
+/// generated column's replace stay in the transaction with it, as does an index redefined (its
+/// drop and its build). Elsewhere a new index is built concurrently after everything is back,
+/// and an index dropped for good is dropped concurrently before anything is taken away.
+#[test]
+fn indexes_stay_in_the_transaction_while_something_is_away() {
+    let parse = |expr: &str, u_idx: &str| {
+        ruin_hcl::parse_str(&format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"price\" {{ type = int }}\n  \
+             column \"doubled\" {{\n    type      = int\n    generated = sql(\"{expr}\")\n  }}\n  \
+             primary_key {{ columns = [column.id] }}\n  index \"t_doubled_idx\" {{\n    columns = [column.doubled]\n  }}\n}}\n\
+             view \"v\" {{\n  sql = \"SELECT id, doubled FROM t\"\n}}\n\
+             table \"u\" {{\n  column \"id\" {{ type = int }}\n  column \"name\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{u_idx}\n}}\n"
+        ))
+        .unwrap()
+    };
+    let index =
+        |name: &str, columns: &str| format!("\n  index \"{name}\" {{\n    columns = [{columns}]\n  }}");
+    let dialect = PostgresDialect::default();
+    let sql = |from, to| plan(&from, &to, &dialect, &PlanOptions::default()).unwrap().physical.to_sql();
+
+    // The generated column replaced, its index and a view with it: one transaction.
+    let s = sql(parse("price * 2", ""), parse("price * 3", ""));
+    assert!(!s.contains("CONCURRENTLY") && !s.contains("outside transaction"), "{s}");
+    assert!(
+        s.contains("DROP INDEX \"t_doubled_idx\"") && s.contains("CREATE INDEX \"t_doubled_idx\""),
+        "{s}"
+    );
+
+    // As well, on another table, an index dropped for good and a new one: those concurrently,
+    // the drop before anything is taken away and the build after everything is back.
+    let s = sql(
+        parse("price * 2", &index("u_old_idx", "column.id, column.name")),
+        parse("price * 3", &index("u_name_idx", "column.name")),
+    );
+    let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle} in\n{s}"));
+    assert!(at("DROP INDEX CONCURRENTLY \"u_old_idx\"") < at("DROP VIEW \"v\""), "{s}");
+    let build = at("CREATE INDEX CONCURRENTLY \"u_name_idx\"");
+    assert!(at("CREATE INDEX \"t_doubled_idx\"") < build && at("CREATE VIEW \"v\"") < build, "{s}");
+    assert!(at("DROP INDEX \"t_doubled_idx\"") < build, "{s}");
+
+    // An index redefined on its own: dropped and built again in the transaction.
+    let s = sql(
+        parse("price * 2", &index("u_name_idx", "column.name")),
+        parse("price * 2", &index("u_name_idx", "column.name, column.id")),
+    );
+    assert!(s.contains("DROP INDEX \"u_name_idx\"") && s.contains("CREATE INDEX \"u_name_idx\""), "{s}");
+    assert!(!s.contains("CONCURRENTLY"), "{s}");
+}

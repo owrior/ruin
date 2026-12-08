@@ -28,8 +28,8 @@ pub fn default_rules() -> Vec<Box<dyn OptimizerRule>> {
         Box::new(RecreateForeignKeysAroundKeyChanges),
         Box::new(ValidateConstraintsSeparately),
         Box::new(BreakForeignKeyCycles),
-        Box::new(KeepTransactionsWhole),
         Box::new(DependencyOrder),
+        Box::new(KeepTransactionsWhole),
     ]
 }
 
@@ -342,11 +342,13 @@ impl OptimizerRule for ConcurrentIndexes {
     }
 }
 
-/// Unique constraints and primary keys stay in the plan's transaction (no concurrent build first)
-/// when the plan takes something away for a while (see
+/// Indexes, unique constraints and primary keys stay in the plan's transaction (no concurrent
+/// build or drop) when the plan takes something away for a while (see
 /// [`LogicalPlan::keeps_transactions_whole`]): a foreign key dropped
 /// around a key change, say, would otherwise be committed gone before the build, and stay gone if
-/// it failed. Runs after the rules that add such removals; the planner applies it again once
+/// it failed. Index builds and drops stay in it where they would run while something is taken
+/// away. Runs after the rules that add such removals, on the ordered plan; the planner applies it
+/// again once
 /// data steps that run ahead of the schema changes are placed (see
 /// [`LogicalPlan::keeps_transactions_whole`]).
 pub struct KeepTransactionsWhole;
@@ -931,9 +933,11 @@ impl OptimizerRule for DependencyOrder {
         }
 
         // Kahn's algorithm with a (phase, original index) priority queue.
+        let put_back = LogicalPlan::put_back(&ops);
+        let phases: Vec<u8> = ops.iter().map(|op| phase(op, &put_back)).collect();
         let mut remaining: Vec<usize> = before.iter().map(BTreeSet::len).collect();
         let mut ready: BTreeSet<(u8, usize)> =
-            (0..n).filter(|&i| remaining[i] == 0).map(|i| (phase(&ops[i]), i)).collect();
+            (0..n).filter(|&i| remaining[i] == 0).map(|i| (phases[i], i)).collect();
         let mut order = Vec::with_capacity(n);
         while let Some((_, i)) = ready.pop_first() {
             order.push(i);
@@ -941,7 +945,7 @@ impl OptimizerRule for DependencyOrder {
                 if before[b].contains(&i) {
                     remaining[b] -= 1;
                     if remaining[b] == 0 {
-                        ready.insert((phase(&ops[b]), b));
+                        ready.insert((phases[b], b));
                     }
                 }
             }
@@ -989,14 +993,23 @@ impl OptimizerRule for DependencyOrder {
     }
 }
 
-fn phase(op: &LogicalOp) -> u8 {
+/// `put_back`: what the plan drops and puts back under the same name (see
+/// [`LogicalPlan::put_back`]).
+fn phase(op: &LogicalOp, put_back: &[(&'static str, &str, String)]) -> u8 {
+    let returns = |op: &LogicalOp| op.dropped().or(op.added()).is_some_and(|k| put_back.contains(&k));
     match op {
         // Checks first where nothing forces otherwise, so a failing one stops the plan before
         // anything changes (MySQL commits each DDL statement on its own).
         LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } | LogicalOp::VerifyStep { .. } => {
             0
         }
-        _ => 1 + change_phase(op),
+        // Indexes dropped and built concurrently, outside the transaction, where they commit
+        // nothing taken away for a while (see `LogicalPlan::keep_transactions_whole`): drops not
+        // put back before anything else, new builds after everything is back (with the
+        // backfills, which also run outside it).
+        LogicalOp::DropIndex { concurrently: true, .. } if !returns(op) => 1,
+        LogicalOp::CreateIndex { concurrently: true, .. } if !returns(op) => 2 + 8,
+        _ => 2 + change_phase(op),
     }
 }
 
