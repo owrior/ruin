@@ -330,6 +330,11 @@ enum FeatureAction {
         name: String,
         /// A stage (off, expand, migrate, contract) for a lifecycle feature; on or off otherwise.
         value: String,
+        /// More features to set in the same apply, as further NAME VALUE pairs (`ruin feature set
+        /// g off f migrate`): for moves that are only allowed together, such as rolling back a
+        /// feature and one that requires it.
+        #[arg(value_name = "NAME VALUE")]
+        more: Vec<String>,
         /// Show what the move would do (plan, checks, approvals needed) without applying it or
         /// changing ruin.toml.
         #[arg(long, conflicts_with = "auto_approve")]
@@ -2044,18 +2049,26 @@ fn main() -> Result<()> {
             table.print();
         }
 
-        Command::Feature { action: FeatureAction::Set { name, value, plan_only, local, flags } } => {
-            set_feature(
-                &cli,
-                name,
-                Some(value),
-                *local,
-                &ApplyFlags { plan_only: *plan_only, ..flags.clone() },
-            )?;
+        Command::Feature { action: FeatureAction::Set { name, value, more, plan_only, local, flags } } => {
+            if more.len() % 2 != 0 {
+                bail!(
+                    "`ruin feature set` takes NAME VALUE pairs; `{}` has no value",
+                    more.last().map(String::as_str).unwrap_or_default()
+                );
+            }
+            let moves: Vec<(&str, Option<&str>)> = std::iter::once((name.as_str(), Some(value.as_str())))
+                .chain(more.chunks(2).map(|p| (p[0].as_str(), Some(p[1].as_str()))))
+                .collect();
+            set_features(&cli, &moves, *local, &ApplyFlags { plan_only: *plan_only, ..flags.clone() })?;
         }
 
         Command::Feature { action: FeatureAction::Advance { name, plan_only, local, flags } } => {
-            set_feature(&cli, name, None, *local, &ApplyFlags { plan_only: *plan_only, ..flags.clone() })?;
+            set_features(
+                &cli,
+                &[(name, None)],
+                *local,
+                &ApplyFlags { plan_only: *plan_only, ..flags.clone() },
+            )?;
         }
 
         Command::Feature { action: FeatureAction::Finish { name, yes, force, check_db } } => {
@@ -3107,7 +3120,11 @@ fn print_diff(path: &Path, old: &str, new: &str) {
 /// past what the database recorded). Writes the value into `[env.X.features]` of ruin.toml (or,
 /// `local`, of ruin.local.toml), then applies like `ruin apply`; the file is put back if that
 /// fails or is declined.
-fn set_feature(cli: &Cli, name: &str, value: Option<&str>, local: bool, flags: &ApplyFlags) -> Result<()> {
+/// `ruin feature set` (each value given) and `ruin feature advance` (one feature, value `None`:
+/// the stage after the one the database recorded): writes the values into ruin.toml (or
+/// ruin.local.toml) and applies them together, restoring the file if the apply fails or is
+/// declined.
+fn set_features(cli: &Cli, moves: &[(&str, Option<&str>)], local: bool, flags: &ApplyFlags) -> Result<()> {
     let env = cli.env_name().to_string();
     let committed = cli.config.display();
     if !cli.config.exists() {
@@ -3125,68 +3142,91 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, local: bool, flags: &
              name the environment with -e, or drop --url"
         );
     }
-    for flag in &cli.features {
-        if ruin_hcl::parse_flag(flag).is_ok_and(|(f, _)| f == name) {
-            bail!("-F {flag} would override the value being set; drop it");
-        }
-    }
     let target = if local { cli.local_config_path() } else { cli.config.clone() };
     let config_path = target.display().to_string();
-    if !local && cli.env_config()?.is_some_and(|e| e.feature_source(name) == Some(Source::Local)) {
-        bail!(
-            "{} sets {name} for {env}, which overrides {config_path}: pass --local to change it there, or \
-             remove it from {0} to follow {config_path}",
-            cli.local_name()
-        );
-    }
-
     let desired = cli.desired()?;
-    let Some(decl) = desired.feature_decls.get(name) else {
-        bail!("unknown feature `{name}` (not declared in any schema file)");
-    };
     let rerun_env = cli.env_flag();
-    let (new_value, describe): (toml_edit::Value, String) = match value {
-        Some(raw) if decl.is_lifecycle() => {
-            let stage: Stage = raw.parse().map_err(anyhow::Error::msg)?;
-            (stage.as_str().into(), format!("\"{stage}\""))
+    let local_flag = if local { " --local" } else { "" };
+
+    // Each feature's new value, checked.
+    let mut values: Vec<(&str, toml_edit::Value, String)> = Vec::new();
+    let mut stages = desired.stages.clone();
+    let mut versions = Vec::new();
+    for (i, &(name, value)) in moves.iter().enumerate() {
+        if moves[..i].iter().any(|(n, _)| *n == name) {
+            bail!("{name} is given twice");
         }
-        Some(raw) => match raw.to_ascii_lowercase().as_str() {
-            "on" | "true" => (true.into(), "true".into()),
-            "off" | "false" => (false.into(), "false".into()),
-            other => bail!("`{name}` is an on/off feature: expected on or off, got `{other}`"),
-        },
-        None => {
-            if !decl.is_lifecycle() {
-                bail!("`{name}` is an on/off feature; use `ruin feature set {name} on|off`");
+        for flag in &cli.features {
+            if ruin_hcl::parse_flag(flag).is_ok_and(|(f, _)| f == name) {
+                bail!("-F {flag} would override the value being set; drop it");
             }
-            let mut db = connect(&cli.url()?)
-                .with_context(|| format!("reading the stage {env}'s database has recorded for {name}"))?;
-            let recorded = state::read_feature_stages(db.as_mut())?.get(name).copied().unwrap_or(Stage::Off);
-            let Some(next) = recorded.next() else {
-                bail!(
-                    "{name} is already at contract in {env}'s database. Once every environment is there, \
-                     `ruin feature finish {name}` cleans up the schema files"
-                );
-            };
-            println!("{name}: {env}'s database is at {recorded}; advancing to {next}.\n");
-            (next.as_str().into(), format!("\"{next}\""))
         }
-    };
-    if let Some(stage) =
-        new_value.as_str().and_then(|s| s.parse::<Stage>().ok()).filter(|_| decl.is_lifecycle())
-    {
-        let mut stages = desired.stages.clone();
-        stages.insert(name.to_string(), stage);
-        // Only what this move breaks: one that leaves features out of order as they were, or
-        // puts them right, goes ahead.
-        if let Some(unmet) =
-            lifecycle::requirement_violations(&desired.stages, &stages, &desired.requires, true)
-                .into_iter()
-                .next()
+        if !local && cli.env_config()?.is_some_and(|e| e.feature_source(name) == Some(Source::Local)) {
+            bail!(
+                "{} sets {name} for {env}, which overrides {config_path}: pass --local to change it there, \
+                 or remove it from {0} to follow {config_path}",
+                cli.local_name()
+            );
+        }
+        let Some(decl) = desired.feature_decls.get(name) else {
+            bail!("unknown feature `{name}` (not declared in any schema file)");
+        };
+        let (new_value, describe): (toml_edit::Value, String) = match value {
+            Some(raw) if decl.is_lifecycle() => {
+                let stage: Stage = raw.parse().map_err(anyhow::Error::msg)?;
+                (stage.as_str().into(), format!("\"{stage}\""))
+            }
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "on" | "true" => (true.into(), "true".into()),
+                "off" | "false" => (false.into(), "false".into()),
+                other => bail!("`{name}` is an on/off feature: expected on or off, got `{other}`"),
+            },
+            None => {
+                if !decl.is_lifecycle() {
+                    bail!("`{name}` is an on/off feature; use `ruin feature set {name} on|off`");
+                }
+                let mut db = connect(&cli.url()?)
+                    .with_context(|| format!("reading the stage {env}'s database has recorded for {name}"))?;
+                let recorded =
+                    state::read_feature_stages(db.as_mut())?.get(name).copied().unwrap_or(Stage::Off);
+                let Some(next) = recorded.next() else {
+                    bail!(
+                        "{name} is already at contract in {env}'s database. Once every environment is there, \
+                         `ruin feature finish {name}` cleans up the schema files"
+                    );
+                };
+                println!("{name}: {env}'s database is at {recorded}; advancing to {next}.\n");
+                (next.as_str().into(), format!("\"{next}\""))
+            }
+        };
+        if let Some(stage) =
+            new_value.as_str().and_then(|s| s.parse::<Stage>().ok()).filter(|_| decl.is_lifecycle())
         {
-            bail!("{unmet} (in {env})");
+            stages.insert(name.to_string(), stage);
+            versions.push((name, stage));
         }
-        println!("App versions at {stage}: {}.\n", stage.app_versions());
+        values.push((name, new_value, describe));
+    }
+    // Only what these moves break, taken together: moves that leave features out of order as they
+    // were, or put them right, go ahead.
+    if let Some(unmet) = lifecycle::requirement_violations(&desired.stages, &stages, &desired.requires, true)
+        .into_iter()
+        .next()
+    {
+        let hint = if moves.len() == 1 {
+            " (to move both features in one apply, give both: `ruin feature set <feature> <value> <other> \
+             <value>`)"
+        } else {
+            ""
+        };
+        bail!("{unmet} (in {env}){hint}");
+    }
+    for (name, stage) in &versions {
+        if versions.len() == 1 {
+            println!("App versions at {stage}: {}.\n", stage.app_versions());
+        } else {
+            println!("App versions with {name} at {stage}: {}.\n", stage.app_versions());
+        }
     }
 
     let created = !target.exists();
@@ -3225,29 +3265,44 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, local: bool, flags: &
     let Some(features) = env_table.get_mut("features").and_then(|f| f.as_table_like_mut()) else {
         bail!("{config_path}: [env.{env}.features] is not a table");
     };
-    let previous = features.get(name).and_then(|v| v.as_value()).map(|v| v.to_string().trim().to_string());
-    features.insert(name, toml_edit::Item::Value(new_value));
+    let verb = if flags.plan_only { "Planning" } else { "Set" };
+    let mut said = Vec::new();
+    for (name, new_value, describe) in values {
+        let previous =
+            features.get(name).and_then(|v| v.as_value()).map(|v| v.to_string().trim().to_string());
+        let before = features.get(name).map(|i| i.to_string());
+        features.insert(name, toml_edit::Item::Value(new_value));
+        if before != features.get(name).map(|i| i.to_string()) {
+            said.push(match previous {
+                Some(prev) => format!(
+                    "{verb} {name} = {describe} in [env.{env}.features] of {config_path} (was {prev})."
+                ),
+                None => format!("{verb} {name} = {describe} in [env.{env}.features] of {config_path}."),
+            });
+        }
+    }
     let new = doc.to_string();
     if new != old {
         std::fs::write(&target, &new).with_context(|| format!("writing {config_path}"))?;
-        let verb = if flags.plan_only { "Planning" } else { "Set" };
-        match previous {
-            Some(prev) => {
-                println!(
-                    "{verb} {name} = {describe} in [env.{env}.features] of {config_path} (was {prev}).\n"
-                )
-            }
-            None => println!("{verb} {name} = {describe} in [env.{env}.features] of {config_path}.\n"),
-        }
+        println!("{}\n", said.join("\n"));
         if created && !flags.plan_only {
             println!("Created {config_path}: keep it out of version control (add it to .gitignore).\n");
         }
     }
 
-    let local_flag = if local { " --local" } else { "" };
-    let rerun = match value {
-        Some(raw) => format!("ruin feature set {name} {raw}{rerun_env}{local_flag}"),
-        None => format!("ruin feature advance {name}{rerun_env}{local_flag}"),
+    let names: Vec<&str> = moves.iter().map(|(n, _)| *n).collect();
+    let rerun = match moves {
+        [(name, None)] => format!("ruin feature advance {name}{rerun_env}{local_flag}"),
+        _ => {
+            let pairs: Vec<String> =
+                moves.iter().map(|(n, v)| format!("{n} {}", v.unwrap_or_default())).collect();
+            format!("ruin feature set {}{rerun_env}{local_flag}", pairs.join(" "))
+        }
+    };
+    let back = if names.len() == 1 {
+        format!("{} is back as it was", names[0])
+    } else {
+        format!("{} are back as they were", names.join(", "))
     };
     let restore = || -> Result<()> {
         if new != old {
@@ -3257,9 +3312,9 @@ fn set_feature(cli: &Cli, name: &str, value: Option<&str>, local: bool, flags: &
                 std::fs::write(&target, &old).with_context(|| format!("restoring {config_path}"))?;
             }
             if !flags.plan_only && created {
-                println!("\n{config_path} removed again: {name} is back as it was.");
+                println!("\n{config_path} removed again: {back}.");
             } else if !flags.plan_only {
-                println!("\n{config_path} restored: {name} is back as it was.");
+                println!("\n{config_path} restored: {back}.");
             }
         }
         Ok(())

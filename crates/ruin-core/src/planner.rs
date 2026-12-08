@@ -112,6 +112,8 @@ pub struct PlanOptions {
     /// Columns that must already exist in the database when their table does: the old columns a
     /// `replaces` derives without declaring them, as `(feature, table, column)`. A missing one is
     /// almost certainly a typo, and planning on would add an empty column and drop the real one.
+    /// Not checked for a feature recorded at contract: the column was dropped there, and a forced
+    /// move back recreates it empty.
     pub existing_columns: Vec<(String, String, String)>,
     /// Value of each on/off feature, published to `_ruin_features` on apply with the lifecycle
     /// stages (see [`crate::features`]).
@@ -224,7 +226,11 @@ pub fn plan(
     // Enum values renamed in place, likewise (see `enum_renames`).
     let value_renames = crate::enum_renames::rename_in_place(&mut current_n, &desired_n, dialect)?;
     for (feature, table, column) in &options.existing_columns {
-        if let Some(have) = current_n.tables.get(table)
+        // Past contract the old column was dropped: a forced move back (`--allow-backward`, which
+        // `lifecycle::transitions` has already checked) recreates it empty.
+        let dropped = options.recorded_stages.get(feature) == Some(&crate::lifecycle::Stage::Contract);
+        if !dropped
+            && let Some(have) = current_n.tables.get(table)
             && !have.columns.contains_key(column)
         {
             return Err(Error::Schema(format!(

@@ -2143,6 +2143,106 @@ fn apply_no_state_leaves_no_bookkeeping() {
     );
 }
 
+/// #52: forcing a `replaces` feature back from contract recreates the old column, empty.
+#[test]
+fn forced_back_from_contract_recreates_the_old_column() {
+    let dir = project("forced-back", COMMENTED_TOML, RENAME);
+    ok(&dir, &["apply", "--auto-approve"]);
+    let conn = rusqlite::Connection::open(dir.join("dev.db")).unwrap();
+    conn.execute("INSERT INTO users (id, email) VALUES (1, 'a')", []).unwrap();
+    for _ in 0..3 {
+        ok(&dir, &["feature", "advance", "er", "--auto-approve", "--allow-destructive=er"]);
+    }
+    let out = ruin(&dir, &["feature", "set", "er", "migrate", "--auto-approve"]);
+    assert!(stderr(&out).contains("pass --allow-backward to force it"), "{}", stderr(&out));
+    let out = ok(&dir, &["feature", "set", "er", "migrate", "--auto-approve", "--allow-backward"]);
+    assert!(out.contains("Recorded er = migrate") || out.contains("Apply complete!"), "{out}");
+    let email: Option<String> =
+        conn.query_row("SELECT email FROM users WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(email, None);
+    // Back to off needs the old column filled: its NOT NULL returns there.
+    let out = ruin(
+        &dir,
+        &["feature", "set", "er", "off", "--auto-approve", "--allow-backward", "--allow-destructive=er"],
+    );
+    assert!(stderr(&out).contains("existing rows violate"), "{}", stderr(&out));
+    let out = ok(&dir, &["feature", "advance", "er", "--auto-approve", "--allow-destructive=er"]);
+    assert!(out.contains("Apply complete!"), "{out}");
+}
+
+/// #53: rolling back a feature and one that requires it takes one `feature set`.
+#[test]
+fn feature_set_moves_several_features_together() {
+    let schema = r#"feature "f" { lifecycle = true }
+feature "g" {
+  lifecycle = true
+  requires  = [feature.f.contract]
+}
+table "users" {
+  column "id" { type = int }
+  column "email_address" {
+    type = text
+    replaces {
+      column  = column.email
+      feature = f
+    }
+  }
+  column "nick" {
+    type = text
+    from { feature = g.expand }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let dir = project("set-several", COMMENTED_TOML, schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    for _ in 0..3 {
+        ok(&dir, &["feature", "advance", "f", "--auto-approve", "--allow-destructive=f"]);
+    }
+    ok(&dir, &["feature", "advance", "g", "--auto-approve"]);
+    // f alone breaks g's requirement.
+    let out = ruin(&dir, &["feature", "set", "f", "migrate", "--auto-approve", "--allow-backward"]);
+    let err = stderr(&out);
+    assert!(err.contains("requires f at contract"), "{err}");
+    assert!(err.contains("give both"), "{err}");
+    let out = ruin(&dir, &["feature", "set", "g", "off", "f"]);
+    assert!(stderr(&out).contains("takes NAME VALUE pairs; `f` has no value"), "{}", stderr(&out));
+    let out = ruin(&dir, &["feature", "set", "g", "off", "g", "expand"]);
+    assert!(stderr(&out).contains("g is given twice"), "{}", stderr(&out));
+    // A failed apply restores both.
+    let before = read(dir.join("ruin.toml"));
+    let out = ruin(&dir, &["feature", "set", "g", "off", "f", "migrate", "--auto-approve"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("g, f are back as they were"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(read(dir.join("ruin.toml")), before);
+    // Together, in one apply.
+    let out = ok(
+        &dir,
+        &[
+            "feature",
+            "set",
+            "g",
+            "off",
+            "f",
+            "migrate",
+            "--auto-approve",
+            "--allow-backward",
+            "--allow-destructive=g",
+        ],
+    );
+    assert!(out.contains("Set g = \"off\""), "{out}");
+    assert!(out.contains("Set f = \"migrate\""), "{out}");
+    let toml = read(dir.join("ruin.toml"));
+    assert!(toml.contains("f = \"migrate\"") && toml.contains("g = \"off\""), "{toml}");
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("migrate") && !out.contains("db:"), "{out}");
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+}
+
 #[test]
 fn rollbacks_follow_the_sync_mode() {
     let schema = RENAME.replace("feature = er\n", "feature = er\n      sync    = \"forward\"\n");
