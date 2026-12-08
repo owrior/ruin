@@ -210,6 +210,158 @@ plan (checked when the constraint is added), as for backfills.
 Removes the `replaces` blocks and the `from` of the new table, deletes the old columns from the
 source table's block (declared ones too, with the constraints on them) and an `until` table.
 
+## Splits into an existing table (#54, proposed)
+
+> Proposal, not yet decided. Nothing below is implemented; the current behaviour is the last
+> item of [known gaps](#known-gaps).
+
+A split into a table the feature does not create (no table-level `from`) puts rows into a table
+the old app version already owns. During expand the copy and the parent's trigger insert a child
+row for every parent row that has a value and no child row. Two failures follow:
+
+1. **The old version's own child inserts collide.** It inserts `users (id, email, bio)`, the
+   trigger creates `user_profiles (user_id, bio)`, then its `INSERT INTO user_profiles (user_id,
+   nickname)` fails on the primary key. The same happens later to an old version that creates the
+   child row lazily for a parent the copy already gave one. The new version is told to upsert;
+   the old one cannot be.
+2. **Rolling back leaves the rows.** expand → off drops the triggers and `user_profiles.bio` but
+   keeps the rows, so the old version's insert from (1) keeps failing after the rollback.
+
+And one the issue does not name, which shapes the recommendation:
+
+3. **The old version sees rows it did not make.** Anything that reads "a child row exists" as a
+   fact (a `has_profile` check, a count, an admin listing, a `JOIN` instead of a `LEFT JOIN`)
+   changes meaning during expand, whatever ruin does about (1) and (2).
+
+The trigger's own insert is not the problem: it already yields on conflict (`ON CONFLICT DO
+NOTHING`, `ON DUPLICATE KEY UPDATE k = k`, `NOT EXISTS`). The issue's "make the triggers upsert"
+is what they do; the statement that fails is the app's.
+
+### Options
+
+All SQL below was run against Postgres 17, SQLite 3.53 and MySQL 8.4 with `users` / `user_profiles
+(user_id, nickname NOT NULL DEFAULT '')` and a forward split of `bio`; the scripts are in the PR
+description.
+
+**A. Refuse, unless the files say the old version copes.** Loading refuses a split into an
+existing table unless the `replaces` block says what the old version does with the child table:
+
+```hcl
+column "bio" {
+  type = text
+  replaces {
+    column              = table.users.column.bio
+    feature             = profile_split
+    old_version_inserts = "none"    # or "upsert"
+  }
+}
+```
+
+`"none"`: the old version never inserts child rows (only reads or updates them). `"upsert"`: it
+inserts with `ON CONFLICT` / `ON DUPLICATE KEY` / `INSERT OR IGNORE`. Either way it claims that
+rows it did not make are harmless to it, which covers (1), (2) and (3). Both values behave the
+same in ruin; the plan shows the claim on the copy and trigger steps. Like `sync`, every column
+moving between the pair must agree. Not needed (and refused) for a table the feature creates or
+for a merge (the parent row always exists). The refusal says the alternatives: fix the old
+version first, or move the columns to a new table (`user_profile_bios`) and merge later.
+
+Same on every engine, no SQL, no new objects. Cost: a release of the old app that upserts, or a
+new table, before a split into an existing one. For a feature already past off when this ships,
+the attribute is only required on entering expand, so features in flight keep loading (with
+today's warning).
+
+**B. Mark the rows ruin creates, and delete them on rollback.** Fixes (2) only.
+
+Where the marker lives:
+
+- *A column on the child* (`_ruin_created boolean`) is rejected: it changes a table the old
+  version reads and writes. `SELECT *` and strict ORM mappings see it, and an `INSERT INTO
+  user_profiles VALUES (...)` without a column list breaks. Dropping it is a rebuild on SQLite
+  before 3.35.
+- *A ruin-owned side table* is the one that works: `_ruin_rows_<hash> (<child key columns>
+  PRIMARY KEY REFERENCES child ON DELETE CASCADE)`, created at expand and dropped at contract or
+  rollback. The cascade drops the marker when either version deletes the row, or when its
+  parent goes (checked on all three engines).
+
+Marking: in the parent's trigger, insert the marker only if the child insert inserted a row
+(Postgres `ON CONFLICT DO NOTHING RETURNING ... INTO k`; MySQL `INSERT IGNORE` then `ROW_COUNT() =
+1`; SQLite `changes() > 0` after the `INSERT ... SELECT ... WHERE NOT EXISTS`). In the copy:
+Postgres `WITH ins AS (INSERT ... RETURNING key) INSERT INTO _ruin_rows SELECT key FROM ins`;
+SQLite and MySQL collect the batch's missing keys first (MySQL into a temporary table: `CREATE
+TEMPORARY TABLE ... SELECT ... FOR UPDATE` is refused, error 1746, so create, then `INSERT ...
+SELECT`), insert the child rows with a plain `INSERT` (a duplicate means the app got there first:
+retry the batch), then the markers, in one transaction.
+
+A marked row becomes the app's when a column other than the key and the moved ones changes: an
+`AFTER UPDATE` trigger on the child deletes its marker (Postgres generically, `(to_jsonb(NEW) -
+'bio') IS DISTINCT FROM (to_jsonb(OLD) - 'bio')`; SQLite and MySQL list the columns). An update
+to a moved column only keeps the mark: the parent holds that value, so the old version loses
+nothing it knows about. Rollback, after the triggers are dropped (the child's delete trigger
+would clear the parent's copy) and before the column goes: `DELETE FROM child WHERE key IN
+(SELECT key FROM _ruin_rows_<hash>)`. Checked on all three: the off state comes back exactly,
+apart from rows the app has adopted, and the old version's inserts for those parents succeed.
+
+Costs: an object per move, one more write per created row, and a destructive rollback step
+(rows another table references by foreign key may block it or cascade further). (1) and (3)
+stay.
+
+**C. Keep the triggers out of the old version's way.** Three ways, none on every engine:
+
+- *C1. Create child rows at commit* (Postgres only): the immediate trigger only updates an
+  existing child row, and a `CREATE CONSTRAINT TRIGGER ... AFTER INSERT OR UPDATE OF bio ON users
+  DEFERRABLE INITIALLY DEFERRED` runs `INSERT ... SELECT` from the parent's current row `ON
+  CONFLICT (key) DO UPDATE SET bio = excluded.bio WHERE child.bio IS NULL`. Checked: the old
+  version inserting parent and child in one transaction now succeeds, and the child gets the
+  value. But only the same-transaction case: a later, lazy insert collides as before (also
+  checked), and copy-created rows are untouched. SQLite and MySQL have no deferred triggers.
+- *C2. Let the old version's insert take over a ruin-made row* (Postgres and SQLite; needs B's
+  marker): a `BEFORE INSERT` trigger on the child that, when the key is marked, carries the moved
+  values into `NEW` and deletes the marked row, so the insert goes through. Checked on both, for
+  same-transaction and lazy inserts; rows the app made still conflict, as they should. SQLite
+  `BEFORE` triggers cannot assign `NEW`, so an `AFTER INSERT` trigger fills the moved column back
+  from the parent. **MySQL refuses it** (error 1442: a trigger cannot modify the table its
+  statement uses), and nothing else on MySQL can turn the app's `INSERT` into something else.
+  Also: a trigger on every child insert, a delete and reinsert of a row other tables may
+  reference already, the new version's upsert takes the insert path instead of `DO UPDATE`, and
+  SQLite calls a `BEFORE` trigger that changes the table "undefined" for the rows being
+  changed (here the deleted row is a different one, and it worked, but it is close).
+- *C3. Never create child rows during expand*, only update existing ones, and create the rest at
+  migrate. The value stays in the parent, so the new version, which reads the child, sees NULL
+  for every parent the old version wrote during the rollout. Rejected. A Postgres conditional
+  `DO INSTEAD` rule turning the old version's insert into an update is rejected too: Postgres then
+  refuses every `INSERT ... ON CONFLICT` on the table, the new version's upserts and ruin's own
+  trigger included (checked).
+
+**D. Combinations.** B + C2 fixes (1) and (2) on Postgres and SQLite. It still needs A on MySQL,
+and (3) needs A everywhere. A + B makes a rollback restore off exactly for users who opted in;
+under A's claim leftover rows are harmless, so B only buys tidiness.
+
+### Comparison
+
+| | (1) collisions | (2) rollback | (3) unexpected rows | Postgres | SQLite | MySQL | new objects |
+|---|---|---|---|---|---|---|---|
+| A. opt-in | user claims | user claims | user claims | ✓ | ✓ | ✓ | none |
+| B. side-table marker | – | fixed | – | ✓ | ✓ | ✓ | table + child trigger |
+| C1. deferred creation | same transaction only | – | – | ✓ | ✗ | ✗ | constraint trigger |
+| C2. take-over insert | fixed | – | – | ✓ | ✓ | ✗ | `BEFORE INSERT` trigger + B |
+| C3. no rows in expand | fixed | fixed | fixed | new version reads NULL: rejected | | | |
+
+### Recommendation
+
+**A.** It is the only option that covers (3), the only one that works the same on all three
+engines, and it adds no runtime objects. B and C2 are real but partial: each needs A anyway, on
+MySQL or for (3), and they add a trigger on the child, a side table and a destructive rollback
+step for a case that a new table avoids.
+
+If the owner wants rollbacks to restore off exactly, B is the add-on, and works on all three
+engines as prototyped. C1 and C2 are not worth the per-engine split.
+
+Implementation outline for A: `old_version_inserts` on `replaces` (HCL, schema, loading checks:
+required for a split into a table without the feature's `from`, refused elsewhere, equal
+across the pair). Required only when the plan takes the feature from off to expand. The plan
+shows the claim, and the known-gaps warning goes. The skill's split section says when to choose
+a new table instead.
+
 ## Known gaps
 
 - The child's key columns cannot change while the columns move (an update of the child's key is
@@ -225,4 +377,5 @@ source table's block (declared ones too, with the constraints on them) and an `u
   only the key and the moved columns. Refused while another column of the child is NOT NULL
   without a default (the insert would fail); warned about otherwise, since the old version's own
   inserts into the child can then conflict with a row the trigger made (it must upsert), and
-  rolling back to off keeps the rows they inserted (the moved columns go).
+  rolling back to off keeps the rows they inserted (the moved columns go). See [splits into an existing
+  table](#splits-into-an-existing-table-54-proposed) for the proposed fix.
