@@ -499,6 +499,8 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan, whole: bool) -> Result<ExecR
     // anywhere else leaves it done: it did its job, and running it twice may not be harmless.
     let mut ran_early: Vec<&crate::steps::DataStep> = Vec::new();
     for (part, then) in &parts {
+        // The schema changed while the lock was released around a step (see below).
+        let mut changed_meanwhile: Option<String> = None;
         let result = (|| -> Result<()> {
             if !part.steps.is_empty() {
                 let done = db.execute(part)?;
@@ -522,19 +524,28 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan, whole: bool) -> Result<ExecR
                 if let Some(before) = before {
                     let after = schema_state(db)?;
                     if crate::planner::fingerprint(&after) != crate::planner::fingerprint(&before) {
-                        return Err(Error::Schema(format!(
+                        changed_meanwhile = Some(format!(
                             "the schema changed while the apply lock was released for step {} (another \
-                             apply?): {}. What ran before the step is applied, and the step ran; the rest \
-                             was planned for the schema as it was, so it is not applied. Re-plan against \
-                             the database as it is now",
+                             apply?): {}. What ran before the step is applied; the rest was planned for the \
+                             schema as it was, so it is not applied, and the step runs again next time. \
+                             Re-plan against the database as it is now",
                             step.name,
                             schema_changes(&before, &after).join(", ")
-                        )));
+                        ));
                     }
                 }
             }
             Ok(())
         })();
+        if let (Ok(()), Some(message), Some(LogicalOp::RunStep { step, .. })) =
+            (&result, changed_meanwhile, then)
+        {
+            // Not through the filter below, which could match a constraint the message names to
+            // an earlier step. The step that just ran is reopened: what it prepares did not go in,
+            // so the next apply runs it again before it.
+            let _ = crate::steps::reopen(db, &step.name);
+            return Err(Error::Schema(message));
+        }
         if let Err(e) = result {
             let message = e.to_string();
             // A step with a `verify` says itself whether its work still holds; otherwise the

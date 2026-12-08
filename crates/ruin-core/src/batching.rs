@@ -297,12 +297,20 @@ fn repeat(
     };
     let (mut changed, mut batches) = (0, 0);
     // Rows counted as pending after a statement changed none: the next statement must change
-    // some, or they are being put back (rows written in between it takes, and goes on).
+    // some (rows written in between it takes, and goes on), or, if they are still pending once
+    // counted again, they are being put back.
     let mut stuck: Option<u64> = None;
     loop {
         let n = conn.exec(sql)?;
         if n == 0 {
-            if let Some(left) = stuck {
+            if stuck.is_some()
+                && let Some(q) = pending
+            {
+                // Counted again: another writer may have filled or deleted them meanwhile.
+                let left = count_rows(conn, q)?;
+                if left == 0 {
+                    break;
+                }
                 return Err(Error::Database(format!(
                     "{label}: a batched step stopped changing rows after {changed}, yet {left} rows are \
                      still pending: something undoes each batch (a trigger?), so it would never finish. \
@@ -581,6 +589,17 @@ mod tests {
         assert!(err.to_string().contains("something undoes each batch"), "{err}");
         assert!(err.to_string().contains("3 rows are still pending"), "{err}");
         assert_eq!(conn.changes.len(), 3, "{:?}", conn.changes);
+
+        // Rows another writer fills after they were counted: the extra statement changes none,
+        // and the count after it finds nothing left.
+        let mut conn = Fake {
+            keys: vec![keys(&["1"])],
+            counts: vec![3, 3, 2, 0],
+            changed: vec![1, 1, 0, 0],
+            ..Fake::default()
+        };
+        run(&TestDialect, &mut conn, &with_catch_up(keyset_step(2)), &mut ExecReport::default(), false)
+            .unwrap();
 
         // Rows written after the statement that changed none: the next one takes them.
         let mut conn = Fake {

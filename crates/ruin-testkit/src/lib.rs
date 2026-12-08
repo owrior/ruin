@@ -3394,21 +3394,32 @@ pub fn before_steps_recheck_the_schema(db: &mut dyn Database) {
         "{err}"
     );
     assert!(err.contains("tables.intruder added"), "{err}");
-    // The step ran and is done; the key it prepares was not added.
+    // The step ran, but the key it prepares was not added: the step is reopened, so it runs again.
     assert_eq!(
         db.query_scalar("SELECT count(*) FROM users WHERE email IS NULL").unwrap().as_deref(),
         Some("1")
     );
     assert!(
-        step_record(db, "dedupe_emails").is_some_and(|r| r.status == ruin_core::steps::RecordStatus::Done)
+        step_record(db, "dedupe_emails")
+            .is_some_and(|r| r.status == ruin_core::steps::RecordStatus::Reopened)
     );
+    // Without the key, a duplicate arrives meanwhile.
     db.execute_script("INSERT INTO users (id, email) VALUES (4, 'b@x')").unwrap();
-    db.execute_script("DELETE FROM users WHERE id = 4").unwrap();
 
-    // Planned again against the database as it is now, the rest goes in.
+    // Planned again against the database as it is now: the step runs again, then the key goes in.
     db.execute_script("DROP TABLE intruder").unwrap();
-    apply_converged(db, &load_str(&with_key(intrude)), &PlanOptions::default());
-    assert!(db.execute_script("INSERT INTO users (id, email) VALUES (4, 'b@x')").is_err());
+    let dedupe = "UPDATE users SET email = NULL WHERE id IN (2, 4)";
+    let plan = apply_converged(db, &load_str(&with_key(dedupe)), &PlanOptions::default());
+    assert!(
+        plan.logical.ops().any(|op| matches!(op, LogicalOp::RunStep { before_ddl: true, .. })),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM users WHERE email IS NULL").unwrap().as_deref(),
+        Some("2")
+    );
+    assert!(db.execute_script("INSERT INTO users (id, email) VALUES (5, 'b@x')").is_err());
 
     // A step that changes only rows passes the check.
     db.execute_script("DROP TABLE users").unwrap();

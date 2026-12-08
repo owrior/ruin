@@ -184,7 +184,11 @@ connection releases it), described by `Dialect::apply_lock` and shown under the 
   (`tables.intruder added`, `tables.users.indexes.users_email_idx removed`): the rest was planned
   for the schema as it was, and run against another apply's changes it would fail part-way (an
   index that already exists) or leave a schema mixing both plans (#49). The parts before the step
-  stay applied and the step stays done, as after any failure; the next plan starts from there.
+  stay applied; the step is reopened, since the constraint it prepares did not go in, so the next
+  plan runs it again before it. A step that itself leaves DDL behind on SQLite (a helper table, an
+  index) is refused the same way, as "another apply?": steps are for data. Not covered: the rows
+  of tables with data blocks (which a saved plan's fingerprint includes) are not compared, so a
+  data block change applied meanwhile by another apply goes unnoticed until the next plan.
   *Gap:* a second apply planned after the first's schema change commits (or while a step ahead of
   a constraint runs) can take the lock while
   the first's data steps run; it is checked against the database as it then is (data step
