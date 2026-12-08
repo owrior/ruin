@@ -458,6 +458,57 @@ impl OptimizerRule for RecreateChecksAroundRenames {
                     });
                 }
             }
+            // MySQL refuses to rename a column a generated column reads, too.
+            for col in have.columns.values().filter(|c| c.is_generated()) {
+                let g = col.generated.as_ref().expect("filtered");
+                let mentions = crate::views::may_read_column(&g.expr, &column)
+                    || crate::views::may_read_column(&g.expr, &old);
+                let handled = ops.iter().any(|op| {
+                    matches!(op, LogicalOp::DropColumn { table: t, column: c } if *t == table && c.name == col.name)
+                });
+                if col.name == column || !mentions || handled {
+                    continue;
+                }
+                ops.push(LogicalOp::DropColumn { table: table.clone(), column: col.clone() });
+                let want = ctx.desired.tables.get(&table);
+                if let Some(want) = want.and_then(|t| t.columns.get(&col.name)) {
+                    ops.push(LogicalOp::AddColumn { table: table.clone(), column: want.clone() });
+                }
+                // What uses the column goes with it, and comes back after.
+                let on_col = |cols: &[String]| cols.iter().any(|c| c.eq_ignore_ascii_case(&col.name));
+                for index in have.indexes.values().filter(|i| on_col(&i.referenced_columns())) {
+                    if !ops.iter().any(|op| matches!(op, LogicalOp::DropIndex { table: t, index: i, .. } if *t == table && i.name == index.name)) {
+                        ops.push(LogicalOp::DropIndex { table: table.clone(), index: index.clone(), concurrently: false });
+                        if let Some(w) = want.and_then(|t| t.indexes.get(&index.name)) {
+                            ops.push(LogicalOp::CreateIndex { table: table.clone(), index: w.clone(), concurrently: false });
+                        }
+                    }
+                }
+                for check in have.checks.values() {
+                    let reads: Vec<String> =
+                        crate::views::referenced_columns(&check.expr).into_iter().collect();
+                    if !on_col(&reads)
+                        || ops.iter().any(|op| matches!(op, LogicalOp::DropCheck { table: t, check: c } if *t == table && c.name == check.name))
+                    {
+                        continue;
+                    }
+                    ops.retain(|op| !matches!(op, LogicalOp::ReplaceCheck { table: t, from, .. } if *t == table && from.name == check.name));
+                    ops.push(LogicalOp::DropCheck { table: table.clone(), check: check.clone() });
+                    if let Some(w) = want.and_then(|t| t.checks.get(&check.name))
+                        && !ops.iter().any(|op| matches!(op, LogicalOp::AddCheck { table: t, check: c, .. } if *t == table && c.name == w.name))
+                    {
+                        ops.push(LogicalOp::AddCheck { table: table.clone(), check: w.clone(), validate_separately: false });
+                    }
+                }
+                for unique in have.uniques.values().filter(|u| on_col(&u.columns)) {
+                    if !ops.iter().any(|op| matches!(op, LogicalOp::DropUnique { table: t, unique: u } if *t == table && u.name == unique.name)) {
+                        ops.push(LogicalOp::DropUnique { table: table.clone(), unique: unique.clone() });
+                        if let Some(w) = want.and_then(|t| t.uniques.get(&unique.name)) {
+                            ops.push(LogicalOp::AddUnique { table: table.clone(), unique: w.clone(), concurrently: false });
+                        }
+                    }
+                }
+            }
             for index in have.indexes.values().filter(|i| i.has_expressions()) {
                 // The expression may still name the old column, if ruin couldn't rewrite it.
                 let mentions = index.expressions().iter().any(|e| {
@@ -1110,6 +1161,14 @@ fn index_reads(index: &crate::schema::Index, from: &str, to: &str) -> bool {
             .any(|c| c.eq_ignore_ascii_case(from) || c.eq_ignore_ascii_case(to))
 }
 
+/// Whether `column` is generated and its expression reads `other` (another column).
+fn generated_reads(column: &crate::schema::Column, other: &str) -> bool {
+    !column.name.eq_ignore_ascii_case(other)
+        && column.generated.as_ref().is_some_and(|g| {
+            crate::views::referenced_columns(&g.expr).iter().any(|c| c.eq_ignore_ascii_case(other))
+        })
+}
+
 /// Whether `a` must run before `b`.
 fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     use LogicalOp::*;
@@ -1359,6 +1418,32 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (AddColumn { .. } | RebuildTable { .. } | CreateTable { .. }, Backfill { .. }) => true,
         (Backfill { column, .. }, AlterColumn { to, .. }) => *column == to.name,
         (Backfill { .. }, DropColumn { .. }) => true,
+        // A generated column replaced (see `diff::replaced_columns`) is dropped before it is
+        // added again; one is added once the columns its expression reads are in final shape,
+        // and dropped before they change or go.
+        (DropColumn { column: old, .. }, AddColumn { column: new, .. }) if old.name == new.name => true,
+        (AddColumn { column: c, .. } | AlterColumn { to: c, .. }, AddColumn { column: g, .. })
+            if generated_reads(g, &c.name) =>
+        {
+            true
+        }
+        (DropColumn { column: g, .. }, DropColumn { column: c, .. } | AlterColumn { to: c, .. })
+            if generated_reads(g, &c.name) =>
+        {
+            true
+        }
+        // A generated column that blocks a rename is dropped first (see
+        // RecreateChecksAroundRenames).
+        (DropColumn { column: g, .. }, RenameColumn { from, to, .. })
+            if generated_reads(g, from) || generated_reads(g, to) =>
+        {
+            true
+        }
+        (RenameColumn { from, to, .. }, DropColumn { column: g, .. })
+            if generated_reads(g, from) || generated_reads(g, to) =>
+        {
+            false
+        }
         // A check that blocks a rename is dropped first (see RecreateChecksAroundRenames).
         (DropCheck { .. }, RenameColumn { .. }) => true,
         (RenameColumn { .. }, DropCheck { .. }) => false,
@@ -1367,6 +1452,11 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         // foreign key dropped before the index but after the rename closes a loop.
         (DropIndex { index, .. }, RenameColumn { from, to, .. }) if index_reads(index, from, to) => true,
         (RenameColumn { from, to, .. }, DropIndex { index, .. }) if index_reads(index, from, to) => false,
+        // Indexes, unique constraints and named foreign keys are dropped by name: a rename need
+        // not come first (and one on a generated column dropped before a rename can't wait for
+        // it). An unnamed foreign key is named after its columns, as renamed.
+        (RenameColumn { .. }, DropIndex { .. } | DropUnique { .. }) => false,
+        (RenameColumn { .. }, DropForeignKey { fk, .. }) if fk.name.is_some() => false,
         // Renames come first: everything else already uses the new names. A table rename
         // precedes column renames on it; column renames are independent of each other.
         (RenameTable { .. }, _) => true,
@@ -1407,12 +1497,18 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         {
             false
         }
+        // A generated column is never part of a key: re-adding one (replaced around a change of
+        // a column it reads, which may wait for the key) doesn't hold the key back.
+        (AddColumn { column, .. }, SetPrimaryKey { .. }) if column.is_generated() => false,
         // New indexes and keys need their columns in final shape.
         (
             AddColumn { .. } | AlterColumn { .. },
             CreateIndex { .. } | AddForeignKey { .. } | SetPrimaryKey { .. },
         ) => true,
-        (SetPrimaryKey { .. }, AddForeignKey { .. } | DropColumn { .. }) => true,
+        // (Not a generated column, which is never part of a key: dropping one, to replace it
+        // around a change of a column it reads, can't wait for the key.)
+        (SetPrimaryKey { .. }, DropColumn { column, .. }) => !column.is_generated(),
+        (SetPrimaryKey { .. }, AddForeignKey { .. }) => true,
         _ => false,
     }
 }

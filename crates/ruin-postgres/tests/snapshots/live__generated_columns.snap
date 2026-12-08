@@ -1,0 +1,74 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (generated_columns))"
+---
+#0 - drop index order_lines_doubled_idx on order_lines
+      lock: SHARE UPDATE EXCLUSIVE on order_lines: reads and writes continue; waits for transactions already using the table
+#1 - drop column order_lines.legacy_total  (after #0)
+      lock: ACCESS EXCLUSIVE on order_lines: reads and writes wait, briefly
+#2 ~ rename column order_lines.qty -> quantity  (after #1)
+      lock: ACCESS EXCLUSIVE on order_lines: reads and writes wait, briefly
+#3 + add column order_lines.total  (after #2)
+      total int generated (price * quantity) stored not null
+      ! table rewrite: order_lines.total: a stored generated column computes price * quantity for every existing row, rewriting the table
+      ! may fail: order_lines.total is NOT NULL: fails if its expression is NULL for an existing row
+      lock: ACCESS EXCLUSIVE on order_lines: reads and writes wait while it rewrites order_lines (time grows with the table)
+#4 - drop column order_lines.note  (after #2, #0)
+      ! DATA LOSS: drops column order_lines.note
+      lock: ACCESS EXCLUSIVE on order_lines: reads and writes wait, briefly
+#5 + add column order_lines.note  (after #2, #4)
+      note varchar(50) generated (lower(label)) stored
+      ! table rewrite: order_lines.note: a stored generated column computes lower(label) for every existing row, rewriting the table
+      lock: ACCESS EXCLUSIVE on order_lines: reads and writes wait while it rewrites order_lines (time grows with the table)
+#6 - drop column order_lines.doubled  (after #2, #0)
+      lock: ACCESS EXCLUSIVE on order_lines: reads and writes wait, briefly
+#7 + add column order_lines.doubled  (after #2, #6)
+      doubled int generated (price * 3) stored
+      ! table rewrite: order_lines.doubled: a stored generated column computes price * 3 for every existing row, rewriting the table
+      lock: ACCESS EXCLUSIVE on order_lines: reads and writes wait while it rewrites order_lines (time grows with the table)
+#8 + create index order_lines_doubled_idx on order_lines (doubled)  (after #2, #5, #7, #3, #0)
+      concurrently, without blocking writes
+      lock: SHARE UPDATE EXCLUSIVE on order_lines: reads and writes continue while it builds an index on order_lines (time grows with the table); first waits for transactions already using the table, then reads it twice
+
+Linked steps:
+  recreate index order_lines_doubled_idx on order_lines (#0, #8)
+      dropped and created again unchanged, around other changes to its table
+  replace column order_lines.note (#4, #5)
+      the column turns generated: it is dropped, with its values, and added again as generated
+  replace column order_lines.doubled (#6, #7)
+      a generated column changes by being dropped and added again; its values are computed, so nothing is lost
+  create index order_lines_doubled_idx on order_lines (doubled) (#8)
+      built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
+
+Plan: 1 to add, 1 to change, 3 to replace, 1 to destroy.
+
+-- #0
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY "order_lines_doubled_idx";
+
+-- #1
+ALTER TABLE "order_lines" DROP COLUMN "legacy_total";
+
+-- #2
+ALTER TABLE "order_lines" RENAME COLUMN "qty" TO "quantity";
+
+-- #3
+ALTER TABLE "order_lines" ADD COLUMN "total" integer GENERATED ALWAYS AS (price * quantity) STORED NOT NULL;
+
+-- #4
+ALTER TABLE "order_lines" DROP COLUMN "note";
+
+-- #5
+ALTER TABLE "order_lines" ADD COLUMN "note" varchar(50) GENERATED ALWAYS AS (lower(label)) STORED;
+
+-- #6
+ALTER TABLE "order_lines" DROP COLUMN "doubled";
+
+-- #7
+ALTER TABLE "order_lines" ADD COLUMN "doubled" integer GENERATED ALWAYS AS (price * 3) STORED;
+
+-- #8
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "order_lines_doubled_idx";
+-- (runs outside transaction)
+CREATE INDEX CONCURRENTLY "order_lines_doubled_idx" ON "order_lines" ("doubled");

@@ -128,6 +128,12 @@ fn rename_column(schema: &mut Schema, table_name: &str, old: &str, new: &str) {
                 check.expr = renamed;
             }
         }
+        // Likewise generation expressions.
+        for g in table.columns.values_mut().filter_map(|c| c.generated.as_mut()) {
+            if let Some(renamed) = crate::views::rename_column_in_expr(&g.expr, old, new) {
+                g.expr = renamed;
+            }
+        }
         for fk in &mut table.foreign_keys {
             swap(&mut fk.columns);
         }

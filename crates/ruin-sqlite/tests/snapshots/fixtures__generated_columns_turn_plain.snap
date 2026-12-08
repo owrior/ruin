@@ -1,0 +1,29 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (generated_columns_turn_plain))"
+---
+#0 ± rebuild table invoices
+      ~ gross: set not null
+      ~ gross: generated (net + tax) stored -> not generated
+      ! table rewrite: invoices is recreated and its rows copied
+      ! may fail: invoices.gross: fails if any row is NULL
+      lock: write lock on the database: writes wait while it rewrites invoices (time grows with the table)
+
+Linked steps:
+  rebuild table invoices (#0)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "_ruin_new_invoices" (
+  "id" INTEGER NOT NULL,
+  "net" INTEGER,
+  "tax" INTEGER,
+  "gross" INTEGER NOT NULL,
+  "doubled" INTEGER GENERATED ALWAYS AS (net * 2) STORED,
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_invoices" ("id", "net", "tax", "gross") SELECT "id", "net", "tax", "gross" FROM "invoices";
+DROP TABLE "invoices";
+ALTER TABLE "_ruin_new_invoices" RENAME TO "invoices";

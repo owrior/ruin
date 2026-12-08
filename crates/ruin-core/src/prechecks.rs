@@ -360,6 +360,9 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
     // Enums whose values this plan changes (a conversion to them can't be tested against the
     // type as it is).
     let mut enums_changed: BTreeSet<String> = BTreeSet::new();
+    // Generated columns this plan adds or replaces (table, column, expression in the plan's
+    // names): constraints on them are checked by computing the expression from today's rows.
+    let mut generated: Vec<(String, String, String)> = Vec::new();
     for op in logical.ops() {
         match op {
             LogicalOp::RenameTable { from, to } => {
@@ -373,13 +376,25 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
                     (table.clone(), column.name.clone()),
                     format!("{} is added by this plan", column.name),
                 );
+                if let Some(g) = &column.generated {
+                    generated.push((table.clone(), column.name.clone(), g.expr.clone()));
+                }
             }
             LogicalOp::RebuildTable { from, to } => {
-                for c in to.columns.values().filter(|c| !from.columns.contains_key(&c.name)) {
-                    changed.insert(
-                        (to.name.clone(), c.name.clone()),
-                        format!("{} is added by this plan", c.name),
-                    );
+                for c in to.columns.values() {
+                    let old = from.columns.get(&c.name);
+                    if old.is_none() || (c.is_generated() && old.is_some_and(|o| o.generated != c.generated))
+                    {
+                        changed.insert(
+                            (to.name.clone(), c.name.clone()),
+                            format!("{} is added by this plan", c.name),
+                        );
+                    }
+                    if let Some(g) = &c.generated
+                        && old.is_none_or(|o| o.generated != c.generated)
+                    {
+                        generated.push((to.name.clone(), c.name.clone(), g.expr.clone()));
+                    }
                 }
             }
             LogicalOp::Backfill { table, column, .. } => {
@@ -439,12 +454,34 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
         }
     }
 
+    // Those whose expression reads only columns the table has now, unchanged by the plan: their
+    // values are known before the plan runs, as the expression over today's rows.
+    let mut computed: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (table, column, expr) in generated {
+        let Some(have) = current.tables.get(names.table(&table)) else { continue };
+        let reads: Vec<String> = crate::views::referenced_columns(&expr).into_iter().collect();
+        let known = !reads.is_empty()
+            && reads.iter().all(|r| {
+                have.columns.keys().any(|c| c.eq_ignore_ascii_case(names.column(&table, r)))
+                    && !changed.keys().any(|(t, c)| *t == table && c.eq_ignore_ascii_case(r))
+            });
+        if let Some(expr) = names.expr(&table, &expr).filter(|_| known) {
+            computed.insert((table, column), expr);
+        }
+    }
+
     let mut out: Vec<Precheck> = Vec::new();
-    let ctx = Ctx { dialect, names: &names, changed: &changed, current, sample };
+    let ctx = Ctx { dialect, names: &names, changed: &changed, computed: &computed, current, sample };
     for op in logical.ops() {
         for (table, candidate) in candidates(op, dialect) {
             let Some(have) = current.tables.get(names.table(&table)) else { continue };
-            if already_holds(&candidate, &table, have, &names, dialect) {
+            // A constraint on a generated column the plan replaces doesn't hold just because
+            // the table has it today: the values change.
+            let on_computed = candidate_columns(&candidate).iter().any(|c| {
+                changed.contains_key(&(table.clone(), c.clone()))
+                    && have.columns.contains_key(names.column(&table, c))
+            });
+            if !on_computed && already_holds(&candidate, &table, have, &names, dialect) {
                 continue;
             }
             let Some(candidate) = past_rewrites(candidate, &table, &rewritten, dialect) else { continue };
@@ -531,6 +568,10 @@ fn candidates(op: &LogicalOp, dialect: &dyn Dialect) -> Vec<(String, Candidate)>
             }
             (table, out)
         }
+        // NOT NULL: rows whose expression is NULL fail it.
+        LogicalOp::AddColumn { table, column } if column.is_generated() && !column.nullable => {
+            (table, vec![Candidate::NotNull(column.name.clone())])
+        }
         LogicalOp::AddColumn { table, column } if new_not_null(column) => {
             // Engines that fill such a column instead of failing (MySQL) say so as a hazard.
             let fills = dialect.hazards(op).iter().any(|h| matches!(h, Hazard::Fills(_)));
@@ -564,6 +605,12 @@ fn candidates(op: &LogicalOp, dialect: &dyn Dialect) -> Vec<(String, Candidate)>
             out.extend(to.checks.values().cloned().map(Candidate::Check));
             for col in to.columns.values() {
                 match from.columns.get(&col.name) {
+                    _ if col.is_generated()
+                        && !col.nullable
+                        && from.columns.get(&col.name).is_none_or(|o| o.generated != col.generated) =>
+                    {
+                        out.push(Candidate::NotNull(col.name.clone()))
+                    }
                     None if new_not_null(col) => out.push(Candidate::NewNotNull(col.name.clone())),
                     None => {}
                     Some(old) => {
@@ -623,7 +670,18 @@ fn past_rewrites(
 }
 
 fn new_not_null(column: &Column) -> bool {
-    !column.nullable && column.default.is_none() && !column.identity
+    !column.nullable && column.default.is_none() && !column.identity && !column.is_generated()
+}
+
+/// The columns a candidate reads (new names).
+fn candidate_columns(candidate: &Candidate) -> Vec<String> {
+    match candidate {
+        Candidate::Unique { columns, .. } => columns.clone(),
+        Candidate::ForeignKey(fk) => fk.columns.clone(),
+        Candidate::Check(check) => crate::views::referenced_columns(&check.expr).into_iter().collect(),
+        Candidate::NotNull(c) | Candidate::NewNotNull(c) => vec![c.clone()],
+        Candidate::Converts { column, .. } | Candidate::EnumValues { column, .. } => vec![column.clone()],
+    }
 }
 
 /// Whether the table already has the constraint (so its rows satisfy it).
@@ -669,6 +727,9 @@ struct Ctx<'a> {
     dialect: &'a dyn Dialect,
     names: &'a Names,
     changed: &'a BTreeMap<(String, String), String>,
+    /// Generated columns the plan adds or replaces whose values today's rows give: (table,
+    /// column) to the expression, in the database's current names.
+    computed: &'a BTreeMap<(String, String), String>,
     current: &'a Schema,
     sample: u32,
 }
@@ -676,6 +737,11 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn q(&self, ident: &str) -> String {
         self.dialect.quote_ident(ident)
+    }
+
+    /// The expression computing generated column `column` of `table`, if known from today's rows.
+    fn computed(&self, table: &str, column: &str) -> Option<&String> {
+        self.computed.get(&(table.to_string(), column.to_string()))
     }
 
     /// Why a constraint reading `columns` of `table` (new names) can't be checked now.
@@ -751,8 +817,35 @@ impl Ctx<'_> {
             how,
         };
 
+        // A unique over a computed column is a unique over its expression.
+        let candidate = match candidate {
+            Candidate::Unique { label, columns, shape: None }
+                if columns.iter().any(|c| self.computed(table, c).is_some()) =>
+            {
+                let keys = columns.iter().map(|c| crate::schema::KeyPart::Column(c.clone())).collect();
+                Candidate::Unique {
+                    label,
+                    columns,
+                    shape: Some(UniqueShape { keys, predicate: None, nulls_distinct: true }),
+                }
+            }
+            other => other,
+        };
         match candidate {
             Candidate::Unique { label, columns, shape: Some(shape) } => {
+                // Computed columns named as keys are checked through their expression; one read
+                // inside an expression key or the predicate can't be.
+                let mut inside: BTreeSet<String> = BTreeSet::new();
+                for k in &shape.keys {
+                    if let crate::schema::KeyPart::Expr(e) = k {
+                        inside.extend(crate::views::referenced_columns(e));
+                    }
+                }
+                if let Some(p) = &shape.predicate {
+                    inside.extend(crate::views::referenced_columns(p));
+                }
+                let substituted = |c: &String| self.computed(table, c).is_some() && !inside.contains(c);
+                let columns: Vec<String> = columns.into_iter().filter(|c| !substituted(c)).collect();
                 if let Some(why) = self.changed_by_plan(table, &columns) {
                     return make(label, Kind::Unique, How::AtApply(why));
                 }
@@ -769,7 +862,10 @@ impl Ctx<'_> {
                     .keys
                     .iter()
                     .map(|k| match k {
-                        crate::schema::KeyPart::Column(c) => self.q(c),
+                        crate::schema::KeyPart::Column(c) => match self.computed(table, c) {
+                            Some(e) => format!("({e})"),
+                            None => self.q(c),
+                        },
                         crate::schema::KeyPart::Expr(e) => format!("({e})"),
                     })
                     .collect();
@@ -798,6 +894,9 @@ impl Ctx<'_> {
                         .keys
                         .iter()
                         .map(|k| match k {
+                            crate::schema::KeyPart::Column(c) if self.computed(table, c).is_some() => {
+                                SampleColumn { name: c.clone(), key: false, quoted: true }
+                            }
                             crate::schema::KeyPart::Column(c) => sample_col(c, false),
                             crate::schema::KeyPart::Expr(e) => {
                                 SampleColumn { name: format!("({e})"), key: false, quoted: true }
@@ -899,6 +998,9 @@ impl Ctx<'_> {
             }
             Candidate::NotNull(column) => {
                 let label = format!("{column} NOT NULL");
+                if let Some(expr) = self.computed(table, &column) {
+                    return make(label, Kind::NotNull, rows(&format!("({expr}) IS NULL"), &[], None));
+                }
                 if let Some(why) = self.changed_by_plan(table, std::slice::from_ref(&column)) {
                     return make(label, Kind::NotNull, How::AtApply(why));
                 }

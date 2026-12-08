@@ -34,8 +34,8 @@ const EXPRESSIONS_KEY: &str = "expressions";
 const VALUE_RENAMES_KEY: &str = "value_renames";
 pub(crate) const FEATURES_KEY: &str = "features";
 
-/// Expressions as written in HCL: column defaults keyed by `table.column`, checks keyed by
-/// `table.check_name`, view queries keyed by view name.
+/// Expressions as written in HCL: column defaults and generation expressions keyed by
+/// `table.column`, checks keyed by `table.check_name`, view queries keyed by view name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpressionSources {
     #[serde(default)]
@@ -53,6 +53,9 @@ pub struct ExpressionSources {
     /// keyed `table.index`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub indexes: BTreeMap<String, Vec<String>>,
+    /// Generation expressions of generated columns, keyed `table.column`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +79,9 @@ pub struct ExpressionMeta {
     /// Index expressions as written and as rendered, keyed `table.index`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub indexes: BTreeMap<String, RecordedList>,
+    /// Generation expressions as written and as rendered, keyed `table.column`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated: BTreeMap<String, Recorded>,
 }
 
 /// Like [`Recorded`], for an index's list of expressions.
@@ -99,6 +105,9 @@ pub fn expression_sources(schema: &Schema) -> ExpressionSources {
             }
             if let LogicalType::Enum { name } = &c.ty {
                 sources.enum_columns.insert(key(&t.name, &c.name), name.clone());
+            }
+            if let Some(g) = &c.generated {
+                sources.generated.insert(key(&t.name, &c.name), g.expr.clone());
             }
         }
         for check in t.checks.values() {
@@ -137,6 +146,9 @@ pub fn reconcile(schema: &mut Schema, meta: &ExpressionMeta) {
                     restore(recorded, default);
                 }
             }
+            if let Some(generated) = &mut col.generated {
+                restore(meta.generated.get(&key(&table.name, &col.name)), &mut generated.expr);
+            }
         }
         for check in table.checks.values_mut() {
             restore(meta.checks.get(&key(&table.name, &check.name)), &mut check.expr);
@@ -172,6 +184,9 @@ pub fn record(sources: &ExpressionSources, introspected: &Schema) -> ExpressionM
             let k = key(&table.name, &col.name);
             if let Some(name) = sources.enum_columns.get(&k) {
                 meta.enum_columns.insert(k.clone(), name.clone());
+            }
+            if let (Some(source), Some(generated)) = (sources.generated.get(&k), &col.generated) {
+                meta.generated.insert(k.clone(), pair(source, &generated.expr));
             }
             if let (Some(source), Some(rendered)) = (sources.defaults.get(&k), &col.default) {
                 meta.defaults.insert(k, pair(source, rendered));
@@ -673,6 +688,29 @@ mod tests {
         let mut live = schema_with_default("'C:\temp'");
         reconcile(&mut live, &meta);
         assert_eq!(live.tables["t"].columns["code"].default.as_deref(), Some("'C:\temp'"));
+    }
+
+    #[test]
+    fn generation_expressions_map_back_to_source() {
+        let with = |expr: &str| {
+            let mut s = schema_with_default("0");
+            let col = s.tables.get_mut("t").unwrap().columns.get_mut("code").unwrap();
+            col.default = None;
+            col.generated = Some(crate::schema::Generated { expr: expr.into(), stored: true });
+            s
+        };
+        let desired = with("lower(name) || 'x'");
+        let introspected = with("(lower(name) || 'x'::text)");
+        let meta = record(&expression_sources(&desired), &introspected);
+        assert_eq!(meta.generated["t.code"].rendered, "(lower(name) || 'x'::text)");
+
+        let mut live = introspected.clone();
+        reconcile(&mut live, &meta);
+        assert_eq!(live, desired);
+        // Changed outside ruin: left as read, so it shows.
+        let mut live = with("upper(name)");
+        reconcile(&mut live, &meta);
+        assert_eq!(live.tables["t"].columns["code"].generated.as_ref().unwrap().expr, "upper(name)");
     }
 
     #[test]

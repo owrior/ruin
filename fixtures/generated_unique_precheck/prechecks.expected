@@ -1,0 +1,4 @@
+Constraint pre-checks against existing rows:
+  ok     people: handle NOT NULL
+  FAILS  people: unique people_handle_key (handle): 1 duplicated value across 2 rows
+           handle = 'A' (2 rows)

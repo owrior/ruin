@@ -1,0 +1,15 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (generated_columns_turn_plain))"
+---
+#0 ~ alter column invoices.gross
+      set not null
+      generated (net + tax) stored -> not generated
+      ! may fail: invoices.gross: fails if any row is NULL
+      ! table rewrite: invoices.gross: turning a generated column plain copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on invoices: writes wait while it rewrites invoices (time grows with the table)
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `invoices` MODIFY COLUMN `gross` INT NOT NULL;

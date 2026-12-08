@@ -234,6 +234,8 @@ pub fn plan(
         }
     }
 
+    refuse_generated_sources(&current_n, &desired_n, options)?;
+
     let mut deferred = if options.defer_destructive {
         retain_destructive(&current_n, &mut desired_n, dialect)
     } else {
@@ -891,6 +893,59 @@ pub fn legacy_enum_check_name(table: &str, column: &str) -> String {
 /// Adds every table and column that `desired` would drop back into it, so the diff contains no
 /// data loss. Working on the target schema (rather than filtering operations afterwards) keeps
 /// ordering and table rebuilds coherent: a SQLite rebuild simply carries the kept column along.
+/// A sync trigger (a `replaces`, a table move, or a `from` backfill with `sync`) that reads or
+/// writes a generated column can't work: a `BEFORE` trigger sees a generated column as NULL (the
+/// engine computes it later), and engines refuse or silently ignore writes to one. Refused,
+/// naming the column, whether the schema files or only the database say it is generated. A
+/// one-off backfill without a sync is a plain `UPDATE`, and may read one.
+fn refuse_generated_sources(current: &Schema, desired: &Schema, options: &PlanOptions) -> Result<()> {
+    for sync in desired.syncs.values() {
+        let feature = sync
+            .link
+            .as_ref()
+            .map(|l| l.feature.clone())
+            .or_else(|| {
+                options
+                    .backfills
+                    .iter()
+                    .find(|b| b.table == sync.table && b.column == sync.column)
+                    .map(|b| b.feature.clone())
+            })
+            .unwrap_or_default();
+        // (table, column, what the trigger does with it)
+        let mut touched: Vec<(String, String, &str)> = Vec::new();
+        touched.extend(sync.source_columns().into_iter().map(|c| (sync.table.clone(), c, "read")));
+        if let Some(r) = &sync.reverse {
+            touched.push((sync.table.clone(), r.column.clone(), "write"));
+        }
+        if !sync.column.is_empty() {
+            touched.push((sync.table.clone(), sync.column.clone(), "write"));
+        }
+        if let Some(link) = &sync.link {
+            for (from, to) in &link.columns {
+                touched.push((link.from.clone(), from.clone(), "read"));
+                touched.push((link.to.clone(), to.clone(), "write"));
+            }
+        }
+        for (table, column, verb) in touched {
+            let generated = |s: &Schema| {
+                s.tables.get(&table).and_then(|t| t.columns.get(&column)).is_some_and(|c| c.is_generated())
+            };
+            if generated(current) || generated(desired) {
+                let feature = if feature.is_empty() { String::new() } else { format!("feature {feature}: ") };
+                return Err(Error::Schema(format!(
+                    "{feature}{table}.{column} is a generated column, which the sync trigger keeping {}.{} in step \
+                     would {verb}: a trigger sees a generated column as NULL before the engine computes it, and \
+                     engines refuse or ignore writes to one. A `backfill` without `sync` may read it (a one-off \
+                     update); otherwise change or drop the generated column directly",
+                    sync.table, sync.column
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dialect) -> Vec<Deferred> {
     let mut deferred = Vec::new();
     for (name, have) in &current.tables {
@@ -901,6 +956,38 @@ fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dial
             }
             Some(want) => {
                 for col in have.columns.values() {
+                    // A generated column loses nothing: it is dropped (or replaced) as planned. A
+                    // plain column turning generated loses its values, and is kept as it is.
+                    let wanted_generated = want.columns.get(&col.name).is_some_and(Column::is_generated);
+                    if col.is_generated() {
+                        // Turning plain where the engine can't keep the values drops them: it
+                        // stays generated.
+                        if want.columns.contains_key(&col.name)
+                            && !wanted_generated
+                            && !dialect.keeps_values_turning_plain(col)
+                        {
+                            want.columns.insert(col.name.clone(), col.clone());
+                            deferred.push(Deferred::DropColumn {
+                                table: name.clone(),
+                                column: col.name.clone(),
+                                warning: Some(
+                                    "kept generated; it becomes a plain column (empty: its computed values are not \
+                                     kept) once applied with --allow-destructive"
+                                        .into(),
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+                    if wanted_generated {
+                        want.columns.insert(col.name.clone(), col.clone());
+                        deferred.push(Deferred::DropColumn {
+                            table: name.clone(),
+                            column: col.name.clone(),
+                            warning: Some("kept as a plain column; it becomes generated once applied with --allow-destructive".into()),
+                        });
+                        continue;
+                    }
                     if let Some(wanted) = want.columns.get_mut(&col.name) {
                         // A type change that truncates or rounds values in place keeps the old
                         // type (and the default written for it). Rebuilds copy values unchanged.

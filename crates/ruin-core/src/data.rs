@@ -644,8 +644,25 @@ pub fn validate(schema: &Schema) -> Vec<String> {
                 table.name
             ));
         }
+        // Generated columns compute their values: engines refuse one given in an insert.
+        let generated: BTreeSet<&String> = set
+            .rows
+            .iter()
+            .flat_map(|r| r.keys())
+            .filter(|c| table.columns.get(*c).is_some_and(|c| c.is_generated()))
+            .collect();
+        for col in generated {
+            problems.push(format!(
+                "{ctx}: {}.{col} is a generated column; its value is computed, so rows cannot give it",
+                table.name
+            ));
+        }
         // Columns each insert must give.
-        for col in table.columns.values().filter(|c| !c.nullable && c.default.is_none() && !c.identity) {
+        for col in table
+            .columns
+            .values()
+            .filter(|c| !c.nullable && c.default.is_none() && !c.identity && !c.is_generated())
+        {
             let missing: Vec<String> = set
                 .rows
                 .iter()

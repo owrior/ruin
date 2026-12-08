@@ -273,6 +273,9 @@ fn table_problems(schema: &Schema, table: &Table, problems: &mut Vec<String>) {
         {
             problems.push(format!("{t}.{}: default {default} {why}", col.name));
         }
+        if let Some(g) = &col.generated {
+            generated_problems(table, col, g, problems);
+        }
     }
 
     if table.primary_key.as_ref().is_some_and(|pk| pk.columns.is_empty()) {
@@ -381,6 +384,39 @@ fn is_number(s: &str) -> bool {
     s.bytes().any(|b| b.is_ascii_digit())
         && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'-' | b'+'))
         && s.parse::<f64>().is_ok()
+}
+
+/// A generated column computes its value: it has no default and no identity, is not part of the
+/// primary key, and reads only columns of its own table (as far as its expression parses).
+fn generated_problems(
+    table: &Table,
+    col: &crate::schema::Column,
+    g: &crate::schema::Generated,
+    problems: &mut Vec<String>,
+) {
+    let at = format!("{}.{}", table.name, col.name);
+    if col.default.is_some() {
+        problems.push(format!("{at}: a generated column has no default (its value is computed)"));
+    }
+    if col.identity {
+        problems.push(format!("{at}: a generated column cannot be an identity column"));
+    }
+    if table.primary_key.as_ref().is_some_and(|pk| pk.columns.contains(&col.name)) {
+        problems.push(format!(
+            "{at}: a generated column cannot be part of the primary key (Postgres and SQLite refuse it)"
+        ));
+    }
+    if g.expr.trim().is_empty() {
+        problems.push(format!("{at}: `generated` is empty"));
+        return;
+    }
+    for read in crate::views::referenced_columns(&g.expr) {
+        if read.eq_ignore_ascii_case(&col.name) {
+            problems.push(format!("{at}: a generated column cannot read itself"));
+        } else if !table.columns.keys().any(|k| k.eq_ignore_ascii_case(&read)) {
+            problems.push(format!("{at}: generated reads {read}, which is not a column of {}", table.name));
+        }
+    }
 }
 
 #[cfg(test)]

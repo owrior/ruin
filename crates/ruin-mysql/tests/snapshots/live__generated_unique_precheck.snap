@@ -1,0 +1,12 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (generated_unique_precheck))"
+---
+#0 + add unique people_handle_key on people (handle)
+      ! may fail: people: fails if existing rows have duplicate (handle)
+      lock: ALGORITHM=INPLACE, LOCK=NONE on people: reads and writes continue while it builds an index on people (time grows with the table)
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE `people` ADD CONSTRAINT `people_handle_key` UNIQUE (`handle`);

@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use ruin_core::schema::{
-    Check, Column, ForeignKey, Index, IndexKey, PrimaryKey, ReferentialAction, Schema, Table, Unique, View,
+    Check, Column, ForeignKey, Generated, Index, IndexKey, PrimaryKey, ReferentialAction, Schema, Table,
+    Unique, View,
 };
 use ruin_core::types::split_type_name;
 use ruin_core::{Dialect, Error, ObjectKind, Result, Unmanaged, Version};
@@ -187,36 +188,21 @@ fn introspect_table(
     sql: &str,
     refused: &mut Vec<Unmanaged>,
 ) -> Result<Option<Table>> {
-    // Generated columns (3.31+) are hidden from pragma_table_info, so a rebuild would silently
-    // drop them. Recorded as unmanaged instead. hidden = 2 (virtual) or 3 (stored).
-    if dialect.version() >= Version::new(3, 31, 0) {
-        let mut stmt =
-            conn.prepare("SELECT name FROM pragma_table_xinfo(?1) WHERE hidden IN (2, 3)").map_err(db_err)?;
-        let generated: Vec<String> = stmt
-            .query_map([name], |r| r.get(0))
-            .map_err(db_err)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db_err)?;
-        for col in generated {
-            refused.push(
-                refuse(
-                    ObjectKind::Column,
-                    Some(name),
-                    &col,
-                    "is a generated column, which ruin does not model yet",
-                )
-                .with_columns(vec![col.clone()]),
-            );
-        }
-    }
-
     let mut columns: IndexMap<String, Column> = IndexMap::new();
     let mut pk_cols: Vec<(i64, String)> = Vec::new();
     let mut declared_types = Vec::new();
+    // Generated columns (3.31+) are hidden from pragma_table_info: table_xinfo lists them, with
+    // hidden = 2 (virtual) or 3 (stored). Whether each is stored, by name; the expression comes
+    // from the `CREATE TABLE` text below.
+    let mut generated: Vec<(String, bool)> = Vec::new();
 
-    let mut stmt = conn
-        .prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid")
-        .map_err(db_err)?;
+    let query = if dialect.version() >= Version::new(3, 31, 0) {
+        "SELECT name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(?1) \
+         WHERE hidden IN (0, 2, 3) ORDER BY cid"
+    } else {
+        "SELECT name, type, \"notnull\", dflt_value, pk, 0 FROM pragma_table_info(?1) ORDER BY cid"
+    };
+    let mut stmt = conn.prepare(query).map_err(db_err)?;
     let rows = stmt
         .query_map([name], |r| {
             Ok((
@@ -225,13 +211,17 @@ fn introspect_table(
                 r.get::<_, bool>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
             ))
         })
         .map_err(db_err)?;
     for row in rows {
-        let (col, ty, notnull, default, pk) = row.map_err(db_err)?;
+        let (col, ty, notnull, default, pk, hidden) = row.map_err(db_err)?;
         if pk > 0 {
             pk_cols.push((pk, col.clone()));
+        }
+        if hidden >= 2 {
+            generated.push((col.clone(), hidden == 3));
         }
         let logical = dialect.parse_native_type(&ty);
         declared_types.push(ty);
@@ -261,6 +251,24 @@ fn introspect_table(
     if let Some(reason) = unmodelled_table_option(&create) {
         refused.push(refuse(ObjectKind::Table, None, name, reason));
         return Ok(None);
+    }
+    for (col, stored) in generated {
+        let Some(key) = columns.keys().find(|k| k.eq_ignore_ascii_case(&col)).cloned() else { continue };
+        match generation_expr(&create, &col) {
+            Some(expr) => columns[&key].generated = Some(Generated { expr, stored }),
+            None => {
+                columns.shift_remove(&key);
+                refused.push(
+                    refuse(
+                        ObjectKind::Column,
+                        Some(name),
+                        &key,
+                        "is a generated column whose expression ruin could not read",
+                    )
+                    .with_columns(vec![key.clone()]),
+                );
+            }
+        }
     }
     for (col, collation) in column_collations(&create) {
         if let Some(key) = columns.keys().find(|k| k.eq_ignore_ascii_case(&col)).cloned() {
@@ -300,6 +308,15 @@ fn unmodelled_table_option(create: &CreateTable) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The expression of generated column `column`, as sqlparser renders it.
+fn generation_expr(create: &CreateTable, column: &str) -> Option<String> {
+    let col = create.columns.iter().find(|c| c.name.value.eq_ignore_ascii_case(column))?;
+    col.options.iter().find_map(|opt| match &opt.option {
+        ColumnOption::Generated { generation_expr: Some(expr), .. } => Some(expr.to_string()),
+        _ => None,
+    })
 }
 
 /// Columns with a collation other than `BINARY`, which lives only in the `CREATE TABLE` text.

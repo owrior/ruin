@@ -37,8 +37,18 @@ pub trait SqlWriter {
         format!("DEFAULT {expr}")
     }
 
+    /// `GENERATED ALWAYS AS (expr) STORED|VIRTUAL`: the kind is always written (Postgres 18
+    /// makes `VIRTUAL` the default, older versions and other engines differ).
+    fn generated_clause(&self, generated: &crate::schema::Generated) -> String {
+        format!("GENERATED ALWAYS AS ({}) {}", generated.expr, generated.keyword())
+    }
+
     fn column_def(&self, col: &Column) -> String {
         let mut def = format!("{} {}", self.quote_ident(&col.name), self.render_type(&col.ty));
+        if let Some(generated) = &col.generated {
+            def.push(' ');
+            def.push_str(&self.generated_clause(generated));
+        }
         if col.identity {
             def.push(' ');
             def.push_str(self.identity_clause());
@@ -421,6 +431,15 @@ pub trait SqlWriter {
         )
     }
 
+    /// Turns a stored generated column plain, keeping its values (Postgres 13+).
+    fn drop_column_expression(&self, table: &str, column: &str) -> String {
+        format!(
+            "ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION",
+            self.quote_ident(table),
+            self.quote_ident(column)
+        )
+    }
+
     fn add_column(&self, table: &str, col: &Column) -> String {
         format!("ALTER TABLE {} ADD COLUMN {}", self.quote_ident(table), self.column_def(col))
     }
@@ -746,6 +765,12 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
                 now = next;
                 (sql, Some(change))
             };
+            // A generated column turning plain keeps its values (see
+            // `Dialect::keeps_values_turning_plain`).
+            if from.generated.is_some() && to.generated.is_none() {
+                let next = Column { generated: None, ..from.clone() };
+                out.push(part(d.drop_column_expression(table, &to.name), next));
+            }
             if !d.types_equivalent(&from.ty, &to.ty) {
                 let next = Column { ty: to.ty.clone(), ..from.clone() };
                 out.push(part(d.alter_column_type(table, to), next));

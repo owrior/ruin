@@ -65,6 +65,12 @@ enum Feature {
     GrantLocksTable,
     /// `SET NOT NULL` skips its scan when a validated `CHECK (c IS NOT NULL)` proves it.
     NotNullFromCheck,
+    /// `GENERATED ALWAYS AS (...) STORED` columns.
+    GeneratedColumns,
+    /// `GENERATED ALWAYS AS (...) VIRTUAL` columns.
+    VirtualGeneratedColumns,
+    /// `ALTER COLUMN ... DROP EXPRESSION`.
+    DropExpression,
 }
 
 const FEATURES: FeatureTable<Feature> = FeatureTable(&[
@@ -73,6 +79,9 @@ const FEATURES: FeatureTable<Feature> = FeatureTable(&[
     (Feature::NotNullFromCheck, Version::new(12, 0, 0)),
     (Feature::InputIsValid, Version::new(16, 0, 0)),
     (Feature::GrantLocksTable, Version::new(18, 0, 0)),
+    (Feature::GeneratedColumns, Version::new(12, 0, 0)),
+    (Feature::VirtualGeneratedColumns, Version::new(18, 0, 0)),
+    (Feature::DropExpression, Version::new(13, 0, 0)),
 ]);
 
 #[derive(Debug, Clone, Copy)]
@@ -487,6 +496,10 @@ impl PostgresDialect {
         let brief = |sql: String| Statement::from(sql).lock(exclusive(table, Duration::Brief));
         let retype = !self.types_equivalent(&from.ty, &to.ty);
         let mut default_cleared = false;
+        // A stored generated column turning plain keeps its values (13+).
+        if from.generated.is_some() && to.generated.is_none() {
+            out.push(brief(self.drop_column_expression(table, col)));
+        }
         if from.identity && !to.identity {
             out.push(brief(format!("{} DROP IDENTITY IF EXISTS", self.alter_column(table, col))));
             out.push(brief(self.set_column_default(table, col, None)));
@@ -634,6 +647,49 @@ impl Dialect for PostgresDialect {
             unique_names_schema_wide: true,
             ..Default::default()
         }
+    }
+
+    /// `DROP EXPRESSION` (13+) turns a stored generated column plain, keeping its values; not a
+    /// virtual one.
+    fn keeps_values_turning_plain(&self, column: &Column) -> bool {
+        column.is_stored_generated() && self.supports(Feature::DropExpression)
+    }
+
+    /// Generated columns need 12, virtual ones 18.
+    fn validate_schema(&self, schema: &Schema) -> Result<()> {
+        for table in schema.tables.values() {
+            for col in table.columns.values() {
+                let Some(g) = &col.generated else { continue };
+                let (feature, what, since) = if g.stored {
+                    (Feature::GeneratedColumns, "generated columns", 12)
+                } else {
+                    (Feature::VirtualGeneratedColumns, "virtual generated columns", 18)
+                };
+                if !self.supports(feature) {
+                    let hint =
+                        if g.stored { "" } else { " (a stored one works from 12: drop `virtual = true`)" };
+                    return Err(Error::Schema(format!(
+                        "{}.{}: {what} need Postgres {since} or later (this is {}){hint}",
+                        table.name, col.name, self.version
+                    )));
+                }
+                // "cannot use generated column ... in column generation expression"
+                let reads = ruin_core::views::referenced_columns(&g.expr);
+                if let Some(other) = table
+                    .columns
+                    .values()
+                    .find(|c| c.is_generated() && c.name != col.name && reads.iter().any(|r| r == &c.name))
+                {
+                    return Err(Error::Schema(format!(
+                        "{}.{}: reads generated column {}; Postgres doesn't allow a generated column to read another \
+                         (repeat its expression instead)",
+                        table.name, col.name, other.name
+                    )));
+                }
+            }
+            virtual_columns_unused(schema, table)?;
+        }
+        Ok(())
     }
 
     /// Everything but prefix lengths; `INCLUDE` from 11, `NULLS NOT DISTINCT` from 15. Only
@@ -1318,8 +1374,11 @@ impl PostgresDialect {
     /// `ADD COLUMN` is a catalog change unless every row needs a value computed for it: an
     /// identity, a volatile default, or (before 11) any default.
     fn add_column_lock(&self, table: &str, column: &Column) -> Lock {
-        if column.identity {
+        if column.identity || column.is_stored_generated() {
             return exclusive(table, Duration::Rewrite);
+        }
+        if column.is_generated() {
+            return exclusive(table, Duration::Brief);
         }
         let Some(default) = &column.default else { return exclusive(table, Duration::Brief) };
         if !self.supports(Feature::FastColumnDefault) {
@@ -1332,6 +1391,44 @@ impl PostgresDialect {
                 .with_note("rewrites the table instead if the default is volatile"),
         }
     }
+}
+
+/// Postgres 18 refuses indexes, unique constraints and foreign keys on virtual generated columns
+/// (a primary key is refused for every generated column, before this).
+fn virtual_columns_unused(schema: &Schema, table: &ruin_core::Table) -> Result<()> {
+    let is_virtual = |t: &str, c: &str| {
+        schema
+            .tables
+            .get(t)
+            .and_then(|t| t.columns.get(c))
+            .is_some_and(|c| c.is_generated() && !c.is_stored_generated())
+    };
+    let refuse = |what: String, col: &str, t: &str| {
+        Err(Error::Schema(format!(
+            "{}: {what} uses {t}.{col}, a virtual generated column; Postgres doesn't support that (make it stored)",
+            table.name
+        )))
+    };
+    for index in table.indexes.values() {
+        if let Some(c) = index.referenced_columns().iter().find(|c| is_virtual(&table.name, c)) {
+            return refuse(format!("index {}", index.name), c, &table.name);
+        }
+    }
+    for unique in table.uniques.values() {
+        if let Some(c) = unique.columns.iter().find(|c| is_virtual(&table.name, c)) {
+            return refuse(format!("unique {}", unique.name), c, &table.name);
+        }
+    }
+    for fk in &table.foreign_keys {
+        let name = format!("foreign key {}", fk.display_name(&table.name));
+        if let Some(c) = fk.columns.iter().find(|c| is_virtual(&table.name, c)) {
+            return refuse(name, c, &table.name);
+        }
+        if let Some(c) = fk.ref_columns.iter().find(|c| is_virtual(&fk.ref_table, c)) {
+            return refuse(name, c, &fk.ref_table);
+        }
+    }
+    Ok(())
 }
 
 /// Postgres silently truncates identifiers to this many bytes.
@@ -1449,7 +1546,31 @@ mod tests {
             default: default.map(Into::into),
             identity: false,
             renamed_from: Vec::new(),
+            generated: None,
         }
+    }
+
+    #[test]
+    fn virtual_generated_columns_need_18() {
+        let mut t = ruin_core::Table::new("t");
+        let generated = |stored| Column {
+            generated: Some(ruin_core::Generated { expr: "a + 1".into(), stored }),
+            ..column(LogicalType::Int { bits: 32 }, None)
+        };
+        t.columns.insert("c".into(), generated(false));
+        let mut schema = Schema::default();
+        schema.tables.insert("t".into(), t);
+        let v17 = PostgresDialect::new(Version::new(17, 2, 0)).unwrap();
+        let err = v17.validate_schema(&schema).unwrap_err().to_string();
+        assert!(
+            err.contains("t.c: virtual generated columns need Postgres 18 or later (this is 17.2.0)"),
+            "{err}"
+        );
+        assert!(PostgresDialect::new(Version::new(18, 0, 0)).unwrap().validate_schema(&schema).is_ok());
+        schema.tables.get_mut("t").unwrap().columns.insert("c".into(), generated(true));
+        assert!(v17.validate_schema(&schema).is_ok());
+        let v11 = PostgresDialect::new(Version::new(11, 0, 0)).unwrap();
+        assert!(v11.validate_schema(&schema).unwrap_err().to_string().contains("need Postgres 12"));
     }
 
     fn durations(d: &PostgresDialect, op: &LogicalOp) -> Vec<(String, Duration)> {

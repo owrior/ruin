@@ -92,7 +92,8 @@ impl Writer<'_> {
         let (old, new) = self.tables(table);
         new.columns
             .values()
-            .filter(|c| c.name != "id" && old.columns.contains_key(&c.name))
+            .filter(|c| c.name != "id" && old.columns.get(&c.name).is_some_and(|o| !o.is_generated()))
+            .filter(|c| !c.is_generated())
             .map(|c| c.name.clone())
             .collect()
     }

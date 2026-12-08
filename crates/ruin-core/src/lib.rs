@@ -54,9 +54,9 @@ pub use logical::{Hazard, LogicalOp, LogicalPlan, NodeId};
 pub use physical::{ExecReport, PhysicalPlan, Statement, Step, StepKind};
 pub use planner::{Deferred, DestructiveChange, Plan, PlanOptions, plan};
 pub use schema::{
-    Check, Column, Enum, ForeignKey, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder, PrimaryKey,
-    ReferentialAction, Role, Schema, SyncReverse, SyncTrigger, Table, TableLink, Unique, ValueRename,
-    ValueRewrite, View, VirtualTable,
+    Check, Column, Enum, ForeignKey, Generated, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder,
+    PrimaryKey, ReferentialAction, Role, Schema, SyncReverse, SyncTrigger, Table, TableLink, Unique,
+    ValueRename, ValueRewrite, View, VirtualTable,
 };
 pub use sql::SqlWriter;
 pub use types::LogicalType;

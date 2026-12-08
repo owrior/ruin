@@ -1,0 +1,15 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (generated_columns_turn_plain))"
+---
+#0 ~ alter column invoices.gross
+      set not null
+      generated (net + tax) stored -> not generated
+      ! may fail: invoices.gross: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on invoices: reads and writes wait while it scans invoices (time grows with the table)
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "invoices" ALTER COLUMN "gross" DROP EXPRESSION;
+ALTER TABLE "invoices" ALTER COLUMN "gross" SET NOT NULL;

@@ -1,0 +1,36 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (generated_unique_precheck))"
+---
+#0 - drop unique people_handle_key on people
+      lock: ACCESS EXCLUSIVE on people: reads and writes wait, briefly
+#1 - drop column people.handle  (after #0)
+      lock: ACCESS EXCLUSIVE on people: reads and writes wait, briefly
+#2 + add column people.handle  (after #1)
+      handle varchar(50) generated (substr(name, 1, 1)) stored not null
+      ! table rewrite: people.handle: a stored generated column computes substr(name, 1, 1) for every existing row, rewriting the table
+      ! may fail: people.handle is NOT NULL: fails if its expression is NULL for an existing row
+      lock: ACCESS EXCLUSIVE on people: reads and writes wait while it rewrites people (time grows with the table)
+#3 + add unique people_handle_key on people (handle)  (after #2, #0)
+      ! may fail: people: fails if existing rows have duplicate (handle)
+      lock: ACCESS EXCLUSIVE on people: reads and writes wait while it builds an index on people (time grows with the table)
+
+Linked steps:
+  recreate unique people_handle_key on people (#0, #3)
+      dropped and added again unchanged, around other changes to its table
+  replace column people.handle (#1, #2)
+      a generated column changes by being dropped and added again; its values are computed, so nothing is lost
+
+Plan: 0 to add, 0 to change, 2 to replace, 0 to destroy.
+
+-- #0
+ALTER TABLE "people" DROP CONSTRAINT "people_handle_key";
+
+-- #1
+ALTER TABLE "people" DROP COLUMN "handle";
+
+-- #2
+ALTER TABLE "people" ADD COLUMN "handle" varchar(50) GENERATED ALWAYS AS (substr(name, 1, 1)) STORED NOT NULL;
+
+-- #3
+ALTER TABLE "people" ADD CONSTRAINT "people_handle_key" UNIQUE ("handle");

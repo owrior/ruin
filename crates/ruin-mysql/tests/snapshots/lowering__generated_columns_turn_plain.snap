@@ -1,0 +1,16 @@
+---
+source: crates/ruin-mysql/tests/lowering.rs
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
+---
+#0 ~ alter column invoices.gross
+      set not null
+      generated (net + tax) stored -> not generated
+      ! may fail: invoices.gross: fails if any row is NULL
+      ! table rewrite: invoices.gross: turning a generated column plain copies the table
+      lock: ALGORITHM=COPY, LOCK=SHARED on invoices: writes wait while it rewrites invoices (time grows with the table)
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+-- #0
+-- lock: ALGORITHM=COPY, LOCK=SHARED on invoices: writes wait while it rewrites invoices (time grows with the table)
+ALTER TABLE `invoices` MODIFY COLUMN `gross` INT NOT NULL;

@@ -1,0 +1,41 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (generated_columns))"
+---
+#0 ~ rename column order_lines.qty -> quantity
+#1 ± rebuild table order_lines  (after #0)
+      ~ note: not generated -> generated (lower(label)) stored
+      ~ doubled: generated (price * 2) stored -> generated (price * 3) stored
+      + total int generated (price * quantity) stored not null
+      + label_length int generated (length(label)) virtual
+      - legacy_total
+      ! table rewrite: order_lines is recreated and its rows copied
+      ! DATA LOSS: drops column order_lines.note
+      ! may fail: order_lines.total is NOT NULL: fails if its expression is NULL for an existing row
+      lock: write lock on the database: writes wait while it rewrites order_lines (time grows with the table)
+
+Linked steps:
+  rebuild table order_lines (#1)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "order_lines" RENAME COLUMN "qty" TO "quantity";
+
+-- #1
+CREATE TABLE "_ruin_new_order_lines" (
+  "id" INTEGER NOT NULL,
+  "price" INTEGER,
+  "quantity" INTEGER,
+  "label" VARCHAR(50),
+  "note" VARCHAR(50) GENERATED ALWAYS AS (lower(label)) STORED,
+  "doubled" INTEGER GENERATED ALWAYS AS (price * 3) STORED,
+  "total" INTEGER GENERATED ALWAYS AS (price * quantity) STORED NOT NULL,
+  "label_length" INTEGER GENERATED ALWAYS AS (length(label)) VIRTUAL,
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_order_lines" ("id", "price", "quantity", "label") SELECT "id", "price", "quantity", "label" FROM "order_lines";
+DROP TABLE "order_lines";
+ALTER TABLE "_ruin_new_order_lines" RENAME TO "order_lines";
+CREATE INDEX "order_lines_doubled_idx" ON "order_lines" ("doubled");
