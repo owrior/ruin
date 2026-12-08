@@ -508,6 +508,9 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan, whole: bool) -> Result<ExecR
                 report.steps.extend(done.steps);
             }
             if let Some(LogicalOp::RunStep { step, key, batch_size, .. }) = then {
+                // While the lock is released, another apply can take it and change the schema
+                // the rest of this plan was made for: checked again once it is retaken.
+                let before = if whole { None } else { Some(schema_state(db)?) };
                 if !whole {
                     db.unlock_apply()?;
                 }
@@ -516,6 +519,19 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan, whole: bool) -> Result<ExecR
                     db.lock_apply()?;
                 }
                 report.steps.push(ran?);
+                if let Some(before) = before {
+                    let after = schema_state(db)?;
+                    if crate::planner::fingerprint(&after) != crate::planner::fingerprint(&before) {
+                        return Err(Error::Schema(format!(
+                            "the schema changed while the apply lock was released for step {} (another \
+                             apply?): {}. What ran before the step is applied, and the step ran; the rest \
+                             was planned for the schema as it was, so it is not applied. Re-plan against \
+                             the database as it is now",
+                            step.name,
+                            schema_changes(&before, &after).join(", ")
+                        )));
+                    }
+                }
             }
             Ok(())
         })();
@@ -553,6 +569,51 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan, whole: bool) -> Result<ExecR
     db.write_meta(EXPRESSIONS_KEY, &json)?;
     crate::roles::record(db, &plan.logical)?;
     Ok(report)
+}
+
+/// The database as planning sees it, less what a data step changes as it runs (its record and
+/// the rows of tables with data blocks, which [`current_state`] leaves out anyway): what the rest
+/// of a plan was made for.
+fn schema_state(db: &mut dyn Database) -> Result<Schema> {
+    let mut schema = current_state(db)?;
+    schema.step_records.clear();
+    schema.rows.clear();
+    Ok(schema)
+}
+
+/// What differs between two states, as paths to the objects that differ, at most three levels
+/// down (`tables.users.indexes.users_email_idx added`, `tables.users changed`).
+fn schema_changes(before: &Schema, after: &Schema) -> Vec<String> {
+    fn walk(
+        path: &str,
+        a: Option<&serde_json::Value>,
+        b: Option<&serde_json::Value>,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        use serde_json::Value;
+        match (a, b) {
+            (None, Some(_)) => out.push(format!("{path} added")),
+            (Some(_), None) => out.push(format!("{path} removed")),
+            (Some(Value::Object(a)), Some(Value::Object(b))) if depth > 0 => {
+                let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+                for k in keys {
+                    let (x, y) = (a.get(k), b.get(k));
+                    if x != y {
+                        let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                        walk(&p, x, y, depth - 1, out);
+                    }
+                }
+            }
+            (Some(x), Some(y)) if x != y => out.push(format!("{path} changed")),
+            _ => {}
+        }
+    }
+    let a = serde_json::to_value(before).expect("schema serializes");
+    let b = serde_json::to_value(after).expect("schema serializes");
+    let mut out = Vec::new();
+    walk("", Some(&a), Some(&b), 4, &mut out);
+    out
 }
 
 /// Data steps after the schema changes, then the stages reached and the feature values apps read.

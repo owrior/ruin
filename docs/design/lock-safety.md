@@ -178,10 +178,18 @@ connection releases it), described by `Dialect::apply_lock` and shown under the 
   between parts of the schema change: the lock is released around each (each part before it
   has committed, checked for foreign key violations), so it too runs with foreign keys enforced
   and their `ON DELETE` actions firing, and is taken again after it.
+  Before releasing the lock around such a step, the apply reads the schema (what planning reads,
+  less step records and data block rows, which the step itself changes); once it has the lock
+  again it reads it once more, and refuses the rest of the plan if anything differs, naming what
+  (`tables.intruder added`, `tables.users.indexes.users_email_idx removed`): the rest was planned
+  for the schema as it was, and run against another apply's changes it would fail part-way (an
+  index that already exists) or leave a schema mixing both plans (#49). The parts before the step
+  stay applied and the step stays done, as after any failure; the next plan starts from there.
   *Gap:* a second apply planned after the first's schema change commits (or while a step ahead of
   a constraint runs) can take the lock while
   the first's data steps run; it is checked against the database as it then is (data step
-  records included) like any other.
+  records included) like any other, and the first, if still in its schema change, refuses to go on
+  as above.
 - Waiting: Postgres and MySQL first try without waiting (`pg_try_advisory_lock`, `GET_LOCK(...,
   0)`) and print "another ruin apply is running ...; waiting" before waiting indefinitely;
   SQLite retries `BEGIN IMMEDIATE` past its busy timeout, printing once.
@@ -203,6 +211,9 @@ connection releases it), described by `Dialect::apply_lock` and shown under the 
   up-front `LOCK TABLE`); the `key_change_with_foreign_keys` snapshot is one transaction again.
 - MySQL live: `apply_waits_for_the_apply_lock`. SQLite: `tests/apply_lock.rs` (waits for another
   writer, refuses a stale plan, nests, data steps keep foreign keys and their cascades).
+- Every engine (testkit): `before_steps_recheck_the_schema` (SQLite refuses the rest of a plan
+  when the schema changes while the lock is released around a step ahead of a constraint, naming
+  the change, and applies it once planned again; Postgres and MySQL hold the lock throughout).
 - `ruin-sim` crash injection on Postgres 17 (`scripts/sim-server.sh postgres 17 -- loop
   --minutes 10`) stops applies between every commit unit of these plans; see
   [`../sim-findings.md`](../sim-findings.md).
