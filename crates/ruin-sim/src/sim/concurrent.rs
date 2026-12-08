@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use ruin_core::{Database, LogicalType, Schema, Table};
 
-use super::{Model, Row, is_text, literal_value, upper_bound};
+use super::{Model, Row, is_text, literal_value, mentions, upper_bound};
 use crate::prng::{Prng, ratio};
 use crate::recorder::Between;
 
@@ -99,12 +99,17 @@ impl Writer<'_> {
     }
 
     /// An insert gives the shared columns and leaves the rest to the engine: possible when every
-    /// column only one schema has takes a default or NULL, renames don't move a default between
-    /// columns, and no unique index (in either schema) covers a column the insert leaves out:
-    /// every new row would get the same default.
+    /// column only one schema has takes a default every check (in either schema) admits, or NULL,
+    /// renames don't move a default between columns, and no unique index (in either schema)
+    /// covers a column the insert leaves out: every new row would get the same default.
     fn insertable(&self, table: &str) -> bool {
         let (old, new) = self.tables(table);
-        let fills = |c: &ruin_core::Column| c.nullable || c.default.is_some();
+        // A check can reject a default (`c < 1` with `DEFAULT 5`): the schema allows it, and only
+        // inserts that leave the column out find out.
+        let fills = |c: &ruin_core::Column| match &c.default {
+            None => c.nullable,
+            Some(d) => [old, new].iter().all(|t| default_admitted(t, &c.name, d)),
+        };
         let old_only: Vec<_> = old.columns.values().filter(|c| !new.columns.contains_key(&c.name)).collect();
         let new_only: Vec<_> = new.columns.values().filter(|c| !old.columns.contains_key(&c.name)).collect();
         let omitted = |name: &str| old_only.iter().chain(&new_only).any(|c| c.name == name);
@@ -265,5 +270,37 @@ impl Writer<'_> {
         self.cand.rows.get_mut(table).expect("has rows").remove(&id);
         self.touched.push((table.to_string(), id));
         Some(format!("DELETE FROM {table} WHERE id = {id}"))
+    }
+}
+
+/// Whether every check of `t` on `col` admits the default `default`: the simulator's checks are
+/// `col >= 0` and `col < k`; any other check reading the column counts as rejecting it.
+fn default_admitted(t: &Table, col: &str, default: &str) -> bool {
+    let value = literal_value(default).parse::<i64>().ok();
+    t.checks.values().filter(|ck| mentions(&ck.expr, col)).all(|ck| {
+        let Some(v) = value else { return false };
+        if ck.expr == format!("{col} >= 0") {
+            v >= 0
+        } else {
+            upper_bound(&ck.expr, col).is_some_and(|k| v < k)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_can_reject_a_default() {
+        let mut t = Table::new("t");
+        assert!(default_admitted(&t, "c", "5"));
+        t.checks.insert("a".into(), ruin_core::Check { name: "a".into(), expr: "c >= 0".into() });
+        assert!(default_admitted(&t, "c", "5"));
+        assert!(!default_admitted(&t, "c", "-1"));
+        t.checks.insert("b".into(), ruin_core::Check { name: "b".into(), expr: "c < 1".into() });
+        assert!(!default_admitted(&t, "c", "5"));
+        assert!(default_admitted(&t, "c", "0"));
+        assert!(default_admitted(&t, "d", "'x'"));
     }
 }

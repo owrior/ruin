@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use ruin_sim::prng::{Prng, parse_seed};
-use ruin_sim::{COMMIT, Options, Outcome, Target, run_seed};
+use ruin_sim::{COMMIT, Options, Outcome, Target, Watch, run_seed};
 
 #[derive(Parser)]
 #[command(name = "ruin-sim", about = "Seeded randomized simulation testing for ruin")]
@@ -60,18 +60,25 @@ enum Command {
         /// Rerun the seeds in a failure log (`seed=...` lines) instead of random ones.
         #[arg(long)]
         seeds_from: Option<PathBuf>,
-        /// Stop starting seeds after this many minutes (seeds running then finish), whether or
-        /// not `--runs` were reached: for a fixed time budget, as in scheduled CI.
+        /// Stop after this many minutes, whether or not `--runs` were reached: for a fixed time
+        /// budget, as in scheduled CI. No seed starts after it; seeds running then stop after
+        /// the round they are in (and pass with the rounds they finished), so the loop overruns
+        /// by at most one round.
         #[arg(long)]
         minutes: Option<f64>,
         /// Also write each failure as one JSON object a line (seed, commit, check, round,
         /// replay command, report), for tools that file issues.
         #[arg(long)]
         report: Option<PathBuf>,
-        /// A seed still running after this many seconds counts as a failure (a hang): it is
-        /// reported with its replay command, and the loop exits without waiting for it.
-        #[arg(long, default_value_t = 300)]
-        seed_timeout: u64,
+        /// A seed that finishes no round for this many seconds counts as a failure (a hang): it
+        /// is reported with its replay command, and the loop exits without waiting for it.
+        #[arg(long, default_value_t = 120)]
+        stall_timeout: u64,
+        /// A seed still running after this many seconds counts as a hang too, however steadily
+        /// its rounds finish. Default: 600 on SQLite, 1800 on a server (`--url`), for 300
+        /// rounds, and in proportion to `--events-max` above that.
+        #[arg(long)]
+        seed_timeout: Option<u64>,
     },
 }
 
@@ -99,7 +106,7 @@ fn main() {
                 eprintln!("ruin-sim: not a seed: {seed} (a number or a commit hash)");
                 std::process::exit(2);
             };
-            let opts = Options { seed, events_max, verbose, threads: cli.threads };
+            let opts = Options { seed, events_max, verbose, threads: cli.threads, watch: None };
             let started = Instant::now();
             let (outcome, kept) = run_seed(&target, &opts, |swarm| {
                 eprintln!("SEED={seed} commit={COMMIT} on {} {swarm}", target.describe())
@@ -113,7 +120,7 @@ fn main() {
                 let started = Instant::now();
                 let (outcome, kept) = run_seed(
                     &target,
-                    &Options { seed, events_max: 60, verbose: false, threads: cli.threads },
+                    &Options { seed, events_max: 60, verbose: false, threads: cli.threads, watch: None },
                     |_| {},
                 );
                 println!("{}", report(seed, 60, &outcome, kept.as_deref(), started.elapsed()));
@@ -130,6 +137,7 @@ fn main() {
             seeds_from,
             minutes,
             report,
+            stall_timeout,
             seed_timeout,
         } => {
             let seeds = match seeds_from {
@@ -152,12 +160,25 @@ fn main() {
                 stop_on_failure,
                 budget,
                 report,
-                seed_timeout: Duration::from_secs(seed_timeout.max(1)),
+                stall_timeout: Duration::from_secs(stall_timeout.max(1)),
+                seed_timeout: Duration::from_secs(
+                    seed_timeout.unwrap_or_else(|| default_seed_timeout(&target, events_max)).max(1),
+                ),
             };
             run_loop(&target, seeds, &opts)
         }
     };
     std::process::exit(code);
+}
+
+/// `--seed-timeout` when not given: servers run each statement over a connection and batch
+/// backfills a few rows at a time, so a seed there takes several times longer than on SQLite.
+fn default_seed_timeout(target: &Target, events_max: u64) -> u64 {
+    let base = match target {
+        Target::Sqlite => 600,
+        Target::Server(_) => 1800,
+    };
+    base * events_max.div_ceil(300).max(1)
 }
 
 /// The distinct `seed=N` values in a failure log, in order.
@@ -185,8 +206,15 @@ fn report(seed: u64, events_max: u64, outcome: &Outcome, kept: Option<&str>, too
     match outcome {
         Outcome::Passed(s) => format!(
             "ok   seed={seed} rounds={} applies={} refused={} statements={} rows={} during_apply={} crashes={} \
-             ({ms} ms)",
-            s.rounds, s.applies, s.reverted, s.statements, s.rows_written, s.concurrent_writes, s.crashes
+             ({ms} ms){}",
+            s.rounds,
+            s.applies,
+            s.reverted,
+            s.statements,
+            s.rows_written,
+            s.concurrent_writes,
+            s.crashes,
+            if s.stopped { " stopped at the deadline" } else { "" }
         ),
         Outcome::Incorrect(f) => format!(
             "FAIL seed={seed} commit={COMMIT} round={} check: {}\n{}{kept}\nreplay: cargo run -p ruin-sim --{replay_url} run {seed} --events-max {} --verbose",
@@ -205,6 +233,8 @@ struct Progress {
     rounds: AtomicU64,
     during: AtomicU64,
     crashes: AtomicU64,
+    /// Seeds stopped part-way by the deadline.
+    cut: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -216,6 +246,7 @@ struct LoopOptions {
     stop_on_failure: bool,
     budget: Option<Duration>,
     report: Option<PathBuf>,
+    stall_timeout: Duration,
     seed_timeout: Duration,
 }
 
@@ -257,8 +288,17 @@ fn json_str(s: &str) -> String {
     out
 }
 
-/// A worker's current seed and when it started, if any.
-type Running = Option<(u64, Instant)>;
+/// A worker's current seed: the seed, when it started, its watch, and the rounds it had
+/// finished when the watchdog last saw them change, and when that was.
+struct Running {
+    seed: u64,
+    started: Instant,
+    watch: Arc<Watch>,
+    rounds: u64,
+    moved: Instant,
+    /// Reported as hung: if the seed does finish after all, its worker stops there.
+    hung: bool,
+}
 
 fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32 {
     let LoopOptions {
@@ -269,6 +309,7 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
         stop_on_failure,
         budget,
         report: ref report_path,
+        stall_timeout,
         seed_timeout,
     } = *opts;
     let threads = THREADS.load(Ordering::Relaxed);
@@ -296,6 +337,7 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
         rounds: AtomicU64::new(0),
         during: AtomicU64::new(0),
         crashes: AtomicU64::new(0),
+        cut: AtomicU64::new(0),
         stop: AtomicBool::new(false),
     });
     // (seed, report, JSON line).
@@ -312,7 +354,7 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
     );
 
     // The seed each worker is running, and since when: the watchdog's view.
-    let running: Arc<Mutex<Vec<Running>>> = Arc::new(Mutex::new(vec![None; jobs]));
+    let running: Arc<Mutex<Vec<Option<Running>>>> = Arc::new(Mutex::new((0..jobs).map(|_| None).collect()));
     let workers: Vec<_> = (0..jobs)
         .map(|w| {
             let (seeds, next, progress, failures, running) =
@@ -327,11 +369,24 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(seed) = seed_at(&seeds, i) else { break };
                     let t = Instant::now();
-                    running.lock().unwrap()[w] = Some((seed, t));
-                    let (outcome, kept) =
-                        run_seed(&target, &Options { seed, events_max, verbose: false, threads }, |_| {});
-                    running.lock().unwrap()[w] = None;
+                    let watch = Arc::new(Watch::default());
+                    running.lock().unwrap()[w] = Some(Running {
+                        seed,
+                        started: t,
+                        watch: watch.clone(),
+                        rounds: 0,
+                        moved: t,
+                        hung: false,
+                    });
+                    let opts = Options { seed, events_max, verbose: false, threads, watch: Some(watch) };
+                    let (outcome, kept) = run_seed(&target, &opts, |_| {});
+                    if running.lock().unwrap()[w].take().is_some_and(|r| r.hung) {
+                        break; // already reported, and the loop is no longer waiting for it
+                    }
                     if let Outcome::Passed(s) = &outcome {
+                        if s.stopped {
+                            progress.cut.fetch_add(1, Ordering::Relaxed);
+                        }
                         progress.rounds.fetch_add(s.rounds, Ordering::Relaxed);
                         progress.during.fetch_add(s.concurrent_writes, Ordering::Relaxed);
                         progress.crashes.fetch_add(s.crashes, Ordering::Relaxed);
@@ -357,22 +412,44 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
     // Workers whose seed hung: reported, and no longer waited for.
     let mut hung = vec![false; jobs];
     loop {
-        for (w, slot) in running.lock().unwrap().iter().enumerate() {
-            if let Some((seed, since)) = slot
-                && !hung[w]
-                && since.elapsed() >= seed_timeout
-            {
-                hung[w] = true;
-                let outcome = Outcome::Crashed(format!(
-                    "hung: still running after {}s (watchdog, --seed-timeout); a stage that never finishes, \
-                     such as a batched step undone by a trigger",
+        let past_deadline = deadline.is_some_and(|d| Instant::now() >= d);
+        for (w, slot) in running.lock().unwrap().iter_mut().enumerate() {
+            let Some(r) = slot else { continue };
+            // Out of time: seeds stop after the round they are in.
+            if past_deadline {
+                r.watch.stop.store(true, Ordering::Relaxed);
+            }
+            let rounds = r.watch.rounds.load(Ordering::Relaxed);
+            if rounds != r.rounds {
+                (r.rounds, r.moved) = (rounds, Instant::now());
+            }
+            let why = if r.moved.elapsed() >= stall_timeout {
+                format!(
+                    "no round finished for {}s, after round {rounds} (watchdog, --stall-timeout)",
+                    stall_timeout.as_secs()
+                )
+            } else if r.started.elapsed() >= seed_timeout {
+                format!(
+                    "still running after {}s, at round {rounds} (watchdog, --seed-timeout)",
                     seed_timeout.as_secs()
+                )
+            } else {
+                continue;
+            };
+            if !hung[w] {
+                hung[w] = true;
+                r.hung = true;
+                let seed = r.seed;
+                let outcome = Outcome::Crashed(format!(
+                    "hung: {why}; a stage that never finishes, such as a batched step undone by a trigger"
                 ));
-                let text = report(*seed, events_max, &outcome, None, since.elapsed());
-                let json = json_failure(target, *seed, events_max, &outcome, &text);
+                // The replay runs up to the round that hung.
+                let upto = (rounds + 1).min(events_max);
+                let text = report(seed, upto, &outcome, None, r.started.elapsed());
+                let json = json_failure(target, seed, upto, &outcome, &text);
                 progress.failed.fetch_add(1, Ordering::Relaxed);
                 progress.done.fetch_add(1, Ordering::Relaxed);
-                failures.lock().unwrap().push((*seed, text, json));
+                failures.lock().unwrap().push((seed, text, json));
                 // The hung seed keeps its worker; the others go on (the process exits past it).
                 if stop_on_failure {
                     progress.stop.store(true, Ordering::Relaxed);
@@ -423,12 +500,14 @@ fn run_loop(target: &Target, given: Option<Vec<u64>>, opts: &LoopOptions) -> i32
         eprintln!();
     }
     let (done, failed) = (progress.done.load(Ordering::Relaxed), progress.failed.load(Ordering::Relaxed));
+    let cut = progress.cut.load(Ordering::Relaxed);
     eprintln!(
-        "{done} seeds, {failed} failed, {} rounds, {} writes during applies, {} crashes recovered, in {:.1}s{}",
+        "{done} seeds, {failed} failed, {} rounds, {} writes during applies, {} crashes recovered, in {:.1}s{}{}",
         progress.rounds.load(Ordering::Relaxed),
         progress.during.load(Ordering::Relaxed),
         progress.crashes.load(Ordering::Relaxed),
         started.elapsed().as_secs_f64(),
+        if cut > 0 { format!(" ({cut} stopped part-way at the deadline)") } else { String::new() },
         if failed > 0 { format!("; failing seeds appended to {}", log.display()) } else { String::new() }
     );
     if failed > 0 { 1 } else { 0 }

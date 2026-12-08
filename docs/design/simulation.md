@@ -41,6 +41,11 @@ columns on existing tables take their default, `ON DELETE` actions clear referen
 the engine does (Postgres truncates a shortened varchar, MySQL refuses it, SQLite keeps it). The
 workload writes rows that satisfy the model's constraints (distinct text values, integers within
 checks, references to existing parents, now and then a bigint too big for an int).
+A table holds at most 1,000 rows: workload rounds stop inserting into one that has them (updates
+and deletes go on). Every round compares every row, so tables kept for hundreds of rounds made
+long runs quadratic (seed 11700677915527074354 on SQLite took 288 s for 1,000 rounds, nearly
+all of it reading rows back); the comparison stays whole, and 1,000 rows is far past the batch
+sizes (1-3 rows) the lifecycle runs use.
 
 ## Rounds and assertions
 
@@ -72,7 +77,9 @@ checks, references to existing parents, now and then a bigint too big for an int
   - every row equals the model's, and every view shows the rows the model says it should.
 - **Workload round**: inserts, updates and deletes; rows equal the model's after.
 - **During an apply** (servers): application writes valid under both schemas at each commit
-  point of the plan; all succeed, and rows equal the model's after.
+  point of the plan; all succeed, and rows equal the model's after. An insert leaves out the
+  columns only one schema has, so their defaults must pass that column's checks in both (the
+  schema allows `DEFAULT 5` with `CHECK (c < 1)`; only such inserts find out, #56).
 - **Crashed apply** (`crash_percent` of edit rounds): see Next, item 3.
 - **Saved plan round**: a saved plan is accepted by an unchanged database and refused
   ("stale") once a table appears behind it.
@@ -130,9 +137,15 @@ checks, references to existing parents, now and then a bigint too big for an int
 - `ruin-sim loop --runs N [--jobs J]`: random seeds in parallel with a progress bar; failures
   print with their replay command and are appended to `ruin-sim-failures.log`.
   `--seeds-from <log>` reruns a log's seeds; `--stop-on-failure` stops at the first.
-  A seed still running after `--seed-timeout` seconds (default 300) is a failure too (a hang,
-  such as a batched step that never finishes): reported with its replay command, and the loop
-  exits without waiting for it.
+  A seed that finishes no round for `--stall-timeout` seconds (default 120) is a failure too (a
+  hang, such as a batched step that never finishes): reported with its replay command, and the
+  loop exits without waiting for it. Watching rounds rather than the whole seed tells slow from
+  hung: a server seed can take 20 minutes and be fine. A total `--seed-timeout` stays as a
+  backstop: 600 s on SQLite and 1,800 s on a server for 300 rounds, in proportion above that.
+- `--minutes N`: no seed starts after N minutes, and seeds running then stop after the round
+  they are in, passing with the rounds they finished (counted as "stopped part-way" in the
+  summary). The loop overruns by at most one round per seed (seconds on SQLite, rarely more
+  than a minute on a server) plus, for a hung seed, the stall timeout.
 - `--url <admin url>` (or `RUIN_SIM_URL`) runs on Postgres or MySQL: each seed creates its own
   database, dropped unless the seed fails (then kept, and named in the report).
   `scripts/sim-server.sh postgres 17 -- loop --runs 100` starts the server in Docker and runs

@@ -9,7 +9,7 @@ pub mod sim;
 
 use ruin_core::Database;
 
-pub use sim::{Failure, Options, Summary};
+pub use sim::{Failure, Options, Summary, Watch};
 
 /// The commit this binary was built from (`-dirty` with uncommitted changes).
 pub const COMMIT: &str = env!("RUIN_SIM_COMMIT");
