@@ -21,8 +21,7 @@ Every transaction of a plan runs under `lock_timeout`. Just before its first sta
 holds others up (`LockTimeout::holds_up`: a rewrite, scan or index build under a lock that
 blocks reads or writes) it takes, in one statement, the table locks of that statement and of
 every one after it (`LOCK TABLE t IN <mode> MODE` for each table that exists then: a renamed
-table under its old name; views are left to their statements, since locking a view locks what
-it reads). A wait longer than the timeout fails with `55P03 lock_not_available`; the driver
+table under its old name; views too, see below). A wait longer than the timeout fails with `55P03 lock_not_available`; the driver
 rolls back, which lets the queued queries through, pauses (1s, 2s, 4s, ... at most 30s), and
 runs the transaction again, up to the retry count. Giving up fails the apply with the server's
 message plus how many attempts were made and what to do (find the long transaction in
@@ -35,6 +34,24 @@ its NOT NULL verification scan, which lets writes through. Taking them just befo
 statement that holds others up does neither: a scan that lets writes through still runs before
 the locks of what follows it, and a timeout can only strike before a long statement under a
 blocking lock. One after it means a lock no statement declares: rare, and still bounded.
+
+Views are found by OID (`to_regclass`, `relkind = 'v'`) and locked on their own. `LOCK TABLE`
+on a view locks every relation it reads in the same mode, so `ACCESS EXCLUSIVE` (a `DROP VIEW`)
+would stop reads of tables the plan doesn't touch. That mode is taken instead with `ALTER VIEW v
+OWNER TO` its current owner: Postgres skips an owner change to the same role, but takes the lock
+any `ALTER VIEW` does, on the view alone (checked against `pg_locks` in
+`views_are_locked_up_front_without_what_they_read`). Weaker view locks (`ACCESS SHARE`, a
+`GRANT` on 18) use `LOCK TABLE`: the same mode on what the view reads makes nothing wait but
+`ACCESS EXCLUSIVE`. Before #55 views were left to their statements, so a view statement after a
+rewrite in the same transaction could time out and run the rewrite again.
+
+- *Visible as DDL:* the no-op is a DDL command. `ddl_command_start`/`ddl_command_end` event
+  triggers fire for it and `pg_event_trigger_ddl_commands()` reports an `ALTER VIEW`, once per
+  attempt (retries included): pgaudit, DDL replication and schema-cache reloads (PostgREST) see
+  it.
+- *Refused:* when the role isn't the view's owner (`insufficient_privilege`) or an event trigger
+  raises (`raise_exception`), the statement's subtransaction rolls back and the view is left to
+  its own statement, as before #55. A lock timeout is not caught.
 
 A statement outside a transaction runs under the timeout when its lock makes reads or writes
 wait for more than the rows it changes (`LockTimeout::bounds`), else with none. The timeout is
@@ -146,6 +163,53 @@ ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY USING INDEX t__ruin_pkey;  -- re
 - Linked steps explain it ("its unique index is built CONCURRENTLY ..."), and the operation's
   detail line says "its index built concurrently first, without blocking writes".
 
+### Plain indexes around something put back (#55)
+
+`CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY` run outside the transaction too, so
+each commits what ran before it. A generated column whose expression changes is dropped and
+added again, with its index and any view on it: the `DROP VIEW` and the index drop committed
+before the column swap, and stayed gone if the swap failed. The same held for a foreign key
+dropped around a `replaces` contract's `SET NOT NULL`, committed gone by a concurrent drop of the
+old column's index.
+
+`KeepTransactionsWhole` now runs on the ordered plan (after `DependencyOrder`) and clears
+`concurrently` on `CreateIndex` and `DropIndex` in a window, each end included:
+
+- from the drop of something put back under the same name (a view, foreign key, check, unique
+  constraint or sync trigger) to its return;
+- from a column's drop to its return under the same name (a replace);
+- from a data step run ahead of a constraint to that constraint.
+
+Both halves of an index dropped and put back also stay in the transaction when it reads a
+column the plan replaces on its table (`LogicalPlan::tied_indexes`: #55's index on the generated
+column). Tying it by position instead (its span overlapping any window) caught indexes
+redefined beside unrelated windows, since a drop sorts early and a build late. Any other index
+dropped and built again opens no window, and `DependencyOrder` orders its drop and build like
+an index not put back (below), so it is never positioned inside another window: a plain `DROP INDEX` takes `ACCESS EXCLUSIVE`, held through the build until
+commit, which is worse than an index missing until the next apply if its build fails. A table
+rebuilt or an enum recreated is one operation that nothing runs in the middle of, so it opens
+none either. (Build-and-swap for a redefined index, building under a temporary name and
+renaming, would close that gap; not done here.)
+
+Elsewhere index operations stay concurrent. To keep them out of the windows, `DependencyOrder`
+puts a concurrent drop of an index not put back before the other changes, and a concurrent
+build of a new index after the views come back and before the backfills, where nothing forces
+otherwise. Indexes are also out of the ordering edges that would pull them into a window: a view
+is dropped before and created after changes to its table, but not around its table's indexes
+(an index never changes what a view reads); a foreign key is added after an index its
+referenced columns need (leading keys equal to them), not after every index on that table; and a
+dropped foreign key goes before the index it relies on, not every index on its table.
+
+- *Cost:* an index in a window is built under `SHARE` (writes wait while it builds) and dropped
+  under `ACCESS EXCLUSIVE`; in a transaction those locks are held until it commits. In practice
+  that table is already locked `ACCESS EXCLUSIVE` by the column replace or the change that opened
+  the window.
+- Tests (lowering): `indexes_stay_in_the_transaction_while_something_is_away`, and indexes that
+  stay concurrent beside a foreign key change, a view change, an enum recreated, on their own
+  when redefined, and when redefined beside another window (a view, a column replace or a foreign
+  key elsewhere). Live: `failed_column_replace_keeps_its_index_and_view` (the new
+  expression fails for a row; the index and the view are still there).
+
 ## 4. An apply lock on every engine
 
 `Database::lock_apply` / `unlock_apply` (reentrant: taken twice, released twice; closing the
@@ -209,7 +273,10 @@ connection releases it), described by `Dialect::apply_lock` and shown under the 
   issued meanwhile is not stuck behind ruin's request), `apply_waits_for_the_apply_lock`
   (waits, nests, refuses a stale plan), `not_null_through_a_validated_check` (NULLs fail and
   leave nothing; a validated leftover is dropped), `unique_and_primary_key_from_concurrent_indexes`
-  (duplicates fail and recover; the key keeps `t_pkey`; leftover indexes are dropped).
+  (duplicates fail and recover; the key keeps `t_pkey`; leftover indexes are dropped),
+  `failed_column_replace_keeps_its_index_and_view`, `views_are_locked_up_front_without_what_they_read`
+  (a `DROP VIEW` after a rewrite times out before it; the view's table isn't locked; an event
+  trigger refusing `ALTER VIEW` leaves the view to its own statement).
 - Postgres live, after review: `not_null_stays_in_a_plan_that_drops_a_view` (NULLs fail the
   apply, the view stays), `a_transaction_times_out_before_it_rewrites` (the timeout strikes on the
   up-front `LOCK TABLE`); the `key_change_with_foreign_keys` snapshot is one transaction again.

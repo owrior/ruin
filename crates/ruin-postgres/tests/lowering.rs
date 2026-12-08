@@ -287,3 +287,208 @@ fn generated_unique_precheck() {
     assert!(add[0].transactional, "{}", plan.physical.to_sql());
     assert!(!plan.physical.to_sql().contains("CONCURRENTLY"), "{}", plan.physical.to_sql());
 }
+
+/// Index builds and drops run concurrently, outside the plan's transaction, only where they
+/// commit nothing the plan takes away for a while (#55): a view and an index dropped around a
+/// generated column's replace stay in the transaction with it, and so does the index of a column
+/// replaced with no view on it. Elsewhere a new index is built concurrently after everything is
+/// back, and an index dropped for good is dropped concurrently before anything is taken away.
+#[test]
+fn indexes_stay_in_the_transaction_while_something_is_away() {
+    let parse = |expr: &str, view: bool, u_idx: &str| {
+        let view = if view { "view \"v\" {\n  sql = \"SELECT id, doubled FROM t\"\n}\n" } else { "" };
+        ruin_hcl::parse_str(&format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"price\" {{ type = int }}\n  \
+             column \"doubled\" {{\n    type      = int\n    generated = sql(\"{expr}\")\n  }}\n  \
+             primary_key {{ columns = [column.id] }}\n  index \"t_doubled_idx\" {{\n    columns = [column.doubled]\n  }}\n}}\n\
+             {view}\
+             table \"u\" {{\n  column \"id\" {{ type = int }}\n  column \"name\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{u_idx}\n}}\n"
+        ))
+        .unwrap()
+    };
+    let dialect = PostgresDialect::default();
+    let sql = |from, to| plan(&from, &to, &dialect, &PlanOptions::default()).unwrap().physical.to_sql();
+
+    // The generated column replaced, its index and a view with it: one transaction.
+    let s = sql(parse("price * 2", true, ""), parse("price * 3", true, ""));
+    assert!(!s.contains("CONCURRENTLY") && !s.contains("outside transaction"), "{s}");
+    assert!(
+        s.contains("DROP INDEX \"t_doubled_idx\"") && s.contains("CREATE INDEX \"t_doubled_idx\""),
+        "{s}"
+    );
+
+    // With no view: the replaced column's index stays in the transaction with the column.
+    let s = sql(parse("price * 2", false, ""), parse("price * 3", false, ""));
+    assert!(!s.contains("CONCURRENTLY") && !s.contains("outside transaction"), "{s}");
+
+    // As well, on another table, an index dropped for good and a new one: those concurrently,
+    // the drop before anything is taken away and the build after everything is back.
+    let s = sql(
+        parse("price * 2", true, &index("u_old_idx", "column.id, column.name")),
+        parse("price * 3", true, &index("u_name_idx", "column.name")),
+    );
+    let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle} in\n{s}"));
+    assert!(at("DROP INDEX CONCURRENTLY \"u_old_idx\"") < at("DROP VIEW \"v\""), "{s}");
+    let build = at("CREATE INDEX CONCURRENTLY \"u_name_idx\"");
+    assert!(at("CREATE INDEX \"t_doubled_idx\"") < build && at("CREATE VIEW \"v\"") < build, "{s}");
+}
+
+fn index(name: &str, columns: &str) -> String {
+    format!("\n  index \"{name}\" {{\n    columns = [{columns}]\n  }}")
+}
+
+/// Plans `from` -> `to`, and checks `index` is built (or dropped) concurrently, outside any
+/// transaction, so no lock taken earlier is held across it.
+fn concurrent(from: &str, to: &str, statement: &str) -> String {
+    let dialect = PostgresDialect::default();
+    let p = plan(
+        &ruin_hcl::parse_str(from).unwrap(),
+        &ruin_hcl::parse_str(to).unwrap(),
+        &dialect,
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    let s = p.physical.to_sql();
+    let step = p
+        .physical
+        .steps
+        .iter()
+        .find(|st| st.sql.contains(statement))
+        .unwrap_or_else(|| panic!("{statement} in\n{s}"));
+    assert!(!step.transactional, "{statement} in a transaction:\n{s}");
+    s
+}
+
+/// An index added on a table a foreign key references, beside a change to that key, isn't
+/// pulled between the key's drop and its return: it is built concurrently, after the key is back.
+#[test]
+fn an_index_beside_a_foreign_key_change_stays_concurrent() {
+    let schema = |on_delete: &str, idx: &str| {
+        format!(
+            "table \"users\" {{\n  column \"id\" {{ type = int }}\n  column \"name\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{idx}\n}}\n\
+             table \"orders\" {{\n  column \"id\" {{ type = int }}\n  column \"user_id\" {{ type = int }}\n  \
+             primary_key {{ columns = [column.id] }}\n  foreign_key \"orders_user_fk\" {{\n    columns    = [column.user_id]\n    \
+             references = [table.users.column.id]\n    on_delete  = {on_delete}\n  }}\n}}\n"
+        )
+    };
+    let s = concurrent(
+        &schema("cascade", ""),
+        &schema("restrict", &index("users_name_idx", "column.name")),
+        "CREATE INDEX CONCURRENTLY \"users_name_idx\"",
+    );
+    assert!(s.find("ADD CONSTRAINT \"orders_user_fk\"").unwrap() < s.find("users_name_idx").unwrap(), "{s}");
+}
+
+/// A view whose query changes, and a new index on its table: the index is built concurrently
+/// after the view is back, not while it is missing.
+#[test]
+fn an_index_beside_a_view_change_stays_concurrent() {
+    let schema = |filter: &str, idx: &str| {
+        format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{idx}\n}}\nview \"v\" {{\n  sql = \"SELECT id, n FROM t{filter}\"\n}}\n"
+        )
+    };
+    let s = concurrent(
+        &schema("", ""),
+        &schema(" WHERE id > 0", &index("t_n_idx", "column.n")),
+        "CREATE INDEX CONCURRENTLY \"t_n_idx\"",
+    );
+    assert!(s.find("CREATE VIEW \"v\"").unwrap() < s.find("CREATE INDEX CONCURRENTLY").unwrap(), "{s}");
+}
+
+/// An index redefined on its own is dropped and built concurrently: a plain `DROP INDEX` would
+/// hold `ACCESS EXCLUSIVE` through the build.
+#[test]
+fn an_index_redefined_on_its_own_stays_concurrent() {
+    let schema = |columns: &str| {
+        format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{}\n}}\n",
+            index("t_n_idx", columns)
+        )
+    };
+    concurrent(&schema("column.n"), &schema("column.n, column.id"), "DROP INDEX CONCURRENTLY \"t_n_idx\"");
+    concurrent(&schema("column.n"), &schema("column.n, column.id"), "CREATE INDEX CONCURRENTLY \"t_n_idx\"");
+}
+
+/// An enum recreated (which keeps the plan's transactions whole) leaves an index on another
+/// table concurrent.
+#[test]
+fn an_index_beside_an_enum_recreated_stays_concurrent() {
+    let schema = |values: &str, idx: &str| {
+        format!(
+            "enum \"status\" {{\n  values = [{values}]\n}}\n\
+             table \"posts\" {{\n  column \"id\" {{ type = int }}\n  column \"status\" {{ type = enum.status }}\n  \
+             primary_key {{ columns = [column.id] }}\n}}\n\
+             table \"u\" {{\n  column \"id\" {{ type = int }}\n  column \"name\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{idx}\n}}\n"
+        )
+    };
+    let s = concurrent(
+        &schema("\"a\", \"b\", \"c\"", ""),
+        &schema("\"a\", \"b\"", &index("u_name_idx", "column.name")),
+        "CREATE INDEX CONCURRENTLY \"u_name_idx\"",
+    );
+    assert!(s.contains("status__ruin") || s.contains("DROP TYPE"), "no enum recreated:\n{s}");
+}
+
+/// An index redefined beside an unrelated window (#60 review, cases E-G): its drop and build stay
+/// concurrent, ordered outside the window, so no lock is held across the build.
+#[test]
+fn an_index_redefined_beside_another_window_stays_concurrent() {
+    let users = |columns: &str| {
+        format!(
+            "table \"users\" {{\n  column \"id\" {{ type = int }}\n  column \"name\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{}\n}}\n",
+            index("users_name_idx", columns)
+        )
+    };
+    let both = |from: String, to: String| {
+        concurrent(&from, &to, "DROP INDEX CONCURRENTLY \"users_name_idx\"");
+        concurrent(&from, &to, "CREATE INDEX CONCURRENTLY \"users_name_idx\"")
+    };
+    let redefined = |rest: &dyn Fn(bool) -> String| {
+        both(
+            format!("{}{}", users("column.name"), rest(false)),
+            format!("{}{}", users("column.name, column.id"), rest(true)),
+        )
+    };
+
+    // E: a view on another table redefined.
+    let s = redefined(&|to| {
+        let filter = if to { " WHERE id > 0" } else { "" };
+        format!(
+            "table \"a\" {{\n  column \"id\" {{ type = int }}\n  primary_key {{ columns = [column.id] }}\n}}\n\
+             view \"va\" {{\n  sql = \"SELECT id FROM a{filter}\"\n}}\n"
+        )
+    });
+    assert!(s.find("CREATE VIEW \"va\"").unwrap() < s.find("CREATE INDEX CONCURRENTLY").unwrap(), "{s}");
+
+    // F: a generated column on another table replaced.
+    redefined(&|to| {
+        let expr = if to { "price * 3" } else { "price * 2" };
+        format!(
+            "table \"a\" {{\n  column \"id\" {{ type = int }}\n  column \"price\" {{ type = int }}\n  \
+             column \"doubled\" {{\n    type      = int\n    generated = sql(\"{expr}\")\n  }}\n  \
+             primary_key {{ columns = [column.id] }}\n  index \"a_doubled_idx\" {{\n    columns = [column.doubled]\n  }}\n}}\n"
+        )
+    });
+
+    // G: a foreign key referencing users redefined.
+    let s = redefined(&|to| {
+        let on_delete = if to { "restrict" } else { "cascade" };
+        format!(
+            "table \"orders\" {{\n  column \"id\" {{ type = int }}\n  column \"user_id\" {{ type = int }}\n  \
+             primary_key {{ columns = [column.id] }}\n  foreign_key \"orders_user_fk\" {{\n    columns    = [column.user_id]\n    \
+             references = [table.users.column.id]\n    on_delete  = {on_delete}\n  }}\n}}\n"
+        )
+    });
+    let drop_fk = s.find("DROP CONSTRAINT \"orders_user_fk\"").expect(&s);
+    let add_fk = s.find("ADD CONSTRAINT \"orders_user_fk\"").expect(&s);
+    let drop_idx = s.find("DROP INDEX CONCURRENTLY \"users_name_idx\"").unwrap();
+    let build = s.find("CREATE INDEX CONCURRENTLY \"users_name_idx\"").unwrap();
+    assert!(!(drop_fk < drop_idx && drop_idx < add_fk) && !(drop_fk < build && build < add_fk), "{s}");
+}

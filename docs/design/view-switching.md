@@ -360,8 +360,10 @@ On Postgres the planner emits `ReplaceView` only when the rule above holds:
 - Anything else on Postgres keeps drop and create.
 
 On Postgres, `ReplaceView` takes `AccessExclusiveLock` on the view only and doesn't scan or
-rewrite anything. Under #44's lock safety views are not locked up front (locking a view locks
-what it reads), so it waits under the plan's `lock_timeout`, retried, like any brief statement.
+rewrite anything. Under lock safety (#44, views since #55) it is locked up front with the
+rest of its transaction when it follows a statement that holds others up, on the view alone
+(see [lock-safety.md](lock-safety.md)); otherwise it waits under the plan's `lock_timeout`,
+retried, like any brief statement.
 
 ## `feature finish`
 

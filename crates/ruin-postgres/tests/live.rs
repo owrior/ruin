@@ -1209,3 +1209,127 @@ fn a_transaction_times_out_before_it_rewrites() {
     db.set_lock_timeout(LockTimeout::default());
     ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
 }
+
+/// A generated column whose expression changes is dropped and added again, its index and a view
+/// on it with it (#55). Those come back under the same name, so the plan stays one transaction:
+/// no `DROP INDEX CONCURRENTLY` committing the view's and index's drops first. When the new
+/// expression fails for a row, both are still there.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn failed_column_replace_keeps_its_index_and_view() {
+    use ruin_core::{PlanOptions, plan};
+    let schema = |expr: &str| {
+        ruin_hcl::parse_str(&format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"price\" {{ type = int }}\n  \
+             column \"doubled\" {{\n    type      = int\n    generated = sql(\"{expr}\")\n  }}\n  \
+             primary_key {{ columns = [column.id] }}\n  index \"t_doubled_idx\" {{\n    columns = [column.doubled]\n  }}\n}}\n\
+             view \"v\" {{\n  sql = \"SELECT id, doubled FROM t\"\n}}\n"
+        ))
+        .unwrap()
+    };
+    let mut db = fresh_db();
+    ruin_testkit::apply_converged(&mut *db, &schema("price * 2"), &PlanOptions::default());
+    db.execute_script("INSERT INTO t (id, price) VALUES (1, 0)").unwrap();
+    let desired = schema("100 / price");
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
+    let sql = p.physical.to_sql();
+    assert!(!sql.contains("CONCURRENTLY") && !sql.contains("outside transaction"), "{sql}");
+    assert!(sql.contains("DROP INDEX \"t_doubled_idx\"") && sql.contains("DROP VIEW \"v\""), "{sql}");
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    assert!(err.contains("division by zero"), "{err}");
+    assert_eq!(db.query_scalar("SELECT count(*) FROM v").unwrap().as_deref(), Some("1"), "the view is gone");
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname = 't_doubled_idx'")
+            .unwrap()
+            .as_deref(),
+        Some("1"),
+        "the index is gone"
+    );
+    db.execute_script("UPDATE t SET price = 5").unwrap();
+    ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
+    assert_eq!(db.query_scalar("SELECT doubled FROM v").unwrap().as_deref(), Some("20"));
+}
+
+/// A transaction's up-front locks cover views too, found by OID: a `DROP VIEW` after a rewrite
+/// times out before the rewrite, not after it (which would repeat it on retry). The view is
+/// locked alone: not the table it reads, which `LOCK TABLE` on the view would lock as well.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn views_are_locked_up_front_without_what_they_read() {
+    use ruin_core::locks::{Blocks, Duration as Held, Lock, LockTimeout};
+    use ruin_core::physical::{Step, StepKind};
+    use std::time::Duration;
+    let (mut db, url) = fresh_db_and_url();
+    db.execute_script(
+        "CREATE TABLE s (id int PRIMARY KEY, n int); INSERT INTO s SELECT g, g FROM generate_series(1, 100) g; \
+         CREATE TABLE t (id int PRIMARY KEY); CREATE VIEW v AS SELECT id FROM t; \
+         CREATE VIEW w AS SELECT id FROM t",
+    )
+    .unwrap();
+    let step =
+        |node, sql: &str, kind, locks| Step { node, sql: sql.into(), transactional: true, kind, locks };
+    let exclusive = |table: &str, held| Lock::table(table, "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, held);
+    // What this transaction holds on t beyond ACCESS SHARE (taken through w for the GRANT, which
+    // makes nothing wait but ACCESS EXCLUSIVE), and on v in ACCESS EXCLUSIVE, before it drops v.
+    let held = "SELECT (SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND relation = 't'::regclass \
+                AND mode <> 'AccessShareLock') \
+                || '/' || (SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() \
+                AND relation = 'v'::regclass AND mode = 'AccessExclusiveLock')";
+    let p = PhysicalPlan {
+        dialect: "postgres".into(),
+        steps: vec![
+            step(
+                0,
+                "ALTER TABLE s ALTER COLUMN n TYPE bigint",
+                StepKind::Exec,
+                vec![exclusive("s", Held::Rewrite)],
+            ),
+            step(
+                1,
+                held,
+                StepKind::Check { expect: "0/1".into(), message: "up-front locks".into() },
+                Vec::new(),
+            ),
+            step(2, "DROP VIEW v", StepKind::Exec, vec![exclusive("v", Held::Brief)]),
+            step(
+                3,
+                "GRANT SELECT ON w TO PUBLIC",
+                StepKind::Exec,
+                vec![Lock::table("w", "ACCESS SHARE", Blocks::Nothing, Held::Brief)],
+            ),
+        ],
+    };
+
+    // Another transaction holds v (and only v): the wait times out in the up-front statement,
+    // before the rewrite.
+    let mut other = PostgresDatabase::connect(&url).unwrap();
+    other.execute_script("BEGIN; ALTER VIEW v OWNER TO CURRENT_USER").unwrap();
+    db.set_lock_timeout(LockTimeout { timeout: Duration::from_millis(200), retries: 0 });
+    let err = db.execute(&p).unwrap_err().to_string();
+    assert!(err.contains("lock timeout") && err.contains("ALTER VIEW %s OWNER TO"), "{err}");
+    assert!(!err.contains("while running step #0: ALTER TABLE"), "{err}");
+    other.execute_script("COMMIT").unwrap();
+
+    db.set_lock_timeout(LockTimeout::default());
+    db.execute(&p).unwrap();
+    assert_eq!(db.query_scalar("SELECT to_regclass('v')::text").unwrap(), None);
+
+    // An event trigger refusing ALTER VIEW: the view is left to its own statement, as before
+    // views were locked up front, and the plan still applies.
+    db.execute_script(
+        "CREATE VIEW v AS SELECT id FROM t; \
+         CREATE FUNCTION no_alter_view() RETURNS event_trigger LANGUAGE plpgsql AS \
+         $$ BEGIN IF tg_tag = 'ALTER VIEW' THEN RAISE EXCEPTION 'no ALTER VIEW here'; END IF; END $$; \
+         CREATE EVENT TRIGGER no_alter_view ON ddl_command_start EXECUTE FUNCTION no_alter_view()",
+    )
+    .unwrap();
+    let check = "SELECT (SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND relation = 't'::regclass \
+                 AND mode <> 'AccessShareLock') || '/0'";
+    let mut p = p;
+    p.steps[0].sql = "ALTER TABLE s ALTER COLUMN n TYPE int".into();
+    p.steps[1] =
+        step(1, check, StepKind::Check { expect: "0/0".into(), message: "skipped".into() }, Vec::new());
+    db.execute(&p).unwrap();
+    assert_eq!(db.query_scalar("SELECT to_regclass('v')::text").unwrap(), None);
+}

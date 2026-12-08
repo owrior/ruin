@@ -506,7 +506,7 @@ impl LogicalOp {
     /// What this operation takes away for a while: the object a later operation of the same
     /// plan puts back under the same name (a view recreated, a key re-added around a key change,
     /// a check, unique constraint, index or sync trigger replaced), as (kind, table, name).
-    fn dropped(&self) -> Option<(&'static str, &str, String)> {
+    pub(crate) fn dropped(&self) -> Option<(&'static str, &str, String)> {
         match self {
             LogicalOp::DropView { view } => Some(("view", "", view.name.clone())),
             LogicalOp::DropForeignKey { table, fk } => Some(("foreign key", table, fk.display_name(table))),
@@ -519,7 +519,7 @@ impl LogicalOp {
     }
 
     /// What this operation puts in place, in [`LogicalOp::dropped`]'s terms.
-    fn added(&self) -> Option<(&'static str, &str, String)> {
+    pub(crate) fn added(&self) -> Option<(&'static str, &str, String)> {
         match self {
             LogicalOp::CreateView { view } => Some(("view", "", view.name.clone())),
             LogicalOp::AddForeignKey { table, fk, .. } => {
@@ -1374,7 +1374,8 @@ fn pk_text(pk: &Option<PrimaryKey>) -> String {
 
 impl LogicalPlan {
     /// Whether nothing may be moved out of the plan's transactions that could stay in them (a
-    /// unique constraint's or key's concurrent build, NOT NULL's validation): committing early
+    /// concurrent index build or drop, a unique constraint's or key's concurrent build, NOT
+    /// NULL's validation): committing early
     /// would leave something the plan only takes away for a while missing meanwhile, and for
     /// good if the later step failed. That is: something dropped and put back under the same
     /// name (a view recreated, a foreign key re-added around a key change, a replaced check,
@@ -1392,18 +1393,131 @@ impl LogicalPlan {
     }
 
     /// Keeps unique constraints and keys in the plan's transactions where
-    /// [`LogicalPlan::keeps_transactions_whole`] says so.
+    /// [`LogicalPlan::keeps_transactions_whole`] says so, and index builds and drops where they
+    /// would otherwise run while something is taken away for a while: a `CREATE`/`DROP INDEX
+    /// CONCURRENTLY` runs outside the transaction, committing what came before it (a view
+    /// dropped around a column replace, say), which would stay gone if a later step failed.
+    ///
+    /// The windows: from the drop of something put back under the same name (a view, foreign
+    /// key, check, unique constraint or sync trigger) to its return, from a column's drop to its
+    /// return under the same name (a replace), and from a data step run ahead of a constraint to
+    /// that constraint, each end included. An index operation in one stays in the transaction,
+    /// and so do both halves of an index dropped and put back that reads a replaced column (see
+    /// [`LogicalPlan::tied_indexes`]). Any other index dropped and built again opens no window: its
+    /// drop and build stay concurrent, as a non-concurrent drop would hold `ACCESS EXCLUSIVE`
+    /// through the build; if the build fails, the index is missing until the next apply. A table
+    /// rebuilt or an enum recreated is one operation, which nothing runs in the middle of.
+    /// Expects the plan in order.
     pub fn keep_transactions_whole(&mut self) {
         if !self.keeps_transactions_whole() {
             return;
         }
-        for node in &mut self.nodes {
-            if let LogicalOp::AddUnique { concurrently, .. } | LogicalOp::SetPrimaryKey { concurrently, .. } =
-                &mut node.op
+        let ops: Vec<&LogicalOp> = self.nodes.iter().map(|n| &n.op).collect();
+        // What `op` takes away and puts back: put-backs other than indexes, and column replaces.
+        let away = |op: &LogicalOp| -> Option<(&'static str, String, String)> {
+            match op {
+                LogicalOp::DropColumn { table, column } => {
+                    Some(("column", table.clone(), column.name.clone()))
+                }
+                op => op.dropped().filter(|d| d.0 != "index").map(|(k, t, n)| (k, t.to_string(), n)),
+            }
+        };
+        let back = |op: &LogicalOp| -> Option<(&'static str, String, String)> {
+            match op {
+                LogicalOp::AddColumn { table, column } => {
+                    Some(("column", table.clone(), column.name.clone()))
+                }
+                op => op.added().filter(|a| a.0 != "index").map(|(k, t, n)| (k, t.to_string(), n)),
+            }
+        };
+        let mut windows: Vec<(usize, usize)> = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            if let Some(key) = away(op)
+                && let Some(j) = ops.iter().rposition(|o| back(o).as_ref() == Some(&key))
+                && j > i
             {
-                *concurrently = false;
+                windows.push((i, j));
+            }
+            // A data step ahead of a constraint: the planner places it just before the operation
+            // adding the constraint (`planner::plan`), after any other steps ahead of the same one.
+            if matches!(op, LogicalOp::RunStep { before_ddl: true, .. }) {
+                let constraint = (i + 1..ops.len())
+                    .find(|&k| !matches!(ops[k], LogicalOp::RunStep { before_ddl: true, .. }));
+                debug_assert!(constraint.is_some(), "a step ahead of a constraint ends the plan");
+                windows.push((i, constraint.unwrap_or(i)));
             }
         }
+        // Indexes dropped and put back on a column replaced (see `LogicalPlan::tied_indexes`).
+        let tied = Self::tied_indexes(&ops);
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            if let Some(d) = op.dropped().filter(|d| d.0 == "index" && tied.contains(d))
+                && let Some(j) = ops.iter().rposition(|o| o.added().is_some_and(|a| a == d))
+            {
+                pairs.push((i, j));
+            }
+        }
+        let inside = |k: usize| {
+            windows.iter().any(|&(i, j)| i <= k && k <= j) || pairs.iter().any(|&(i, j)| k == i || k == j)
+        };
+        for (k, node) in self.nodes.iter_mut().enumerate() {
+            match &mut node.op {
+                LogicalOp::AddUnique { concurrently, .. } | LogicalOp::SetPrimaryKey { concurrently, .. } => {
+                    *concurrently = false;
+                }
+                LogicalOp::CreateIndex { concurrently, .. } | LogicalOp::DropIndex { concurrently, .. }
+                    if inside(k) =>
+                {
+                    *concurrently = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Indexes `ops` drop and put back that read a column the plan replaces (drops and adds
+    /// again under the same name, a generated column's new expression, say), in
+    /// [`LogicalOp::dropped`]'s terms: they go and come back with the column, in its transaction.
+    /// Other indexes put back are independent of the rest of the plan.
+    pub(crate) fn tied_indexes<'a>(ops: &[&'a LogicalOp]) -> Vec<(&'static str, &'a str, String)> {
+        let replaced: Vec<(&str, &str)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                LogicalOp::DropColumn { table, column }
+                    if ops.iter().any(|o| {
+                        matches!(o, LogicalOp::AddColumn { table: t, column: c } if t == table && c.name == column.name)
+                    }) =>
+                {
+                    Some((table.as_str(), column.name.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        let put_back = Self::put_back_refs(ops);
+        ops.iter()
+            .filter_map(|op| match op {
+                LogicalOp::DropIndex { table, index, .. }
+                    if put_back.contains(&("index", table.as_str(), index.name.clone()))
+                        && replaced.iter().any(|(t, c)| {
+                            t == table && index.referenced_columns().iter().any(|r| r.eq_ignore_ascii_case(c))
+                        }) =>
+                {
+                    Some(("index", table.as_str(), index.name.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn put_back_refs<'a>(ops: &[&'a LogicalOp]) -> Vec<(&'static str, &'a str, String)> {
+        let added: Vec<_> = ops.iter().filter_map(|op| op.added()).collect();
+        ops.iter().filter_map(|op| op.dropped()).filter(|d| added.contains(d)).collect()
+    }
+
+    /// What `ops` drop and put back under the same name (see [`LogicalOp::dropped`]).
+    pub(crate) fn put_back(ops: &[LogicalOp]) -> Vec<(&'static str, &str, String)> {
+        let added: Vec<_> = ops.iter().filter_map(LogicalOp::added).collect();
+        ops.iter().filter_map(LogicalOp::dropped).filter(|d| added.contains(d)).collect()
     }
 
     pub fn from_ops(ops: impl IntoIterator<Item = LogicalOp>) -> Self {
