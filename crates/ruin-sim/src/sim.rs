@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ruin_core::indexes::IndexSupport;
 use ruin_core::state::{apply, current_state};
@@ -34,7 +36,26 @@ pub struct Options {
     pub verbose: bool,
     /// Writer threads running during every apply (servers; 0 for none). Not deterministic.
     pub threads: usize,
+    /// Shared with whoever watches the run (the loop's watchdog), if anyone.
+    pub watch: Option<Arc<Watch>>,
 }
+
+/// A running seed as its watcher sees it: rounds finished so far, and a request to stop.
+#[derive(Debug, Default)]
+pub struct Watch {
+    /// Rounds finished: a watchdog that sees it stand still knows the seed is stuck, however
+    /// long the seed has run.
+    pub rounds: AtomicU64,
+    /// Set to stop the run before its next round (a loop's time budget ran out); the run then
+    /// passes with the rounds it finished.
+    pub stop: AtomicBool,
+}
+
+/// Rows a table holds at most: workload rounds insert no more into a table that has them. Every
+/// round compares every row with the model, so rows growing without end (tables kept for
+/// hundreds of rounds) made long runs quadratic; past a few thousand rows, more rows only test
+/// the same statements slower.
+const ROWS_PER_TABLE_MAX: usize = 1_000;
 
 /// What a run did, for the summary line.
 #[derive(Debug, Default)]
@@ -48,6 +69,8 @@ pub struct Summary {
     pub concurrent_writes: u64,
     /// Applies stopped by a simulated crash (and recovered).
     pub crashes: u64,
+    /// Stopped before `events_max` rounds, at the watcher's request.
+    pub stopped: bool,
     pub log: Vec<String>,
 }
 
@@ -392,6 +415,7 @@ pub struct Sim<'a> {
     seed: u64,
     /// The lifecycle feature in progress, if any. Edit rounds wait for it to finish.
     migration: Option<lifecycle::Migration>,
+    watch: Option<Arc<Watch>>,
 }
 
 fn fail(round: u64, check: &'static str, detail: String) -> ! {
@@ -418,6 +442,7 @@ impl<'a> Sim<'a> {
             connect,
             seed: opts.seed,
             migration: None,
+            watch: opts.watch.clone(),
         }
     }
 
@@ -427,6 +452,10 @@ impl<'a> Sim<'a> {
 
     pub fn run(mut self, events_max: u64) -> Summary {
         for round in 1..=events_max {
+            if self.watch.as_ref().is_some_and(|w| w.stop.load(Ordering::Relaxed)) {
+                self.summary.stopped = true;
+                break;
+            }
             self.round = round;
             match RoundKind::ALL[self.prng.weighted(&self.swarm.round_weights)] {
                 RoundKind::Edit if self.migrating() => self.lifecycle_round(),
@@ -436,6 +465,9 @@ impl<'a> Sim<'a> {
                 RoundKind::Lifecycle => self.lifecycle_round(),
             }
             self.summary.rounds = round;
+            if let Some(w) = &self.watch {
+                w.rounds.store(round, Ordering::Relaxed);
+            }
         }
         self.summary
     }
@@ -1746,7 +1778,9 @@ recovered after a crash after unit {k} of {}",
             if self.written_apart(table) {
                 continue;
             }
-            let inserts = self.prng.int_inclusive(self.swarm.rows_per_table_max);
+            let held = self.model.rows.get(table).map_or(0, |r| r.len());
+            let drawn = self.prng.int_inclusive(self.swarm.rows_per_table_max);
+            let inserts = drawn.min(ROWS_PER_TABLE_MAX.saturating_sub(held) as u64);
             // A table keyed by its parent's id (a split's child) takes parents' ids.
             let id_parent = self.model.schema.tables[table]
                 .foreign_keys
@@ -1797,7 +1831,7 @@ recovered after a crash after unit {k} of {}",
             if ids.is_empty() {
                 continue;
             }
-            for _ in 0..self.prng.int_inclusive(inserts.min(4)) {
+            for _ in 0..self.prng.int_inclusive(drawn.min(4)) {
                 let id = *self.prng.pick(&ids);
                 if !self.model.rows[table].contains_key(&id) {
                     continue;
@@ -2092,20 +2126,31 @@ recovered after a crash after unit {k} of {}",
                 cols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")
             );
             let got = self.db_rows(&sql);
-            let want: Vec<Vec<Option<String>>> = self
-                .model
-                .rows
-                .get(table)
-                .map(|rows| {
-                    rows.values()
-                        .map(|r| {
-                            let r = fill_generated(t, r);
-                            cols.iter().map(|c| r.get(*c).cloned().flatten()).collect()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if got != want {
+            let empty = BTreeMap::new();
+            let rows = self.model.rows.get(table).unwrap_or(&empty);
+            let generated = t.columns.values().any(|c| c.is_generated());
+            // Compared in place: this runs after every round, over every row, so it builds
+            // nothing unless a row differs.
+            let same_row = |r: &Row, g: &Vec<Option<String>>| -> bool {
+                let filled;
+                let r = if generated {
+                    filled = fill_generated(t, r);
+                    &filled
+                } else {
+                    r
+                };
+                cols.iter().zip(g).all(|(c, v)| r.get(*c).and_then(|x| x.as_ref()) == v.as_ref())
+            };
+            let equal = got.len() == rows.len()
+                && rows.values().zip(&got).all(|(r, g)| g.len() == cols.len() && same_row(r, g));
+            if !equal {
+                let want: Vec<Vec<Option<String>>> = rows
+                    .values()
+                    .map(|r| {
+                        let r = fill_generated(t, r);
+                        cols.iter().map(|c| r.get(*c).cloned().flatten()).collect()
+                    })
+                    .collect();
                 let diff = first_difference(&cols, &want, &got);
                 fail(self.round, "rows match the model", format!("{after}: table {table}: {diff}"));
             }
