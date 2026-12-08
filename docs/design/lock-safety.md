@@ -180,9 +180,12 @@ old column's index.
 - from a column's drop to its return under the same name (a replace);
 - from a data step run ahead of a constraint to that constraint.
 
-Both halves of an index dropped and put back also stay in the transaction when their span
-overlaps a window (the index of a replaced column). An index dropped and built again on its own
-opens no window: a plain `DROP INDEX` takes `ACCESS EXCLUSIVE`, held through the build until
+Both halves of an index dropped and put back also stay in the transaction when it reads a
+column the plan replaces on its table (`LogicalPlan::tied_indexes`: #55's index on the generated
+column). Tying it by position instead (its span overlapping any window) caught indexes
+redefined beside unrelated windows, since a drop sorts early and a build late. Any other index
+dropped and built again opens no window, and `DependencyOrder` orders its drop and build like
+an index not put back (below), so it is never positioned inside another window: a plain `DROP INDEX` takes `ACCESS EXCLUSIVE`, held through the build until
 commit, which is worse than an index missing until the next apply if its build fails. A table
 rebuilt or an enum recreated is one operation that nothing runs in the middle of, so it opens
 none either. (Build-and-swap for a redefined index, building under a temporary name and
@@ -202,8 +205,9 @@ dropped foreign key goes before the index it relies on, not every index on its t
   that table is already locked `ACCESS EXCLUSIVE` by the column replace or the change that opened
   the window.
 - Tests (lowering): `indexes_stay_in_the_transaction_while_something_is_away`, and indexes that
-  stay concurrent beside a foreign key change, a view change, an enum recreated, and on their
-  own when redefined. Live: `failed_column_replace_keeps_its_index_and_view` (the new
+  stay concurrent beside a foreign key change, a view change, an enum recreated, on their own
+  when redefined, and when redefined beside another window (a view, a column replace or a foreign
+  key elsewhere). Live: `failed_column_replace_keeps_its_index_and_view` (the new
   expression fails for a row; the index and the view are still there).
 
 ## 4. An apply lock on every engine

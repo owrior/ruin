@@ -7,22 +7,22 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (rich_indexes))"
 #1 + add column users.prefs
       prefs native("jsonb")
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#2 + create index users_name_idx on users (name desc)  (after #1, #0)
+#2 + create index users_created_brin on users (created_at) using brin  (after #1)
       concurrently, without blocking writes
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
-#3 + create index users_created_brin on users (created_at) using brin  (after #1)
+#3 + create index users_created_nulls_first on users (created_at nulls first)  (after #1)
       concurrently, without blocking writes
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
-#4 + create index users_created_nulls_first on users (created_at nulls first)  (after #1)
+#4 + create index users_email_hash on users (email) using hash  (after #1)
       concurrently, without blocking writes
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
-#5 + create index users_email_hash on users (email) using hash  (after #1)
+#5 + create unique index users_email_lower_uq on users ((lower(email)))  (after #1)
       concurrently, without blocking writes
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
-#6 + create unique index users_email_lower_uq on users ((lower(email)))  (after #1)
+#6 + create index users_live_email_idx on users (email) include (name) where deleted_at IS NULL  (after #1)
       concurrently, without blocking writes
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
-#7 + create index users_live_email_idx on users (email) include (name) where deleted_at IS NULL  (after #1)
+#7 + create index users_name_idx on users (name desc)  (after #1, #0)
       concurrently, without blocking writes
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
 #8 + create index users_name_pattern on users (name collate C text_pattern_ops)  (after #1)
@@ -36,19 +36,19 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (rich_indexes))"
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
 
 Linked steps:
-  replace index users_name_idx on users (#0, #2)
+  replace index users_name_idx on users (#0, #7)
       its definition changed: an index can't be altered, so it is dropped and created again
-  create index users_name_idx on users (name desc) (#2)
+  create index users_created_brin on users (created_at) using brin (#2)
       built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
-  create index users_created_brin on users (created_at) using brin (#3)
+  create index users_created_nulls_first on users (created_at nulls first) (#3)
       built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
-  create index users_created_nulls_first on users (created_at nulls first) (#4)
+  create index users_email_hash on users (email) using hash (#4)
       built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
-  create index users_email_hash on users (email) using hash (#5)
+  create unique index users_email_lower_uq on users ((lower(email))) (#5)
       built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
-  create unique index users_email_lower_uq on users ((lower(email))) (#6)
+  create index users_live_email_idx on users (email) include (name) where deleted_at IS NULL (#6)
       built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
-  create index users_live_email_idx on users (email) include (name) where deleted_at IS NULL (#7)
+  create index users_name_idx on users (name desc) (#7)
       built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
   create index users_name_pattern on users (name collate C text_pattern_ops) (#8)
       built CONCURRENTLY, outside a transaction; an INVALID index of the same name left by a failed build is dropped first
@@ -68,39 +68,39 @@ ALTER TABLE "users" ADD COLUMN "prefs" jsonb;
 
 -- #2
 -- (runs outside transaction)
-DROP INDEX CONCURRENTLY IF EXISTS "users_name_idx";
--- (runs outside transaction)
-CREATE INDEX CONCURRENTLY "users_name_idx" ON "users" ("name" DESC);
-
--- #3
--- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "users_created_brin";
 -- (runs outside transaction)
 CREATE INDEX CONCURRENTLY "users_created_brin" ON "users" USING brin ("created_at");
 
--- #4
+-- #3
 -- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "users_created_nulls_first";
 -- (runs outside transaction)
 CREATE INDEX CONCURRENTLY "users_created_nulls_first" ON "users" ("created_at" NULLS FIRST);
 
--- #5
+-- #4
 -- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "users_email_hash";
 -- (runs outside transaction)
 CREATE INDEX CONCURRENTLY "users_email_hash" ON "users" USING hash ("email");
 
--- #6
+-- #5
 -- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "users_email_lower_uq";
 -- (runs outside transaction)
 CREATE UNIQUE INDEX CONCURRENTLY "users_email_lower_uq" ON "users" ((lower(email)));
 
--- #7
+-- #6
 -- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "users_live_email_idx";
 -- (runs outside transaction)
 CREATE INDEX CONCURRENTLY "users_live_email_idx" ON "users" ("email") INCLUDE ("name") WHERE deleted_at IS NULL;
+
+-- #7
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY IF EXISTS "users_name_idx";
+-- (runs outside transaction)
+CREATE INDEX CONCURRENTLY "users_name_idx" ON "users" ("name" DESC);
 
 -- #8
 -- (runs outside transaction)

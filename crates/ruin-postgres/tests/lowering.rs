@@ -434,3 +434,61 @@ fn an_index_beside_an_enum_recreated_stays_concurrent() {
     );
     assert!(s.contains("status__ruin") || s.contains("DROP TYPE"), "no enum recreated:\n{s}");
 }
+
+/// An index redefined beside an unrelated window (#60 review, cases E-G): its drop and build stay
+/// concurrent, ordered outside the window, so no lock is held across the build.
+#[test]
+fn an_index_redefined_beside_another_window_stays_concurrent() {
+    let users = |columns: &str| {
+        format!(
+            "table \"users\" {{\n  column \"id\" {{ type = int }}\n  column \"name\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{}\n}}\n",
+            index("users_name_idx", columns)
+        )
+    };
+    let both = |from: String, to: String| {
+        concurrent(&from, &to, "DROP INDEX CONCURRENTLY \"users_name_idx\"");
+        concurrent(&from, &to, "CREATE INDEX CONCURRENTLY \"users_name_idx\"")
+    };
+    let redefined = |rest: &dyn Fn(bool) -> String| {
+        both(
+            format!("{}{}", users("column.name"), rest(false)),
+            format!("{}{}", users("column.name, column.id"), rest(true)),
+        )
+    };
+
+    // E: a view on another table redefined.
+    let s = redefined(&|to| {
+        let filter = if to { " WHERE id > 0" } else { "" };
+        format!(
+            "table \"a\" {{\n  column \"id\" {{ type = int }}\n  primary_key {{ columns = [column.id] }}\n}}\n\
+             view \"va\" {{\n  sql = \"SELECT id FROM a{filter}\"\n}}\n"
+        )
+    });
+    assert!(s.find("CREATE VIEW \"va\"").unwrap() < s.find("CREATE INDEX CONCURRENTLY").unwrap(), "{s}");
+
+    // F: a generated column on another table replaced.
+    redefined(&|to| {
+        let expr = if to { "price * 3" } else { "price * 2" };
+        format!(
+            "table \"a\" {{\n  column \"id\" {{ type = int }}\n  column \"price\" {{ type = int }}\n  \
+             column \"doubled\" {{\n    type      = int\n    generated = sql(\"{expr}\")\n  }}\n  \
+             primary_key {{ columns = [column.id] }}\n  index \"a_doubled_idx\" {{\n    columns = [column.doubled]\n  }}\n}}\n"
+        )
+    });
+
+    // G: a foreign key referencing users redefined.
+    let s = redefined(&|to| {
+        let on_delete = if to { "restrict" } else { "cascade" };
+        format!(
+            "table \"orders\" {{\n  column \"id\" {{ type = int }}\n  column \"user_id\" {{ type = int }}\n  \
+             primary_key {{ columns = [column.id] }}\n  foreign_key \"orders_user_fk\" {{\n    columns    = [column.user_id]\n    \
+             references = [table.users.column.id]\n    on_delete  = {on_delete}\n  }}\n}}\n"
+        )
+    });
+    let drop_fk = s.find("DROP CONSTRAINT \"orders_user_fk\"").expect(&s);
+    let add_fk = s.find("ADD CONSTRAINT \"orders_user_fk\"").expect(&s);
+    let drop_idx = s.find("DROP INDEX CONCURRENTLY \"users_name_idx\"").unwrap();
+    let build = s.find("CREATE INDEX CONCURRENTLY \"users_name_idx\"").unwrap();
+    assert!(!(drop_fk < drop_idx && drop_idx < add_fk) && !(drop_fk < build && build < add_fk), "{s}");
+}

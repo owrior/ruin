@@ -933,7 +933,11 @@ impl OptimizerRule for DependencyOrder {
         }
 
         // Kahn's algorithm with a (phase, original index) priority queue.
-        let put_back = LogicalPlan::put_back(&ops);
+        // Index pairs not tied to a replaced column order like ops that aren't put back.
+        let refs: Vec<&LogicalOp> = ops.iter().collect();
+        let tied = LogicalPlan::tied_indexes(&refs);
+        let put_back: Vec<_> =
+            LogicalPlan::put_back(&ops).into_iter().filter(|k| k.0 != "index" || tied.contains(k)).collect();
         let phases: Vec<u8> = ops.iter().map(|op| phase(op, &put_back)).collect();
         let mut remaining: Vec<usize> = before.iter().map(BTreeSet::len).collect();
         let mut ready: BTreeSet<(u8, usize)> =
@@ -1005,7 +1009,9 @@ fn phase(op: &LogicalOp, put_back: &[(&'static str, &str, String)]) -> u8 {
         }
         // Indexes dropped and built concurrently, outside the transaction, where they commit
         // nothing taken away for a while (see `LogicalPlan::keep_transactions_whole`): drops not
-        // put back before anything else, new builds after everything is back.
+        // put back before anything else, new builds after everything is back. An index dropped
+        // and built again counts as neither unless it reads a replaced column
+        // (`LogicalPlan::tied_indexes`), so it is never positioned inside another window.
         LogicalOp::DropIndex { concurrently: true, .. } if !returns(op) => 1,
         // After the views come back (7), before the backfills (8): an index replacing one
         // dropped under another name isn't missing through a long backfill.
