@@ -28,18 +28,21 @@ pub struct FinishInputs {
     /// Columns the feature moves to another table, as `(table, column)`: finishing deletes their
     /// old declarations (and the constraints on them), as for a column a `replaces` replaced.
     pub moved_out: BTreeSet<(String, String)>,
+    /// Views whose derived SQL (in `view_sql`) has casts, spelled as the engine given spells them.
+    pub cast_views: BTreeSet<String>,
 }
 
 /// How `feature finish` spells a derived view's casts: the engine's
 /// (`Dialect::view_cast_type`), so the SQL it writes is the SQL the database has.
 pub type CastType<'a> = &'a dyn Fn(&ruin_core::types::LogicalType) -> Option<String>;
 
-/// [`FinishInputs`] for `feature`, from the schema files loaded with it at contract. A view the
-/// feature derives with a cast needs `cast_type` (the engine's spelling): an error without it.
+/// [`FinishInputs`] for `feature`, from the schema files loaded with it at contract. Derived
+/// views are written with their casts as `cast_type` spells them (`|_| None`: uncast, which
+/// every engine accepts); [`FinishInputs::cast_views`] lists the views that had casts.
 pub fn finish_inputs(
     at_contract: &Loaded,
     feature: &str,
-    cast_type: Option<CastType>,
+    cast_type: CastType,
 ) -> std::result::Result<FinishInputs, String> {
     use ruin_core::lifecycle::Element;
     let schema = &at_contract.schema;
@@ -49,18 +52,10 @@ pub fn finish_inputs(
             // A view `until` the feature is absent at contract: finishing deletes it instead.
             Element::View { view } => {
                 if let Some(v) = schema.views.get(view) {
-                    let sql = match cast_type {
-                        Some(cast_type) => ruin_core::views::rendered_sql(v, cast_type)?,
-                        None if v.casts.is_empty() => v.sql.clone(),
-                        None => {
-                            return Err(format!(
-                                "view {view}: finishing writes its derived SQL, whose casts depend on the \
-                                 engine, and the environments don't say which engine (set `dialect` on them in \
-                                 ruin.toml)"
-                            ));
-                        }
-                    };
-                    inputs.view_sql.insert(view.clone(), sql);
+                    if !v.casts.is_empty() {
+                        inputs.cast_views.insert(view.clone());
+                    }
+                    inputs.view_sql.insert(view.clone(), ruin_core::views::rendered_sql(v, cast_type)?);
                 }
             }
             Element::Column { table, column }
@@ -624,7 +619,7 @@ step "other" {
 }
 "#;
         let loaded = crate::parse_str_with(src, &[("owners".into(), "contract".into())].into()).unwrap();
-        let inputs = finish_inputs(&loaded, "owners", None).unwrap();
+        let inputs = finish_inputs(&loaded, "owners", &|_| None).unwrap();
         assert_eq!(inputs.steps, BTreeSet::from(["fill".to_string()]));
         let (out, report) = finish_feature(src, "owners", &inputs).unwrap();
         assert_eq!(report.removed_steps, ["fill"]);

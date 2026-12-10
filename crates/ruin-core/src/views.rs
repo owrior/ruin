@@ -238,27 +238,55 @@ pub fn wildcard_tables(sql: &str) -> BTreeSet<String> {
 /// Tables whose every column a view outputs: read with `*` or `t.*` in its output list (also
 /// through derived tables and CTEs the `*` covers), or `TABLE t` (lowercased). Unlike
 /// [`wildcard_tables`], a `*` inside a subquery of `WHERE` (`EXISTS (SELECT * ...)`) doesn't
-/// count: only what decides the view's output columns does.
-pub fn output_wildcard_tables(sql: &str) -> BTreeSet<String> {
+/// count: only what decides the view's output columns does. `None` where the SQL doesn't parse.
+pub fn output_wildcard_tables(sql: &str) -> Option<BTreeSet<String>> {
     let dialects: [&dyn ParserDialect; 4] =
         [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}, &MySqlDialect {}];
-    let Some(statements) = dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok()) else {
-        // `TABLE t` (all of `t`'s columns), which the parser takes only inside a query.
-        let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
-        return match words.as_slice() {
-            [kw, table] if kw.eq_ignore_ascii_case("table") => {
-                BTreeSet::from([table.trim_matches(['"', '`']).to_lowercase()])
-            }
-            _ => BTreeSet::new(),
-        };
-    };
+    let statements = dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok())?;
     let mut out = BTreeSet::new();
     for statement in &statements {
         if let sqlparser::ast::Statement::Query(query) = statement {
             query_wildcards(query, &BTreeMap::new(), &mut out, 0);
         }
     }
-    out
+    Some(out)
+}
+
+/// The tables and views `sql` reads by an unqualified name, lowercased: not CTEs it defines, nor
+/// names qualified with a schema (another schema's, which ruin doesn't manage). `None` where it
+/// doesn't parse.
+pub fn unqualified_relations(sql: &str) -> Option<BTreeSet<String>> {
+    let dialects: [&dyn ParserDialect; 4] =
+        [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}, &MySqlDialect {}];
+    let statements = dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok())?;
+    let mut names = BTreeSet::new();
+    let _ = visit_relations(&statements, |relation: &ObjectName| {
+        if let [part] = relation.0.as_slice()
+            && let Some(ident) = part.as_ident()
+        {
+            names.insert(ident.value.to_lowercase());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    struct Ctes(BTreeSet<String>);
+    impl Visitor for Ctes {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            for cte in query.with.iter().flat_map(|w| &w.cte_tables) {
+                self.0.insert(cte.alias.name.value.to_lowercase());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut ctes = Ctes(BTreeSet::new());
+    let _ = Visit::visit(&statements, &mut ctes);
+    Some(names.difference(&ctes.0).cloned().collect())
+}
+
+/// Whether `sql` has `name` as a word (any case, quoted or not, maybe schema-qualified): for
+/// SQL the parser doesn't take, where a conservative answer is wanted.
+pub fn names_word(sql: &str, name: &str) -> bool {
+    sql.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w.eq_ignore_ascii_case(name))
 }
 
 fn query_wildcards<'q>(
@@ -862,8 +890,13 @@ fn free_qualifier(expr: &str, qualifier: &str, row_table: &str) -> Option<String
         return Some(expr.to_string());
     }
     let mut parsed = parse_expr(expr)?;
-    let mut rename =
-        Rename { qualifier, fresh: format!("_ruin_{}", qualifier.to_lowercase()), changed: false };
+    // A name the expression doesn't use anywhere.
+    let base = format!("_ruin_{}", qualifier.to_lowercase());
+    let fresh = std::iter::once(base.clone())
+        .chain((1..).map(|n| format!("{base}_{n}")))
+        .find(|name| !names_word(expr, name))
+        .expect("an unused name");
+    let mut rename = Rename { qualifier, fresh, changed: false };
     let _ = VisitMut::visit(&mut parsed, &mut rename);
     Some(if rename.changed { parsed.to_string() } else { expr.to_string() })
 }

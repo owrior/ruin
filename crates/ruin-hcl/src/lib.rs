@@ -52,7 +52,7 @@ use hcl::eval::{Context, Evaluate};
 use hcl::{Block, BlockLabel, Body, Expression, TraversalOperator};
 use ruin_core::ignore::{Ignore, ObjectKind};
 use ruin_core::lifecycle::{
-    Backfill, BackfillSource, Binding, Element, Pair, PairSync, Requires, Stage, Stages,
+    Backfill, BackfillSource, Binding, Element, Pair, PairSync, Requires, Stage, Stages, StarView,
 };
 use ruin_core::schema::{
     Check, Column, Enum, ForeignKey, Generated, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder,
@@ -116,6 +116,9 @@ pub struct Loaded {
     pub carried: Vec<CarriedConstraint>,
     /// Columns moving from one table to another (a table split or merge), at every stage.
     pub moves: Vec<ColumnMove>,
+    /// Views reading with `*` a table whose columns lifecycle features change: planning refuses
+    /// to move those features out of off (`ruin_core::lifecycle::refuse_star_views`).
+    pub star_views: Vec<StarView>,
     /// Every old/new pair of each lifecycle feature, at every stage, with how it is synced: what
     /// decides which rollbacks are safe (see `ruin_core::lifecycle::transitions`).
     pub pairs: Vec<Pair>,
@@ -269,6 +272,7 @@ fn resolve(
         declared_types: BTreeMap::new(),
         changed_tables: BTreeMap::new(),
         final_columns: BTreeMap::new(),
+        star_views: Vec::new(),
     };
     let mut data_sets = Vec::new();
     let mut grant_blocks = Vec::new();
@@ -323,6 +327,7 @@ fn resolve(
     parser.settle_pairs();
 
     Ok(Loaded {
+        star_views: parser.star_views,
         schema: parser.schema,
         features: features.values.clone(),
         feature_decls: features.decls.clone(),
@@ -456,6 +461,7 @@ struct Parser<'a> {
     /// Each present table's columns in their final shape (after every feature's contract), in
     /// declaration order: the column list a `*` view is told to write instead.
     final_columns: BTreeMap<String, Vec<String>>,
+    star_views: Vec<StarView>,
 }
 
 /// What stands in for a column a view reads while it is absent (see [`Parser::switch_views`]).
@@ -1679,36 +1685,43 @@ impl Parser<'_> {
         use ruin_core::views::{ColumnSwap, StandIn, swap_columns};
 
         // `*` reads whichever columns exist, so a view's output columns would change between
-        // stages instead of being switched. An error, except where every feature changing the
-        // table has already left off (begun before this was refused): a warning then.
+        // stages instead of being switched. A warning here; planning refuses to move a feature
+        // out of off over it (`lifecycle::refuse_star_views`).
         let mut star_warnings = Vec::new();
         for view in self.schema.views.values() {
-            let starred = ruin_core::views::output_wildcard_tables(&view.sql);
+            let starred = match ruin_core::views::output_wildcard_tables(&view.sql) {
+                Some(starred) => starred,
+                // SQL the parser doesn't take (`TABLE ONLY t`, ...): any changed table it names.
+                None => self
+                    .changed_tables
+                    .keys()
+                    .filter(|t| ruin_core::views::names_word(&view.sql, t))
+                    .map(|t| t.to_lowercase())
+                    .collect(),
+            };
             for (table, features) in &self.changed_tables {
                 if !starred.contains(&table.to_lowercase()) {
                     continue;
                 }
-                let columns = self.final_columns.get(table).cloned().unwrap_or_default();
-                let names = features.iter().cloned().collect::<Vec<_>>().join(", ");
-                let problem = format!(
-                    "view {}: selects * from {table}, whose columns lifecycle feature {names} changes, so the \
-                     view's output columns would change from stage to stage. List the columns instead, as they \
-                     are once every feature has finished (ruin derives the view at the stages before):\n  {}",
-                    view.name,
-                    columns.join(", ")
-                );
-                let begun = features.iter().all(|f| self.features.stage(f).is_some_and(|s| s > Stage::Off));
-                if !begun {
-                    return Err(invalid(problem));
-                }
-                star_warnings.push(problem);
+                let star = StarView {
+                    view: view.name.clone(),
+                    table: table.clone(),
+                    features: features.iter().cloned().collect(),
+                    columns: self.final_columns.get(table).cloned().unwrap_or_default(),
+                };
+                star_warnings.push(format!(
+                    "{}\n(ruin refuses to move {} out of off while the view does)",
+                    star.problem(),
+                    star.features.join(", ")
+                ));
+                self.star_views.push(star);
             }
         }
         self.warnings.extend(star_warnings);
 
         // A view reading a table or view absent at this stage (`until`, `from`) would break.
         for view in self.schema.views.values() {
-            for read in ruin_core::views::referenced_relations(&view.sql) {
+            for read in ruin_core::views::unqualified_relations(&view.sql).unwrap_or_default() {
                 let present = self
                     .schema
                     .tables
@@ -1747,16 +1760,14 @@ impl Parser<'_> {
                 _ => None,
             };
             let Some((gone, standin)) = pair else { continue };
-            // A copy into a column of another type is cast back to the type the view reads.
-            let (new, derived) = match (declared(table, gone), declared(table, standin)) {
-                (Some(want), Some(have)) if want != have => (
-                    StandIn::Expr { sql: standin.clone(), ty: want.clone() },
-                    Some((standin.clone(), standin.clone())),
-                ),
-                _ => (StandIn::Column(standin.clone()), None),
-            };
+            // The bare column, never cast, even where its type differs: a cast to the narrower
+            // type could fail (`integer out of range`) or truncate, and the column stays
+            // writable. Where the type differs, Postgres then drops and creates the view on the
+            // switch, rather than replacing it in place.
+            let new = StandIn::Column(standin.clone());
             swaps.push(ColumnSwap { table: table.clone(), old: gone.clone(), new: Some(new) });
-            let source = SwapSource { feature: feature.clone(), derived, final_shape: new_column.clone() };
+            let source =
+                SwapSource { feature: feature.clone(), derived: None, final_shape: new_column.clone() };
             sources.insert((table.clone(), gone.clone()), source);
         }
         for d in &self.derivations {
@@ -4358,6 +4369,27 @@ table "items" {
     }
 
     #[test]
+    fn lookup_aliases_get_a_name_the_expression_doesnt_use() {
+        let src = using_view("SELECT s.id, s.status FROM items s")
+            .replace(
+                "SELECT s.code FROM statuses s WHERE s.id = status_id",
+                "SELECT _ruin_s FROM statuses s WHERE s.id = status_id",
+            )
+            .replace(
+                "  column \"code\" { type = text }",
+                "  column \"code\" { type = text }\n  column \"_ruin_s\" { type = text }",
+            );
+        let off = parse_str_with(&src, &flags(&[("f", "off")])).unwrap();
+        assert!(
+            off.schema.views["v"]
+                .sql
+                .contains("(SELECT _ruin_s FROM statuses _ruin_s_1 WHERE _ruin_s_1.id = s.status_id)"),
+            "{}",
+            off.schema.views["v"].sql
+        );
+    }
+
+    #[test]
     fn read_only_warnings_only_for_derived_output() {
         let at = |src: &str, stage| parse_str_with(src, &flags(&[("f", stage)])).unwrap();
         // Only filtered on: writable, no warning.
@@ -4377,7 +4409,7 @@ table "items" {
     }
 
     #[test]
-    fn copies_of_another_type_are_cast_back() {
+    fn copies_of_another_type_read_the_bare_column() {
         let src = with_view("SELECT id, email_address FROM users").replacen(
             "    type = text",
             "    type = varchar(50)",
@@ -4385,8 +4417,9 @@ table "items" {
         );
         let off = parse_str_with(&src, &flags(&[("email_rename", "off")])).unwrap();
         let view = &off.schema.views["user_emails"];
-        assert_eq!(view.sql, "SELECT id, CAST((users.email) AS ruin_cast_0) AS email_address FROM users");
-        assert_eq!(view.casts[0].ty, LogicalType::Varchar { len: Some(50) });
+        assert_eq!(view.sql, "SELECT id, email AS email_address FROM users");
+        assert!(view.casts.is_empty());
+        assert!(!off.warnings.iter().any(|w| w.contains("read-only")), "{:?}", off.warnings);
     }
 
     #[test]
@@ -4398,6 +4431,11 @@ table "items" {
         parse_str_with(&src, &flags(&[("f", "migrate")])).unwrap();
         let err = parse_str_with(&src, &flags(&[("f", "contract")])).unwrap_err().to_string();
         assert!(err.contains("view b: reads a, which is absent at this stage"), "{err}");
+        // A CTE of that name, or another schema's table: not it.
+        for sql in ["WITH a AS (SELECT id FROM users) SELECT id FROM a", "SELECT id FROM archive.a"] {
+            let src = src.replace("SELECT id FROM a", sql);
+            parse_str_with(&src, &flags(&[("f", "contract")])).unwrap();
+        }
     }
 
     #[test]
@@ -4894,43 +4932,53 @@ table "invites" {
 
     #[test]
     fn views_over_lifecycle_columns_must_be_unambiguous() {
-        // `*` over a table a feature changes is refused, with the columns to list; a warning
-        // once the feature has left off (begun before this was refused).
+        // `*` over a table a feature changes: a warning with the columns to list, at every
+        // stage; planning refuses moving the feature out of off over it
+        // (`lifecycle::refuse_star_views`).
         let star = format!("{REPLACED}\nview \"v\" {{\n  sql = \"SELECT * FROM users\"\n}}\n");
-        let err = parse_str_with(&star, &flags(&[("f", "off")])).unwrap_err().to_string();
-        assert!(
-            err.contains("view v: selects * from users, whose columns lifecycle feature f changes"),
-            "{err}"
-        );
-        assert!(err.ends_with("\n  id, email_address"), "{err}");
-        for stage in ["expand", "contract"] {
+        let starred = |src: &str| -> Vec<ruin_core::lifecycle::StarView> {
+            parse_str_with(src, &flags(&[("f", "off")])).unwrap().star_views
+        };
+        for stage in ["off", "expand", "contract"] {
             let loaded = parse_str_with(&star, &flags(&[("f", stage)])).unwrap();
+            let w =
+                loaded.warnings.iter().find(|w| w.contains("view v: selects * from users")).expect("warned");
             assert!(
-                loaded.warnings.iter().any(|w| w.contains("view v: selects * from users")),
-                "{:?}",
-                loaded.warnings
+                w.contains("lifecycle feature f changes") && w.contains("\n  id, email_address\n"),
+                "{w}"
             );
+            assert_eq!(loaded.star_views.len(), 1);
         }
+        let star_view = &starred(&star)[0];
+        assert_eq!(
+            (star_view.table.as_str(), star_view.features.as_slice()),
+            ("users", &["f".to_string()][..])
+        );
         for sql in [
             "SELECT u.* FROM users u",
             "TABLE users",
+            "/* c */ TABLE users",
+            "TABLE ONLY users",
+            "TABLE public.users",
+            "(TABLE users)",
+            "SELECT * FROM (TABLE users) x",
             "SELECT x.* FROM (SELECT * FROM users) x",
             "WITH c AS (SELECT * FROM users) SELECT * FROM c",
         ] {
             let src = star.replace("SELECT * FROM users", sql);
-            assert!(parse_str_with(&src, &flags(&[("f", "off")])).is_err(), "{sql}");
+            assert_eq!(starred(&src).len(), 1, "{sql}");
         }
-        // Over a table no feature changes, or a `*` that isn't the view's output: fine.
+        // Over a table no feature changes, or a `*` that isn't the view's output: nothing.
         let other = format!(
             "{REPLACED}\ntable \"t\" {{\n  column \"id\" {{ type = int }}\n}}\n\
              view \"v\" {{\n  sql = \"SELECT * FROM t\"\n}}\n"
         );
-        parse_str_with(&other, &flags(&[("f", "off")])).unwrap();
+        assert!(starred(&other).is_empty());
         let exists = star.replace(
             "SELECT * FROM users",
             "SELECT u.id FROM users u WHERE EXISTS (SELECT * FROM users o WHERE o.id = u.id)",
         );
-        parse_str_with(&exists, &flags(&[("f", "off")])).unwrap();
+        assert!(starred(&exists).is_empty());
         // A feature that only tightens a column doesn't change the table's columns.
         let tighten = r#"
 feature "f" { lifecycle = true }
@@ -4948,7 +4996,7 @@ view "v" {
   sql = "SELECT * FROM users"
 }
 "#;
-        parse_str_with(tighten, &flags(&[("f", "off")])).unwrap();
+        assert!(starred(tighten).is_empty());
 
         let joined = format!(
             "{REPLACED}\ntable \"contacts\" {{\n  column \"id\" {{ type = int }}\n  column \"email\" {{ type = text }}\n}}\n\

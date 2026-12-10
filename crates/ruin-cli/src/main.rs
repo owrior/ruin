@@ -1327,6 +1327,7 @@ fn plan_options(
         empty,
         overrides,
     )?;
+    lifecycle::refuse_star_views(&recorded, &desired.stages, &desired.star_views)?;
     let backfills = lifecycle::due_backfills(&transitions, &desired.backfills).into_iter().cloned().collect();
     let verifications = lifecycle::due_verifications(&transitions, &desired.schema, &desired.bindings);
     for warning in lifecycle::stale_copy_defaults(current, &desired.schema, &desired.backfills) {
@@ -3424,26 +3425,37 @@ fn set_features(cli: &Cli, moves: &[(&str, Option<&str>)], local: bool, flags: &
     }
 }
 
-/// The engine the project's environments use, where they all agree and say (`--url`, else each
-/// environment's `dialect` or URL scheme; a URL that is all `${VAR}` says nothing): for SQL
-/// written into the schema files that depends on the engine. `None` where they don't.
-fn project_engine(cli: &Cli, config: &Config) -> Result<Option<Box<dyn ruin_core::Dialect>>> {
-    if let Some(url) = &cli.url {
-        return Ok(Some(registry::dialect_for_url(url)?));
-    }
-    let mut engines: Vec<Box<dyn ruin_core::Dialect>> = Vec::new();
-    for env in config.env.values() {
+/// The engines the project's environments use (each one's `dialect`, else its URL's scheme;
+/// `None` for one whose URL is all `${VAR}`), for SQL written into the schema files that
+/// depends on the engine. With `--url`, its engine, which every environment that says one must
+/// match.
+fn project_engines(cli: &Cli, config: &Config) -> Result<Vec<Option<Box<dyn ruin_core::Dialect>>>> {
+    let mut engines = Vec::new();
+    for (name, env) in &config.env {
         let engine = match (&env.dialect, env.url.starts_with("${")) {
-            (Some(spec), _) => registry::dialect(spec)?,
-            (None, false) => registry::dialect_for_url(&env.url)?,
-            (None, true) => return Ok(None),
+            (Some(spec), _) => Some(registry::dialect(spec)?),
+            (None, false) => Some(registry::dialect_for_url(&env.url)?),
+            (None, true) => None,
         };
-        if engines.iter().any(|e| e.name() != engine.name()) {
-            return Ok(None);
+        if let (Some(url), Some(engine)) = (&cli.url, &engine) {
+            let given = registry::dialect_for_url(url)?;
+            if given.name() != engine.name() {
+                bail!(
+                    "--url is a {} url, but environment {name} is {}: the schema files serve both, so finish \
+                     without --url",
+                    given.name(),
+                    engine.name()
+                );
+            }
         }
         engines.push(engine);
     }
-    Ok(engines.into_iter().next())
+    if engines.is_empty()
+        && let Some(url) = &cli.url
+    {
+        engines.push(Some(registry::dialect_for_url(url)?));
+    }
+    Ok(engines)
 }
 
 fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool) -> Result<()> {
@@ -3487,12 +3499,39 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     let mut overrides = cli.feature_overrides()?;
     overrides.insert(name.to_string(), Stage::Contract.to_string());
     let at_contract = ruin_hcl::load(&cli.schema_path()?, &overrides)?;
-    // Derived views are written with the casts the engine has them with.
-    let engine = project_engine(cli, &config)?;
-    let cast_type = engine.as_ref().map(|d| move |ty: &ruin_core::types::LogicalType| d.view_cast_type(ty));
-    let inputs =
-        ruin_hcl::finish_inputs(&at_contract, name, cast_type.as_ref().map(|f| f as ruin_hcl::CastType))
-            .map_err(anyhow::Error::msg)?;
+    // Derived views are written with the casts their engine has them with, where every
+    // environment says the same engine. Otherwise uncast, which every engine accepts: an engine
+    // that casts then replaces the view on its next apply.
+    let engines = project_engines(cli, &config)?;
+    let one = match engines.as_slice() {
+        [Some(first), rest @ ..]
+            if rest.iter().all(|e| e.as_ref().is_some_and(|e| e.name() == first.name())) =>
+        {
+            Some(first)
+        }
+        _ => None,
+    };
+    let inputs = match one {
+        Some(d) => ruin_hcl::finish_inputs(&at_contract, name, &|ty| d.view_cast_type(ty)),
+        None => ruin_hcl::finish_inputs(&at_contract, name, &|_| None),
+    }
+    .map_err(anyhow::Error::msg)?;
+    if one.is_none() && !inputs.cast_views.is_empty() {
+        let mut named: Vec<&str> = engines.iter().flatten().map(|e| e.name()).collect();
+        named.sort_unstable();
+        named.dedup();
+        let why = if engines.iter().any(Option::is_none) {
+            "not every environment says its engine (set `dialect` on it in ruin.toml)".to_string()
+        } else {
+            format!("the environments use different engines ({})", named.join(", "))
+        };
+        println!(
+            "Warning: {} written without casts, since {why}; on an engine that casts derived views \
+             (postgres), the next apply drops and creates {}.\n",
+            inputs.cast_views.iter().map(|v| format!("view {v}")).collect::<Vec<_>>().join(", "),
+            if inputs.cast_views.len() == 1 { "it" } else { "them" }
+        );
+    }
 
     let mut edits: Vec<(PathBuf, String, String)> = Vec::new();
     let mut removed = 0;

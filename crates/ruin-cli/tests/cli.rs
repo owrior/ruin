@@ -2743,3 +2743,80 @@ view "old_v" {
     let out = ok(&dir, &["plan"]);
     assert!(out.contains("No changes"), "{out}\n{finished}");
 }
+
+/// A `*` view over a table a feature changes warns at every command, and stops the feature
+/// leaving off as the database records it; a feature already past off goes on, and back (#65).
+#[test]
+fn star_views_stop_features_leaving_off() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "email_address" {
+    type = text
+    replaces {
+      column  = column.email
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let star = format!("{schema}view \"v\" {{\n  sql = \"SELECT * FROM users\"\n}}\n");
+    let dir = project("star-gate", &sqlite_toml("off"), &star);
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("Warning: view v: selects * from users"), "{out}");
+    let out = ok(&dir, &["validate"]);
+    assert!(out.contains("Warning: view v: selects * from users"), "{out}");
+    let refused = ruin(&dir, &["-F", "f=expand", "plan"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("view v: selects * from users"));
+
+    // Begun without the view: it only warns, forward and back.
+    let dir = project("star-begun", &sqlite_toml("off"), schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    std::fs::write(dir.join("schema/s.hcl"), &star).unwrap();
+    ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    ok(&dir, &["feature", "set", "f", "off", "--auto-approve", "--allow-destructive=f"]);
+}
+
+/// Environments on different engines: `feature finish` writes derived views uncast (which every
+/// engine accepts) and says where the next apply replaces them; `--url` naming another engine
+/// than the environments is refused (#65 review).
+#[test]
+fn finish_with_mixed_engines_writes_uncast_views() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+      reverse = sql("pct / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "old_v" {
+  sql = "SELECT id, ratio FROM items"
+}
+"#;
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n[env.dev.features]\nf = \"contract\"\n\
+                [env.prod]\nurl = \"postgres://u:p@127.0.0.1:1/x\"\nschema = \"schema\"\n[env.prod.features]\nf = \"contract\"\n";
+    let dir = project("finish-mixed", toml, schema);
+    let refused = ruin(&dir, &["--url", "postgres://u:p@127.0.0.1:1/x", "feature", "finish", "f", "--yes"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("but environment dev is sqlite"));
+    let out = ok(&dir, &["feature", "finish", "f", "--yes"]);
+    assert!(
+        out.contains("view old_v written without casts, since the environments use different engines (postgres, sqlite)"),
+        "{out}"
+    );
+    let finished = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    assert!(finished.contains("SELECT id, (items.pct / 100.0) AS ratio FROM items"), "{finished}");
+}

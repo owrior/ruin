@@ -607,6 +607,7 @@ pub fn plan_stage_forced(
         current.tables.is_empty(),
         force,
     )?;
+    lifecycle::refuse_star_views(&recorded, &loaded.stages, &loaded.star_views)?;
     let options = PlanOptions {
         backfills: lifecycle::due_backfills(&transitions, &loaded.backfills).into_iter().cloned().collect(),
         verifications: lifecycle::due_verifications(&transitions, &loaded.schema, &loaded.bindings),
@@ -2848,6 +2849,65 @@ pub fn older_trivial_aliases_plan_nothing(db: &mut dyn Database) {
     assert!(plan.is_empty(), "{}", plan.logical.explain());
 }
 
+/// A plain copy into a column of another type (`int` -> `bigint`), with a final-shape and an
+/// old-form view: a database a ruin before #65 derived (the bare column, as `amount AS
+/// amount_big` / `amount_big AS amount`) plans no changes at off and at contract: plain copies
+/// are never cast, so a wider value can't break the view or be truncated.
+pub fn older_typed_copies_plan_nothing(db: &mut dyn Database) {
+    let tables = r#"
+feature "f" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "amount" {
+    type  = int
+    until = f
+  }
+  column "amount_big" {
+    type = bigint
+    replaces {
+      column  = column.amount
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let views = |final_v: &str, old_v: &str| {
+        format!(
+            "{tables}view \"final_v\" {{\n  sql = \"{final_v}\"\n}}\nview \"old_v\" {{\n  sql = \"{old_v}\"\n}}\n"
+        )
+    };
+    let schema = views("SELECT id, amount_big FROM t", "SELECT id, amount FROM t");
+    // At off, as derived before.
+    apply_stage(
+        db,
+        &views("SELECT id, amount AS amount_big FROM t", "SELECT id, amount FROM t"),
+        "f",
+        Stage::Off,
+    )
+    .unwrap();
+    let (plan, _) = apply_stage(db, &schema, "f", Stage::Off).unwrap();
+    assert!(plan.is_empty(), "at off:\n{}", plan.logical.explain());
+    db.execute_script("INSERT INTO t (id, amount) VALUES (1, 7)").unwrap();
+    apply_stage(db, &schema, "f", Stage::Expand).unwrap();
+    apply_stage(db, &schema, "f", Stage::Migrate).unwrap();
+    apply_stage(
+        db,
+        &views("SELECT id, amount_big FROM t", "SELECT id, amount_big AS amount FROM t"),
+        "f",
+        Stage::Contract,
+    )
+    .unwrap();
+    let (plan, _) = apply_stage(db, &schema, "f", Stage::Contract).unwrap();
+    assert!(plan.is_empty(), "at contract:\n{}", plan.logical.explain());
+    // A value only the new type holds reads through the old-form view.
+    db.execute_script("INSERT INTO t (id, amount_big) VALUES (2, 3000000000)").unwrap();
+    assert_eq!(
+        db.query_scalar("SELECT amount FROM old_v WHERE id = 2").unwrap().as_deref(),
+        Some("3000000000")
+    );
+}
+
 /// `ruin feature finish` on `schema` (at contract in `db`), as the engine in use spells derived
 /// casts; the finished files must plan no changes. Returns them.
 pub fn finish_plans_nothing(db: &mut dyn Database, schema: &str, feature: &str) -> String {
@@ -2855,7 +2915,7 @@ pub fn finish_plans_nothing(db: &mut dyn Database, schema: &str, feature: &str) 
     let at_contract = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
     let dialect = db.dialect();
     let cast_type = |ty: &ruin_core::types::LogicalType| dialect.view_cast_type(ty);
-    let inputs = ruin_hcl::finish_inputs(&at_contract, feature, Some(&cast_type)).unwrap();
+    let inputs = ruin_hcl::finish_inputs(&at_contract, feature, &cast_type).unwrap();
     let (out, _) = ruin_hcl::finish_feature(schema, feature, &inputs).unwrap();
     let desired = load_str(&out);
     let plan = ruin_core::plan(
@@ -5612,6 +5672,13 @@ macro_rules! fixture_tests {
         fn older_trivial_aliases_plan_nothing() {
             let mut db = $db;
             $crate::older_trivial_aliases_plan_nothing(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn older_typed_copies_plan_nothing() {
+            let mut db = $db;
+            $crate::older_typed_copies_plan_nothing(&mut *db);
         }
 
         #[test]

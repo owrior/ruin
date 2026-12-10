@@ -834,7 +834,7 @@ impl Sim<'_> {
         let at_contract = self.load_at(&m.src, &self.stages_at(Stage::Contract), &m.change);
         let dialect = self.db.dialect();
         let cast_type = |ty: &LogicalType| dialect.view_cast_type(ty);
-        let inputs = ruin_hcl::finish_inputs(&at_contract, feature, Some(&cast_type))
+        let inputs = ruin_hcl::finish_inputs(&at_contract, feature, &cast_type)
             .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nfinish: {e}\n{}", m.src)));
         let (out, _) = ruin_hcl::finish_feature(&m.src, feature, &inputs)
             .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nfinish: {e}\n{}", m.src)));

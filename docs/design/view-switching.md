@@ -501,8 +501,10 @@ reader-during-switch test like the one in [Verification](#verification).
   read the bare expression, in parentheses, since MySQL's `CAST` takes only a few target types.
   (Whether MySQL and SQLite should cast too, so values keep their form across a switch, is open
   with the owner.) `feature finish` writes an old-form view's derived SQL as the project's engine
-  spells it (the environments' `dialect` or URL), so the finished files plan no changes; it
-  refuses where the environments don't say one engine and a derived view needs a cast.
+  spells it (each environment's `dialect`, else its URL), so the finished files plan no changes.
+  Where the environments use different engines, or don't all say one, it writes the SQL uncast
+  (which every engine accepts) and warns that an engine that casts (Postgres) drops and creates
+  the view on its next apply. A `--url` of another engine than the environments' is refused.
 - **`COLLATE`**: on Postgres every cast of a string type says the collation of the column it
   stands in for (as introspected, `Schema::collations`; a column not made yet has its type's
   default, `"default"`), since a cast keeps its input's collation, which the row's columns or a
@@ -513,13 +515,17 @@ reader-during-switch test like the one in [Verification](#verification).
   filled with an expression (`replaces { using }`, `from { backfill = sql() }`) while the column
   is absent and the expression's columns are present; an old-form view reads `CAST((reverse) AS
   <old type>)` for a `replaces` with `reverse` from contract. An expression that is just a
-  column of the same type reads as that column (no cast, still writable). A plain copy between
-  columns of different declared types is cast back to the type the view reads. Without
+  column of the same type reads as that column (no cast, still writable). A plain copy reads the
+  bare other column, never cast, even where the declared types differ (as before #65): a cast to
+  the narrower type could fail (`integer out of range` for an `int` view of a `bigint`) or
+  truncate (`varchar(50)`), and the column stays writable. Postgres then drops and creates the
+  view on the switch, where the types differ. Without
   `reverse` the error names the final shape and `reverse` as the fixes (`before` comes in phase
   2).
 - **Lookup aliases.** A stand-in's row references are qualified with the name the view reads the
   table by; a lookup in the expression that reads its own table by that same name is renamed
-  (`_ruin_s`) first, so it doesn't capture them.
+  first, to a name the expression doesn't use (`_ruin_s`, `_ruin_s_1`, ...), so it doesn't
+  capture them.
 - **`x AS x`.** A final-shape view that aliases the new column back to the old name (`SELECT
   email_address AS email`) reads plain `email` before expand: the view the database has before
   the feature, so declaring the feature at off plans nothing. Views are compared with `x AS x`
@@ -530,14 +536,17 @@ reader-during-switch test like the one in [Verification](#verification).
   collation.
 - **`SELECT *`** counts what decides the view's output: `*` and `t.*` in its select list,
   through the derived tables and CTEs they cover, and `TABLE t`; not a `*` inside `EXISTS
-  (...)`. Only features that add or remove the table's columns count (not `tighten`). Where
-  every such feature has already left off, it stays a warning, so environments mid-feature when
-  upgrading aren't stopped.
+  (...)`. SQL the parser doesn't take (`TABLE ONLY t`) counts as `*` over each changed table it
+  names. Only features that add or remove the table's columns count (not `tighten`). Loading
+  only warns (so does `validate`), at every stage; planning refuses to move such a feature out
+  of off as the database records it (`lifecycle::refuse_star_views`). A feature already past off
+  goes on, and moving back is always allowed, so environments mid-feature when upgrading aren't
+  stopped.
 - **`validate`** loads and checks the schema at every other stage of each lifecycle feature,
   the others held at the stages the environment sets; contract with what it needs at contract
   (as `contract_reach` does), any stage past off with what the feature `requires`; combinations
-  `requires` still rules out are skipped. Loading refuses a view that reads a table or view the
-  stage leaves out. Views reading another view's columns are checked against that view's output
+  `requires` still rules out are skipped. Loading refuses a view that reads (by an unqualified
+  name, not a CTE's) a table or view the stage leaves out. Views reading another view's columns are checked against that view's output
   columns where they can be told (an explicit list, or `*` over relations whose columns can be
   told), at every stage, as part of the schema check. The read-only warnings of the other
   stages are printed too.
