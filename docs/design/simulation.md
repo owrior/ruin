@@ -114,7 +114,8 @@ sizes (1-3 rows) the lifecycle runs use.
     on that write too) and applies again;
   - re-planning shows no changes and the rows equal the model's, which moves them as the
     stage says: copied into the new column at expand (synced copies have no catch-up at
-    migrate), into a split's existing child rows too, NULLs filled,
+    migrate), into a split's new child table (a split into an existing table must be
+    refused on leaving off, #54), NULLs filled,
     values renamed on entering migrate and contract (back on rollback), dropped columns'
     values gone;
   - the finished files (`finish_feature`) no longer name the feature and plan no changes.

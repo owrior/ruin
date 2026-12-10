@@ -190,6 +190,55 @@ table "t" {
     assert!(stderr(&out).contains("cannot move from off to contract"), "{}", stderr(&out));
 }
 
+/// A split into a table that already exists is refused on leaving off, with no flag to lift it
+/// (#54), and `features --live` says why the database stays behind.
+#[test]
+fn splits_into_existing_tables_are_refused() {
+    let dir = project(
+        "split-existing",
+        &sqlite_toml("off"),
+        r#"feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "bio" { type = text }
+  primary_key { columns = [column.id] }
+}
+table "profiles" {
+  column "user_id" { type = int }
+  column "avatar" { type = text }
+  primary_key { columns = [column.user_id] }
+  foreign_key "profiles_user_fk" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+"#,
+    );
+    ok(&dir, &["apply", "--auto-approve"]);
+    let schema = std::fs::read_to_string(dir.join("schema/s.hcl"))
+        .unwrap()
+        .replace("  column \"bio\" { type = text }\n", "");
+    let schema = schema.replace(
+        "  column \"avatar\" { type = text }\n",
+        "  column \"avatar\" { type = text }\n  column \"bio\" {\n    type = text\n    replaces {\n      column  = table.users.column.bio\n      feature = f\n      sync    = \"forward\"\n    }\n  }\n",
+    );
+    std::fs::write(dir.join("schema/s.hcl"), schema).unwrap();
+    // Declared at off, it plans nothing.
+    ok(&dir, &["apply", "--auto-approve"]);
+    for extra in [&[][..], &["--allow-skip", "--allow-backward"][..]] {
+        let args = [&["-F", "f=expand", "apply", "--auto-approve"][..], extra].concat();
+        let out = ruin(&dir, &args);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(err.contains("into profiles, which already exists"), "{err}");
+        assert!(err.contains("Move the columns into a new table instead"), "{err}");
+    }
+    std::fs::write(dir.join("ruin.toml"), sqlite_toml("expand")).unwrap();
+    let out = ok(&dir, &["features", "--live"]);
+    assert!(out.contains("(db at off: apply refused: it splits columns into an existing table)"), "{out}");
+}
+
 #[test]
 fn features_that_cannot_reach_contract_are_not_expanded() {
     let dir = project(

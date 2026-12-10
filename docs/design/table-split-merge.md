@@ -8,9 +8,10 @@ could only rename or replace a column within its table; a split meant a hand-wri
 ## Scope
 
 In scope: columns moving between two tables **keyed one to one**, in either direction. A
-*split* moves columns from the parent to a child table (new or existing); a *merge* moves them
+*split* moves columns from the parent to a child table the feature creates; a *merge* moves them
 from the child back into the parent, usually dropping the child at contract. Both are the same
-mechanism with the roles swapped.
+mechanism with the roles swapped. A split into a table that already exists is refused (see
+[splits into an existing table](#splits-into-an-existing-table-54)).
 
 Out of scope, by decision:
 
@@ -39,7 +40,7 @@ table "users" {
 }
 
 table "user_profiles" {
-  from { feature = profile_split }       # optional: the table appears at expand
+  from { feature = profile_split }       # required for a split: the table appears at expand
   column "user_id" { type = bigint }
   column "bio" {
     type = text
@@ -124,8 +125,8 @@ column is copied on its own, into rows where it is NULL and the source has a val
   (any col NOT NULL) AND NOT EXISTS (SELECT 1 FROM child AS _t WHERE <key>) LIMIT n` for the rows
   the child lacks, then `UPDATE child SET col = coalesce(col, (SELECT ... FROM parent WHERE
   <key>)), ... WHERE child.key IN (SELECT ... WHERE (col IS NULL AND parent's col IS NOT NULL) OR
-  ... LIMIT n)` for the rows it already has (a split into an existing table: before #24 those
-  rows never got the value, and contract dropped it);
+  ... LIMIT n)` for the rows it already has (a split into an existing table that left off
+  before #54 refused those: before #24 its rows never got the value, and contract dropped it);
 - into a parent: the same `UPDATE`, keyed by the parent (before, only rows whose moved columns
   were *all* NULL were filled); MySQL `UPDATE ... WHERE ... LIMIT n` (the subqueries read the
   other table, which MySQL allows).
@@ -210,14 +211,29 @@ plan (checked when the constraint is added), as for backfills.
 Removes the `replaces` blocks and the `from` of the new table, deletes the old columns from the
 source table's block (declared ones too, with the constraints on them) and an `until` table.
 
-## Splits into an existing table (#54, proposed)
+## Splits into an existing table (#54)
 
-> Proposal, not yet decided. Nothing below is implemented; the current behaviour is the last
-> item of [known gaps](#known-gaps).
+**Decided: refused, with no opt-in.** A split into a table the feature does not create (no
+table-level `from { feature = ... }`) stops the feature leaving off, with a message suggesting a
+new table instead, or dropping or reworking the existing table before the split. The owner judged
+it an edge case not worth an attribute or runtime machinery. Details:
 
-A split into a table the feature does not create (no table-level `from`) puts rows into a table
-the old app version already owns. During expand the copy and the parent's trigger insert a child
-row for every parent row that has a value and no child row. Two failures follow:
+- The check is a transition rule (`Refusal::Unsupported`), not a loading error. Loading marks the
+  feature's pairs (`Pair::refuses_expand`), and the rules refuse off → anything for them. So a
+  feature that left off under an older ruin keeps loading, moving and rolling back as before.
+  `--allow-skip`/`--allow-backward` do not lift it. An empty database does: there is no old app
+  version to collide with.
+- Merges are unaffected: their target is the parent, whose row always exists, so nothing is
+  inserted into a table the old version writes.
+- The warning #46 added (old-version inserts must upsert, rollback leaves rows) is gone. The
+  refusal of a split while another column of the child is `NOT NULL` without a default stays,
+  for features already past off.
+- `table_split_into_existing_table_is_refused` (testkit, every engine) and the simulator (which
+  still picks an existing child now and then, and expects the refusal) check it.
+
+Why: a split into an existing table puts rows into a table the old app version already owns.
+During expand the copy and the parent's trigger insert a child row for every parent row that has
+a value and no child row. Two failures follow:
 
 1. **The old version's own child inserts collide.** It inserts `users (id, email, bio)`, the
    trigger creates `user_profiles (user_id, bio)`, then its `INSERT INTO user_profiles (user_id,
@@ -226,24 +242,24 @@ row for every parent row that has a value and no child row. Two failures follow:
    the old one cannot be.
 2. **Rolling back leaves the rows.** expand → off drops the triggers and `user_profiles.bio` but
    keeps the rows, so the old version's insert from (1) keeps failing after the rollback.
-
-And one the issue does not name, which shapes the recommendation:
-
 3. **The old version sees rows it did not make.** Anything that reads "a child row exists" as a
    fact (a `has_profile` check, a count, an admin listing, a `JOIN` instead of a `LEFT JOIN`)
    changes meaning during expand, whatever ruin does about (1) and (2).
 
 The trigger's own insert is not the problem: it already yields on conflict (`ON CONFLICT DO
-NOTHING`, `ON DUPLICATE KEY UPDATE k = k`, `NOT EXISTS`). The issue's "make the triggers upsert"
-is what they do; the statement that fails is the app's.
+NOTHING`, `ON DUPLICATE KEY UPDATE k = k`, `NOT EXISTS`). Making the triggers upsert is what
+they already do; the statement that fails is the app's.
 
-### Options
+The options considered follow, as proposed in #57, for the record.
+
+### Options considered
 
 All SQL below was run against Postgres 17, SQLite 3.53 and MySQL 8.4 with `users` / `user_profiles
-(user_id, nickname NOT NULL DEFAULT '')` and a forward split of `bio`; the scripts are in the PR
-description.
+(user_id, nickname NOT NULL DEFAULT '')` and a forward split of `bio`; the scripts are in the
+description of #57.
 
-**A. Refuse, unless the files say the old version copes.** Loading refuses a split into an
+**A. Refuse, unless the files say the old version copes** (proposed; the owner chose to refuse
+with no opt-in). Loading refuses a split into an
 existing table unless the `replaces` block says what the old version does with the child table:
 
 ```hcl
@@ -346,21 +362,11 @@ under A's claim leftover rows are harmless, so B only buys tidiness.
 | C2. take-over insert | fixed | – | – | ✓ | ✓ | ✗ | `BEFORE INSERT` trigger + B |
 | C3. no rows in expand | fixed | fixed | fixed | new version reads NULL: rejected | | | |
 
-### Recommendation
+### Recommendation (proposed)
 
-**A.** It is the only option that covers (3), the only one that works the same on all three
-engines, and it adds no runtime objects. B and C2 are real but partial: each needs A anyway, on
-MySQL or for (3), and they add a trigger on the child, a side table and a destructive rollback
-step for a case that a new table avoids.
-
-If the owner wants rollbacks to restore off exactly, B is the add-on, and works on all three
-engines as prototyped. C1 and C2 are not worth the per-engine split.
-
-Implementation outline for A: `old_version_inserts` on `replaces` (HCL, schema, loading checks:
-required for a split into a table without the feature's `from`, refused elsewhere, equal
-across the pair). Required only when the plan takes the feature from off to expand. The plan
-shows the claim, and the known-gaps warning goes. The skill's split section says when to choose
-a new table instead.
+A, the only option that covers (3), works the same on all three engines and adds no runtime
+objects; B as an add-on if rollbacks should restore off exactly. The decision above keeps A's
+refusal and drops its opt-in.
 
 ## Known gaps
 
@@ -373,9 +379,7 @@ a new table instead.
 - During expand and migrate, a row inserted on the new side whose counterpart is missing (a
   merge's parent row with no child row) gets NULL rather than the new column's default; the
   default applies from contract.
-- A split into a table that already has rows (#24): the copy and the triggers insert rows with
-  only the key and the moved columns. Refused while another column of the child is NOT NULL
-  without a default (the insert would fail); warned about otherwise, since the old version's own
-  inserts into the child can then conflict with a row the trigger made (it must upsert), and
-  rolling back to off keeps the rows they inserted (the moved columns go). See [splits into an existing
-  table](#splits-into-an-existing-table-54-proposed) for the proposed fix.
+- A feature that left off before #54 with a split into an existing table keeps the old
+  behaviour: the copy and the triggers insert rows with only the key and the moved columns, the
+  old version's own inserts into the child can conflict with them, and rolling back to off keeps
+  them (the moved columns go).

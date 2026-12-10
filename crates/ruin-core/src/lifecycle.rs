@@ -322,6 +322,11 @@ pub struct Pair {
     /// For messages: `users.email -> users.email_address`.
     pub what: String,
     pub sync: PairSync,
+    /// Why the feature may not leave off while this pair is declared (a split into a table that
+    /// already exists, #54). Checked only on leaving off, so a feature already past it keeps
+    /// loading and moving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuses_expand: Option<String>,
 }
 
 impl Pair {
@@ -406,6 +411,9 @@ pub enum Refusal {
     FromContract,
     /// The move breaks a `requires` (never overridable: put the features in order).
     Requirement,
+    /// Leaving off with a pair that cannot run side by side with the old app version (a split
+    /// into a table that already exists, #54). Never overridable; an empty database lifts it.
+    Unsupported,
 }
 
 /// Which kinds of [`Refusal`] the caller lifts: `--allow-skip` and `--allow-backward`. A plain
@@ -423,7 +431,7 @@ impl Overrides {
         match kind {
             Refusal::Skip => self.skip,
             Refusal::LossyRollback | Refusal::FromContract => self.backward,
-            Refusal::Requirement => false,
+            Refusal::Requirement | Refusal::Unsupported => false,
         }
     }
 }
@@ -452,6 +460,13 @@ pub fn refusals(recorded: &Stages, target: &Stages, pairs: &[Pair], requires: &R
             continue;
         }
         let refuse = |kind, message| Refused { feature: feature.clone(), kind, message };
+        if from == Stage::Off
+            && let Some(why) =
+                pairs.iter().filter(|p| p.feature == *feature).find_map(|p| p.refuses_expand.clone())
+        {
+            out.push(refuse(Refusal::Unsupported, why));
+            continue;
+        }
         if to < from && from == Stage::Contract {
             out.push(refuse(
                 Refusal::FromContract,
@@ -869,7 +884,35 @@ mod tests {
     }
 
     fn pair(feature: &str, sync: PairSync) -> Pair {
-        Pair { feature: feature.into(), what: "t.a -> t.b".into(), sync }
+        Pair { feature: feature.into(), what: "t.a -> t.b".into(), sync, refuses_expand: None }
+    }
+
+    /// A pair that cannot run beside the old version (#54) stops the feature leaving off, with
+    /// no override, except on an empty database; a feature already past off moves as before.
+    #[test]
+    fn unsupported_pairs_refuse_leaving_off_only() {
+        let pairs = [Pair { refuses_expand: Some("no split into t".into()), ..pair("f", PairSync::Forward) }];
+        let go = |from: Stage, to: Stage, empty: bool, overrides: bool| {
+            transitions(
+                &stages(&[("f", from)]),
+                &stages(&[("f", to)]),
+                &pairs,
+                &Requires::new(),
+                empty,
+                overrides,
+            )
+            .map(|_| ())
+        };
+        for to in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+            let err = go(Stage::Off, to, false, true).unwrap_err().to_string();
+            assert!(err.ends_with("no split into t"), "off -> {to}: {err}");
+            assert!(go(Stage::Off, to, true, false).is_ok(), "an empty database: off -> {to}");
+        }
+        assert!(go(Stage::Expand, Stage::Migrate, false, false).is_ok());
+        assert!(go(Stage::Migrate, Stage::Contract, false, false).is_ok());
+        assert!(go(Stage::Off, Stage::Off, false, false).is_ok());
+        let refused = refusals(&stages(&[]), &stages(&[("f", Stage::Expand)]), &pairs, &Requires::new());
+        assert_eq!(refused.iter().map(|r| r.kind).collect::<Vec<_>>(), [Refusal::Unsupported]);
     }
 
     #[test]

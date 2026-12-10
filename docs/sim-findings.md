@@ -228,7 +228,7 @@ row when the simulator finds something new; keep the seed so it can be replayed 
   a split's existing child rows, #24), and synced copies have no catch-up at migrate. See
   [the design note](design/expand-migrate-contract.md#defaults-and-what-an-insert-trigger-does).
   Tests: `replaces_with_default_keeps_values`, `default_for_both_unset_on_insert`,
-  `unsynced_copy_gets_its_default_at_migrate`, `table_split_into_existing_table` and others,
+  `unsynced_copy_gets_its_default_at_migrate`, `table_split_into_existing_table` (since #54 `table_split_into_existing_table_is_refused`: such splits are refused) and others,
   every engine. The simulator now picks columns with a default (except unique ones, see #16)
   in the cases it models: both columns with the same default, two-way sync (forward on MySQL
   splits).

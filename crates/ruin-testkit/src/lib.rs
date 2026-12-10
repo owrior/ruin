@@ -2100,8 +2100,9 @@ pub fn transformed_pairs_keep_what_was_written(db: &mut dyn Database) {
     assert_eq!(value(db, "SELECT b FROM n WHERE id = 1"), None);
 }
 
-/// A table split into a table that already exists and has rows (#24): the moved column is added
-/// to it without its default, and existing rows are filled by key, not only the rows it lacks.
+/// A table split into a table that already exists (#54): refused on leaving off, even with
+/// the overrides, since the rows ruin would insert there collide with the old app version's own
+/// inserts and a rollback would leave them behind. Nothing changes in the database.
 pub const TABLE_SPLIT_INTO_EXISTING: &str = r#"
 feature "profile_split" { lifecycle = true }
 
@@ -2135,59 +2136,22 @@ table "user_profiles" {
 }
 "#;
 
-pub fn table_split_into_existing_table(db: &mut dyn Database) {
+pub fn table_split_into_existing_table_is_refused(db: &mut dyn Database) {
     enforce_foreign_keys(db);
-    let (schema, both) = move_sync(db, TABLE_SPLIT_INTO_EXISTING);
-    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_split", s).unwrap().0;
-    let profile = |db: &mut dyn Database, id: u32| {
-        db.query_scalar(&format!("SELECT coalesce(bio, '-') FROM user_profiles WHERE user_id = {id}"))
-            .unwrap()
-    };
-
-    stage(db, Stage::Off);
-    db.execute_script(
-        "INSERT INTO users (id, email, bio) VALUES (1, 'a', 'bio1'), (2, 'b', 'bio2'), (3, 'c', NULL)",
-    )
-    .unwrap();
-    db.execute_script("INSERT INTO user_profiles (user_id, avatar) VALUES (1, 'av1'), (3, 'av3')").unwrap();
-
-    stage(db, Stage::Expand);
-    assert_eq!(profile(db, 1).as_deref(), Some("bio1"), "an existing row is filled");
-    assert_eq!(
-        db.query_scalar("SELECT avatar FROM user_profiles WHERE user_id = 1").unwrap().as_deref(),
-        Some("av1")
-    );
-    assert_eq!(profile(db, 2).as_deref(), Some("bio2"), "a missing row is inserted");
-    // Neither has a value: copied as it is (the default is for inserts only).
-    assert_eq!(profile(db, 3).as_deref(), Some("-"));
-
-    // The old version inserts users with and without bio: a profile row only for a value.
-    db.execute_script("INSERT INTO users (id, email, bio) VALUES (4, 'd', 'bio4'), (6, 'f', NULL)").unwrap();
-    assert_eq!(profile(db, 4).as_deref(), Some("bio4"));
-    assert_eq!(profile(db, 6), None);
-    // The new version inserts a user, then its profile without bio: both rows exist and neither
-    // has a value (users.bio has no default, so its NULL is not deliberate), so with two-way sync
-    // both get the new column's default.
-    db.execute_script("INSERT INTO users (id, email) VALUES (5, 'e')").unwrap();
-    db.execute_script("INSERT INTO user_profiles (user_id, avatar) VALUES (5, 'av5')").unwrap();
-    let expected = if both { "none" } else { "-" };
-    assert_eq!(profile(db, 5).as_deref(), Some(expected));
-    if both {
-        assert_eq!(db.query_scalar("SELECT bio FROM users WHERE id = 5").unwrap().as_deref(), Some("none"));
+    let (schema, _) = move_sync(db, TABLE_SPLIT_INTO_EXISTING);
+    apply_stage(db, &schema, "profile_split", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (1, 'a', 'bio1'), (2, 'b', NULL)").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, avatar) VALUES (2, 'av2')").unwrap();
+    for force in [false, true] {
+        let err =
+            apply_stage_forced(db, &schema, "profile_split", Stage::Expand, force).unwrap_err().to_string();
+        assert!(err.contains("into user_profiles, which already exists"), "{err}");
+        assert!(err.contains("new table instead"), "{err}");
     }
-
-    stage(db, Stage::Migrate);
-    // From migrate on, the new version's profiles without bio get the default either way: with
-    // forward sync (no trigger on user_profiles) the column has it from migrate.
-    db.execute_script("INSERT INTO users (id, email) VALUES (7, 'g')").unwrap();
-    db.execute_script("INSERT INTO user_profiles (user_id, avatar) VALUES (7, 'av7')").unwrap();
-    assert_eq!(profile(db, 7).as_deref(), Some("none"));
-    stage(db, Stage::Contract);
     let after = current_state(db).unwrap();
-    assert!(!after.tables["users"].columns.contains_key("bio"));
-    assert_eq!(after.tables["user_profiles"].columns["bio"].default.as_deref(), Some("'none'"));
-    let bios = (1..=7).filter_map(|id| profile(db, id)).collect::<Vec<_>>();
-    assert_eq!(bios, ["bio1", "bio2", "-", "bio4", expected, "none"]);
+    assert!(!after.tables["user_profiles"].columns.contains_key("bio"));
+    assert!(read_feature_stages(db).unwrap().get("profile_split").is_none_or(|s| *s == Stage::Off));
+    assert_eq!(db.query_scalar("SELECT count(*) FROM user_profiles").unwrap().as_deref(), Some("1"));
 }
 
 /// Inserting a row on the old side of a move keeps what the new version already wrote on the
@@ -4672,9 +4636,9 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
-        fn table_split_into_existing_table() {
+        fn table_split_into_existing_table_is_refused() {
             let mut db = $db;
-            $crate::table_split_into_existing_table(&mut *db);
+            $crate::table_split_into_existing_table_is_refused(&mut *db);
         }
 
         #[test]

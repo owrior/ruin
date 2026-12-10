@@ -76,7 +76,7 @@ absent at the current stage, `R` is replaced with:
 | Plain copy (`email` → `email_address`) | `t.email AS email_address` | `t.email_address AS email` |
 | `replaces { using = U, reverse = V }` | `CAST((U over t) AS <new type>) AS new` | `CAST((V over t) AS <old type>) AS old` |
 | `replaces { using = U }` with no `reverse` | `CAST((U over t) AS <new type>) AS new` | Error: there is nothing to derive the old value from. The message names the three fixes: final shape, `reverse`, or `before`. |
-| Split: `users.bio` → `user_profiles.bio` | A view over `user_profiles` (`t`), when the child already exists before expand (#24, PR #46): `(SELECT _m.bio FROM users _m WHERE _m.id = t.user_id) AS bio`. A view joining the child: see [Cross-table](#cross-table). | A view over `users` (`t`): `(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = t.id) AS bio` |
+| Split: `users.bio` → `user_profiles.bio` | A view over `user_profiles` (`t`), when the child already exists before expand (#24, PR #46; such splits are refused since #54): `(SELECT _m.bio FROM users _m WHERE _m.id = t.user_id) AS bio`. A view joining the child: see [Cross-table](#cross-table). | A view over `users` (`t`): `(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = t.id) AS bio` |
 | Merge: `user_profiles.bio` → `users.bio` | A view over `users` (`t`): `(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = t.id) AS bio` | A view over `user_profiles` (`t`), if the child stays: `(SELECT _m.bio FROM users _m WHERE _m.id = t.user_id) AS bio`. If the child goes at contract, it can't be derived. |
 
 - "`U` over `t`" is the `using` expression with each column reference *of the row* qualified by
