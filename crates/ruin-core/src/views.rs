@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Expr, Ident, ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    DataType, Expr, Ident, ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
     TableFactor, Visit, VisitMut, Visitor, VisitorMut, visit_expressions, visit_expressions_mut,
     visit_relations,
 };
@@ -18,6 +18,7 @@ use sqlparser::dialect::{
 use sqlparser::parser::Parser;
 
 use crate::schema::Schema;
+use crate::types::LogicalType;
 
 /// Relation names referenced by `sql`, unqualified. Tries several parser dialects, since view SQL
 /// may come from any engine (`pg_get_viewdef` output needs the Postgres one). Unparseable SQL
@@ -256,26 +257,27 @@ pub fn may_read_column_of(sql: &str, table: &str, column: &str) -> bool {
         })
 }
 
-/// Column references in a view that no table it reads has, as `table.column` (or the bare name
-/// when unqualified). Conservative: only references that certainly resolve to tables of
-/// `schema` are checked, so views over other views, derived tables or functions are checked
-/// only where qualified. Unparseable SQL yields none.
+/// Column references in a view that no table or view it reads has, as `relation.column` (or the
+/// bare name when unqualified). Conservative: only references that certainly resolve to tables
+/// of `schema`, or to views of it whose output columns can be told ([`output_names`]), are
+/// checked, so views over derived tables or functions are checked only where qualified.
+/// Unparseable SQL yields none.
 pub fn unknown_columns(sql: &str, schema: &Schema) -> Vec<String> {
     let Some(refs) = view_refs(sql) else { return Vec::new() };
-    let table = |name: &str| schema.tables.values().find(|t| t.name.eq_ignore_ascii_case(name));
-    let has = |t: &crate::schema::Table, c: &str| t.columns.keys().any(|k| k.eq_ignore_ascii_case(c));
+    let relation = |name: &str| relation_columns(schema, name, 0);
+    let has = |(_, cols): &(String, Vec<String>), c: &str| cols.iter().any(|k| k.eq_ignore_ascii_case(c));
     let mut unknown = BTreeSet::new();
     for (qualifier, column) in &refs.qualified {
         let Some(tables) = refs.aliases.get(qualifier) else { continue };
-        let resolved: Option<Vec<_>> = tables.iter().map(|t| table(t)).collect();
+        let resolved: Option<Vec<_>> = tables.iter().map(|t| relation(t)).collect();
         if let Some(resolved) = resolved
             && !resolved.is_empty()
             && !resolved.iter().any(|t| has(t, column))
         {
-            unknown.insert(format!("{}.{column}", resolved[0].name));
+            unknown.insert(format!("{}.{column}", resolved[0].0));
         }
     }
-    let plain: Option<Vec<_>> = refs.relations.iter().map(|r| table(r)).collect();
+    let plain: Option<Vec<_>> = refs.relations.iter().map(|r| relation(r)).collect();
     if let Some(plain) = plain
         && !plain.is_empty()
         && !refs.opaque
@@ -303,12 +305,74 @@ pub fn unknown_columns(sql: &str, schema: &Schema) -> Vec<String> {
                 continue;
             }
             unknown.insert(match plain.as_slice() {
-                [only] => format!("{}.{column}", only.name),
+                [only] => format!("{}.{column}", only.0),
                 _ => column.clone(),
             });
         }
     }
     unknown.into_iter().collect()
+}
+
+/// A table's columns, or a view's output columns where they can be told ([`output_names`]), by
+/// the relation's name (any case), with the name as declared.
+fn relation_columns(schema: &Schema, name: &str, depth: usize) -> Option<(String, Vec<String>)> {
+    if let Some(t) = schema.tables.values().find(|t| t.name.eq_ignore_ascii_case(name)) {
+        return Some((t.name.clone(), t.columns.keys().cloned().collect()));
+    }
+    let view = schema.views.values().find(|v| v.name.eq_ignore_ascii_case(name))?;
+    // Views reading views: bounded, in case of a cycle.
+    if depth > 16 {
+        return None;
+    }
+    Some((view.name.clone(), output_names_at(&view.sql, schema, depth + 1)?))
+}
+
+/// The names of a view's output columns, where they can be told: a plain `SELECT` (or set
+/// operation, named by its first `SELECT`) whose items are named (`AS`, or a column reference),
+/// or `*` / `t.*` over tables and views whose columns can be told. `None` otherwise.
+pub fn output_names(sql: &str, schema: &Schema) -> Option<Vec<String>> {
+    output_names_at(sql, schema, 0)
+}
+
+fn output_names_at(sql: &str, schema: &Schema, depth: usize) -> Option<Vec<String>> {
+    let dialects: [&dyn ParserDialect; 4] =
+        [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}, &MySqlDialect {}];
+    let statements = dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok())?;
+    let [sqlparser::ast::Statement::Query(query)] = statements.as_slice() else { return None };
+    if query.with.is_some() {
+        return None;
+    }
+    let mut body = query.body.as_ref();
+    while let SetExpr::SetOperation { left, .. } = body {
+        body = left;
+    }
+    let SetExpr::Select(select) = body else { return None };
+    let scope = scope(select);
+    let mut names = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => names.push(alias.value.clone()),
+            SelectItem::UnnamedExpr(expr) => names.push(reference_name(expr)?.value.clone()),
+            SelectItem::Wildcard(_) => {
+                // In FROM order.
+                let factors = select.from.iter().flat_map(|twj| {
+                    std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
+                });
+                for factor in factors {
+                    let TableFactor::Table { name, .. } = factor else { return None };
+                    let table = name.0.last()?.as_ident()?;
+                    names.extend(relation_columns(schema, &table.value, depth)?.1);
+                }
+            }
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+                let q = name.0.last()?.as_ident()?;
+                let table = scope.get(&q.value.to_lowercase())?;
+                names.extend(relation_columns(schema, table, depth)?.1);
+            }
+            _ => return None,
+        }
+    }
+    Some(names)
 }
 
 /// A column a view may reference that is absent at the current stage, and what to read instead
@@ -317,14 +381,54 @@ pub fn unknown_columns(sql: &str, schema: &Schema) -> Vec<String> {
 pub struct ColumnSwap {
     pub table: String,
     pub old: String,
-    pub new: Option<String>,
+    pub new: Option<StandIn>,
 }
 
-/// Rewrites a view so it reads replacement columns instead of absent ones, keeping its output
-/// names: a bare `email` in a select list becomes `email_address AS email`, so readers of the
-/// view are unaffected. `columns` lists each table's columns, to tell whether an unqualified
-/// name is ambiguous. Returns the new SQL and the references that could not be switched, or
-/// `None` if the SQL cannot be parsed.
+/// What a view reads in place of a column absent at the current stage, giving the same value
+/// row for row (see docs/design/view-switching.md, "Derived expressions").
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StandIn {
+    /// The other column of a plain copy (`email` for `email_address`).
+    Column(String),
+    /// An expression over one row of the table (`using`, `reverse`), cast to `ty`, the declared
+    /// type of the column it stands in for: `CAST((cents / 100.0) AS numeric(10,2))`. Its
+    /// references to the row are qualified with the name the view reads the table by.
+    Expr { sql: String, ty: LogicalType },
+}
+
+impl StandIn {
+    /// The column, for a plain copy.
+    pub fn column(&self) -> Option<&str> {
+        match self {
+            StandIn::Column(c) => Some(c),
+            StandIn::Expr { .. } => None,
+        }
+    }
+}
+
+/// The placeholder type of a derived expression's cast, `i` indexing [`View::casts`]
+/// (`crate::schema::View`).
+fn cast_placeholder(i: usize) -> String {
+    format!("ruin_cast_{i}")
+}
+
+fn placeholder_index(data_type: &DataType) -> Option<usize> {
+    let DataType::Custom(name, args) = data_type else { return None };
+    let [part] = name.0.as_slice() else { return None };
+    let ident = part.as_ident()?;
+    if !args.is_empty() || ident.quote_style.is_some() {
+        return None;
+    }
+    ident.value.strip_prefix("ruin_cast_")?.parse().ok()
+}
+
+/// Rewrites a view so it reads stand-ins instead of absent columns, keeping its output names: a
+/// bare `email` in a select list becomes `email_address AS email`, so readers of the view are
+/// unaffected. A stand-in expression goes in cast, with its cast recorded in
+/// [`Swapped::casts`] (see [`crate::schema::View::casts`]). `columns` lists each table's columns,
+/// to tell whether an unqualified name is ambiguous and to resolve a stand-in expression's names.
+/// Returns the new SQL and the references that could not be switched, or `None` if the SQL
+/// cannot be parsed.
 pub fn swap_columns(
     sql: &str,
     swaps: &[ColumnSwap],
@@ -332,8 +436,15 @@ pub fn swap_columns(
 ) -> Option<Swapped> {
     let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
     let mut statements = dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok())?;
-    let mut swapper =
-        Swapper { swaps, columns, unresolved: Vec::new(), used: BTreeSet::new(), ambiguous: BTreeSet::new() };
+    let mut swapper = Swapper {
+        swaps,
+        columns,
+        unresolved: Vec::new(),
+        used: BTreeSet::new(),
+        ambiguous: BTreeSet::new(),
+        casts: Vec::new(),
+        errors: Vec::new(),
+    };
     let _ = VisitMut::visit(&mut statements, &mut swapper);
     let mut unresolved = swapper.unresolved;
     unresolved.sort();
@@ -346,7 +457,7 @@ pub fn swap_columns(
     } else {
         statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
     };
-    Some(Swapped { sql, unresolved, used, ambiguous })
+    Some(Swapped { sql, unresolved, used, ambiguous, casts: swapper.casts, errors: swapper.errors })
 }
 
 /// The outcome of [`swap_columns`].
@@ -360,6 +471,10 @@ pub struct Swapped {
     /// Unqualified references to a swapped column that another table in scope also has: left
     /// alone, they would silently read that other table's column.
     pub ambiguous: Vec<ColumnSwap>,
+    /// The casts of the stand-in expressions put in, by placeholder index.
+    pub casts: Vec<crate::schema::ViewCast>,
+    /// Stand-in expressions that could not be put in (their names don't resolve).
+    pub errors: Vec<String>,
 }
 
 struct Swapper<'a> {
@@ -368,6 +483,8 @@ struct Swapper<'a> {
     unresolved: Vec<String>,
     used: BTreeSet<ColumnSwap>,
     ambiguous: BTreeSet<ColumnSwap>,
+    casts: Vec<crate::schema::ViewCast>,
+    errors: Vec<String>,
 }
 
 /// Tables a select reads, by the name it refers to them with (alias, or table name).
@@ -388,6 +505,24 @@ fn scope(select: &Select) -> BTreeMap<String, String> {
     scope
 }
 
+/// Like [`scope`], with the name each table is referred to by as written.
+fn written_scope(select: &Select) -> BTreeMap<String, Ident> {
+    let mut scope = BTreeMap::new();
+    let factors = select
+        .from
+        .iter()
+        .flat_map(|twj| std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)));
+    for factor in factors {
+        if let TableFactor::Table { name, alias, .. } = factor
+            && let Some(table) = name.0.last().and_then(|p| p.as_ident())
+        {
+            let key = alias.as_ref().map_or(table, |a| &a.name);
+            scope.insert(key.value.to_lowercase(), key.clone());
+        }
+    }
+    scope
+}
+
 fn selects_mut(body: &mut SetExpr, out: &mut Vec<*mut Select>) {
     match body {
         SetExpr::Select(select) => out.push(select.as_mut() as *mut Select),
@@ -399,9 +534,17 @@ fn selects_mut(body: &mut SetExpr, out: &mut Vec<*mut Select>) {
     }
 }
 
+/// The scope a reference is resolved in: the tables by the name the select refers to them with,
+/// and that name as written.
+struct Scope {
+    tables: BTreeMap<String, String>,
+    written: BTreeMap<String, Ident>,
+}
+
 impl Swapper<'_> {
-    /// The swap an expression refers to, if it is a reference to a swapped column.
-    fn resolve(&self, expr: &Expr, scope: &BTreeMap<String, String>) -> Option<&ColumnSwap> {
+    /// The swap an expression refers to, if it is a reference to a swapped column, and the key
+    /// (alias or table name, lowercased) of the table it resolves through.
+    fn resolve(&self, expr: &Expr, scope: &Scope) -> Option<(&ColumnSwap, String)> {
         let (qualifier, column) = match expr {
             Expr::Identifier(id) => (None, id),
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
@@ -414,32 +557,37 @@ impl Swapper<'_> {
         };
         match qualifier {
             Some(q) => {
-                let table = scope.get(&q.value.to_lowercase())?;
-                self.swaps.iter().find(|s| matches(s, table))
+                let key = q.value.to_lowercase();
+                let table = scope.tables.get(&key)?;
+                self.swaps.iter().find(|s| matches(s, table)).map(|s| (s, key))
             }
             None => {
                 // Unqualified: only when exactly one table in scope could own the name.
-                let mut owners = scope.values().filter_map(|t| self.swaps.iter().find(|s| matches(s, t)));
-                let swap = owners.next()?;
+                let mut owners = scope
+                    .tables
+                    .iter()
+                    .filter_map(|(k, t)| self.swaps.iter().find(|s| matches(s, t)).map(|s| (s, k.clone())));
+                let (swap, key) = owners.next()?;
                 let ambiguous = owners.next().is_some()
-                    || scope.values().any(|t| {
+                    || scope.tables.values().any(|t| {
                         *t != swap.table
                             && self.columns.get(t).is_some_and(|cols| {
                                 cols.iter().any(|c| c.eq_ignore_ascii_case(&column.value))
                             })
                     });
-                (!ambiguous).then_some(swap)
+                (!ambiguous).then_some((swap, key))
             }
         }
     }
 
     /// An unqualified reference to a swapped column that is ambiguous in `scope`.
-    fn ambiguous_swap(&self, expr: &Expr, scope: &BTreeMap<String, String>) -> Option<ColumnSwap> {
+    fn ambiguous_swap(&self, expr: &Expr, scope: &Scope) -> Option<ColumnSwap> {
         let Expr::Identifier(column) = expr else { return None };
         if self.resolve(expr, scope).is_some() {
             return None;
         }
         scope
+            .tables
             .values()
             .find_map(|t| {
                 self.swaps.iter().find(|s| s.table == *t && s.old.eq_ignore_ascii_case(&column.value))
@@ -447,17 +595,56 @@ impl Swapper<'_> {
             .cloned()
     }
 
-    fn rewrite(&mut self, expr: &mut Expr, scope: &BTreeMap<String, String>) {
+    /// The expression standing in for `swap.old`, the table read through `key` in `scope`.
+    fn stand_in(&mut self, swap: &ColumnSwap, key: &str, scope: &Scope) -> Option<Expr> {
+        let StandIn::Expr { sql, ty } = swap.new.as_ref()? else { return None };
+        let qualifier = scope.written.get(key).map_or_else(|| Ident::new(&swap.table), Clone::clone);
+        let row: Vec<String> = self.columns.get(&swap.table).cloned().unwrap_or_default();
+        let lookup = |name: &str| {
+            self.columns
+                .get(name)
+                .or_else(|| self.columns.iter().find(|(t, _)| t.eq_ignore_ascii_case(name)).map(|(_, c)| c))
+                .cloned()
+        };
+        let row_scope =
+            crate::row_scope::RowScope { table: &swap.table, columns: &row, tables: Some(&lookup) };
+        let built = crate::row_scope::row_columns_in(sql, &row_scope).and_then(|reads| {
+            let qualified = crate::row_scope::qualify_row(sql, &row_scope, &qualifier.to_string())?;
+            Ok((reads, qualified))
+        });
+        let (reads, qualified) = match built {
+            Ok(built) => built,
+            Err(e) => {
+                self.errors.push(format!("{} (standing in for {}.{}): {e}", sql, swap.table, swap.old));
+                return None;
+            }
+        };
+        let text = format!("CAST(({qualified}) AS {})", cast_placeholder(self.casts.len()));
+        let expr = parse_expr(&text)?;
+        self.casts.push(crate::schema::ViewCast {
+            ty: ty.clone(),
+            table: swap.table.clone(),
+            column: swap.old.clone(),
+            reads: reads.into_iter().collect(),
+        });
+        Some(expr)
+    }
+
+    fn rewrite(&mut self, expr: &mut Expr, scope: &Scope) {
         if let Some(swap) = self.ambiguous_swap(expr, scope) {
             self.ambiguous.insert(swap);
             return;
         }
-        let Some(swap) = self.resolve(expr, scope).cloned() else { return };
-        match swap.new.clone() {
-            Some(new) => match expr {
-                Expr::Identifier(id) => id.value = new,
-                Expr::CompoundIdentifier(parts) => parts.last_mut().expect("compound").value = new,
+        let Some((swap, key)) = self.resolve(expr, scope).map(|(s, k)| (s.clone(), k)) else { return };
+        match &swap.new {
+            Some(StandIn::Column(new)) => match expr {
+                Expr::Identifier(id) => id.value = new.clone(),
+                Expr::CompoundIdentifier(parts) => parts.last_mut().expect("compound").value = new.clone(),
                 _ => {}
+            },
+            Some(StandIn::Expr { .. }) => match self.stand_in(&swap, &key, scope) {
+                Some(standin) => *expr = standin,
+                None => return,
             },
             None => {
                 self.unresolved.push(format!("{}.{}", swap.table, swap.old));
@@ -468,37 +655,71 @@ impl Swapper<'_> {
     }
 }
 
+fn parse_expr(text: &str) -> Option<Expr> {
+    let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
+    dialects.iter().find_map(|d| Parser::new(*d).try_with_sql(text).and_then(|mut p| p.parse_expr()).ok())
+}
+
+/// The name a column reference shows under.
+fn reference_name(expr: &Expr) -> Option<&Ident> {
+    match expr {
+        Expr::Identifier(id) => Some(id),
+        Expr::CompoundIdentifier(parts) => parts.last(),
+        _ => None,
+    }
+}
+
 impl VisitorMut for Swapper<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         let mut selects = Vec::new();
         selects_mut(&mut query.body, &mut selects);
-        let mut query_scope = BTreeMap::new();
+        let mut query_scope = Scope { tables: BTreeMap::new(), written: BTreeMap::new() };
         for ptr in selects {
             // SAFETY: the pointers come from distinct nodes of `query.body`, which is not
             // otherwise touched while they are used.
             let select = unsafe { &mut *ptr };
-            let scope = scope(select);
-            // Keep output names: `email` -> `email_address AS email`.
-            for item in &mut select.projection {
-                if let SelectItem::UnnamedExpr(expr) = item
-                    && let Some(swap) = self.resolve(expr, &scope)
-                    && swap.new.is_some()
-                {
-                    let name = match expr {
-                        Expr::Identifier(id) => id.clone(),
-                        Expr::CompoundIdentifier(parts) => parts.last().expect("compound").clone(),
-                        _ => unreachable!("resolve only matches identifiers"),
-                    };
-                    *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: name };
+            let scope = Scope { tables: scope(select), written: written_scope(select) };
+            // Keep output names: `email` -> `email_address AS email`. And `email AS email`, a
+            // final-shape `email_address AS email` read at a stage before `email_address`
+            // exists, goes back to plain `email`: the view as it was before the feature.
+            let mut unalias = Vec::new();
+            for (i, item) in select.projection.iter_mut().enumerate() {
+                match item {
+                    SelectItem::UnnamedExpr(expr) => {
+                        if let Some((swap, _)) = self.resolve(expr, &scope)
+                            && swap.new.is_some()
+                        {
+                            let name =
+                                reference_name(expr).expect("resolve only matches identifiers").clone();
+                            *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: name };
+                        }
+                    }
+                    SelectItem::ExprWithAlias { expr, .. } => {
+                        if let Some((swap, _)) = self.resolve(expr, &scope)
+                            && matches!(swap.new, Some(StandIn::Column(_)))
+                        {
+                            unalias.push(i);
+                        }
+                    }
+                    _ => {}
                 }
             }
             let _ = visit_expressions_mut(select, |e: &mut Expr| {
                 self.rewrite(e, &scope);
                 ControlFlow::<()>::Continue(())
             });
-            query_scope.extend(scope);
+            for i in unalias {
+                if let SelectItem::ExprWithAlias { expr, alias } = &select.projection[i]
+                    && reference_name(expr)
+                        .is_some_and(|n| n.value == alias.value && n.quote_style == alias.quote_style)
+                {
+                    select.projection[i] = SelectItem::UnnamedExpr(expr.clone());
+                }
+            }
+            query_scope.tables.extend(scope.tables);
+            query_scope.written.extend(scope.written);
         }
         if let Some(order_by) = &mut query.order_by {
             let _ = visit_expressions_mut(order_by, |e: &mut Expr| {
@@ -510,6 +731,68 @@ impl VisitorMut for Swapper<'_> {
     }
 }
 
+/// Renders the casts of derived stand-ins ([`crate::schema::View::casts`]) for an engine and
+/// empties them. `cast_type` spells a type for a cast, or `None` where the engine needs none: the
+/// stand-in then goes in bare (in parentheses). Where it is cast, a stand-in of a string type
+/// whose collation differs from the column it stands in for gets an explicit `COLLATE`, since a
+/// cast keeps its input's collation and Postgres refuses to change a view column's collation in
+/// place. Collations come from `current` ([`Schema::collations`]): a column it doesn't have
+/// (one not made yet) has its type's default.
+pub fn render_casts(
+    schema: &mut Schema,
+    current: &Schema,
+    cast_type: &dyn Fn(&LogicalType) -> Option<String>,
+) {
+    let collation =
+        |table: &str, column: &str| current.collations.get(table).and_then(|cols| cols.get(column)).cloned();
+    for view in schema.views.values_mut().filter(|v| !v.casts.is_empty()) {
+        let casts = std::mem::take(&mut view.casts);
+        let dialects: [&dyn ParserDialect; 3] =
+            [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
+        let Some(mut statements) = dialects.iter().find_map(|d| Parser::parse_sql(*d, &view.sql).ok()) else {
+            continue;
+        };
+        let _ = visit_expressions_mut(&mut statements, |e: &mut Expr| {
+            if let Expr::Cast { expr: inner, data_type, .. } = e
+                && let Some(cast) = placeholder_index(data_type).and_then(|i| casts.get(i))
+            {
+                let inner = (**inner).clone();
+                *e = match cast_type(&cast.ty) {
+                    None => inner,
+                    Some(ty) => {
+                        let collatable = matches!(
+                            cast.ty,
+                            LogicalType::Text | LogicalType::Varchar { .. } | LogicalType::Char { .. }
+                        );
+                        let target = collation(&cast.table, &cast.column);
+                        let differs = cast.reads.iter().any(|c| collation(&cast.table, c) != target);
+                        let collate = match target {
+                            Some(c) if collatable && differs => {
+                                format!(" COLLATE \"{}\"", c.replace('"', "\"\""))
+                            }
+                            None if collatable && differs => " COLLATE \"default\"".to_string(),
+                            _ => String::new(),
+                        };
+                        parse_expr(&format!("CAST({inner} AS {ty}){collate}")).unwrap_or(inner)
+                    }
+                };
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        view.sql = statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+    }
+}
+
+/// A view's SQL with the casts of its derived stand-ins spelled in the schema files' neutral
+/// type names (`CAST((cents / 100.0) AS decimal(10,2))`): what `feature finish` writes into a
+/// file, which has no engine.
+pub fn neutral_casts(view: &crate::schema::View) -> String {
+    let mut schema = Schema::default();
+    schema.views.insert(view.name.clone(), view.clone());
+    render_casts(&mut schema, &Schema::default(), &|ty| Some(ty.to_string()));
+    schema.views.remove(&view.name).map(|v| v.sql).unwrap_or_default()
+}
+
 /// One output column of a view: its name as the engine stores it (unquoted names folded to
 /// lower case), its expression, and the columns of `schema` its column references resolve to
 /// (`None` if any does not resolve to exactly one table column).
@@ -518,7 +801,25 @@ struct OutputColumn<'s> {
     expr: String,
     /// The expression is a column reference.
     column: bool,
+    /// The expression is a cast (a derived stand-in): the type's spelling, and its explicit
+    /// collation if it has one (`Some(None)`: `COLLATE "default"`).
+    cast: Option<(String, Option<Option<String>>)>,
     reads: Option<Vec<(&'s str, &'s crate::schema::Column)>>,
+}
+
+/// `CAST(e AS t)` or `CAST(e AS t) COLLATE c` (possibly in parentheses): `t` as written and
+/// the collation.
+fn cast_of(expr: &Expr) -> Option<(String, Option<Option<String>>)> {
+    match expr {
+        Expr::Nested(e) => cast_of(e),
+        Expr::Cast { data_type, .. } => Some((data_type.to_string(), None)),
+        Expr::Collate { expr, collation } => {
+            let (ty, _) = cast_of(expr)?;
+            let name = collation.0.last()?.as_ident()?.value.clone();
+            Some((ty, Some((!name.eq_ignore_ascii_case("default")).then_some(name))))
+        }
+        _ => None,
+    }
 }
 
 /// A view's output columns, or `None` where they can't be told for certain: anything but one
@@ -565,8 +866,20 @@ fn output_columns<'s>(sql: &str, schema: &'s Schema) -> Option<Vec<OutputColumn<
             }
             _ => return None,
         };
-        let mut reads = Some(Vec::new());
-        let _ = visit_expressions(expr, |e: &Expr| {
+        let cast = cast_of(expr);
+        // A stand-in's cast reads the row's columns only outside its lookups; only the row's
+        // columns' collations count, and a lookup's names resolve against its own tables.
+        let mut outer = expr.clone();
+        let mut lookups = false;
+        let _ = visit_expressions_mut(&mut outer, |e: &mut Expr| {
+            if let Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } = e {
+                lookups = true;
+                *e = Expr::value(sqlparser::ast::Value::Null);
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        let mut reads = (cast.is_some() || !lookups).then(Vec::new);
+        let _ = visit_expressions(&outer, |e: &Expr| {
             if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
                 match (resolve(e), reads.as_mut()) {
                     (Some(column), Some(r)) => r.push(column),
@@ -576,7 +889,7 @@ fn output_columns<'s>(sql: &str, schema: &'s Schema) -> Option<Vec<OutputColumn<
             ControlFlow::<()>::Continue(())
         });
         let column = matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
-        out.push(OutputColumn { name, expr: expr.to_string(), column, reads });
+        out.push(OutputColumn { name, expr: expr.to_string(), column, cast, reads });
     }
     Some(out)
 }
@@ -584,33 +897,62 @@ fn output_columns<'s>(sql: &str, schema: &'s Schema) -> Option<Vec<OutputColumn<
 /// Whether a view changed from `old_sql` (over `old_schema`) to `new_sql` (over `new_schema`)
 /// keeps its existing output columns in name, type and order, with any new ones appended: the
 /// change Postgres's `CREATE OR REPLACE VIEW` accepts (see docs/design/view-switching.md).
-/// Conservative: each kept column must be a column reference to a column of the same type
-/// (`same_type`) and collation, or the same expression over columns of the same types and
-/// collations, and both views plain `SELECT`s with explicit column lists over tables of the
-/// schemas. Collations come from `old_schema` (the current state, [`Schema::collations`]): a
-/// column it doesn't have is new, made with its type's default collation.
+/// Conservative: each kept column must be a column reference or a cast (a derived stand-in)
+/// of the same type (`same_type`; a cast's type spelled as `parse_type` reads it) and
+/// collation, or the same expression over columns of the same types and collations, and both
+/// views plain `SELECT`s with explicit column lists over tables of the schemas. Collations come
+/// from `old_schema` (the current state, [`Schema::collations`]): a column it doesn't have is
+/// new, made with its type's default collation. A cast without `COLLATE` has the collation of
+/// the columns it reads, if they agree.
 pub fn keeps_output_columns(
     old_sql: &str,
     old_schema: &Schema,
     new_sql: &str,
     new_schema: &Schema,
-    same_type: impl Fn(&crate::schema::Column, &crate::schema::Column) -> bool,
+    same_type: impl Fn(&LogicalType, &LogicalType) -> bool,
+    parse_type: impl Fn(&str) -> LogicalType,
 ) -> bool {
     let (Some(old), Some(new)) = (output_columns(old_sql, old_schema), output_columns(new_sql, new_schema))
     else {
         return false;
     };
     let collation = |table: &str, column: &str| {
-        old_schema.collations.get(table).and_then(|cols| cols.get(column)).map(String::as_str)
+        old_schema.collations.get(table).and_then(|cols| cols.get(column)).cloned()
+    };
+    // The output column's type and collation, where it is a column reference or a cast.
+    let typed = |c: &OutputColumn| -> Option<(LogicalType, Option<String>)> {
+        let reads = c.reads.as_ref()?;
+        if c.column {
+            let [(t, col)] = reads.as_slice() else { return None };
+            return Some((col.ty.clone(), collation(t, &col.name)));
+        }
+        let (ty, explicit) = c.cast.as_ref()?;
+        let coll = match explicit {
+            Some(explicit) => explicit.clone(),
+            None => {
+                let mut colls = reads.iter().map(|(t, col)| collation(t, &col.name));
+                let first = colls.next().unwrap_or(None);
+                if !colls.all(|c| c == first) {
+                    return None;
+                }
+                first
+            }
+        };
+        Some((parse_type(ty), coll))
     };
     old.len() <= new.len()
         && old.iter().zip(&new).all(|(o, n)| {
+            if o.name != n.name {
+                return false;
+            }
+            if let (Some((ot, oc)), Some((nt, nc))) = (typed(o), typed(n)) {
+                return same_type(&ot, &nt) && oc == nc;
+            }
             let (Some(or), Some(nr)) = (&o.reads, &n.reads) else { return false };
-            o.name == n.name
-                && (o.column && n.column || o.expr == n.expr)
+            o.expr == n.expr
                 && or.len() == nr.len()
                 && or.iter().zip(nr).all(|((ta, a), (tb, b))| {
-                    same_type(a, b) && collation(ta, &a.name) == collation(tb, &b.name)
+                    same_type(&a.ty, &b.ty) && collation(ta, &a.name) == collation(tb, &b.name)
                 })
         })
 }
@@ -676,6 +1018,19 @@ pub fn resolve_dependencies(schema: &mut Schema) {
 mod tests {
     use super::*;
 
+    /// A cast's type, for the tests: the few spellings they use.
+    fn parse_test_type(ty: &str) -> LogicalType {
+        match ty.to_lowercase().as_str() {
+            "text" => LogicalType::Text,
+            "bigint" => LogicalType::Int { bits: 64 },
+            "integer" | "int" => LogicalType::Int { bits: 32 },
+            "numeric(10,2)" | "numeric(10, 2)" | "decimal(10,2)" | "decimal(10, 2)" => {
+                LogicalType::Decimal { precision: Some(10), scale: Some(2) }
+            }
+            other => LogicalType::Native(other.to_string()),
+        }
+    }
+
     #[test]
     fn expressions_name_the_tables_they_read() {
         let tables = |e: &str| expression_tables(e).into_iter().collect::<Vec<_>>();
@@ -719,7 +1074,7 @@ mod tests {
     }
 
     fn swap(table: &str, old: &str, new: Option<&str>) -> ColumnSwap {
-        ColumnSwap { table: table.into(), old: old.into(), new: new.map(String::from) }
+        ColumnSwap { table: table.into(), old: old.into(), new: new.map(|n| StandIn::Column(n.to_string())) }
     }
 
     fn columns() -> BTreeMap<String, Vec<String>> {
@@ -854,8 +1209,9 @@ mod tests {
         let old = typed("users", &[("id", int.clone()), ("email", v255.clone())]);
         let new =
             typed("users", &[("id", int.clone()), ("email", v255.clone()), ("email_address", v255.clone())]);
-        let keeps =
-            |a: &str, b: &str, new: &Schema| keeps_output_columns(a, &old, b, new, |x, y| x.ty == y.ty);
+        let keeps = |a: &str, b: &str, new: &Schema| {
+            keeps_output_columns(a, &old, b, new, |x, y| x == y, parse_test_type)
+        };
 
         // A switch: same names, types and order.
         assert!(keeps(
@@ -899,11 +1255,127 @@ mod tests {
                 from,
                 "SELECT id, email_address FROM users",
                 &new,
-                |x, y| x.ty == y.ty,
+                |x, y| x == y,
+                parse_test_type,
             )
         };
         assert!(!switch(&collated));
         assert!(switch(&old));
+    }
+
+    #[test]
+    fn derived_casts_are_replaced_in_place_when_their_type_and_collation_hold() {
+        use crate::types::LogicalType::{Decimal, Int, Text};
+        let dec = Decimal { precision: Some(10), scale: Some(2) };
+        let mut old =
+            typed("items", &[("id", Int { bits: 32 }), ("cents", Int { bits: 32 }), ("name", Text)]);
+        let new = typed(
+            "items",
+            &[("id", Int { bits: 32 }), ("cents", Int { bits: 32 }), ("price", dec.clone()), ("label", Text)],
+        );
+        let keeps = |a: &str, b: &str, old: &Schema| {
+            keeps_output_columns(a, old, b, &new, |x, y| x == y, parse_test_type)
+        };
+        // Derived (cast to the declared type) to final, and back.
+        let derived = "SELECT id, CAST((items.cents / 100.0) AS NUMERIC(10,2)) AS price FROM items";
+        assert!(keeps(derived, "SELECT id, price FROM items", &old));
+        // (rolling back: the current state has the column)
+        assert!(keeps("SELECT id, price FROM items", derived, &new));
+        assert!(!keeps(
+            "SELECT id, CAST((cents / 100.0) AS bigint) AS price FROM items",
+            "SELECT id, price FROM items",
+            &old
+        ));
+        // A lookup inside: only the row's columns count.
+        assert!(keeps(
+            "SELECT id, CAST(((SELECT s.code FROM s WHERE s.id = items.cents)) AS text) AS label FROM items",
+            "SELECT id, label FROM items",
+            &old
+        ));
+        // Collations: the cast's own `COLLATE`, else that of what it reads.
+        let text_derived = "SELECT id, CAST((lower(items.name)) AS text) AS label FROM items";
+        assert!(keeps(text_derived, "SELECT id, label FROM items", &old));
+        old.collations.insert("items".into(), BTreeMap::from([("name".to_string(), "C".to_string())]));
+        assert!(!keeps(text_derived, "SELECT id, label FROM items", &old));
+        assert!(keeps(
+            "SELECT id, CAST((lower(items.name)) AS text) COLLATE \"default\" AS label FROM items",
+            "SELECT id, label FROM items",
+            &old
+        ));
+    }
+
+    #[test]
+    fn casts_render_for_the_engine() {
+        use crate::types::LogicalType::{Int, Text};
+        let mut current = typed("items", &[("id", Int { bits: 32 }), ("name", Text), ("code", Text)]);
+        let view = |sql: &str, casts: Vec<crate::schema::ViewCast>| {
+            let mut schema = Schema::default();
+            let mut v = crate::schema::View::new("v", sql, Vec::new());
+            v.casts = casts;
+            schema.views.insert("v".into(), v);
+            schema
+        };
+        let cast = |column: &str, reads: &[&str]| crate::schema::ViewCast {
+            ty: Text,
+            table: "items".into(),
+            column: column.into(),
+            reads: reads.iter().map(|r| r.to_string()).collect(),
+        };
+        let sql = "SELECT id, CAST((lower(items.name)) AS ruin_cast_0) AS label FROM items";
+        let render = |schema: &mut Schema, current: &Schema, engine: Option<&str>| {
+            render_casts(schema, current, &|_| engine.map(str::to_string));
+            assert!(schema.views["v"].casts.is_empty());
+            schema.views["v"].sql.clone()
+        };
+        let mut s = view(sql, vec![cast("label", &["name"])]);
+        assert_eq!(
+            render(&mut s, &current, Some("text")),
+            "SELECT id, CAST((lower(items.name)) AS TEXT) AS label FROM items"
+        );
+        let mut s = view(sql, vec![cast("label", &["name"])]);
+        assert_eq!(render(&mut s, &current, None), "SELECT id, (lower(items.name)) AS label FROM items");
+        // What it reads has a collation the column it stands in for doesn't, and the other way.
+        current.collations.insert("items".into(), BTreeMap::from([("name".to_string(), "C".to_string())]));
+        let mut s = view(sql, vec![cast("label", &["name"])]);
+        assert_eq!(
+            render(&mut s, &current, Some("text")),
+            "SELECT id, CAST((lower(items.name)) AS TEXT) COLLATE \"default\" AS label FROM items"
+        );
+        let mut s = view(sql.replace("items.name", "items.code").as_str(), vec![cast("name", &["code"])]);
+        assert_eq!(
+            render(&mut s, &current, Some("text")),
+            "SELECT id, CAST((lower(items.code)) AS TEXT) COLLATE \"C\" AS label FROM items"
+        );
+        // Not a placeholder, or no such cast: left alone.
+        let mut s = view(
+            "SELECT CAST(id AS ruin_cast_7) AS x, CAST(id AS text) AS y FROM items",
+            vec![cast("label", &[])],
+        );
+        assert_eq!(
+            render(&mut s, &current, Some("text")),
+            "SELECT CAST(id AS ruin_cast_7) AS x, CAST(id AS TEXT) AS y FROM items"
+        );
+    }
+
+    #[test]
+    fn views_over_views_read_their_output_columns() {
+        use crate::types::LogicalType::{Int, Text};
+        let mut schema = typed("users", &[("id", Int { bits: 32 }), ("email", Text)]);
+        let mut view = |name: &str, sql: &str| {
+            schema.views.insert(name.into(), crate::schema::View::new(name, sql, Vec::new()));
+        };
+        view("a", "SELECT id, email AS mail FROM users");
+        view("s", "SELECT * FROM a");
+        view("opaque", "SELECT lower(mail) FROM a");
+        assert_eq!(output_names("SELECT * FROM a", &schema).unwrap(), ["id", "mail"]);
+        assert_eq!(output_names("SELECT x.* FROM users x", &schema).unwrap(), ["id", "email"]);
+        assert_eq!(output_names("SELECT id FROM a UNION SELECT id FROM users", &schema).unwrap(), ["id"]);
+        assert_eq!(output_names("SELECT lower(mail) FROM a", &schema), None);
+        assert_eq!(unknown_columns("SELECT id, email FROM a", &schema), ["a.email"]);
+        assert_eq!(unknown_columns("SELECT x.email FROM s x", &schema), ["s.email"]);
+        assert!(unknown_columns("SELECT x.mail FROM s x JOIN users u ON u.id = x.id", &schema).is_empty());
+        // A view whose columns can't be told isn't checked.
+        assert!(unknown_columns("SELECT anything FROM opaque", &schema).is_empty());
     }
 
     #[test]

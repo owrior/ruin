@@ -57,7 +57,7 @@ pub use planner::{Deferred, DestructiveChange, ExistingColumn, Plan, PlanOptions
 pub use schema::{
     Check, Column, Enum, ForeignKey, Generated, Grant, Index, IndexKey, IndexMethod, KeyPart, NullsOrder,
     PrimaryKey, ReferentialAction, Role, Schema, SyncReverse, SyncTrigger, Table, TableLink, Unique,
-    ValueRename, ValueRewrite, View, VirtualTable,
+    ValueRename, ValueRewrite, View, ViewCast, VirtualTable,
 };
 pub use sql::SqlWriter;
 pub use types::LogicalType;

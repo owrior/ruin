@@ -1212,6 +1212,70 @@ fn contract_reach(cli: &Cli, feature: &str, desired: &Loaded) -> Result<Contract
     })
 }
 
+/// `ruin validate` at every stage of each lifecycle feature other than the one the environment
+/// sets, the other features held at theirs (not the cross product of all stages: those can't
+/// occur in one environment): the schema files load, and the schema is valid, there too (views
+/// derived for the stage, views over them reading columns they still have). Contract is taken
+/// with the features it needs at contract too, as [`contract_reach`] does, and any stage past
+/// off with what the feature `requires`. Combinations `requires` still rules out are skipped. Returns the read-only warnings of derived views at those
+/// stages (see docs/design/view-switching.md), which the environment's own stage doesn't show.
+fn validate_stages(
+    cli: &Cli,
+    desired: &Loaded,
+    dialect: Option<&dyn ruin_core::Dialect>,
+) -> Result<Vec<String>> {
+    let mut warnings = std::collections::BTreeSet::new();
+    for (feature, value) in &desired.features {
+        let FeatureValue::Stage(now) = value else { continue };
+        for stage in [Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+            if stage == *now {
+                continue;
+            }
+            let mut stages = desired.stages.clone();
+            stages.insert(feature.clone(), stage);
+            if stage == Stage::Contract {
+                match contract_reach(cli, feature, desired)? {
+                    ContractReach::Alone => {}
+                    // Reported by the caller.
+                    ContractReach::Never(_) => continue,
+                    ContractReach::WithOthers(others) => {
+                        stages.extend(others.into_iter().map(|o| (o, Stage::Contract)));
+                    }
+                }
+            }
+            // What the feature requires to leave off, at the stage it requires at least.
+            if stage > Stage::Off {
+                let mut todo = vec![feature.clone()];
+                while let Some(f) = todo.pop() {
+                    for (other, need) in desired.requires.get(&f).into_iter().flatten() {
+                        let s = stages.entry(other.clone()).or_insert(Stage::Off);
+                        if *s < *need {
+                            *s = *need;
+                            todo.push(other.clone());
+                        }
+                    }
+                }
+            }
+            if !lifecycle::unmet_requirements(&stages, &desired.requires).is_empty() {
+                continue;
+            }
+            let at = || format!("feature {feature} at {stage}");
+            let loaded = cli.desired_at(&stages).with_context(at)?;
+            match dialect {
+                Some(d) => ruin_core::validate::validate_for(&loaded.schema, d).with_context(at)?,
+                None => loaded.schema.validate().map_err(anyhow::Error::msg).with_context(at)?,
+            }
+            warnings.extend(
+                loaded
+                    .warnings
+                    .into_iter()
+                    .filter(|w| w.contains("read-only through the view") && !desired.warnings.contains(w)),
+            );
+        }
+    }
+    Ok(warnings.into_iter().collect())
+}
+
 /// `--allow-skip` and `--allow-backward` as given.
 #[derive(Clone, Copy, Default)]
 struct StageMoves {
@@ -1996,6 +2060,11 @@ fn main() -> Result<()> {
                         ContractReach::Never(e) => bail!("feature {feature} cannot reach contract: {e}"),
                     }
                 }
+            }
+            // Every other stage of each lifecycle feature, the others held at theirs: views are
+            // derived per stage, and a view other views read must keep the columns they read.
+            for warning in validate_stages(&cli, &desired, dialect.as_deref())? {
+                println!("Warning: {warning}\n");
             }
             match &dialect {
                 Some(d) => {

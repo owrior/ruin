@@ -191,14 +191,13 @@ impl Sim<'_> {
         for _ in 0..4 {
             let change = match self.prng.index(4) {
                 0 => {
-                    // Not a primary key column, nor one a view reads (views would switch to the
-                    // new column, which the model's views don't express).
+                    // Not a primary key column. Views over the table are written against the
+                    // old column, and switched to the new one at contract (#65).
                     // Nor a unique one with a default: a new-version insert writing NULL into the
                     // new column gets the old one's default copied (indistinguishable from an
                     // old-version insert leaving it out), so two of them collide.
                     let (table, old) = self.pick_column(&model, |t, c| {
-                        !viewed.contains(&t.name)
-                            && !pk_columns(t).contains(&c.name)
+                        !pk_columns(t).contains(&c.name)
                             && !c.identity
                             && !(c.default.is_some()
                                 && (t.uniques.values().any(|u| u.columns.contains(&c.name))
@@ -618,6 +617,21 @@ impl Sim<'_> {
             self.load_at(&m.src, &self.stages_at(target), &m.change)
         };
         self.model.schema = loaded.schema;
+        // Views written against a replaced column read the new one under the old name from
+        // contract on (derived, and written so by `feature finish`).
+        if let (Stage::Contract, Change::Replace { table, old, new, .. }) =
+            (target, &self.migration.as_ref().expect("a migration").change)
+        {
+            for v in self.model.views.values_mut().filter(|v| v.source == *table) {
+                let switched: Vec<String> = v.columns.iter().filter(|c| v.reads(c) == old).cloned().collect();
+                for c in switched {
+                    v.read.insert(c, new.clone());
+                }
+                if v.filter.as_ref() == Some(old) {
+                    v.filter = Some(new.clone());
+                }
+            }
+        }
         self.check_stage(target, &description);
         let after = match crashed {
             Some(k) => format!("{description}\nrecovered after a crash after unit {k}"),

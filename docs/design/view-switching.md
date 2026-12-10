@@ -2,8 +2,9 @@
 
 Issue #36. This redesigns how views get through a lifecycle feature. Reviewed design; the
 owner's decisions are recorded under [Decisions](#decisions) and applied throughout. Slice 1
-items 1 and 2 (switch after the backfill, `ReplaceView` with the shared rule) are built (#63);
-the rest isn't yet. Where it describes current behaviour, it says so. The SQL it relies on was
+is built: items 1 and 2 (switch after the backfill, `ReplaceView` with the shared rule) in #63,
+items 3 to 5 (`CAST`/`COLLATE` derivation, `validate`, the `SELECT *` error) in #65 (see
+[As built](#as-built-slice-1b)). Phase 2 isn't yet. Where it describes current behaviour, it says so. The SQL it relies on was
 checked on Postgres 17, MySQL 8.4 and SQLite 3.53 (see [Verification](#verification)).
 
 Revised after the first review. The changes: the `SELECT *` claim is corrected, the merge and
@@ -487,6 +488,47 @@ derived views (owner decision), and `*` expansion. **Deferred:** span-splicing i
 Tests for each slice: unit tests for each stand-in kind, and live tests per engine for the
 in-place switch and for the ordering against drops (contract and rollback). On MySQL, add a
 reader-during-switch test like the one in [Verification](#verification).
+
+## As built (slice 1b)
+
+#65 built slice 1 items 3 to 5. Where it settles something the sections above leave open:
+
+- **Where the cast is spelled.** The schema files have no engine, so loading puts a placeholder
+  in the derived SQL (`CAST((...) AS ruin_cast_0)`) and records the type on the view
+  (`View::casts`). Planning renders it for the engine (`views::render_casts`,
+  `Dialect::view_cast_type`): Postgres casts to the declared type; MySQL (which replaces any
+  view in place) and SQLite (which always drops and creates) read the bare expression, in
+  parentheses, since MySQL's `CAST` takes only a few target types. `feature finish` writes an
+  old-form view's derived SQL with the schema files' neutral type names.
+- **`COLLATE`** is added, on Postgres, to a stand-in of a string type when any column of the row
+  it reads has a collation (as introspected, `Schema::collations`) other than the column it
+  stands in for. A column not made yet has its type's default. The collations of columns a
+  lookup subquery reads aren't considered. After contract has dropped an old column, its
+  collation is no longer known, so a re-plan of an old-form view over a column that had a
+  non-default collation drops and creates the view once.
+- **Which columns derive.** A final-shape view reads `CAST((using) AS <type>)` for any column
+  filled with an expression (`replaces { using }`, `from { backfill = sql() }`) while the column
+  is absent and the expression's columns are present; an old-form view reads `CAST((reverse) AS
+  <old type>)` for a `replaces` with `reverse` from contract. Without `reverse` the error names
+  the final shape and `reverse` as the fixes (`before` comes in phase 2).
+- **`x AS x`.** A final-shape view that aliases the new column back to the old name (`SELECT
+  email_address AS email`) reads plain `email` before expand: the view the database has before
+  the feature, so declaring the feature at off plans nothing.
+- **The in-place rule** treats a cast output column as having the cast's type and its explicit
+  collation (or that of the row columns it reads), so a derived column switches in place to and
+  from a column reference of the same type and collation.
+- **`validate`** loads and checks the schema at every other stage of each lifecycle feature,
+  the others held at the stages the environment sets; contract with what it needs at contract
+  (as `contract_reach` does), any stage past off with what the feature `requires`; combinations
+  `requires` still rules out are skipped. Views reading another view's columns are checked
+  against that view's output columns where they can be told (an explicit list, or `*` over
+  relations whose columns can be told), at every stage, as part of the schema check. The
+  read-only warnings of the other stages are printed too.
+- **Read-only warnings** are engine-neutral (loading has no engine): each names Postgres, and
+  MySQL's whole-view case where the expression has a subquery.
+- **ruin-sim** no longer keeps column replaces off tables that views read: its views are
+  written against the old column and read the new one under the old name from contract.
+  Splits still avoid viewed tables (cross-table derivation is phase 2).
 
 ## Decisions
 

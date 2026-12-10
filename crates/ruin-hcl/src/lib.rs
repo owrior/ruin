@@ -265,6 +265,10 @@ fn resolve(
         column_pairs: Vec::new(),
         retired: BTreeSet::new(),
         pending_syncs: Vec::new(),
+        derivations: Vec::new(),
+        declared_types: BTreeMap::new(),
+        changed_tables: BTreeMap::new(),
+        final_columns: BTreeMap::new(),
     };
     let mut data_sets = Vec::new();
     let mut grant_blocks = Vec::new();
@@ -441,6 +445,33 @@ struct Parser<'a> {
     /// known ([`Parser::build_syncs`]): a lookup in `using` or `reverse` resolves its names
     /// against the tables it reads.
     pending_syncs: Vec<(String, String, PendingSync)>,
+    /// Every column filled with an expression (`replaces { using }`, `from { backfill = sql() }`),
+    /// at any stage: what a view reading it stands in with while it is absent.
+    derivations: Vec<Derivation>,
+    /// The declared type of every column not switched off by a flag, at any stage.
+    declared_types: BTreeMap<(String, String), LogicalType>,
+    /// Tables whose columns a lifecycle feature adds or removes, with the first such feature:
+    /// a view may not read them with `*`.
+    changed_tables: BTreeMap<String, String>,
+    /// Each present table's columns in their final shape (after every feature's contract), in
+    /// declaration order: the column list a `*` view is told to write instead.
+    final_columns: BTreeMap<String, Vec<String>>,
+}
+
+/// A column filled with an expression over its table's row: `replaces { using = U, reverse =
+/// V }` or `from { backfill = sql(U) }`. A view reading `column` before it exists reads
+/// `CAST(U AS <its type>)` instead; one reading `old` after contract reads `CAST(V AS <old's
+/// type>)` (see docs/design/view-switching.md).
+#[derive(Debug, Clone)]
+struct Derivation {
+    feature: String,
+    table: String,
+    column: String,
+    using: String,
+    ty: LogicalType,
+    /// The replaced column and its `reverse`, for a `replaces`.
+    old: Option<String>,
+    reverse: Option<String>,
 }
 
 /// `column "new" { replaces { column = table.<from>.column.<old>, feature = f } }` on table `to`:
@@ -877,10 +908,32 @@ impl Parser<'_> {
             let parsed = if kind == "column" && (presence.present || presence.absent_by_lifecycle) {
                 let col = parse_column(child, &ctx)?;
                 self.declared_defaults.insert((name.clone(), child_name.clone()), col.default.clone());
+                self.declared_types.insert((name.clone(), child_name.clone()), col.ty.clone());
                 Some(col)
             } else {
                 None
             };
+            if let Some(col) = &parsed {
+                if let (Some((BackfillSource::Sql(using), _)), Some(feature)) =
+                    (&presence.pair, &presence.from_feature)
+                {
+                    self.derivations.push(Derivation {
+                        feature: feature.clone(),
+                        table: name.clone(),
+                        column: child_name.clone(),
+                        using: using.clone(),
+                        ty: col.ty.clone(),
+                        old: presence.replaces.clone(),
+                        reverse: presence.replaces.as_ref().and(presence.reverse.clone()),
+                    });
+                }
+                if let Some(feature) = presence.from_feature.as_ref().or(presence.retired_by.as_ref()) {
+                    self.changed_tables.entry(name.clone()).or_insert_with(|| feature.clone());
+                }
+                if presence.retired_by.is_none() {
+                    self.final_columns.entry(name.clone()).or_default().push(child_name.clone());
+                }
+            }
             if !self.admit(&presence, key, &child.body) {
                 continue;
             }
@@ -1608,15 +1661,41 @@ impl Parser<'_> {
         self.warnings.extend(warnings);
     }
 
-    /// Views reading a column that is absent at this stage are switched to its counterpart in a
-    /// column-copy pair (old <-> new), keeping their output names. References to an absent column
-    /// with no counterpart are errors: the view would break.
+    /// Views reading a column that is absent at this stage are switched to a stand-in for it,
+    /// keeping their output names (see docs/design/view-switching.md): the other column of a
+    /// plain copy (old <-> new), or the `using` (`reverse`) expression cast to the declared type
+    /// of the column it stands in for. References to an absent column with no stand-in are
+    /// errors: the view would break. So is `*` over a table a lifecycle feature changes.
     fn switch_views(&mut self) -> Result<()> {
-        use ruin_core::views::{ColumnSwap, swap_columns};
+        use ruin_core::views::{ColumnSwap, StandIn, swap_columns};
+
+        // `*` reads whichever columns exist, so a view's output columns would change between
+        // stages instead of being switched.
+        for view in self.schema.views.values() {
+            let starred = ruin_core::views::wildcard_tables(&view.sql);
+            for (table, feature) in &self.changed_tables {
+                if !starred.contains(&table.to_lowercase()) {
+                    continue;
+                }
+                let columns = self.final_columns.get(table).cloned().unwrap_or_default();
+                return Err(invalid(format!(
+                    "view {}: selects * from {table}, whose columns lifecycle feature {feature} changes, so the \
+                     view's output columns would change from stage to stage. List the columns instead, as they \
+                     are once every feature has finished (ruin derives the view at the stages before):\n  {}",
+                    view.name,
+                    columns.join(", ")
+                )));
+            }
+        }
 
         let absent = |table: &str, column: &str| self.lifecycle_absent.contains(&format!("{table}.{column}"));
         let mut swaps = Vec::new();
-        let mut feature_of = BTreeMap::new();
+        // (table, absent column) -> (feature, the stand-in expression
+        // (and the columns it reads), the column the view should be written against to keep its
+        // columns writable)
+        #[allow(clippy::type_complexity)]
+        let mut feature_of: BTreeMap<(String, String), (String, Option<(String, String)>, String)> =
+            BTreeMap::new();
         for (feature, table, new, old) in &self.column_copies {
             let pair = match (absent(table, old), absent(table, new)) {
                 (true, false) => Some((old, new)),
@@ -1627,25 +1706,43 @@ impl Parser<'_> {
                 swaps.push(ColumnSwap {
                     table: table.clone(),
                     old: gone.clone(),
-                    new: Some(standin.clone()),
+                    new: Some(StandIn::Column(standin.clone())),
                 });
-                feature_of.insert((table.clone(), gone.clone()), feature.clone());
+                feature_of.insert((table.clone(), gone.clone()), (feature.clone(), None, standin.clone()));
             }
         }
-        // `*` reads whichever columns exist, so a view's output columns would change between
-        // stages instead of being switched.
-        for view in self.schema.views.values() {
-            let starred = ruin_core::views::wildcard_tables(&view.sql);
-            let mut seen = BTreeSet::new();
-            for (feature, table, new, old) in &self.column_copies {
-                if starred.contains(&table.to_lowercase()) && seen.insert((feature, table)) {
-                    self.warnings.push(format!(
-                        "view {}: selects * from {table}, whose columns change during {feature} ({old} -> {new}), \
-                         so the view's output columns change between stages; list the columns explicitly",
-                        view.name
-                    ));
-                }
+        for d in &self.derivations {
+            // Only where the expression's columns are all there at this stage.
+            let readable = |expr: &str| {
+                ruin_core::row_scope::row_columns(expr, &d.table, &self.schema)
+                    .is_ok_and(|reads| !reads.is_empty())
+            };
+            let (gone, sql, ty, final_shape) = if absent(&d.table, &d.column) && readable(&d.using) {
+                (d.column.clone(), d.using.clone(), d.ty.clone(), d.column.clone())
+            } else if let (Some(old), Some(reverse)) = (&d.old, &d.reverse)
+                && absent(&d.table, old)
+                && readable(reverse)
+                && let Some(ty) = self.declared_types.get(&(d.table.clone(), old.clone()))
+            {
+                (old.clone(), reverse.clone(), ty.clone(), d.column.clone())
+            } else {
+                continue;
+            };
+            if swaps.iter().any(|s: &ColumnSwap| s.table == d.table && s.old == gone) {
+                continue;
             }
+            let reads = ruin_core::row_scope::row_columns(&sql, &d.table, &self.schema)
+                .map(|r| r.into_iter().collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            feature_of.insert(
+                (d.table.clone(), gone.clone()),
+                (d.feature.clone(), Some((sql.clone(), reads)), final_shape),
+            );
+            swaps.push(ColumnSwap {
+                table: d.table.clone(),
+                old: gone,
+                new: Some(StandIn::Expr { sql, ty }),
+            });
         }
         for key in self.lifecycle_absent.iter().filter(|k| !k.contains('#')) {
             if let Some((table, column)) = key.split_once('.')
@@ -1664,6 +1761,7 @@ impl Parser<'_> {
             .values()
             .map(|t| (t.name.clone(), t.columns.keys().cloned().collect()))
             .collect();
+        let mut warnings = Vec::new();
         for view in self.schema.views.values_mut() {
             let Some(out) = swap_columns(&view.sql, &swaps, &columns) else { continue };
             if let Some(swap) = out.ambiguous.first() {
@@ -1673,6 +1771,9 @@ impl Parser<'_> {
                      ({2}.{1}) so ruin can switch it",
                     view.name, swap.old, swap.table
                 )));
+            }
+            if let Some(e) = out.errors.first() {
+                return Err(invalid(format!("view {}: cannot derive it at this stage: {e}", view.name)));
             }
             if let Some((m, read)) = out.unresolved.iter().find_map(|u| {
                 self.moves
@@ -1691,24 +1792,66 @@ impl Parser<'_> {
                     view.name, m.from, m.from_column, m.to, m.to_column, m.feature
                 )));
             }
+            if let Some((d, read)) = out.unresolved.iter().find_map(|u| {
+                self.derivations
+                    .iter()
+                    .find(|d| d.old.as_ref().is_some_and(|old| *u == format!("{}.{old}", d.table)))
+                    .map(|d| (d, u))
+            }) {
+                return Err(invalid(format!(
+                    "view {}: reads {read}, which is absent at this stage: {}.{} replaces it with `using` and no \
+                     `reverse`, so there is nothing to derive the old value from. Write the view against {1}.{2} \
+                     (its final shape: ruin derives it at the stages before), or give the replaces a `reverse`",
+                    view.name, d.table, d.column
+                )));
+            }
             if !out.unresolved.is_empty() {
                 return Err(invalid(format!(
-                    "view {}: reads {}, which is absent at this stage and has no column-copy replacement to \
-                     switch to; update the view",
+                    "view {}: reads {}, which is absent at this stage and has nothing to stand in for it; \
+                     update the view",
                     view.name,
                     out.unresolved.join(", ")
                 )));
             }
             for used in &out.used {
-                if let Some(feature) = feature_of.get(&(used.table.clone(), used.old.clone())) {
-                    self.bindings.push(Binding {
-                        feature: feature.clone(),
-                        element: Element::View { view: view.name.clone() },
-                    });
+                let Some((feature, derived, final_shape)) =
+                    feature_of.get(&(used.table.clone(), used.old.clone()))
+                else {
+                    continue;
+                };
+                self.bindings.push(Binding {
+                    feature: feature.clone(),
+                    element: Element::View { view: view.name.clone() },
+                });
+                // A derived expression can't be written through the view (a plain column copy can).
+                if let Some((expr, reads)) = derived {
+                    let mysql = if ruin_core::row_scope::has_subquery(expr) {
+                        "; on mysql the whole view is, since the derived value has a subquery"
+                    } else {
+                        ""
+                    };
+                    let (window, fix) = if used.old == *final_shape {
+                        (
+                            format!("until {feature} reaches expand (it switches after expand's backfill)"),
+                            format!("or advance {feature} to shorten the window"),
+                        )
+                    } else {
+                        (
+                            format!("from {feature}'s contract on"),
+                            format!("or write the view against {}.{final_shape}", used.table),
+                        )
+                    };
+                    warnings.push(format!(
+                        "view {}: {} is read-only through the view on postgres {window}, where it is derived from \
+                         {}.{{{reads}}}{mysql}; write {2} directly meanwhile, {fix}",
+                        view.name, used.old, used.table
+                    ));
                 }
             }
             view.sql = out.sql;
+            view.casts = out.casts;
         }
+        self.warnings.extend(warnings);
         self.bindings.sort_by(|a, b| (&a.feature, &a.element).cmp(&(&b.feature, &b.element)));
         self.bindings.dedup();
         Ok(())
@@ -2064,7 +2207,7 @@ impl Parser<'_> {
                 .collect::<Result<_>>()?,
             Some(_) => return Err(invalid(format!("{ctx}: `depends_on` must be a list"))),
         };
-        self.schema.views.insert(name.clone(), View { name, sql, depends_on });
+        self.schema.views.insert(name.clone(), View::new(name, sql, depends_on));
         Ok(())
     }
 
@@ -4031,6 +4174,138 @@ table "users" {
         assert_eq!(at(&new, "expand").schema.views["user_emails"].sql, "SELECT id, email_address FROM users");
     }
 
+    const USING: &str = r#"
+feature "f" { lifecycle = true }
+table "statuses" {
+  column "id" { type = int }
+  column "code" { type = text }
+  primary_key { columns = [column.id] }
+}
+table "items" {
+  column "id" { type = int }
+  column "cents" { type = int }
+  column "price" {
+    type = decimal(10,2)
+    replaces {
+      column  = column.cents
+      feature = f
+      using   = sql("cents / 100.0")
+      reverse = sql("CAST(price * 100 AS integer)")
+    }
+  }
+  column "status_id" { type = int }
+  column "status" {
+    type = text
+    replaces {
+      column  = column.status_id
+      feature = f
+      using   = sql("(SELECT s.code FROM statuses s WHERE s.id = status_id)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+    fn using_view(sql: &str) -> String {
+        format!("{USING}\nview \"v\" {{\n  sql = \"{sql}\"\n}}\n")
+    }
+
+    #[test]
+    fn views_read_a_cast_using_before_the_column_exists() {
+        let at = |src: &str, stage| parse_str_with(src, &flags(&[("f", stage)])).unwrap();
+        let src =
+            using_view("SELECT i.id, i.price, i.status FROM items i WHERE i.price > 1 ORDER BY i.status");
+        let off = at(&src, "off");
+        let view = &off.schema.views["v"];
+        assert_eq!(
+            view.sql,
+            "SELECT i.id, CAST((i.cents / 100.0) AS ruin_cast_0) AS price, \
+             CAST(((SELECT s.code FROM statuses s WHERE s.id = i.status_id)) AS ruin_cast_1) AS status FROM items i \
+             WHERE CAST((i.cents / 100.0) AS ruin_cast_2) > 1 ORDER BY CAST(((SELECT s.code FROM statuses s \
+             WHERE s.id = i.status_id)) AS ruin_cast_3)"
+        );
+        assert_eq!(view.casts.len(), 4);
+        assert_eq!(view.casts[0].ty, LogicalType::Decimal { precision: Some(10), scale: Some(2) });
+        assert_eq!(
+            (view.casts[0].column.as_str(), view.casts[0].reads.as_slice()),
+            ("price", &["cents".to_string()][..])
+        );
+        assert_eq!(view.casts[1].reads, ["status_id"]);
+        assert_eq!(
+            ruin_core::views::neutral_casts(view),
+            "SELECT i.id, CAST((i.cents / 100.0) AS DECIMAL(10,2)) AS price, \
+             CAST(((SELECT s.code FROM statuses s WHERE s.id = i.status_id)) AS TEXT) AS status FROM items i \
+             WHERE CAST((i.cents / 100.0) AS DECIMAL(10,2)) > 1 ORDER BY CAST(((SELECT s.code FROM statuses s \
+             WHERE s.id = i.status_id)) AS TEXT)"
+        );
+        assert!(
+            off.bindings.iter().any(|b| b.feature == "f" && b.element == Element::View { view: "v".into() })
+        );
+        // Read-only while derived: just the column on Postgres, the whole view on MySQL with a
+        // subquery.
+        let warned = |column: &str| {
+            off.warnings.iter().find(|w| w.starts_with(&format!("view v: {column} is read-only")))
+        };
+        let price = warned("price").expect("warned");
+        assert!(price.contains("until f reaches expand") && price.contains("items.{cents}"), "{price}");
+        assert!(!price.contains("mysql"), "{price}");
+        assert!(warned("status").expect("warned").contains("on mysql the whole view is"));
+        // Unqualified, through the table's own name.
+        let plain = at(&using_view("SELECT id, price FROM items"), "off");
+        assert_eq!(
+            plain.schema.views["v"].sql,
+            "SELECT id, CAST((items.cents / 100.0) AS ruin_cast_0) AS price FROM items"
+        );
+        // From expand on, as written.
+        let expand = at(&src, "expand");
+        assert_eq!(
+            expand.schema.views["v"].sql,
+            src.lines().find_map(|l| l.strip_prefix("  sql = \"")).unwrap().trim_end_matches('"')
+        );
+        assert!(expand.schema.views["v"].casts.is_empty());
+        assert!(!expand.warnings.iter().any(|w| w.contains("read-only")), "{:?}", expand.warnings);
+    }
+
+    #[test]
+    fn old_form_views_read_the_cast_reverse_after_contract() {
+        let at = |src: &str, stage| parse_str_with(src, &flags(&[("f", stage)]));
+        let src = using_view("SELECT id, cents FROM items");
+        assert_eq!(at(&src, "migrate").unwrap().schema.views["v"].sql, "SELECT id, cents FROM items");
+        let contract = at(&src, "contract").unwrap();
+        let view = &contract.schema.views["v"];
+        assert_eq!(
+            ruin_core::views::neutral_casts(view),
+            "SELECT id, CAST((CAST(items.price * 100 AS INTEGER)) AS INT) AS cents FROM items"
+        );
+        let w =
+            contract.warnings.iter().find(|w| w.starts_with("view v: cents is read-only")).expect("warned");
+        assert!(
+            w.contains("from f's contract on") && w.contains("write the view against items.price"),
+            "{w}"
+        );
+
+        // No `reverse`: nothing to derive the old value from.
+        let err = at(&using_view("SELECT id, status_id FROM items"), "contract").unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "view v: reads items.status_id, which is absent at this stage: items.status replaces it \
+                          with `using` and no `reverse`"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn final_shape_aliases_read_as_the_view_was_before() {
+        // `email_address AS email` at off is `email`: the view the database already has.
+        let src = with_view("SELECT id, email_address AS email FROM users");
+        let off = parse_str_with(&src, &flags(&[("email_rename", "off")])).unwrap();
+        assert_eq!(off.schema.views["user_emails"].sql, "SELECT id, email FROM users");
+        let src = with_view("SELECT u.id, u.email_address AS mail FROM users u");
+        let off = parse_str_with(&src, &flags(&[("email_rename", "off")])).unwrap();
+        assert_eq!(off.schema.views["user_emails"].sql, "SELECT u.id, u.email AS mail FROM users u");
+    }
+
     #[test]
     fn views_reading_a_column_with_no_replacement_are_errors() {
         // A sql() backfill is not a plain copy, so there is nothing to switch to.
@@ -4214,10 +4489,7 @@ table "posts" {
             }
             schema.tables.insert(name.to_string(), table);
             let v = format!("v {name}");
-            schema.views.insert(
-                v.clone(),
-                View { name: v, sql: "SELECT 1\n".into(), depends_on: vec![name.to_string()] },
-            );
+            schema.views.insert(v.clone(), View::new(v, "SELECT 1\n", vec![name.to_string()]));
         }
         let dumped = to_hcl(&schema);
         let mut reparsed = parse_str(&dumped).unwrap_or_else(|e| panic!("{e}\n---\n{dumped}"));
@@ -4517,9 +4789,23 @@ table "invites" {
 
     #[test]
     fn views_over_lifecycle_columns_must_be_unambiguous() {
+        // `*` over a table a feature changes is refused, at every stage, with the columns to list.
         let star = format!("{REPLACED}\nview \"v\" {{\n  sql = \"SELECT * FROM users\"\n}}\n");
-        let loaded = parse_str_with(&star, &flags(&[("f", "expand")])).unwrap();
-        assert!(loaded.warnings.iter().any(|w| w.contains("selects * from users")), "{:?}", loaded.warnings);
+        for stage in ["off", "expand", "contract"] {
+            let err = parse_str_with(&star, &flags(&[("f", stage)])).unwrap_err().to_string();
+            assert!(
+                err.contains("view v: selects * from users, whose columns lifecycle feature f changes"),
+                "{err}"
+            );
+            assert!(err.ends_with("\n  id, email_address"), "{err}");
+        }
+        let qualified = star.replace("SELECT * FROM users", "SELECT u.* FROM users u");
+        assert!(parse_str_with(&qualified, &flags(&[("f", "off")])).is_err());
+        // Over a table no feature changes, `*` is fine.
+        let other = format!(
+            "{REPLACED}\ntable \"t\" {{\n  column \"id\" {{ type = int }}\n}}\nview \"v\" {{\n  sql = \"SELECT * FROM t\"\n}}\n"
+        );
+        parse_str_with(&other, &flags(&[("f", "off")])).unwrap();
 
         let joined = format!(
             "{REPLACED}\ntable \"contacts\" {{\n  column \"id\" {{ type = int }}\n  column \"email\" {{ type = text }}\n}}\n\

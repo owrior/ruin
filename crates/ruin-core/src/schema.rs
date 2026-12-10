@@ -372,6 +372,31 @@ pub struct View {
     /// `views::resolve_dependencies`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Desired state: the casts of the stand-ins a lifecycle stage derived into `sql` (see
+    /// docs/design/view-switching.md), whose spelling depends on the engine. `sql` holds each as
+    /// `CAST(... AS ruin_cast_<i>)`, `i` indexing this list, until planning renders them for the
+    /// engine (`views::render_casts`), which empties it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub casts: Vec<ViewCast>,
+}
+
+/// A derived expression's cast: to the declared type of the column it stands in for, so the
+/// view's output column keeps its type (and Postgres can replace the view in place).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCast {
+    pub ty: LogicalType,
+    /// The column the expression stands in for: its collation is the one to keep.
+    pub table: String,
+    pub column: String,
+    /// The columns of `table` the expression reads: their collations are the expression's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
+}
+
+impl View {
+    pub fn new(name: impl Into<String>, sql: impl Into<String>, depends_on: Vec<String>) -> Self {
+        View { name: name.into(), sql: sql.into(), depends_on, casts: Vec::new() }
+    }
 }
 
 /// A virtual table: a module (`fts5`, `rtree`, ...) and its arguments, passed through as

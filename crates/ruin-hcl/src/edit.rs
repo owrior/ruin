@@ -40,7 +40,7 @@ pub fn finish_inputs(at_contract: &Loaded, feature: &str) -> FinishInputs {
             // A view `until` the feature is absent at contract: finishing deletes it instead.
             Element::View { view } => {
                 if let Some(v) = schema.views.get(view) {
-                    inputs.view_sql.insert(view.clone(), v.sql.clone());
+                    inputs.view_sql.insert(view.clone(), ruin_core::views::neutral_casts(v));
                 }
             }
             Element::Column { table, column }

@@ -98,6 +98,16 @@ pub trait Dialect: SqlWriter {
         false
     }
 
+    /// How a derived view stand-in (a `using` or `reverse` expression read in place of a column a
+    /// lifecycle stage leaves out) is cast to the declared type of that column, or `None` where it
+    /// needs no cast (see `views::render_casts`). Postgres needs one: it replaces a view in place
+    /// only if every column keeps its type, typmod and collation. MySQL replaces any view in place,
+    /// and SQLite always drops and creates it, so they read the expression as it is. See
+    /// docs/design/view-switching.md.
+    fn view_cast_type(&self, _ty: &crate::types::LogicalType) -> Option<String> {
+        None
+    }
+
     /// Canonical form of a view query: whitespace collapsed, trailing `;` removed.
     fn normalize_view(&self, sql: &str) -> String {
         sql.trim().trim_end_matches(';').split_whitespace().collect::<Vec<_>>().join(" ")

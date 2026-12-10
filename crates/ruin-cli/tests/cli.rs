@@ -2646,3 +2646,61 @@ fn enum_to_lookup_example_walks_every_stage() {
         .unwrap();
     assert_eq!(ids, [2, 1]);
 }
+
+/// `validate` checks every stage of a lifecycle feature, not only the environment's (#65): a view
+/// reading a column of another view that the feature takes away at contract is an error, and a
+/// view derived at another stage warns that its derived column is read-only there.
+#[test]
+fn validate_checks_views_at_every_stage() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "cents" { type = int }
+  column "price" {
+    type = decimal(10,2)
+    replaces {
+      column  = column.cents
+      feature = f
+      using   = sql("cents / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "prices" {
+  sql = "SELECT id, price FROM items"
+}
+view "a" {
+  sql   = "SELECT id, cents FROM items"
+  until = f
+}
+view "a" {
+  sql = "SELECT id, price FROM items"
+  from { feature = f.contract }
+}
+view "b" {
+  sql = "SELECT id, cents FROM a"
+  until = f
+}
+"#;
+    let dir = project("validate-stages", &sqlite_toml("expand"), schema);
+    let out = ok(&dir, &["validate"]);
+    assert!(
+        out.contains(
+            "Warning: view prices: price is read-only through the view on postgres until f reaches expand"
+        ),
+        "{out}"
+    );
+    let broken = schema.replace(
+        "  sql = \"SELECT id, cents FROM a\"\n  until = f\n",
+        "  sql = \"SELECT id, cents FROM a\"\n",
+    );
+    let dir = project("validate-stages-broken", &sqlite_toml("expand"), &broken);
+    let out = ruin(&dir, &["validate"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        err.contains("feature f at contract") && err.contains("view b: reads a.cents, which does not exist"),
+        "{err}"
+    );
+}

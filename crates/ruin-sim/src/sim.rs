@@ -240,20 +240,32 @@ struct Model {
 
 /// A view: `SELECT id, <columns> FROM <source> [WHERE <filter> IS NOT NULL]`, over a table or
 /// another view. A view's columns keep their source's names, so a column renamed in a table is
-/// renamed in every view over it, and in views over those.
+/// renamed in every view over it, and in views over those; except where a lifecycle `replaces`
+/// switched the view to the new column under the old name (`read`), as its contract does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ViewSpec {
     source: String,
     columns: Vec<String>,
+    /// Output column -> the source column it reads, where they differ (`new AS old`).
+    read: BTreeMap<String, String>,
+    /// A column of the source.
     filter: Option<String>,
 }
 
 impl ViewSpec {
     fn sql(&self) -> String {
         let mut cols = vec!["id".to_string()];
-        cols.extend(self.columns.iter().cloned());
+        cols.extend(self.columns.iter().map(|c| match self.read.get(c) {
+            Some(source) => format!("{source} AS {c}"),
+            None => c.clone(),
+        }));
         let filter = self.filter.as_ref().map(|c| format!(" WHERE {c} IS NOT NULL")).unwrap_or_default();
         format!("SELECT {} FROM {}{filter}", cols.join(", "), self.source)
+    }
+
+    /// The source column an output column reads.
+    fn reads<'a>(&'a self, column: &'a str) -> &'a str {
+        self.read.get(column).map_or(column, String::as_str)
     }
 }
 
@@ -274,8 +286,11 @@ impl Model {
         for name in readers {
             let v = self.views.get_mut(&name).expect("listed");
             let mut exposed = false;
+            for source in v.read.values_mut().filter(|s| *s == old) {
+                *source = new.to_string();
+            }
             for c in &mut v.columns {
-                if c == old {
+                if c == old && !v.read.contains_key(old) {
                     *c = new.to_string();
                     exposed = true;
                 }
@@ -305,7 +320,9 @@ impl Model {
                 };
                 let v = self.views.get_mut(&name).expect("listed");
                 let before = v.clone();
-                v.columns.retain(|c| available.contains(c));
+                let read = v.read.clone();
+                v.columns.retain(|c| available.contains(read.get(c).unwrap_or(c)));
+                v.read.retain(|c, _| v.columns.contains(c));
                 if v.filter.as_ref().is_some_and(|f| !available.contains(f)) {
                     v.filter = None;
                 }
@@ -318,9 +335,7 @@ impl Model {
         self.schema.views = self
             .views
             .iter()
-            .map(|(n, v)| {
-                (n.clone(), ruin_core::View { name: n.clone(), sql: v.sql(), depends_on: Vec::new() })
-            })
+            .map(|(n, v)| (n.clone(), ruin_core::View::new(n.clone(), v.sql(), Vec::new())))
             .collect();
         let used: BTreeSet<String> = self
             .schema
@@ -351,7 +366,7 @@ impl Model {
                 let mut out = Row::new();
                 out.insert("id".into(), r.get("id").cloned().flatten());
                 for c in &v.columns {
-                    out.insert(c.clone(), r.get(c).cloned().flatten());
+                    out.insert(c.clone(), r.get(v.reads(c)).cloned().flatten());
                 }
                 (id, out)
             })
@@ -1671,7 +1686,7 @@ recovered after a crash after unit {k} of {}",
             .then(|| self.prng.pick(&available).clone());
         let n = self.prng.int_inclusive(available.len().min(3) as u64) as usize;
         available.truncate(n);
-        ViewSpec { source, columns: available, filter }
+        ViewSpec { source, columns: available, read: BTreeMap::new(), filter }
     }
 
     /// A user column (never `id`). With `for_existing`, a `NOT NULL` column always has a default,

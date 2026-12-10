@@ -1505,3 +1505,50 @@ view "v_dep" {{
     }
     assert_eq!(db.query_scalar("SELECT st::text FROM v_dep").unwrap().as_deref(), Some("a"));
 }
+
+/// A view derived from a `using` expression over a column with a non-default collation (`"C"`)
+/// gets an explicit `COLLATE` matching the column it stands in for (#65): a cast keeps its
+/// input's collation, and `CREATE OR REPLACE VIEW` refuses to change a view column's collation,
+/// so without it the switch at expand would fail.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn derived_views_keep_the_collation_of_what_they_stand_in_for() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::apply_stage;
+    let tables = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "name" { type = text }
+  column "handle" {
+    type = text
+    replaces {
+      column  = column.name
+      feature = f
+      using   = sql("lower(name)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let with_view = format!("{tables}view \"v\" {{\n  sql = \"SELECT id, handle FROM users\"\n}}\n");
+    let mut db = fresh_db();
+    apply_stage(&mut *db, tables, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "ALTER TABLE users ALTER COLUMN name TYPE text COLLATE \"C\"; INSERT INTO users VALUES (1, 'Ann')",
+    )
+    .unwrap();
+    let (plan, _) = apply_stage(&mut *db, &with_view, "f", Stage::Off).unwrap();
+    let sql = plan.physical.to_sql();
+    assert!(sql.contains("CAST((lower(users.name)) AS TEXT) COLLATE \"default\" AS handle"), "{sql}");
+    assert_eq!(db.query_scalar("SELECT handle FROM v").unwrap().as_deref(), Some("ann"));
+
+    let (plan, _) = apply_stage(&mut *db, &with_view, "f", Stage::Expand).unwrap();
+    assert!(
+        plan.logical.ops().any(|op| matches!(op, LogicalOp::ReplaceView { to, .. } if to.name == "v")),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(db.query_scalar("SELECT handle FROM v").unwrap().as_deref(), Some("ann"));
+}

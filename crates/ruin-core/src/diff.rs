@@ -77,9 +77,14 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
                 // keeping the view's grants and the views reading it; otherwise dropped and
                 // created, and `RecreateDependentViews` restores what reads it.
                 let in_place = dialect.replaces_any_view()
-                    || crate::views::keeps_output_columns(&old.sql, current, &view.sql, desired, |a, b| {
-                        dialect.types_equivalent(&a.ty, &b.ty)
-                    });
+                    || crate::views::keeps_output_columns(
+                        &old.sql,
+                        current,
+                        &view.sql,
+                        desired,
+                        |a, b| dialect.types_equivalent(a, b),
+                        |ty| dialect.parse_native_type(ty),
+                    );
                 if in_place {
                     ops.push(LogicalOp::ReplaceView { from: old.clone(), to: view.clone() });
                 } else {
