@@ -243,6 +243,7 @@ fn resolve(
         declared_columns: BTreeSet::new(),
         declared_defaults: BTreeMap::new(),
         absent_table_columns: BTreeSet::new(),
+        absent_tables: BTreeMap::new(),
         moves: scan_moves(bodies, features)?,
         pairs: Vec::new(),
         column_pairs: Vec::new(),
@@ -283,11 +284,11 @@ fn resolve(
             }
         }
     }
-    parser.build_syncs()?;
     for (file, block) in grant_blocks {
         parser.grant(block, file)?;
     }
     parser.resolve_moves()?;
+    parser.build_syncs()?;
     parser.warn_differing_defaults();
     parser.carry_constraints();
     parser.inherit_lifecycle();
@@ -407,6 +408,9 @@ struct Parser<'a> {
     /// The columns of tables absent at this stage, as `(table, column)`: what a data block that
     /// follows such a table may name.
     absent_table_columns: BTreeSet<(String, String)>,
+    /// Tables absent at this stage, as declared (columns, primary key, unique constraints and
+    /// indexes): what a lookup reading one is checked against.
+    absent_tables: BTreeMap<String, Table>,
     /// Every `replaces` naming a column of another table, at any stage, found before the tables
     /// are read: their old columns go at contract (whether declared or derived).
     moves: Vec<MoveDecl>,
@@ -676,6 +680,7 @@ impl Parser<'_> {
             for child in block.body.blocks().filter(|b| b.identifier.as_str() == "column") {
                 self.absent_table_columns.insert((name.clone(), label(child)?));
             }
+            self.absent_tables.insert(name.clone(), declared_keys(block, &name, &ctx));
             return Ok(());
         }
         if self.schema.tables.contains_key(&name) {
@@ -899,6 +904,7 @@ impl Parser<'_> {
                     let declared_default = if defer { col.default.take() } else { col.default.clone() };
                     if let (Some(mode), Some(source)) = (presence.sync, &presence.backfill) {
                         pending_syncs.push(PendingSync {
+                            feature: presence.from_feature.clone(),
                             column: col.name.clone(),
                             source: source.clone(),
                             mode,
@@ -1706,7 +1712,8 @@ impl Parser<'_> {
                     .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                     .any(|word| !word.is_empty() && retired(word)),
             };
-            if retires {
+            // A pair that refuses leaving off is kept for that check.
+            if retires || pair.refuses_expand.is_some() {
                 self.pairs.push(pair);
             }
         }
@@ -1743,20 +1750,56 @@ impl Parser<'_> {
     }
 
     /// The sync triggers of every table's synced columns, once all tables are known.
+    ///
+    /// A lookup in `using` or `reverse` that may match several rows (see
+    /// `row_scope::multi_row_lookups`) stops its feature leaving off; a feature already past off
+    /// (it was planned before the rule) keeps loading, with a warning.
     fn build_syncs(&mut self) -> Result<()> {
+        // Lookups are checked against tables absent at this stage too, as declared.
+        let mut lookups = Schema { tables: self.schema.tables.clone(), ..Schema::default() };
+        for (name, table) in &self.absent_tables {
+            lookups.tables.entry(name.clone()).or_insert_with(|| table.clone());
+        }
         let mut built = Vec::new();
+        let mut refused = Vec::new();
         for (name, ctx, pending) in std::mem::take(&mut self.pending_syncs) {
             let table = &self.schema.tables[&name];
+            let cctx = format!("{ctx}, column {}", pending.column);
+            let transforms = [source_sql(&pending.source), pending.reverse.as_deref()];
+            if let Some(problem) =
+                transforms.into_iter().flatten().find_map(|e| row_scope_problem(e, &lookups))
+            {
+                let why = format!(
+                    "{cctx}: {problem}. A lookup in `using` or `reverse` runs inside the app's writes, where a second \
+                     match fails the write (Postgres, MySQL) or picks a row arbitrarily (SQLite)"
+                );
+                let Some(feature) = pending.feature.clone() else { return Err(invalid(why)) };
+                refused.push((feature, name.clone(), pending.column.clone(), why));
+            }
             let unique = |c: &str| self.declared_unique(&name, c);
-            // Declared, but not at this stage: the plan points that out.
-            let absent = |t: &str| {
-                self.lifecycle_absent.iter().any(|e| e.eq_ignore_ascii_case(t))
-                    || self.absent_table_columns.iter().any(|(table, _)| table.eq_ignore_ascii_case(t))
-            };
-            built.push(build_sync(table, &self.schema, pending, &unique, &absent, &ctx)?);
+            built.push(build_sync(table, &lookups, pending, &unique, &ctx)?);
         }
         for sync in built {
             self.schema.syncs.insert(sync.name.clone(), sync);
+        }
+        for (feature, table, column, why) in refused {
+            let target = format!(" -> {table}.{column}");
+            let mut marked = false;
+            for (pair, t, _) in &mut self.column_pairs {
+                if pair.feature == feature && *t == table && pair.what.ends_with(&target) {
+                    pair.refuses_expand = Some(why.clone());
+                    marked = true;
+                }
+            }
+            if !marked {
+                return Err(invalid(why));
+            }
+            if self.features.stage(&feature).unwrap_or(Stage::Off) > Stage::Off {
+                self.warnings.push(format!(
+                    "{why}. Feature {feature} is past off, so it keeps moving (it may not leave off with this \
+                     lookup): match on a unique key before the old app version writes a value that matches twice"
+                ));
+            }
         }
         Ok(())
     }
@@ -2500,6 +2543,8 @@ fn retarget_foreign_key(
 
 /// A synced column of a table being read: its trigger is built once every column is known.
 struct PendingSync {
+    /// The feature whose `replaces` it is.
+    feature: Option<String>,
     column: String,
     source: BackfillSource,
     mode: SyncMode,
@@ -2516,24 +2561,14 @@ fn build_sync(
     schema: &Schema,
     pending: PendingSync,
     unique: &dyn Fn(&str) -> bool,
-    absent: &dyn Fn(&str) -> bool,
     ctx: &str,
 ) -> Result<ruin_core::SyncTrigger> {
     use ruin_core::row_scope::{self, RowScope};
-    let PendingSync { column, source, mode, reverse, default } = pending;
+    let PendingSync { feature: _, column, source, mode, reverse, default } = pending;
     let cctx = format!("{ctx}, column {column}");
     let columns: Vec<String> = table.columns.keys().cloned().collect();
     let tables = row_scope::schema_columns(schema);
     let scope = RowScope { table: &table.name, columns: &columns, tables: Some(&tables) };
-    // A lookup must match at most one row: it runs inside the app's writes.
-    for expr in [source_sql(&source), reverse.as_deref()].into_iter().flatten() {
-        if let Some(problem) = row_scope::multi_row_lookups(expr, schema, absent).into_iter().next() {
-            return Err(invalid(format!(
-                "{cctx}: {problem}. A lookup in `using` or `reverse` runs inside the app's writes, where a second \
-                 match fails the write (Postgres, MySQL) or picks a row arbitrarily (SQLite)"
-            )));
-        }
-    }
     // Trigger bodies see the row as NEW, not under the table's name: `p.price` -> `price`. In
     // the stored form the dialects resolve without the schema, a lookup's own names that the row
     // also has are qualified with the lookup's alias, and the row's keep the table's name only
@@ -2604,6 +2639,40 @@ fn build_sync(
         on_delete: false,
         incomplete: false,
     })
+}
+
+/// Why a lookup in `expr` may match more than one row, if it may.
+fn row_scope_problem(expr: &str, lookups: &Schema) -> Option<String> {
+    ruin_core::row_scope::multi_row_lookups(expr, lookups).into_iter().next()
+}
+
+/// A sketch of a table absent at this stage from its declaration: its columns (typed as text),
+/// primary key, unique constraints and unique indexes, whatever their own lifecycle blocks say.
+/// Parts that do not parse are left out (they are reported when the table is present).
+fn declared_keys(block: &Block, name: &str, ctx: &str) -> Table {
+    let mut table = Table::new(name);
+    for child in block.body.blocks() {
+        let Ok(label) = label(child) else {
+            if child.identifier.as_str() == "primary_key"
+                && let Ok(columns) = column_list(&child.body, ctx)
+            {
+                table.primary_key = Some(PrimaryKey { columns });
+            }
+            continue;
+        };
+        match child.identifier.as_str() {
+            "column" => {
+                table.columns.insert(label.clone(), Column::new(label, LogicalType::Text));
+            }
+            kind @ ("unique" | "index") => {
+                if let Ok(c) = parse_constraint(child, kind, &label, ctx) {
+                    let _ = c.insert_into(&mut table, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+    table
 }
 
 fn source_sql(source: &BackfillSource) -> Option<&str> {
@@ -3399,6 +3468,46 @@ pub(crate) fn is_number_literal(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lookup into a table the feature adds only later is checked against that table's
+    /// declaration, so a missing unique key stops the feature leaving off now, not mid-feature.
+    #[test]
+    fn lookups_into_later_tables_are_checked_against_their_declaration() {
+        let src = |key: &str| {
+            format!(
+                r#"
+feature "f" {{ lifecycle = true }}
+table "codes" {{
+  from {{ feature = f.migrate }}
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  primary_key {{ columns = [column.id] }}
+  {key}
+}}
+table "items" {{
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "code_id" {{
+    type = int
+    replaces {{
+      column  = column.code
+      feature = f
+      using   = sql("(SELECT c.id FROM codes c WHERE c.code = items.code)")
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+            )
+        };
+        let expand: FeatureOverrides = [("f".to_string(), "expand".to_string())].into_iter().collect();
+        let refused = |key: &str| {
+            parse_str_with(&src(key), &expand).unwrap().pairs.iter().find_map(|p| p.refuses_expand.clone())
+        };
+        let why = refused("").expect("no unique key on codes.code");
+        assert!(why.contains("may match more than one row") && why.contains("(id)"), "{why}");
+        assert_eq!(refused(r#"unique "codes_code_key" { columns = [column.code] }"#), None);
+    }
 
     #[test]
     fn pairs_count_where_the_feature_retires_the_source() {

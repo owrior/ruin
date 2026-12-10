@@ -2586,7 +2586,17 @@ table "c" {
     db.execute_script("INSERT INTO b (id, y) VALUES (2, 5)").unwrap();
     db.execute_script("INSERT INTO c (id, v) VALUES (3, 'q')").unwrap();
     let (plan, _) = apply_stage(db, schema, "f", Stage::Expand).unwrap();
-    assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    // No table is missing; each lookup is noted as not following its looked-up table.
+    assert!(!plan.notes.iter().any(|n| n.contains("does not exist")), "{:?}", plan.notes);
+    for column in ["a.x2", "b.y2", "c.v2"] {
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.starts_with(column) && n.contains("not when the looked-up table does")),
+            "{column}: {:?}",
+            plan.notes
+        );
+    }
     let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
     assert_eq!(value(db, "SELECT x2 FROM a"), "2");
     assert_eq!(value(db, "SELECT y2 FROM b"), "1");
@@ -2641,11 +2651,16 @@ table "orders" {{
     db.execute_script("INSERT INTO orders (id, code, status_id) VALUES (2, 'sent', 1), (3, 'new', 2)")
         .unwrap();
 
-    // A lookup matching on a column with no unique key may match several rows: refused.
+    // A lookup matching on a column with no unique key may match several rows: the feature may
+    // not leave off, with no override.
     let loose = schema("(SELECT s.id FROM statuses s WHERE s.label = orders.status_code)");
-    let overrides = [("f".to_string(), Stage::Expand.to_string())].into_iter().collect();
-    let err = ruin_hcl::parse_str_with(&loose, &overrides).map(|_| ()).unwrap_err().to_string();
-    assert!(err.contains("may match more than one row") && err.contains("(id) or (code)"), "{err}");
+    for force in [false, true] {
+        let err = plan_stage_forced(db, &loose, "f", Stage::Expand, false, force)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("may match more than one row") && err.contains("(id) or (code)"), "{err}");
+    }
 
     let (plan, _) = apply_stage(db, &good, "f", Stage::Expand).unwrap();
     let sync = plan
@@ -2680,6 +2695,16 @@ table "orders" {{
     db.execute_script("UPDATE orders SET code = 'paid' WHERE id = 3").unwrap();
     assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 3"), "new");
 
+    // A feature already past off (planned before the rule) keeps loading and moving, warned.
+    let overrides = [("f".to_string(), Stage::Migrate.to_string())].into_iter().collect();
+    let loaded = ruin_hcl::parse_str_with(&loose, &overrides).unwrap();
+    assert!(
+        loaded.warnings.iter().any(|w| w.contains("may match more than one row")),
+        "{:?}",
+        loaded.warnings
+    );
+    plan_stage(db, &loose, "f", Stage::Migrate).unwrap();
+
     apply_stage(db, &good, "f", Stage::Migrate).unwrap();
     apply_stage(db, &good, "f", Stage::Contract).unwrap();
     assert_eq!(
@@ -2690,6 +2715,49 @@ table "orders" {{
         ),
         "4"
     );
+}
+
+/// A lookup whose correlated column the looked-up table has too (`s.code = orders.code`):
+/// the trigger reads the row's `code`, on every engine. (Before #62 SQLite's update trigger read
+/// `s.code = code`, which compares the lookup table's column with itself.)
+pub fn shadowed_lookup_reads_the_row(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "statuses" {
+  column "id" { type = int }
+  column "code" { type = varchar(20) }
+  column "label" { type = varchar(20) }
+  primary_key { columns = [column.id] }
+  unique "statuses_code_key" { columns = [column.code] }
+}
+table "orders" {
+  column "id" { type = int }
+  column "code" { type = varchar(20) }
+  column "label" {
+    type = varchar(20)
+    replaces {
+      column  = column.code
+      feature = f
+      using   = sql("(SELECT s.label FROM statuses s WHERE s.code = orders.code)")
+      sync    = "forward"
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO statuses (id, code, label) VALUES (1, 'new', 'New'), (2, 'paid', 'Paid')")
+        .unwrap();
+    db.execute_script("INSERT INTO orders (id, code) VALUES (1, 'paid')").unwrap();
+    apply_stage(db, schema, "f", Stage::Expand).unwrap();
+    assert_eq!(value(db, "SELECT label FROM orders WHERE id = 1"), "Paid");
+    db.execute_script("INSERT INTO orders (id, code) VALUES (2, 'new')").unwrap();
+    assert_eq!(value(db, "SELECT label FROM orders WHERE id = 2"), "New");
+    db.execute_script("UPDATE orders SET code = 'new' WHERE id = 1").unwrap();
+    assert_eq!(value(db, "SELECT label FROM orders WHERE id = 1"), "New");
+    db.execute_script("UPDATE orders SET code = 'paid' WHERE id = 2").unwrap();
+    assert_eq!(value(db, "SELECT label FROM orders WHERE id = 2"), "Paid");
 }
 
 /// A foreign key pointing at a column that `replaces` another keeps pointing at the old column
@@ -4837,6 +4905,13 @@ macro_rules! fixture_tests {
         fn transform_lookups_across_tables() {
             let mut db = $db;
             $crate::transform_lookups_across_tables(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn shadowed_lookup_reads_the_row() {
+            let mut db = $db;
+            $crate::shadowed_lookup_reads_the_row(&mut *db);
         }
 
         #[test]

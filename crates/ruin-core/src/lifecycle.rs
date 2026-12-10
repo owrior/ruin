@@ -168,6 +168,13 @@ pub const SYNC_RULES: u32 = 2;
 /// Name for a sync trigger: `_ruin_sync_<table>_<column>_<hash of the definition>`, within
 /// Postgres' 63-byte identifier limit (leaving room for SQLite's per-event suffixes). `default`
 /// is the new column's declared default.
+///
+/// A `sql()` transform is hashed without the row's table name ([`hashed_transform`]): the stored
+/// form keeps `<table>.<column>` only inside a lookup whose own table has that column too (see
+/// `row_scope`), and before #62 it never kept it. So such triggers keep the names they had, and
+/// a renamed table does not change them. Whether a transform had such a qualifier is hashed as a
+/// flag, so SQLite, whose triggers before #62 read the lookup table's column there instead,
+/// replaces them; [`pre_lookup_sync_name`] lets the other engines keep theirs.
 pub fn sync_name(
     table: &str,
     column: &str,
@@ -175,17 +182,99 @@ pub fn sync_name(
     reverse: Option<&(String, BackfillSource)>,
     default: Option<&str>,
 ) -> String {
+    copy_sync_name(table, column, source, reverse, default, true)
+}
+
+fn copy_sync_name(
+    table: &str,
+    column: &str,
+    source: &BackfillSource,
+    reverse: Option<&(String, BackfillSource)>,
+    default: Option<&str>,
+    flag_qualified: bool,
+) -> String {
     use sha2::{Digest, Sha256};
-    let definition = serde_json::json!({
+    let (source, mut qualified) = hashed_transform(source, table);
+    let reverse = reverse.map(|(c, v)| {
+        let (v, q) = hashed_transform(v, table);
+        qualified |= q;
+        (c.clone(), v)
+    });
+    let mut definition = serde_json::json!({
         "table": table, "column": column, "source": source, "reverse": reverse, "default": default,
         "rules": SYNC_RULES,
     });
+    if flag_qualified && qualified {
+        definition["qualified"] = serde_json::Value::Bool(true);
+    }
     let hash: String = Sha256::digest(definition.to_string().as_bytes())
         .iter()
         .take(4)
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
+}
+
+/// A transform as sync trigger names hash it: references to the row qualified with `table`
+/// unqualified, and whether there were any.
+pub fn hashed_transform(source: &BackfillSource, table: &str) -> (BackfillSource, bool) {
+    match source {
+        BackfillSource::Sql(s) => {
+            let bare = crate::views::unqualify_table(s, table).unwrap_or_else(|| s.clone());
+            let qualified = bare != *s;
+            (BackfillSource::Sql(bare), qualified)
+        }
+        other => (other.clone(), false),
+    }
+}
+
+/// The name a copy sync trigger had before #62, where it differs from its name now: a transform
+/// that keeps the table's name for a column a lookup's table shadows. Postgres and MySQL
+/// triggers made then read the row's column there, as now, so the planner keeps them under that
+/// name; SQLite's read the lookup table's and are replaced.
+pub fn pre_lookup_sync_name(sync: &crate::schema::SyncTrigger) -> Option<String> {
+    if sync.link.is_some() || sync.rewrite.is_some() {
+        return None;
+    }
+    let reverse = sync.reverse.as_ref().map(|r| (r.column.clone(), r.value.clone()));
+    let old = copy_sync_name(
+        &sync.table,
+        &sync.column,
+        sync.source.as_ref()?,
+        reverse.as_ref(),
+        sync.default.as_deref(),
+        false,
+    );
+    (old != sync.name).then_some(old)
+}
+
+/// Puts each desired copy sync trigger that the database holds under its pre-#62 name (see
+/// [`pre_lookup_sync_name`]) under that name, so it is kept rather than replaced: on MySQL a
+/// replacement leaves a window where writes are not synced. Not on SQLite, whose triggers of
+/// that time read a shadowed column from the lookup table.
+pub fn keep_pre_lookup_sync_names(
+    current: &crate::schema::Schema,
+    desired: &mut crate::schema::Schema,
+    dialect: &str,
+) {
+    if dialect == "sqlite" {
+        return;
+    }
+    let renamed: Vec<(String, String)> = desired
+        .syncs
+        .values()
+        .filter(|want| !current.syncs.contains_key(&want.name))
+        .filter_map(|want| {
+            let old = pre_lookup_sync_name(want)?;
+            current.syncs.get(&old).filter(|have| have.table == want.table).map(|_| (want.name.clone(), old))
+        })
+        .collect();
+    for (new, old) in renamed {
+        if let Some(mut sync) = desired.syncs.remove(&new) {
+            sync.name = old.clone();
+            desired.syncs.insert(old, sync);
+        }
+    }
 }
 
 /// Name for an enum value rename's trigger on `table.column` (see `enum_renames`): like
@@ -823,6 +912,52 @@ fn constraint_defs(table: &crate::schema::Table) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lookup keeping the table's name for a shadowed column (#62) hashes as before, plus a
+    /// flag: Postgres and MySQL keep the trigger under its old name, SQLite replaces it.
+    #[test]
+    fn shadowed_lookups_keep_their_pre_62_names_apart_from_a_flag() {
+        use crate::schema::{SyncReverse, SyncTrigger};
+        use sha2::{Digest, Sha256};
+        let old_name = |source: &BackfillSource| {
+            let definition = serde_json::json!({
+                "table": "orders", "column": "label", "source": source, "reverse": None::<()>, "default": None::<()>,
+                "rules": SYNC_RULES,
+            });
+            let hash: String = Sha256::digest(definition.to_string().as_bytes())
+                .iter()
+                .take(4)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("_ruin_sync_orders_label_{hash}")
+        };
+        let before = BackfillSource::Sql("(SELECT s.label FROM statuses s WHERE s.code = code)".into());
+        let now = BackfillSource::Sql("(SELECT s.label FROM statuses s WHERE s.code = orders.code)".into());
+        // Nothing qualified: the name is the one main gave.
+        assert_eq!(sync_name("orders", "label", &before, None, None), old_name(&before));
+        let name = sync_name("orders", "label", &now, None, None);
+        assert_ne!(name, old_name(&before));
+        let sync = SyncTrigger {
+            column: "label".into(),
+            source: Some(now.clone()),
+            ..SyncTrigger::named(name.clone(), "orders")
+        };
+        assert_eq!(pre_lookup_sync_name(&sync), Some(old_name(&before)));
+        let plain = SyncTrigger { source: Some(before.clone()), ..sync.clone() };
+        assert_eq!(pre_lookup_sync_name(&SyncTrigger { name: old_name(&before), ..plain }), None);
+
+        let mut current = crate::schema::Schema::default();
+        current.syncs.insert(old_name(&before), SyncTrigger::named(old_name(&before), "orders"));
+        let mut desired = crate::schema::Schema::default();
+        desired.syncs.insert(name.clone(), sync.clone());
+        let mut kept = desired.clone();
+        keep_pre_lookup_sync_names(&current, &mut kept, "mysql");
+        assert_eq!(kept.syncs.keys().collect::<Vec<_>>(), [&old_name(&before)]);
+        let mut sqlite = desired.clone();
+        keep_pre_lookup_sync_names(&current, &mut sqlite, "sqlite");
+        assert_eq!(sqlite.syncs.keys().collect::<Vec<_>>(), [&name]);
+        let _ = SyncReverse { column: String::new(), value: before };
+    }
 
     fn stages(pairs: &[(&str, Stage)]) -> Stages {
         pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()

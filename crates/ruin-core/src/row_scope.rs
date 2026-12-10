@@ -63,10 +63,48 @@ impl<'a> RowScope<'a> {
         RowScope { table, columns, tables: None }
     }
 
-    /// The column of the row `name` stands for, in its declared spelling.
-    fn column(&self, name: &str) -> Option<&'a str> {
-        self.columns.iter().find(|c| c.eq_ignore_ascii_case(name)).map(String::as_str)
+    /// The column of the row `written` stands for, in its declared spelling, or the column a
+    /// quoted name matches only ignoring case (`Err`).
+    fn column(&self, written: &Ident) -> Result<Option<&'a str>, &'a str> {
+        let mut folded = None;
+        for c in self.columns {
+            match matches(written, c) {
+                Match::Exact => return Ok(Some(c)),
+                Match::Folded => folded = Some(c.as_str()),
+                Match::No => {}
+            }
+        }
+        folded.map_or(Ok(None), Err)
     }
+}
+
+/// How a written name compares with a declared one.
+#[derive(PartialEq, Eq)]
+enum Match {
+    Exact,
+    /// Equal ignoring case, but quoted: Postgres compares quoted names case-sensitively, SQLite
+    /// and MySQL do not, so what it names depends on the engine.
+    Folded,
+    No,
+}
+
+fn matches(written: &Ident, name: &str) -> Match {
+    if written.value == name {
+        Match::Exact
+    } else if !written.value.eq_ignore_ascii_case(name) {
+        Match::No
+    } else if written.quote_style.is_some() {
+        Match::Folded
+    } else {
+        Match::Exact
+    }
+}
+
+fn folded_error(written: &Ident, declared: &str) -> String {
+    format!(
+        "{written} matches `{declared}` only ignoring case; Postgres reads quoted names case-sensitively, SQLite \
+         and MySQL do not: write it as declared"
+    )
 }
 
 /// Columns of each of `schema`'s tables, for [`RowScope::tables`].
@@ -147,13 +185,15 @@ fn parse(expr: &str) -> Result<Expr, String> {
 /// One subquery level: the names its `FROM` brings into scope.
 #[derive(Debug, Default)]
 struct Level {
-    /// (name it is referred to by, as written; the table, if a plain table).
-    entries: Vec<(String, Option<String>)>,
+    /// (name it is referred to by: alias or table name; the table, if a plain table of the
+    /// default schema that is not a CTE).
+    entries: Vec<(Ident, Option<String>)>,
     /// Reads something whose columns are unknown (a table function, an unnamed derived table).
     opaque: bool,
 }
 
-fn level_of(query: &Query) -> Level {
+/// The names `query`'s `FROM` brings into scope. `ctes`: CTE names visible there, lowercased.
+fn level_of(query: &Query, ctes: &BTreeSet<String>) -> Level {
     let mut level = Level::default();
     let mut selects = Vec::new();
     collect_selects(&query.body, &mut selects);
@@ -166,18 +206,24 @@ fn level_of(query: &Query) -> Level {
             match factor {
                 TableFactor::Table { name, alias, args: None, .. } => {
                     if let Some(table) = name.0.last().and_then(|p| p.as_ident()) {
-                        let key = alias.as_ref().map_or(&table.value, |a| &a.name.value);
-                        level.entries.push((key.clone(), Some(table.value.clone())));
+                        let key = alias.as_ref().map_or(table, |a| &a.name).clone();
+                        // A CTE, or a table of another schema: columns unknown.
+                        let plain = name.0.len() == 1 && !ctes.contains(&table.value.to_lowercase());
+                        level.entries.push((key, plain.then(|| table.value.clone())));
                     }
                 }
                 TableFactor::Derived { alias: Some(alias), .. } => {
-                    level.entries.push((alias.name.value.clone(), None));
+                    level.entries.push((alias.name.clone(), None));
                 }
                 _ => level.opaque = true,
             }
         }
     }
     level
+}
+
+fn cte_names(query: &Query) -> BTreeSet<String> {
+    query.with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.to_lowercase()).collect()
 }
 
 fn collect_selects<'q>(body: &'q SetExpr, out: &mut Vec<&'q sqlparser::ast::Select>) {
@@ -203,6 +249,8 @@ struct Walk<'s, 'a> {
     rewrite: Rewrite<'s>,
     /// Subquery levels, outermost first. Empty: the row's own level.
     levels: Vec<Level>,
+    /// CTE names each enclosing query defines, lowercased.
+    ctes: Vec<BTreeSet<String>>,
     read: BTreeSet<String>,
     changed: bool,
     error: Option<String>,
@@ -227,7 +275,15 @@ enum Has {
 
 impl<'s, 'a> Walk<'s, 'a> {
     fn new(scope: &'s RowScope<'a>, rewrite: Rewrite<'s>) -> Self {
-        Walk { scope, rewrite, levels: Vec::new(), read: BTreeSet::new(), changed: false, error: None }
+        Walk {
+            scope,
+            rewrite,
+            levels: Vec::new(),
+            ctes: Vec::new(),
+            read: BTreeSet::new(),
+            changed: false,
+            error: None,
+        }
     }
 
     fn finish(&self) -> Result<(), String> {
@@ -235,7 +291,7 @@ impl<'s, 'a> Walk<'s, 'a> {
     }
 
     /// The innermost subquery table that has column `name`, or else one that may have it.
-    fn subquery_has(&self, name: &str) -> Has {
+    fn subquery_has(&self, name: &Ident) -> Has {
         let Some(tables) = self.scope.tables else { return Has::No };
         let mut maybe = None;
         for level in self.levels.iter().rev() {
@@ -244,12 +300,21 @@ impl<'s, 'a> Walk<'s, 'a> {
             }
             for (key, table) in &level.entries {
                 match table.as_deref().and_then(tables) {
-                    Some(cols) if cols.iter().any(|c| c.eq_ignore_ascii_case(name)) => {
-                        return Has::Yes(key.clone());
+                    Some(cols) => {
+                        let found: Vec<Match> = cols.iter().map(|c| matches(name, c)).collect();
+                        if found.contains(&Match::Exact) {
+                            return Has::Yes(key.value.clone());
+                        }
+                        if found.contains(&Match::Folded) {
+                            maybe.get_or_insert_with(|| format!("`{}` (only ignoring case)", key.value));
+                        }
                     }
-                    Some(_) => {}
                     None => {
-                        maybe.get_or_insert_with(|| format!("`{}`", table.as_deref().unwrap_or(key)));
+                        let what = match table {
+                            Some(t) => t.clone(),
+                            None => key.value.clone(),
+                        };
+                        maybe.get_or_insert_with(|| format!("`{what}`"));
                     }
                 }
             }
@@ -257,38 +322,58 @@ impl<'s, 'a> Walk<'s, 'a> {
         maybe.map_or(Has::No, Has::Maybe)
     }
 
-    fn resolve_qualified(&self, qualifier: &str, column: &str) -> Owner<'a> {
-        // The nearest scope that names the qualifier owns it.
-        if self.levels.iter().any(|l| l.entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(qualifier))) {
-            return Owner::Other;
-        }
-        match self.scope.column(column) {
-            Some(c) if qualifier.eq_ignore_ascii_case(self.scope.table) => Owner::Row(c),
-            _ => Owner::Other,
+    /// The row's column `written` names, recording a quoted name that matches only ignoring case.
+    fn row_column(&mut self, written: &Ident) -> Option<&'a str> {
+        match self.scope.column(written) {
+            Ok(c) => c,
+            Err(declared) => {
+                self.error.get_or_insert_with(|| folded_error(written, declared));
+                None
+            }
         }
     }
 
-    fn resolve_unqualified(&mut self, name: &str) -> Owner<'a> {
-        let column = self.scope.column(name);
+    fn resolve_qualified(&mut self, qualifier: &Ident, column: &Ident) -> Owner<'a> {
+        // The nearest scope that names the qualifier owns it.
+        if self
+            .levels
+            .iter()
+            .any(|l| l.entries.iter().any(|(k, _)| matches(qualifier, &k.value) != Match::No))
+        {
+            return Owner::Other;
+        }
+        match matches(qualifier, self.scope.table) {
+            Match::Exact => self.row_column(column).map_or(Owner::Other, Owner::Row),
+            Match::Folded => {
+                self.error.get_or_insert_with(|| folded_error(qualifier, self.scope.table));
+                Owner::Other
+            }
+            Match::No => Owner::Other,
+        }
+    }
+
+    fn resolve_unqualified(&mut self, name: &Ident) -> Owner<'a> {
         if self.levels.is_empty() || self.scope.tables.is_none() {
             // The row's level, or stored form, where a subquery's own names that the row also
             // has are qualified.
-            return column.map_or(Owner::Other, Owner::Row);
+            return self.row_column(name).map_or(Owner::Other, Owner::Row);
         }
-        match (self.subquery_has(name), column) {
-            (Has::Yes(key), _) => Owner::Subquery(key),
-            (_, None) => Owner::Other,
-            (Has::Maybe(what), Some(column)) => {
+        match self.subquery_has(name) {
+            Has::Yes(key) => Owner::Subquery(key),
+            Has::Maybe(what) => {
+                // Ambiguous only if the row has it too.
+                let Some(column) = self.row_column(name) else { return Owner::Other };
                 self.error.get_or_insert_with(|| {
                     format!(
-                        "`{name}` in a subquery could be a column of {what}, which ruin does not manage, or of \
-                         `{table}`: qualify it as `{table}.{column}` (or with the subquery table's name or alias)",
+                        "{name} in a subquery could be a column of {what}, whose columns ruin does not know (not a \
+                         managed table of the default schema), or of `{table}`: qualify it as `{table}.{column}` \
+                         (or with the subquery table's name or alias)",
                         table = self.scope.table
                     )
                 });
                 Owner::Other
             }
-            (Has::No, Some(column)) => Owner::Row(column),
+            Has::No => self.row_column(name).map_or(Owner::Other, Owner::Row),
         }
     }
 }
@@ -297,12 +382,15 @@ impl VisitorMut for Walk<'_, '_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        self.levels.push(level_of(query));
+        self.ctes.push(cte_names(query));
+        let visible: BTreeSet<String> = self.ctes.iter().flatten().cloned().collect();
+        self.levels.push(level_of(query, &visible));
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
         self.levels.pop();
+        self.ctes.pop();
         ControlFlow::Continue(())
     }
 
@@ -312,12 +400,12 @@ impl VisitorMut for Walk<'_, '_> {
             // A double-quoted name SQLite may take as a string literal: treated as a name.
             Expr::Identifier(id) => {
                 let id = id.clone();
-                (self.resolve_unqualified(&id.value), id, false)
+                (self.resolve_unqualified(&id), id, false)
             }
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-                let q = parts[parts.len() - 2].value.clone();
+                let q = parts[parts.len() - 2].clone();
                 let id = parts[parts.len() - 1].clone();
-                (self.resolve_qualified(&q, &id.value), id, true)
+                (self.resolve_qualified(&q, &id), id, true)
             }
             _ => return ControlFlow::Continue(()),
         };
@@ -328,13 +416,13 @@ impl VisitorMut for Walk<'_, '_> {
             // Stored form: the row's columns unqualified, except inside a subquery whose tables
             // also have (or may have) that name; there `<table>.<column>`.
             (Owner::Row(_), Rewrite::Normalize) if qualified => {
-                let shadowed = nested && !matches!(self.subquery_has(&written.value), Has::No);
+                let shadowed = nested && !matches!(self.subquery_has(&written), Has::No);
                 (!shadowed).then_some(Expr::Identifier(written))
             }
             // A subquery's own name that the row also has: qualified, so the stored form
             // resolves it without the schema.
             (Owner::Subquery(key), Rewrite::Normalize)
-                if !qualified && self.scope.column(&written.value).is_some() =>
+                if !qualified && matches!(self.scope.column(&written), Ok(Some(_))) =>
             {
                 Some(Expr::CompoundIdentifier(vec![Ident::new(key.clone()), written]))
             }
@@ -359,29 +447,40 @@ impl VisitorMut for Walk<'_, '_> {
 /// silently. An aggregate with no `GROUP BY` (`SELECT max(...)`) is one row and passes.
 /// `EXISTS` and `IN` subqueries can match any number of rows and are not checked.
 ///
-/// A lookup in a table `schema` lacks is refused (no key can be shown) unless `absent` says it
-/// is declared at another stage: the plan points out reading a table that does not exist yet.
-pub fn multi_row_lookups(expr: &str, schema: &Schema, absent: &dyn Fn(&str) -> bool) -> Vec<String> {
+/// `schema` holds the tables lookups may read, with their keys: callers add the declarations of
+/// tables absent at this stage, so a lookup that cannot pass is caught before the stage that
+/// creates its table.
+pub fn multi_row_lookups(expr: &str, schema: &Schema) -> Vec<String> {
     #[derive(Default)]
-    struct Scalars(Vec<Query>);
+    struct Scalars {
+        queries: Vec<Query>,
+        ctes: BTreeSet<String>,
+    }
     impl Visitor for Scalars {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             if let Expr::Subquery(q) = expr {
-                self.0.push((**q).clone());
+                self.queries.push((**q).clone());
             }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.ctes.extend(cte_names(query));
             ControlFlow::Continue(())
         }
     }
     let Ok(parsed) = parse(expr) else { return Vec::new() };
     let mut scalars = Scalars::default();
     let _ = Visit::visit(&parsed, &mut scalars);
-    scalars.0.iter().filter_map(|q| single_row_problem(q, schema, absent)).collect()
+    scalars.queries.iter().filter_map(|q| single_row_problem(q, schema, &scalars.ctes)).collect()
 }
 
-fn single_row_problem(query: &Query, schema: &Schema, absent: &dyn Fn(&str) -> bool) -> Option<String> {
+fn single_row_problem(query: &Query, schema: &Schema, ctes: &BTreeSet<String>) -> Option<String> {
     let shown = format!("({query})");
     let refuse = |why: &str| Some(format!("{shown} may match more than one row: {why}"));
+    if query.with.is_some() {
+        return refuse("it must read a table directly, without WITH");
+    }
     let SetExpr::Select(select) = query.body.as_ref() else {
         return refuse("it must be a single SELECT from one table");
     };
@@ -395,18 +494,20 @@ fn single_row_problem(query: &Query, schema: &Schema, absent: &dyn Fn(&str) -> b
     else {
         return refuse("it must read exactly one table, with no joins");
     };
-    let Some(table_name) = name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()) else {
-        return refuse("it must read a named table");
-    };
-    let Some(table) = find_table(schema, &table_name) else {
-        if absent(&table_name) {
-            return None;
-        }
+    let (Some(table_ident), 1) = (name.0.last().and_then(|p| p.as_ident()), name.0.len()) else {
         return refuse(&format!(
-            "`{table_name}` is not managed by ruin, so no unique key can show it matches at most one row"
+            "it reads `{name}`; name a table ruin manages, without a schema, so its keys can be checked"
         ));
     };
-    let key = alias.as_ref().map_or(table_name.clone(), |a| a.name.value.clone());
+    let table_name = table_ident.value.clone();
+    if ctes.contains(&table_name.to_lowercase()) {
+        return refuse(&format!("it reads the CTE `{table_name}`, not a table whose keys can be checked"));
+    }
+    let table = match exact_table(schema, table_ident) {
+        Ok(t) => t,
+        Err(why) => return refuse(&why),
+    };
+    let key = alias.as_ref().map_or(table_ident, |a| &a.name).clone();
     let own = |e: &Expr| own_column(e, &key, table);
     let mut matched = BTreeSet::new();
     let mut conjuncts = Vec::new();
@@ -468,12 +569,15 @@ fn aggregates_only(select: &sqlparser::ast::Select) -> bool {
     ];
     let no_groups = matches!(&select.group_by, GroupByExpr::Expressions(e, _) if e.is_empty());
     let aggregate = |e: &Expr| match e {
-        Expr::Function(f) => f
-            .name
-            .0
-            .last()
-            .and_then(|p| p.as_ident())
-            .is_some_and(|i| AGGREGATES.iter().any(|a| i.value.eq_ignore_ascii_case(a))),
+        // `max(x) OVER ()` is one row per row read, not one row.
+        Expr::Function(f) => {
+            f.over.is_none()
+                && f.name
+                    .0
+                    .last()
+                    .and_then(|p| p.as_ident())
+                    .is_some_and(|i| AGGREGATES.iter().any(|a| i.value.eq_ignore_ascii_case(a)))
+        }
         _ => false,
     };
     no_groups
@@ -484,22 +588,43 @@ fn aggregates_only(select: &sqlparser::ast::Select) -> bool {
         })
 }
 
-fn own_column(e: &Expr, key: &str, table: &Table) -> Option<String> {
+/// The managed table `written` names: a quoted name that matches one only ignoring case, or
+/// none, is refused.
+fn exact_table<'s>(schema: &'s Schema, written: &Ident) -> Result<&'s Table, String> {
+    let mut folded = None;
+    for t in schema.tables.values() {
+        match matches(written, &t.name) {
+            Match::Exact => return Ok(t),
+            Match::Folded => folded = Some(t),
+            Match::No => {}
+        }
+    }
+    Err(match folded {
+        Some(t) => folded_error(written, &t.name),
+        None => format!(
+            "`{}` is not managed by ruin, so no unique key can show it matches at most one row",
+            written.value
+        ),
+    })
+}
+
+/// The lookup table's column `e` is, if it is one (exactly, for quoted names).
+fn own_column(e: &Expr, key: &Ident, table: &Table) -> Option<String> {
     let name = match e {
-        Expr::Identifier(id) => &id.value,
+        Expr::Identifier(id) => id,
         Expr::CompoundIdentifier(parts)
-            if parts.len() >= 2 && parts[parts.len() - 2].value.eq_ignore_ascii_case(key) =>
+            if parts.len() >= 2 && matches(&parts[parts.len() - 2], &key.value) == Match::Exact =>
         {
-            &parts[parts.len() - 1].value
+            &parts[parts.len() - 1]
         }
         Expr::Nested(inner) => return own_column(inner, key, table),
         _ => return None,
     };
-    table.columns.keys().find(|c| c.eq_ignore_ascii_case(name)).cloned()
+    table.columns.keys().find(|c| matches(name, c) == Match::Exact).cloned()
 }
 
 /// Whether `e` reads a column of the lookup table (so `s.a = s.b` pins nothing).
-fn mentions(e: &Expr, key: &str, table: &Table) -> bool {
+fn mentions(e: &Expr, key: &Ident, table: &Table) -> bool {
     let mut found = false;
     let _ = sqlparser::ast::visit_expressions(e, |x: &Expr| {
         if own_column(x, key, table).is_some() {
@@ -598,6 +723,23 @@ mod tests {
     }
 
     #[test]
+    fn ctes_other_schemas_and_quoted_names_are_not_guessed() {
+        // A CTE named like a managed table: its columns are unknown.
+        let err =
+            reads("(WITH statuses AS (SELECT 1 AS x) SELECT x FROM statuses WHERE code = 'a')").unwrap_err();
+        assert!(err.contains("qualify it as `orders.code`"), "{err}");
+        // A table of another schema, likewise.
+        let err = reads("(SELECT s.label FROM other.statuses s WHERE s.id = status_id)").unwrap_err();
+        assert!(err.contains("qualify it as `orders.status_id`"), "{err}");
+        // Quoted names that match only ignoring case depend on the engine.
+        let err = reads("\"Code\" || 'x'").unwrap_err();
+        assert!(err.contains("only ignoring case"), "{err}");
+        assert_eq!(reads("\"code\" || orders.\"id\"").unwrap(), ["code", "id"]);
+        let err = reads("(SELECT s.label FROM statuses s WHERE s.id = \"ORDERS\".status_id)").unwrap_err();
+        assert!(err.contains("only ignoring case"), "{err}");
+    }
+
+    #[test]
     fn qualifying_leaves_the_subquerys_names_alone() {
         let s = schema();
         let cols: Vec<String> = s.tables["orders"].columns.keys().cloned().collect();
@@ -643,7 +785,7 @@ mod tests {
     #[test]
     fn lookups_must_match_on_a_unique_key() {
         let s = schema();
-        let problems = |e: &str| multi_row_lookups(e, &s, &|t| t == "later");
+        let problems = |e: &str| multi_row_lookups(e, &s);
         assert!(problems("(SELECT s.code FROM statuses s WHERE s.id = orders.status_id)").is_empty());
         assert!(problems("(SELECT id FROM statuses WHERE code = orders.status_code)").is_empty());
         assert!(
@@ -672,7 +814,25 @@ mod tests {
         );
         assert!(one("(SELECT t.name FROM tags t WHERE t.id = orders.id)").contains("no primary key"));
         assert!(one("(SELECT x.v FROM elsewhere x WHERE x.id = orders.id)").contains("not managed"));
-        assert!(problems("(SELECT x.v FROM later x WHERE x.id = orders.id)").is_empty());
+        // A window function is one row per row read.
+        assert!(one("(SELECT max(s.label) OVER () FROM statuses s)").contains("unique key"));
+        assert!(
+            one("(WITH c AS (SELECT * FROM statuses) SELECT c.code FROM c WHERE c.id = orders.id)")
+                .contains("WITH")
+        );
+        assert!(
+            one("(SELECT s.code FROM other.statuses s WHERE s.id = orders.status_id)")
+                .contains("without a schema")
+        );
+        assert!(
+            one("(SELECT s.code FROM \"Statuses\" s WHERE s.id = orders.status_id)")
+                .contains("only ignoring case")
+        );
+        // A quoted column name must match exactly to pin the key.
+        assert!(
+            one("(SELECT s.code FROM statuses s WHERE s.\"ID\" = orders.status_id)").contains("unique key")
+        );
+        assert!(problems("(SELECT s.code FROM statuses s WHERE s.\"id\" = orders.status_id)").is_empty());
         assert!(one("(SELECT s.code FROM statuses s WHERE s.id = s.id)").contains("unique key"));
         assert!(problems("EXISTS (SELECT 1 FROM tags t WHERE t.name = orders.code)").is_empty());
         // An aggregate without GROUP BY is one row, even over a table ruin does not manage.
