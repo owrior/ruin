@@ -1333,3 +1333,80 @@ fn views_are_locked_up_front_without_what_they_read() {
     db.execute(&p).unwrap();
     assert_eq!(db.query_scalar("SELECT to_regclass('v')::text").unwrap(), None);
 }
+
+/// A view switched by a column replace is replaced in place (`CREATE OR REPLACE VIEW`): its
+/// grants and the views reading it stay as they are, untouched by the plan, at expand, contract
+/// and rollback (#63, docs/design/view-switching.md).
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn switched_view_keeps_grants_and_dependents() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::{VIEW_SWITCH, apply_stage};
+
+    let mut db = fresh_db();
+    let role = format!("ruin_switch_{}_{}", std::process::id(), NEXT_DB.fetch_add(1, Ordering::SeqCst));
+    let schema = format!(
+        "{VIEW_SWITCH}\nview \"v_dep\" {{\n  sql = \"SELECT id, email_address FROM v_new\"\n}}\n\
+         role \"{role}\" {{\n  login = false\n}}\n\
+         grant {{\n  role       = role.{role}\n  privileges = [\"select\"]\n  on         = [view.v_new, view.v_old, view.v_dep]\n}}\n"
+    );
+    let untouched = |plan: &ruin_core::Plan| {
+        let touched: Vec<String> = plan
+            .logical
+            .ops()
+            .filter(|op| {
+                matches!(
+                    op,
+                    LogicalOp::DropView { .. }
+                        | LogicalOp::CreateView { .. }
+                        | LogicalOp::GrantPrivileges { .. }
+                        | LogicalOp::RevokePrivileges { .. }
+                )
+            })
+            .map(LogicalOp::headline)
+            .collect();
+        assert!(touched.is_empty(), "{touched:?}\n{}", plan.logical.explain());
+        assert!(!plan.logical.keeps_transactions_whole(), "{}", plan.logical.explain());
+    };
+    let granted = |db: &mut dyn Database, view: &str| {
+        db.query_scalar(&format!("SELECT has_table_privilege('{role}', '{view}', 'SELECT')::text"))
+            .unwrap()
+            .as_deref()
+            == Some("true")
+    };
+
+    apply_stage(&mut *db, &schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x')").unwrap();
+    for (stage, replaced) in [
+        (Stage::Expand, "v_new"),
+        (Stage::Off, "v_new"),
+        (Stage::Expand, "v_new"),
+        (Stage::Migrate, ""),
+        (Stage::Contract, "v_old"),
+    ] {
+        let (plan, _) = apply_stage(&mut *db, &schema, "f", stage).unwrap();
+        untouched(&plan);
+        if !replaced.is_empty() {
+            assert!(
+                plan.logical
+                    .ops()
+                    .any(|op| matches!(op, LogicalOp::ReplaceView { to, .. } if to.name == replaced)),
+                "{stage}: {replaced} not replaced:\n{}",
+                plan.logical.explain()
+            );
+        }
+        for view in ["v_new", "v_old", "v_dep"] {
+            assert!(granted(&mut *db, view), "{stage}: {view} lost its grant");
+        }
+        assert_eq!(
+            db.query_scalar("SELECT email_address FROM v_dep").unwrap().as_deref(),
+            Some("a@x"),
+            "{stage}"
+        );
+    }
+
+    drop(db);
+    let mut admin = PostgresDatabase::connect(&std::env::var("RUIN_PG_URL").unwrap()).unwrap();
+    let _ = admin.execute_script(&format!("DROP ROLE IF EXISTS \"{role}\""));
+}

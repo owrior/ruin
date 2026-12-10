@@ -2,92 +2,86 @@
 source: crates/ruin-mysql/tests/lowering.rs
 expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
-#0 - drop view slow_calls
-      lock: metadata lock on slow_calls: reads and writes wait, briefly
-#1 ~ rename table calls -> api_calls  (after #0)
+#0 ~ rename table calls -> api_calls
       lock: ALGORITHM=INSTANT on calls: reads and writes wait, briefly
-#2 + create view slow_calls  (after #1, #0)
+#1 ~ replace view slow_calls  (after #0)
       SELECT id, ms FROM api_calls WHERE ms > 2000
-#3 ~ adopt role adoptme
+      lock: metadata lock on slow_calls: reads and writes wait, briefly
+#2 ~ adopt role adoptme
       exists, created outside ruin: this database manages it from now on
       login true -> false
-#4 + create role reporting
+#3 + create role reporting
       login (no password: set one outside ruin)
-#5 ~ alter role status
+#4 ~ alter role status
       login false -> true
-#6 - revoke delete on receipts from adoptme
+#5 - revoke delete on receipts from adoptme
       ! revokes access: adoptme can no longer delete from receipts; whatever relies on it fails
-#7 - revoke select on calls from legacy
+#6 - revoke select on calls from legacy
       ! revokes access: legacy can no longer select from calls; whatever relies on it fails
-#8 - revoke select on receipts from shared
+#7 - revoke select on receipts from shared
       ! revokes access: shared can no longer select from receipts; whatever relies on it fails
-#9 - revoke select on calls from status
+#8 - revoke select on calls from status
       ! revokes access: status can no longer select from calls; whatever relies on it fails
-#10 - revoke insert on receipts from status
+#9 - revoke insert on receipts from status
       ! revokes access: status can no longer insert into receipts; whatever relies on it fails
-#11 + grant select on api_calls to reporting  (after #4)
-#12 + grant select on api_calls to status
-#13 + grant select on receipts to status
-#14 - drop role legacy  (after #7)
+#10 + grant select on api_calls to reporting  (after #3)
+#11 + grant select on api_calls to status
+#12 + grant select on receipts to status
+#13 - drop role legacy  (after #6)
       ! DATA LOSS: drops role legacy: whatever connects as it stops working, and a password set outside ruin is lost
-#15 ~ release role shared  (after #8)
+#14 ~ release role shared  (after #7)
       no longer declared; not dropped, because it
         has privileges in database billing
       this database stops managing it
 
 Linked steps:
-  replace view slow_calls (#0, #2)
-      its query changed: dropped and created again
-  drop role legacy (#7, #14)
+  drop role legacy (#6, #13)
       the schema files no longer declare it: its privileges here are revoked, then it is dropped
-  release role shared (#8, #15)
+  release role shared (#7, #14)
       the schema files no longer declare it, but it is still used outside this plan: its privileges here are revoked and this database stops managing it, without dropping it
 
-Plan: 4 to add, 4 to change, 1 to replace, 6 to destroy.
+Plan: 4 to add, 5 to change, 6 to destroy.
 
 -- #0
--- lock: metadata lock on slow_calls: reads and writes wait, briefly
-DROP VIEW `slow_calls`;
-
--- #1
 -- lock: ALGORITHM=INSTANT on calls: reads and writes wait, briefly
 ALTER TABLE `calls` RENAME TO `api_calls`;
 
--- #2
-CREATE VIEW `slow_calls` AS SELECT id, ms FROM api_calls WHERE ms > 2000;
+-- #1
+-- lock: metadata lock on slow_calls: reads and writes wait, briefly
+CREATE OR REPLACE VIEW `slow_calls` AS SELECT id, ms FROM api_calls WHERE ms > 2000;
 
--- #3
+-- #2
 ALTER USER 'adoptme'@'%' ACCOUNT LOCK;
 
--- #4
+-- #3
 CREATE USER 'reporting'@'%' IDENTIFIED BY RANDOM PASSWORD;
 
--- #5
+-- #4
 ALTER USER 'status'@'%' ACCOUNT UNLOCK;
 
--- #6
+-- #5
 REVOKE DELETE ON `receipts` FROM 'adoptme'@'%';
 
--- #7
+-- #6
 REVOKE SELECT ON `calls` FROM 'legacy'@'%';
 
--- #8
+-- #7
 REVOKE SELECT ON `receipts` FROM 'shared'@'%';
 
--- #9
+-- #8
 REVOKE SELECT ON `calls` FROM 'status'@'%';
 
--- #10
+-- #9
 REVOKE INSERT ON `receipts` FROM 'status'@'%';
 
--- #11
+-- #10
 GRANT SELECT ON `api_calls` TO 'reporting'@'%';
 
--- #12
+-- #11
 GRANT SELECT ON `api_calls` TO 'status'@'%';
 
--- #13
+-- #12
 GRANT SELECT ON `receipts` TO 'status'@'%';
 
--- #14
+-- #13
 DROP USER 'legacy'@'%';

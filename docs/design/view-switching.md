@@ -1,8 +1,9 @@
 # View switching
 
 Issue #36. This redesigns how views get through a lifecycle feature. Reviewed design; the
-owner's decisions are recorded under [Decisions](#decisions) and applied throughout. Nothing
-here is built yet. Where it describes current behaviour, it says so. The SQL it relies on was
+owner's decisions are recorded under [Decisions](#decisions) and applied throughout. Slice 1
+items 1 and 2 (switch after the backfill, `ReplaceView` with the shared rule) are built (#63);
+the rest isn't yet. Where it describes current behaviour, it says so. The SQL it relies on was
 checked on Postgres 17, MySQL 8.4 and SQLite 3.53 (see [Verification](#verification)).
 
 Revised after the first review. The changes: the `SELECT *` claim is corrected, the merge and

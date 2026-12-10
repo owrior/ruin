@@ -640,3 +640,65 @@ fn apply_waits_for_the_apply_lock() {
     let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
     assert!(err.contains("stale"), "{err}");
 }
+
+/// A view switched by a column replace is replaced in place (`CREATE OR REPLACE VIEW`, atomic),
+/// so a reader querying it through expand and rollback, over and over, never finds it missing.
+/// A drop and create is two statements each committed on its own: readers between them get
+/// `ERROR 1146` (#63, docs/design/view-switching.md).
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn readers_never_miss_a_switched_view() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::{VIEW_SWITCH, apply_stage};
+
+    let (mut db, url) = fresh_db_and_url();
+    apply_stage(&mut *db, VIEW_SWITCH, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x')").unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut r = MysqlDatabase::connect(&url).unwrap();
+            let (mut reads, mut errors) = (0usize, Vec::new());
+            while !stop.load(Ordering::SeqCst) {
+                match r.query_scalar("SELECT email_address FROM v_new WHERE id = 1") {
+                    Ok(v) if v.as_deref() == Some("a@x") => {}
+                    Ok(v) => errors.push(format!("read {v:?}")),
+                    Err(e) => errors.push(e.to_string()),
+                }
+                reads += 1;
+            }
+            (reads, errors)
+        })
+    };
+    let mut replaces = 0;
+    for _ in 0..5 {
+        for stage in [Stage::Expand, Stage::Off] {
+            let (plan, _) = apply_stage(&mut *db, VIEW_SWITCH, "f", stage).unwrap();
+            assert!(
+                !plan.logical.ops().any(|op| matches!(op, ruin_core::LogicalOp::DropView { .. })),
+                "{}",
+                plan.logical.explain()
+            );
+            replaces += plan
+                .logical
+                .ops()
+                .filter(|op| matches!(op, ruin_core::LogicalOp::ReplaceView { .. }))
+                .count();
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let (reads, errors) = reader.join().unwrap();
+    assert_eq!(replaces, 10, "v_new switched at each expand and rollback");
+    assert!(reads > 100, "the reader barely ran: {reads} reads");
+    assert!(
+        errors.is_empty(),
+        "{} of {reads} reads failed: {:?}",
+        errors.len(),
+        &errors[..errors.len().min(5)]
+    );
+}

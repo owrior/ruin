@@ -71,8 +71,19 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
         match current.views.get(&view.name) {
             None => ops.push(LogicalOp::CreateView { view: view.clone() }),
             Some(old) if dialect.normalize_view(&old.sql) != dialect.normalize_view(&view.sql) => {
-                ops.push(LogicalOp::DropView { view: old.clone() });
-                ops.push(LogicalOp::CreateView { view: view.clone() });
+                // In place where the engine takes the change (see docs/design/view-switching.md),
+                // keeping the view's grants and the views reading it; otherwise dropped and
+                // created, and `RecreateDependentViews` restores what reads it.
+                let in_place = dialect.replaces_any_view()
+                    || crate::views::keeps_output_columns(&old.sql, current, &view.sql, desired, |a, b| {
+                        dialect.types_equivalent(&a.ty, &b.ty)
+                    });
+                if in_place {
+                    ops.push(LogicalOp::ReplaceView { from: old.clone(), to: view.clone() });
+                } else {
+                    ops.push(LogicalOp::DropView { view: old.clone() });
+                    ops.push(LogicalOp::CreateView { view: view.clone() });
+                }
             }
             Some(_) => {}
         }

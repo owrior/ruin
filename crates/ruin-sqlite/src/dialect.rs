@@ -163,6 +163,12 @@ fn affinity(declared: &str) -> Affinity {
 }
 
 impl SqlWriter for SqliteDialect {
+    /// SQLite has no `CREATE OR REPLACE VIEW`: the view is dropped and created, inside the plan's
+    /// single transaction, so no reader sees it missing.
+    fn replace_view(&self, view: &ruin_core::View) -> Vec<String> {
+        vec![self.drop_view(view), self.create_view(view)]
+    }
+
     fn render_type(&self, ty: &LogicalType) -> String {
         match ty {
             LogicalType::Int { bits: 16 } => "SMALLINT".into(),
@@ -382,6 +388,7 @@ impl Dialect for SqliteDialect {
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::DropView { .. }
+            | LogicalOp::ReplaceView { .. }
             | LogicalOp::CreateVirtualTable { .. }
             | LogicalOp::DropVirtualTable { .. }
             | LogicalOp::RebuildTable { .. }
@@ -461,6 +468,7 @@ impl Dialect for SqliteDialect {
             | LogicalOp::AddColumn { .. }
             | LogicalOp::DropIndex { .. }
             | LogicalOp::DropView { .. }
+            | LogicalOp::ReplaceView { .. }
             | LogicalOp::CreateSync { .. }
             | LogicalOp::DropSync { .. } => Brief,
             _ => return Vec::new(),

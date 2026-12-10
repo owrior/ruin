@@ -636,6 +636,17 @@ pub trait SqlWriter {
         format!("DROP VIEW {}", self.quote_ident(&view.name))
     }
 
+    /// Statements changing a view's query in place (`LogicalOp::ReplaceView`): `CREATE OR
+    /// REPLACE VIEW`, which keeps the view's grants and the views reading it. Engines without it
+    /// (SQLite) drop and create it, inside the plan's transaction.
+    fn replace_view(&self, view: &View) -> Vec<String> {
+        vec![format!(
+            "CREATE OR REPLACE VIEW {} AS {}",
+            self.quote_ident(&view.name),
+            view.sql.trim().trim_end_matches(';')
+        )]
+    }
+
     fn add_unique(&self, table: &str, unique: &Unique) -> String {
         format!("ALTER TABLE {} ADD {}", self.quote_ident(table), self.unique_clause(unique))
     }
@@ -842,6 +853,7 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             ),
         ],
         LogicalOp::CreateView { view } => vec![(d.create_view(view), None)],
+        LogicalOp::ReplaceView { to, .. } => d.replace_view(to).into_iter().map(|sql| (sql, None)).collect(),
         LogicalOp::CreateVirtualTable { vt } => {
             let mut sql = vec![(
                 format!(

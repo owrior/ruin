@@ -320,6 +320,7 @@ pub fn divergence(plan: &Plan) -> Divergence {
                     .created
                     .insert(Object { kind: Kind::View, name: view.name.clone() }, Some(view.sql.clone()));
             }
+            LogicalOp::ReplaceView { to, .. } => tally.change(Kind::View, to.name.clone()),
             LogicalOp::DropView { view } => {
                 tally
                     .dropped

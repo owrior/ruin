@@ -605,6 +605,8 @@ impl OptimizerRule for RecreateDependentViews {
         let mut ops: Vec<LogicalOp> = plan.nodes.into_iter().map(|n| n.op).collect();
         // Columns retyped or dropped in place: only views that read them need recreating.
         let mut touched_columns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut dropped_columns: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut dropped_tables: BTreeSet<String> = BTreeSet::new();
         for op in &ops {
             match op {
                 // Views care about a column's type, not its nullability or default.
@@ -615,6 +617,10 @@ impl OptimizerRule for RecreateDependentViews {
                 }
                 LogicalOp::DropColumn { table, column } => {
                     touched_columns.entry(table.clone()).or_default().insert(column.name.clone());
+                    dropped_columns.insert((table.clone(), column.name.clone()));
+                }
+                LogicalOp::DropTable { table } => {
+                    dropped_tables.insert(table.name.clone());
                 }
                 _ => {}
             }
@@ -659,6 +665,44 @@ impl OptimizerRule for RecreateDependentViews {
                 {
                     continue;
                 }
+                // A view replaced in place stays so where all that touches it is the removal of
+                // something its new query doesn't read: it is replaced before that goes (see
+                // `view_replace_first`). Anything else (a column it reads retyped or renamed, a
+                // table it reads rebuilt) needs it dropped and created around the change, where
+                // the engine can't replace any view.
+                let replace = ops
+                    .iter()
+                    .position(|op| matches!(op, LogicalOp::ReplaceView { to, .. } if to.name == view.name));
+                if let Some(at) = replace {
+                    let LogicalOp::ReplaceView { to, .. } = &ops[at] else { unreachable!() };
+                    let new_reads = |table: &str, column: &str| {
+                        to.depends_on.iter().any(|d| d == table)
+                            && crate::views::may_read_column(&to.sql, column)
+                    };
+                    let only_removals = view.depends_on.iter().all(|d| {
+                        let columns_ok = touched_columns.get(d).is_none_or(|cols| {
+                            cols.iter().all(|c| {
+                                !crate::views::may_read_column(&view.sql, c)
+                                    || dropped_columns.contains(&(d.clone(), c.clone())) && !new_reads(d, c)
+                            })
+                        });
+                        let table_ok = !touched.contains(d)
+                            || (dropped.contains(d) || dropped_tables.contains(d))
+                                && !to.depends_on.contains(d);
+                        columns_ok && table_ok
+                    });
+                    if only_removals || ctx.dialect.replaces_any_view() {
+                        continue;
+                    }
+                    let LogicalOp::ReplaceView { from, to } = ops.remove(at) else { unreachable!() };
+                    ops.push(LogicalOp::DropView { view: from });
+                    ops.push(LogicalOp::CreateView { view: to });
+                    dropped.insert(view.name.clone());
+                    created.insert(view.name.clone());
+                    touched.insert(view.name.clone());
+                    changed = true;
+                    continue;
+                }
                 ops.push(LogicalOp::DropView { view: view.clone() });
                 dropped.insert(view.name.clone());
                 touched.insert(view.name.clone());
@@ -688,6 +732,7 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::DropView { .. }
+            | LogicalOp::ReplaceView { .. }
             | LogicalOp::CreateEnum { .. }
             | LogicalOp::DropEnum { .. }
             | LogicalOp::AddEnumValue { .. }
@@ -1054,7 +1099,9 @@ fn change_phase(op: &LogicalOp) -> u8 {
         | LogicalOp::AddUnique { .. } => 5,
         LogicalOp::DropTable { .. } => 6,
         LogicalOp::CreateSync { .. } => 5,
-        LogicalOp::CreateView { .. } | LogicalOp::CreateVirtualTable { .. } => 7,
+        LogicalOp::CreateView { .. }
+        | LogicalOp::ReplaceView { .. }
+        | LogicalOp::CreateVirtualTable { .. } => 7,
         // Backfills come last unless something must follow them (tightening, dropping the
         // source): they may run outside the transaction, batch by batch, and views recreated
         // around the plan's DDL should be back before that starts rather than missing until the
@@ -1211,6 +1258,26 @@ fn generated_reads(column: &crate::schema::Column, other: &str) -> bool {
         })
 }
 
+/// Whether a view replaced in place (`from` to `to`) must be replaced before `op`: `op` removes
+/// a table, view or column the view reads now and won't once replaced. Postgres refuses to drop
+/// what a view reads, and MySQL lets the drop through and fails every read of the view after.
+fn view_replace_first(from: &crate::schema::View, to: &crate::schema::View, op: &LogicalOp) -> bool {
+    match op {
+        LogicalOp::DropTable { table } => {
+            from.depends_on.contains(&table.name) && !to.depends_on.contains(&table.name)
+        }
+        LogicalOp::DropView { view } => {
+            from.depends_on.contains(&view.name) && !to.depends_on.contains(&view.name)
+        }
+        LogicalOp::DropColumn { table, column } => {
+            from.depends_on.contains(table)
+                && crate::views::may_read_column(&from.sql, &column.name)
+                && !(to.depends_on.contains(table) && crate::views::may_read_column(&to.sql, &column.name))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `a` must run before `b`.
 fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     use LogicalOp::*;
@@ -1279,6 +1346,36 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         && value == prev
     {
         return true;
+    }
+
+    // A view replaced in place (see docs/design/view-switching.md) stops reading what it no
+    // longer reads before that goes (contract, rollback), and reads what it newly reads once
+    // that is in place and filled: after the backfill or copy of a column it reads, so a view
+    // switched to a new column never reads it half filled.
+    if let ReplaceView { from, to } = a
+        && view_replace_first(from, to, b)
+    {
+        return true;
+    }
+    if let ReplaceView { from, to } = b {
+        if view_replace_first(from, to, a) {
+            return false;
+        }
+        let after = match a {
+            ReplaceView { to: other, .. } => to.depends_on.contains(&other.name),
+            Backfill { table, column, .. } => {
+                to.depends_on.contains(table) && crate::views::may_read_column(&to.sql, column)
+            }
+            CopyAcross { link, .. } => {
+                to.depends_on.contains(&link.to)
+                    && link.columns.iter().any(|(_, c)| crate::views::may_read_column(&to.sql, c))
+            }
+            DropView { .. } | CreateIndex { .. } | DropIndex { .. } => false,
+            _ => to.depends_on.iter().any(|d| d == a.table_name()),
+        };
+        if after {
+            return true;
+        }
     }
 
     // A view is dropped before anything it reads changes (and before views it reads are
