@@ -1217,8 +1217,9 @@ fn contract_reach(cli: &Cli, feature: &str, desired: &Loaded) -> Result<Contract
 /// occur in one environment): the schema files load, and the schema is valid, there too (views
 /// derived for the stage, views over them reading columns they still have). Contract is taken
 /// with the features it needs at contract too, as [`contract_reach`] does, and any stage past
-/// off with what the feature `requires`. Combinations `requires` still rules out are skipped. Returns the read-only warnings of derived views at those
-/// stages (see docs/design/view-switching.md), which the environment's own stage doesn't show.
+/// off with what the feature `requires`. Combinations `requires` still rules out are skipped.
+/// Returns the read-only warnings of derived views at those stages (see
+/// docs/design/view-switching.md), which the environment's own stage doesn't show.
 fn validate_stages(
     cli: &Cli,
     desired: &Loaded,
@@ -3423,6 +3424,28 @@ fn set_features(cli: &Cli, moves: &[(&str, Option<&str>)], local: bool, flags: &
     }
 }
 
+/// The engine the project's environments use, where they all agree and say (`--url`, else each
+/// environment's `dialect` or URL scheme; a URL that is all `${VAR}` says nothing): for SQL
+/// written into the schema files that depends on the engine. `None` where they don't.
+fn project_engine(cli: &Cli, config: &Config) -> Result<Option<Box<dyn ruin_core::Dialect>>> {
+    if let Some(url) = &cli.url {
+        return Ok(Some(registry::dialect_for_url(url)?));
+    }
+    let mut engines: Vec<Box<dyn ruin_core::Dialect>> = Vec::new();
+    for env in config.env.values() {
+        let engine = match (&env.dialect, env.url.starts_with("${")) {
+            (Some(spec), _) => registry::dialect(spec)?,
+            (None, false) => registry::dialect_for_url(&env.url)?,
+            (None, true) => return Ok(None),
+        };
+        if engines.iter().any(|e| e.name() != engine.name()) {
+            return Ok(None);
+        }
+        engines.push(engine);
+    }
+    Ok(engines.into_iter().next())
+}
+
 fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool) -> Result<()> {
     let config = cli.config()?;
     let table = FeatureTable::load(&config, check_db, None)?;
@@ -3464,7 +3487,12 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     let mut overrides = cli.feature_overrides()?;
     overrides.insert(name.to_string(), Stage::Contract.to_string());
     let at_contract = ruin_hcl::load(&cli.schema_path()?, &overrides)?;
-    let inputs = ruin_hcl::finish_inputs(&at_contract, name);
+    // Derived views are written with the casts the engine has them with.
+    let engine = project_engine(cli, &config)?;
+    let cast_type = engine.as_ref().map(|d| move |ty: &ruin_core::types::LogicalType| d.view_cast_type(ty));
+    let inputs =
+        ruin_hcl::finish_inputs(&at_contract, name, cast_type.as_ref().map(|f| f as ruin_hcl::CastType))
+            .map_err(anyhow::Error::msg)?;
 
     let mut edits: Vec<(PathBuf, String, String)> = Vec::new();
     let mut removed = 0;

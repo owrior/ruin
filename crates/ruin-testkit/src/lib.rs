@@ -2724,13 +2724,23 @@ table "items" {
       using   = sql("(SELECT s.code FROM statuses s WHERE s.id = status_id)")
     }
   }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+      reverse = sql("pct / 100.0")
+    }
+  }
   primary_key { columns = [column.id] }
 }
 view "v_new" {
   sql = "SELECT i.id, i.price, i.status FROM items i"
 }
 view "v_old" {
-  sql = "SELECT id, cents FROM items"
+  sql = "SELECT id, cents, ratio FROM items"
 }
 view "v_dep" {
   sql = "SELECT id, price FROM v_new WHERE price > 0"
@@ -2754,7 +2764,9 @@ pub fn views_derive_using_and_reverse(db: &mut dyn Database) {
         assert_eq!(got, [[Some("ok".to_string()), Some("open".to_string())]], "v_new {when}");
         let dep = db.query_scalar("SELECT CASE WHEN price = 1.5 THEN 'ok' ELSE 'no' END FROM v_dep").unwrap();
         assert_eq!(dep.as_deref(), Some("ok"), "v_dep {when}");
-        let old = db.query_scalar("SELECT CASE WHEN cents = 150 THEN 'ok' ELSE 'no' END FROM v_old").unwrap();
+        let old = db
+            .query_scalar("SELECT CASE WHEN cents = 150 AND ratio = 0.25 THEN 'ok' ELSE 'no' END FROM v_old")
+            .unwrap();
         assert_eq!(old.as_deref(), Some("ok"), "v_old {when}");
     };
 
@@ -2764,7 +2776,8 @@ pub fn views_derive_using_and_reverse(db: &mut dyn Database) {
         assert!(sql.contains("AS NUMERIC(10,2))") && sql.contains("AS VARCHAR(20))"), "{sql}");
     }
     db.execute_script(
-        "INSERT INTO statuses (id, code) VALUES (1, 'open'); INSERT INTO items (id, cents, status_id) VALUES (1, 150, 1)",
+        "INSERT INTO statuses (id, code) VALUES (1, 'open'); \
+         INSERT INTO items (id, cents, status_id, ratio) VALUES (1, 150, 1, 0.25)",
     )
     .unwrap();
     check(db, "at off");
@@ -2778,7 +2791,10 @@ pub fn views_derive_using_and_reverse(db: &mut dyn Database) {
         .logical
         .ops()
         .enumerate()
-        .filter(|(_, op)| matches!(op, LogicalOp::Backfill { .. }))
+        // The backfills of what v_new reads.
+        .filter(|(_, op)| {
+            matches!(op, LogicalOp::Backfill { column, .. } if column == "price" || column == "status")
+        })
         .map(|(i, _)| i)
         .collect();
     let rebuilt = plan.logical.ops().any(|op| matches!(op, LogicalOp::RebuildTable { .. }));
@@ -2814,6 +2830,43 @@ pub fn views_derive_using_and_reverse(db: &mut dyn Database) {
     check(db, "at contract");
     let (again, _) = apply_stage(db, VIEW_DERIVE, "f", Stage::Contract).unwrap();
     assert!(again.is_empty(), "{}", again.logical.explain());
+
+    // `feature finish` writes v_old's derived SQL as the engine has it: nothing left to change.
+    let finished = finish_plans_nothing(db, VIEW_DERIVE, "f");
+    assert!(!finished.contains("ruin_cast"), "{finished}");
+    check(db, "after finish");
+}
+
+/// A database a ruin before #65 applied at off holds a final-shape `email_address AS email` view
+/// as `email AS email`; now it derives `email`. The same query, so planning changes nothing
+/// (an `OR REPLACE` would also reset MySQL's view attributes, #73).
+pub fn older_trivial_aliases_plan_nothing(db: &mut dyn Database) {
+    let with_view = |sql: &str| format!("{VIEW_SWITCH}\nview \"v_alias\" {{\n  sql = \"{sql}\"\n}}\n");
+    apply_stage(db, &with_view("SELECT id, email AS email FROM users"), "f", Stage::Off).unwrap();
+    let (plan, _) =
+        apply_stage(db, &with_view("SELECT id, email_address AS email FROM users"), "f", Stage::Off).unwrap();
+    assert!(plan.is_empty(), "{}", plan.logical.explain());
+}
+
+/// `ruin feature finish` on `schema` (at contract in `db`), as the engine in use spells derived
+/// casts; the finished files must plan no changes. Returns them.
+pub fn finish_plans_nothing(db: &mut dyn Database, schema: &str, feature: &str) -> String {
+    let overrides = [(feature.to_string(), "contract".to_string())].into();
+    let at_contract = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
+    let dialect = db.dialect();
+    let cast_type = |ty: &ruin_core::types::LogicalType| dialect.view_cast_type(ty);
+    let inputs = ruin_hcl::finish_inputs(&at_contract, feature, Some(&cast_type)).unwrap();
+    let (out, _) = ruin_hcl::finish_feature(schema, feature, &inputs).unwrap();
+    let desired = load_str(&out);
+    let plan = ruin_core::plan(
+        &current_state_for(db, &desired).unwrap(),
+        &desired,
+        db.dialect(),
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    assert!(plan.is_empty(), "finish left changes:\n{}\n{out}", plan.logical.explain());
+    out
 }
 
 /// Where the plan drops, creates or replaces `view`.
@@ -5552,6 +5605,13 @@ macro_rules! fixture_tests {
         fn views_derive_using_and_reverse() {
             let mut db = $db;
             $crate::views_derive_using_and_reverse(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn older_trivial_aliases_plan_nothing() {
+            let mut db = $db;
+            $crate::older_trivial_aliases_plan_nothing(&mut *db);
         }
 
         #[test]

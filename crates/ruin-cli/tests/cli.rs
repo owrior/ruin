@@ -2687,7 +2687,7 @@ view "b" {
     let out = ok(&dir, &["validate"]);
     assert!(
         out.contains(
-            "Warning: view prices: price is read-only through the view on postgres until f reaches expand"
+            "Warning: view prices: price is read-only through the view on postgres and mysql until f reaches expand"
         ),
         "{out}"
     );
@@ -2703,4 +2703,43 @@ view "b" {
         err.contains("feature f at contract") && err.contains("view b: reads a.cents, which does not exist"),
         "{err}"
     );
+}
+
+/// `feature finish` writes an old-form view's derived SQL as the environments' engine has it
+/// (#65 review): the finished files plan no changes.
+#[test]
+fn finish_writes_derived_views_as_the_engine_has_them() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+      reverse = sql("pct / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "old_v" {
+  sql = "SELECT id, ratio FROM items"
+}
+"#;
+    let dir = project("finish-derived", &sqlite_toml("off"), schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    for _ in 0..3 {
+        ok(&dir, &["feature", "advance", "f", "--auto-approve", "--allow-destructive=f"]);
+    }
+    ok(&dir, &["feature", "finish", "f", "--yes"]);
+    let finished = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    assert!(
+        finished.contains("(items.pct / 100.0) AS ratio") && !finished.contains("ruin_cast"),
+        "{finished}"
+    );
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}\n{finished}");
 }

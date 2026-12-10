@@ -870,14 +870,17 @@ Views over a column a feature changes: write them in their final shape (reading 
 column); ruin derives them at earlier stages, keeping their output names, types and order.
 Before expand they read the stand-in: the old column (`email AS email_address`) for a plain
 copy, or `CAST((<using>) AS <new type>)` for `replaces { using }` / `from { backfill = sql() }`
-(Postgres gets the cast, plus `COLLATE` where collations differ; MySQL and SQLite read the bare
-expression). They switch in place (`CREATE OR REPLACE VIEW`; SQLite drops and creates) after
+(Postgres gets the cast, with the replaced column's `COLLATE` for strings; MySQL and SQLite read
+the bare expression; a plain copy between different types is cast too). They switch in place (`CREATE OR REPLACE VIEW`; SQLite drops and creates) after
 expand's backfill. Views written against the old column are derived from contract with the old
 column (plain copy) or `CAST((<reverse>) AS <old type>)`; without `reverse` that is an error
 (write the view in final shape, or add `reverse`). A derived cast column can't be written
-through the view: plans warn (Postgres: that column; MySQL: the whole view when the expression
-has a subquery). `SELECT *` (or `t.*`) over a table whose columns a feature adds or removes is
-an error; the message lists the final-shape columns to write instead. `ruin validate` loads and
+through the view: plans warn (Postgres and MySQL: that column; MySQL: the whole view when the
+expression has a subquery). `SELECT *` (or `t.*`, `TABLE t`) over a table whose columns a feature
+adds or removes is an error (a warning once the feature has left off); the message lists the
+final-shape columns to write instead. A view reading a table or view a stage leaves out is an
+error at that stage. `feature finish` writes derived views as the environments' engine spells
+the casts (set `dialect` on environments whose URL is all `${VAR}`). `ruin validate` loads and
 checks every stage of each feature (others held at the environment's stages), including views
 reading other views' columns.
 
