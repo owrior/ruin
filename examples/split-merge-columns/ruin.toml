@@ -1,0 +1,17 @@
+# A column split and a column merge, each environment at its own stage.
+
+[env.dev]
+url    = "sqlite://dev.db"
+schema = "schema"
+
+[env.dev.features]
+name_split = "contract"
+name_merge = "contract"
+
+[env.prod]
+url    = "sqlite://prod.db"
+schema = "schema"
+
+[env.prod.features]
+name_split = "expand"
+name_merge = "expand"

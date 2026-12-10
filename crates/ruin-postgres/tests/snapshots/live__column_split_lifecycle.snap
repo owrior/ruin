@@ -1,0 +1,155 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+assertion_line: 116
+expression: "$crate :: column_split_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table people
+      id int not null
+      name varchar(100)
+#1 + create index people_name_idx on people (name)  (after #0)  [name_split]
+#2 + create view v_new  (after #0)  [name_split]
+      SELECT p.id, CAST((split_part(p.name, ' ', 1)) AS VARCHAR(50)) COLLATE "default" AS first, CAST((nullif(SUBSTR(p.name, length(split_part(p.name, ' ', 1)) + 2), '')) AS VARCHAR(50)) COLLATE "default" AS last FROM people p
+#3 + create view v_old  (after #0)
+      SELECT id, name FROM people
+
+Linked steps:
+  lifecycle name_split (#1, #2)
+      the structures lifecycle features control, as their stages have them
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "people" (
+  "id" integer NOT NULL,
+  "name" varchar(100),
+  PRIMARY KEY ("id")
+);
+
+-- #1
+CREATE INDEX "people_name_idx" ON "people" ("name");
+
+-- #2
+CREATE VIEW "v_new" AS SELECT p.id, CAST((split_part(p.name, ' ', 1)) AS VARCHAR(50)) COLLATE "default" AS first, CAST((nullif(SUBSTR(p.name, length(split_part(p.name, ' ', 1)) + 2), '')) AS VARCHAR(50)) COLLATE "default" AS last FROM people p;
+
+-- #3
+CREATE VIEW "v_old" AS SELECT id, name FROM people;
+
+=== expand
+#0 ? verify split_part(name, ' ', 1) evaluates for every row of people
+      before installing the trigger that fills first with it
+      lock: ACCESS SHARE on people: reads and writes continue while it scans people (time grows with the table)
+#1 ? verify nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '') evaluates for every row of people
+      before installing the trigger that fills last with it
+      lock: ACCESS SHARE on people: reads and writes continue while it scans people (time grows with the table)
+#2 + add column people.first  (after #0, #1)  [name_split]
+      first varchar(50)
+      lock: ACCESS EXCLUSIVE on people: reads and writes wait, briefly
+#3 + add column people.last  (after #0, #1)  [name_split]
+      last varchar(50)
+      lock: ACCESS EXCLUSIVE on people: reads and writes wait, briefly
+#4 + create sync trigger _ruin_sync_people_first_06579c35 on people  (after #2, #3, #0, #1)  [name_split]
+      writes to {name} fill {first, last}
+        first = split_part(name, ' ', 1)
+        last = nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')
+      writes to {first, last} fill {name}
+        name = nullif(concat_ws(' ', first, last), '')
+      lock: SHARE ROW EXCLUSIVE on people: writes wait, briefly
+#5 ~ backfill people.{first, last}  (after #2, #3, #4, #0, #1)  [name_split]
+      first = split_part(name, ' ', 1)
+      last = nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')
+      where first, last are all null, 1000 rows at a time
+      lock: ROW EXCLUSIVE on people: writes to those rows wait while it changes rows of people; one batch at a time, each committed on its own
+#6 ~ replace view v_new  (after #2, #3, #5)
+      SELECT p.id, p.first, p.last FROM people p
+      lock: ACCESS EXCLUSIVE on v_new: reads and writes wait, briefly
+
+Linked steps:
+  lifecycle name_split: off -> expand (#2, #3, #4, #5)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+
+Plan: 3 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count((split_part(name, ' ', 1))) * 0 FROM "people";
+
+-- #1
+-- (check: must return 0)
+SELECT count((nullif(substr(name, length(split_part(name, ' ', 1)) + 2), ''))) * 0 FROM "people";
+
+-- #2
+ALTER TABLE "people" ADD COLUMN "first" varchar(50);
+
+-- #3
+ALTER TABLE "people" ADD COLUMN "last" varchar(50);
+
+-- #4
+CREATE OR REPLACE FUNCTION "_ruin_sync_people_first_06579c35"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW."first" IS NOT NULL OR NEW."last" IS NOT NULL THEN NEW."name" := (nullif(concat_ws(' ', NEW.first, NEW.last), ''));
+    ELSIF NEW."name" IS NOT NULL THEN NEW."first" := (split_part(NEW.name, ' ', 1)); NEW."last" := (nullif(SUBSTR(NEW.name, length(split_part(NEW.name, ' ', 1)) + 2), ''));
+    END IF;
+  ELSE
+    IF (NEW."name" IS DISTINCT FROM OLD."name") AND NEW."first" IS NOT DISTINCT FROM OLD."first" AND NEW."last" IS NOT DISTINCT FROM OLD."last" THEN NEW."first" := (split_part(NEW.name, ' ', 1)); NEW."last" := (nullif(SUBSTR(NEW.name, length(split_part(NEW.name, ' ', 1)) + 2), ''));
+    ELSIF (NEW."first" IS DISTINCT FROM OLD."first" OR NEW."last" IS DISTINCT FROM OLD."last") AND NEW."name" IS NOT DISTINCT FROM OLD."name" AND (NEW."first" IS DISTINCT FROM (split_part(NEW.name, ' ', 1)) OR NEW."last" IS DISTINCT FROM (nullif(SUBSTR(NEW.name, length(split_part(NEW.name, ' ', 1)) + 2), ''))) THEN NEW."name" := (nullif(concat_ws(' ', NEW.first, NEW.last), ''));
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$ruin$;
+CREATE TRIGGER "_ruin_sync_people_first_06579c35" BEFORE INSERT OR UPDATE ON "people" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_people_first_06579c35"();
+
+-- #5
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
+-- (runs outside transaction)
+SELECT "id" FROM "people" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
+UPDATE "people" SET "first" = (split_part(name, ' ', 1)), "last" = (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) WHERE "first" IS NULL AND "last" IS NULL AND ((split_part(name, ' ', 1)) IS NOT NULL OR (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) IS NOT NULL) AND "id" > :after AND "id" <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "people" SET "first" = (split_part(name, ' ', 1)), "last" = (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) WHERE ctid IN (SELECT ctid FROM "people" WHERE "first" IS NULL AND "last" IS NULL AND ((split_part(name, ' ', 1)) IS NOT NULL OR (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) IS NOT NULL) LIMIT 1000);
+
+-- #6
+CREATE OR REPLACE VIEW "v_new" AS SELECT p.id, p.first, p.last FROM people p;
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 - drop index people_name_idx on people  [name_split]
+      lock: SHARE UPDATE EXCLUSIVE on people: reads and writes continue; waits for transactions already using the table
+#1 - drop sync trigger _ruin_sync_people_first_06579c35 on people  [name_split]
+      lock: ACCESS EXCLUSIVE on people: reads and writes wait, briefly
+#2 ~ replace view v_old  [name_split]
+      SELECT id, CAST((nullif(concat_ws(' ', people.first, people.last), '')) AS VARCHAR(100)) COLLATE "default" AS name FROM people
+      lock: ACCESS EXCLUSIVE on v_old: reads and writes wait, briefly
+#3 - drop column people.name  (after #0, #1, #2)  [name_split]
+      ! DATA LOSS: drops column people.name
+      lock: ACCESS EXCLUSIVE on people: reads and writes wait, briefly
+
+Linked steps:
+  lifecycle name_split: migrate -> contract (#0, #1, #2, #3)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 1 to change, 3 to destroy.
+
+-- #0
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY "people_name_idx";
+
+-- #1
+DROP TRIGGER IF EXISTS "_ruin_sync_people_first_06579c35" ON "people";
+DROP FUNCTION IF EXISTS "_ruin_sync_people_first_06579c35"();
+
+-- #2
+CREATE OR REPLACE VIEW "v_old" AS SELECT id, CAST((nullif(concat_ws(' ', people.first, people.last), '')) AS VARCHAR(100)) COLLATE "default" AS name FROM people;
+
+-- #3
+ALTER TABLE "people" DROP COLUMN "name";

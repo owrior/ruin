@@ -41,7 +41,9 @@ use hcl::expr::{BinaryOperator, Operation, UnaryOperator};
 use hcl::{Body, Expression, TraversalOperator};
 use ruin_core::lifecycle::{BackfillSource, Stage};
 
-use crate::{Error, Result, attr, backfill_source, check_attrs, invalid, label, parse_default, single_ref};
+use crate::{
+    Error, Result, attr, backfill_source, check_attrs, column_list, invalid, label, parse_default, single_ref,
+};
 
 /// Flag settings by name as given in `ruin.toml` or on the command line, unparsed: `off` means
 /// different things for the two kinds, so values are interpreted against the declaration.
@@ -117,6 +119,11 @@ pub(crate) struct Presence {
     pub reverse: Option<String>,
     /// `replaces { column = column.x }`: the old column this one replaces.
     pub replaces: Option<String>,
+    /// `replaces { columns = [column.a, column.b] }`: the old columns this one merges (a column
+    /// group, see docs/design/multi-column-replaces.md), each with its `reverse` (empty: synced
+    /// forward only). Their definitions are in the block's `before`.
+    pub merges: Option<Vec<String>>,
+    pub merge_reverse: Vec<(String, String)>,
     /// `replaces { column = table.t.column.x }`: the column of another table this one takes
     /// over from (a table split or merge, see `ruin_core::table_moves`), as `(table, column)`.
     pub moves_from: Option<(String, String)>,
@@ -156,6 +163,8 @@ enum Replaced {
     Column(String),
     /// A column of another table, and how the two copies are kept in step.
     Across { table: String, column: String, sync: Option<SyncMode> },
+    /// Several columns of the same table merged into this one, each with its `reverse`.
+    Merge { columns: Vec<String>, reverse: Vec<(String, String)> },
 }
 
 /// `table.<t>.column.<c>` (or with index syntax): a column of another table.
@@ -529,8 +538,20 @@ impl Features {
         check_attrs(
             &block.body,
             &rctx,
-            &["column", "feature", "using", "reverse", "sync", "batch_size", "carry_constraints"],
+            &["column", "columns", "feature", "using", "reverse", "sync", "batch_size", "carry_constraints"],
         )?;
+        if let Some(nested) = block.body.blocks().find(|b| b.identifier.as_str() != "before") {
+            return Err(invalid(format!("{rctx}: unexpected block `{}`", nested.identifier.as_str())));
+        }
+        if attr(&block.body, "columns").is_some() {
+            return self.merge_spec(&block.body, &rctx).map(Some);
+        }
+        if block.body.blocks().next().is_some() {
+            return Err(invalid(format!(
+                "{rctx}: `before` declares the old columns of a merge (`columns = [...]`); with `column`, declare \
+                 the old column as a column of the table"
+            )));
+        }
         if let Some((table, column)) = attr(&block.body, "column").and_then(other_table_column) {
             return self.move_spec(&block.body, &rctx, table, column).map(Some);
         }
@@ -549,6 +570,11 @@ impl Features {
                     [Expression::String(s)] => Some(s.clone()),
                     _ => return Err(invalid(format!("{rctx}: sql() takes one string argument"))),
                 }
+            }
+            Some(Expression::Object(_)) => {
+                return Err(invalid(format!(
+                    "{rctx}: `reverse` is a map only for a merge (`columns = [...]`); here it is sql(\"...\")"
+                )));
             }
             Some(_) => return Err(invalid(format!("{rctx}: `reverse` must be sql(\"...\")"))),
         };
@@ -571,6 +597,129 @@ impl Features {
             LifecycleSpec { feature, stage: Stage::Expand, backfill, batch_size, sync, reverse },
             Replaced::Column(old),
         )))
+    }
+
+    /// `replaces { columns = [column.a, column.b], feature = f, using = sql(..), reverse = { a =
+    /// sql(..), b = sql(..) }, sync = .., batch_size = n, before { column "a" { .. } ... } }`: a
+    /// merge of several old columns into this one (see docs/design/multi-column-replaces.md).
+    fn merge_spec(&self, body: &Body, rctx: &str) -> Result<(LifecycleSpec, Replaced)> {
+        if attr(body, "column").is_some() {
+            return Err(invalid(format!(
+                "{rctx}: use either `column` (one old column) or `columns` (a merge of several), not both"
+            )));
+        }
+        let columns = column_list(body, rctx)?;
+        if columns.len() < 2 {
+            return Err(invalid(format!(
+                "{rctx}: `columns` merges several old columns; for one, write column = column.<name>"
+            )));
+        }
+        for (i, c) in columns.iter().enumerate() {
+            if columns[..i].contains(c) {
+                return Err(invalid(format!("{rctx}: `columns` names {c} twice")));
+            }
+        }
+        if matches!(attr(body, "carry_constraints"), Some(Expression::Bool(true))) {
+            return Err(invalid(format!(
+                "{rctx}: `carry_constraints` can't apply to a merge (a constraint on the old columns has no \
+                 equivalent on the new one); declare the constraints the new column should have"
+            )));
+        }
+        let feature = self.shorthand_feature(body, rctx)?;
+        let using = match attr(body, "using") {
+            Some(e @ Expression::FuncCall(_)) => match backfill_source(e, rctx)? {
+                BackfillSource::Sql(s) => s,
+                BackfillSource::Column(_) => unreachable!("a function call"),
+            },
+            Some(_) => return Err(invalid(format!("{rctx}: `using` must be sql(\"...\")"))),
+            None => {
+                return Err(invalid(format!(
+                    "{rctx}: a merge needs `using` (the new column's value from the old ones); there is no plain \
+                     copy of several columns"
+                )));
+            }
+        };
+        let reverse: Vec<(String, String)> = match attr(body, "reverse") {
+            None => Vec::new(),
+            Some(Expression::Object(entries)) => {
+                let mut out = Vec::new();
+                for (key, value) in entries {
+                    let key = match key {
+                        hcl::ObjectKey::Identifier(id) => id.as_str().to_string(),
+                        hcl::ObjectKey::Expression(Expression::String(s)) => s.clone(),
+                        _ => {
+                            return Err(invalid(format!(
+                                "{rctx}: `reverse` keys are the old columns' names"
+                            )));
+                        }
+                    };
+                    let value = match value {
+                        Expression::FuncCall(call) if call.name.name.as_str() == "sql" => {
+                            match call.args.as_slice() {
+                                [Expression::String(s)] => s.clone(),
+                                _ => return Err(invalid(format!("{rctx}: sql() takes one string argument"))),
+                            }
+                        }
+                        _ => return Err(invalid(format!("{rctx}: `reverse.{key}` must be sql(\"...\")"))),
+                    };
+                    if !columns.contains(&key) {
+                        return Err(invalid(format!(
+                            "{rctx}: `reverse` names {key}, which is not one of `columns` ({})",
+                            columns.join(", ")
+                        )));
+                    }
+                    out.push((key, value));
+                }
+                // In the order of `columns`.
+                let mut ordered = Vec::new();
+                for c in &columns {
+                    match out.iter().find(|(k, _)| k == c) {
+                        Some(entry) => ordered.push(entry.clone()),
+                        None => {
+                            return Err(invalid(format!(
+                                "{rctx}: `reverse` has no entry for {c}: a write to the new column would leave it \
+                                 stale. Give every column in `columns` an entry, or leave `reverse` out to sync \
+                                 forward only"
+                            )));
+                        }
+                    }
+                }
+                ordered
+            }
+            Some(_) => {
+                return Err(invalid(format!(
+                    "{rctx}: `reverse` of a merge is a map with one entry per old column: {{ {} }}",
+                    columns.iter().map(|c| format!("{c} = sql(\"...\")")).collect::<Vec<_>>().join(", ")
+                )));
+            }
+        };
+        let sync = match attr(body, "sync") {
+            None if reverse.is_empty() => Some(SyncMode::Forward),
+            None => Some(SyncMode::Bidirectional),
+            Some(Expression::String(s)) if s == "bidirectional" => Some(SyncMode::Bidirectional),
+            Some(Expression::String(s)) if s == "forward" => Some(SyncMode::Forward),
+            Some(Expression::String(s)) if s == "none" => None,
+            Some(_) => {
+                return Err(invalid(format!(
+                    "{rctx}: `sync` must be \"bidirectional\", \"forward\" or \"none\""
+                )));
+            }
+        };
+        if sync == Some(SyncMode::Bidirectional) && reverse.is_empty() {
+            return Err(invalid(format!(
+                "{rctx}: bidirectional sync of a merge needs `reverse` (each old column's value), or use sync = \
+                 \"forward\""
+            )));
+        }
+        let spec = LifecycleSpec {
+            feature,
+            stage: Stage::Expand,
+            backfill: Some(BackfillSource::Sql(using)),
+            batch_size: batch_size(body, rctx)?,
+            sync,
+            reverse: None,
+        };
+        Ok((spec, Replaced::Merge { columns, reverse }))
     }
 
     /// `replaces { column = table.<t>.column.<c>, feature = f, sync = .., batch_size = n }`: a
@@ -675,6 +824,11 @@ impl Features {
                 p.move_sync = sync;
                 Some(spec)
             }
+            (None, Some((spec, Replaced::Merge { columns, reverse }))) => {
+                p.merges = Some(columns);
+                p.merge_reverse = reverse;
+                Some(spec)
+            }
             (None, None) => None,
         };
         if let Some(LifecycleSpec { feature, stage: at, backfill, batch_size, sync, reverse }) = from {
@@ -721,7 +875,7 @@ impl Features {
             if p.from_feature.is_some() {
                 // A column `replaces` adds: `fill` covers the rows its backfill leaves NULL (the
                 // old column's NULLs), after that backfill.
-                if p.replaces.is_none() {
+                if p.replaces.is_none() && p.merges.is_none() {
                     return Err(invalid(format!(
                         "{ctx}: `tighten` applies to existing columns and to columns `replaces` adds, not ones added \
                          with `from`"

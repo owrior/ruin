@@ -351,7 +351,7 @@ fn clean(
         report.made_permanent.push(path.to_string());
     }
     // A table-level `replaces`: the table has its new name everywhere by now.
-    if shorthand_binds(body, "replaces", feature) && replaced_column(body).is_none() {
+    if shorthand_binds(body, "replaces", feature) && replaced_columns(body).is_empty() {
         body.remove_blocks("replaces");
         report.made_permanent.push(path.to_string());
     }
@@ -376,8 +376,11 @@ fn clean(
         let Some(label) = child.labels.first().map(|l| l.as_str().to_string()) else { continue };
         let child_path = format!("{path}, {} {label}", child.ident.as_str());
         if shorthand_binds(&child.body, "replaces", feature) {
-            if let Some(old) = replaced_column(&child.body) {
-                replaced.push(old);
+            // A split's blocks each name the old column; a merge's `before` goes with its block.
+            for old in replaced_columns(&child.body) {
+                if !replaced.contains(&old) {
+                    replaced.push(old);
+                }
             }
             child.body.remove_blocks("replaces");
             report.made_permanent.push(child_path.clone());
@@ -592,11 +595,25 @@ fn shorthand_binds(body: &Body, block: &str, feature: &str) -> bool {
         .any(|b| b.body.get_attribute("feature").is_some_and(|a| refers_to(&a.value.to_string(), feature)))
 }
 
-/// The old column a `replaces` block names (`column = column.<name>`).
-fn replaced_column(body: &Body) -> Option<String> {
-    let block = body.blocks().find(|b| b.ident.as_str() == "replaces")?;
-    let expr = hcl::Expression::from(block.body.get_attribute("column")?.value.clone());
-    single_ref(&expr, "column")
+/// The old columns a `replaces` block names: `column = column.<name>`, or a merge's `columns =
+/// [...]`.
+fn replaced_columns(body: &Body) -> Vec<String> {
+    let Some(block) = body.blocks().find(|b| b.ident.as_str() == "replaces") else { return Vec::new() };
+    if let Some(attr) = block.body.get_attribute("column") {
+        let expr = hcl::Expression::from(attr.value.clone());
+        return single_ref(&expr, "column").into_iter().collect();
+    }
+    let Some(attr) = block.body.get_attribute("columns") else { return Vec::new() };
+    match hcl::Expression::from(attr.value.clone()) {
+        hcl::Expression::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                hcl::Expression::String(s) => Some(s.clone()),
+                _ => single_ref(item, "column"),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn refers_to(text: &str, feature: &str) -> bool {

@@ -281,6 +281,35 @@ pub trait SqlWriter {
         self.walk_or_repeat(format!("backfill {table}.{column}"), table, key, &set, &pending, batch_size)
     }
 
+    /// Fills a column group's new columns (a split or merge) in one `UPDATE`, so a row is never
+    /// half copied, walking the table like [`SqlWriter::backfill`]. A row is pending only while
+    /// every new column is NULL (one the new version wrote, leaving another NULL on purpose, is
+    /// not) and some value is not NULL.
+    fn backfill_group(
+        &self,
+        table: &str,
+        group: &[(String, BackfillSource)],
+        key: &[KeyColumn],
+        batch_size: u32,
+    ) -> Statement {
+        let value = |source: &BackfillSource| match source {
+            BackfillSource::Column(c) => self.quote_ident(c),
+            BackfillSource::Sql(s) => format!("({s})"),
+        };
+        let set: Vec<String> =
+            group.iter().map(|(c, v)| format!("{} = {}", self.quote_ident(c), value(v))).collect();
+        let unset: Vec<String> =
+            group.iter().map(|(c, _)| format!("{} IS NULL", self.quote_ident(c))).collect();
+        let some: Vec<String> = group.iter().map(|(_, v)| format!("{} IS NOT NULL", value(v))).collect();
+        let pending = format!("{} AND ({})", unset.join(" AND "), some.join(" OR "));
+        let cols: Vec<&str> = group.iter().map(|(c, _)| c.as_str()).collect();
+        let label = match cols.as_slice() {
+            [one] => format!("backfill {table}.{one}"),
+            _ => format!("backfill {table}.{{{}}}", cols.join(", ")),
+        };
+        self.walk_or_repeat(label, table, key, &set.join(", "), &pending, batch_size)
+    }
+
     /// Copies a table move's columns across (see `table_moves`). Each moved column is copied into
     /// rows where it is NULL and the source has a value; a value already there is kept (#24,
     /// #27). Into a child table, the rows it lacks that have a value in some moved column are
@@ -412,6 +441,38 @@ pub trait SqlWriter {
                 message: format!(
                     "{table}.{column}'s transform `{expr}` fails on existing rows, so its sync trigger would \
                      make the old app's writes fail. Fix the data or the expression and retry"
+                ),
+            },
+            locks: Vec::new(),
+        }
+    }
+
+    /// `expr` as the column `target` would compare it in a unique key: converted to its type,
+    /// under the collation it gets (a new column has its type's default). By default the value
+    /// as it is.
+    fn key_value(&self, expr: &str, _target: &Column) -> String {
+        format!("({expr})")
+    }
+
+    /// Finds two rows for which the transforms give the same key, none of it NULL: the unique
+    /// key over the columns they fill (`key`, each transform with its column) would reject the
+    /// backfill, or an old-version write through the trigger. Returns 0 otherwise.
+    fn verify_distinct(&self, table: &str, column: &str, expr: &str, key: &[(String, Column)]) -> Statement {
+        let values: Vec<String> = key.iter().map(|(e, c)| self.key_value(e, c)).collect();
+        let set: Vec<String> = values.iter().map(|v| format!("{v} IS NOT NULL")).collect();
+        Statement {
+            sql: format!(
+                "SELECT count(*) FROM (SELECT 1 AS d FROM {} WHERE {} GROUP BY {} HAVING count(*) > 1) AS ruin_dups",
+                self.quote_ident(table),
+                set.join(" AND "),
+                values.join(", ")
+            ),
+            transactional: true,
+            kind: StepKind::Check {
+                expect: "0".into(),
+                message: format!(
+                    "{table}.{column} is unique, and its transform `{expr}` gives the same value for more than one \
+                     existing row, so the backfill would fail. Fix the data or the expression and retry"
                 ),
             },
             locks: Vec::new(),
@@ -737,7 +798,10 @@ pub trait SqlWriter {
 pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<Statement>> {
     let locked = |stmt: Statement| stmt.locks(d.locks(op));
     match op {
-        LogicalOp::Backfill { table, column, source, key, batch_size } => {
+        LogicalOp::Backfill { table, key, batch_size, group, .. } if !group.is_empty() => {
+            return Ok(vec![locked(d.backfill_group(table, group, key, *batch_size))]);
+        }
+        LogicalOp::Backfill { table, column, source, key, batch_size, .. } => {
             return Ok(vec![locked(d.backfill(table, column, source, key, *batch_size))]);
         }
         LogicalOp::CopyAcross { link, from_key, to_key, batch_size } => {
@@ -750,7 +814,10 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
                 .collect());
         }
         LogicalOp::VerifyFilled { table, column } => return Ok(vec![locked(d.verify_filled(table, column))]),
-        LogicalOp::VerifyEvaluates { table, column, expr } => {
+        LogicalOp::VerifyEvaluates { table, column, expr, distinct } if !distinct.is_empty() => {
+            return Ok(vec![locked(d.verify_distinct(table, column, expr, distinct))]);
+        }
+        LogicalOp::VerifyEvaluates { table, column, expr, .. } => {
             return Ok(vec![locked(d.verify_evaluates(table, column, expr))]);
         }
         LogicalOp::VerifyStep { name, verify, gate, description, .. } => {

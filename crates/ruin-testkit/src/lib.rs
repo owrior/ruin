@@ -19,6 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
+mod groups;
+pub use groups::*;
+
 use ruin_core::lifecycle::{self, Stage};
 use ruin_core::state::{apply, current_state, current_state_for, read_feature_stages};
 use ruin_core::{Database, ExecReport, LogicalOp, Plan, PlanOptions, Schema, plan};
@@ -33,6 +36,7 @@ pub const FIXTURES: &[&str] = &[
     "check_constraints",
     "check_replace_expression",
     "check_widen_in_list",
+    "column_group",
     "create_from_empty",
     "data_escaping",
     "data_link_prune",
@@ -5524,6 +5528,7 @@ macro_rules! fixture_tests {
             check_constraints,
             check_replace_expression,
             check_widen_in_list,
+            column_group,
             create_from_empty,
             data_escaping,
             data_link_prune,
@@ -5577,6 +5582,83 @@ macro_rules! fixture_tests {
                 "non_destructive_plan_defers_drops",
                 $crate::non_destructive_defers_drops(&mut *db)
             );
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn column_split_lifecycle() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("column_split_lifecycle", $crate::column_split_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn column_merge_lifecycle() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("column_merge_lifecycle", $crate::column_merge_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn group_insert_rules() {
+            let mut db = $db;
+            $crate::group_insert_rules(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn group_lossy_round_trip() {
+            let mut db = $db;
+            $crate::group_lossy_round_trip(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn group_lookups() {
+            let mut db = $db;
+            $crate::group_lookups(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn group_using_collision_is_refused() {
+            let mut db = $db;
+            $crate::group_using_collision_is_refused(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn group_tighten_fills_after_the_backfill() {
+            let mut db = $db;
+            $crate::group_tighten_fills_after_the_backfill(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn group_follows_other_columns_using_reads() {
+            let mut db = $db;
+            $crate::group_follows_other_columns_using_reads(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn group_unique_keys_are_checked() {
+            let mut db = $db;
+            $crate::group_unique_keys_are_checked(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn unique_precheck_reports_only_real_duplicates() {
+            let mut db = $db;
+            $crate::unique_precheck_reports_only_real_duplicates(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn single_column_sync_names_are_unchanged() {
+            let mut db = $db;
+            $crate::single_column_sync_names_are_unchanged(&mut *db);
         }
 
         #[test]

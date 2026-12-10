@@ -1730,7 +1730,15 @@ fn failed_checks(db: &mut dyn Database, plan: &Plan, prechecked: bool) -> Result
             match db.query_scalar(&step.sql) {
                 Ok(got) if got.as_deref().unwrap_or_default() == expect => {}
                 Ok(got) => failures.push(format!("{message} (found {})", got.unwrap_or_default())),
-                Err(e) => failures.push(format!("{message} ({e})")),
+                // A uniqueness check that cannot run found no duplicate: say what failed instead.
+                Err(e) => match op {
+                    Some(ruin_core::LogicalOp::VerifyEvaluates { table, column, distinct, .. })
+                        if !distinct.is_empty() =>
+                    {
+                        failures.push(format!("the uniqueness check of {table}.{column} could not run: {e}"))
+                    }
+                    _ => failures.push(format!("{message} ({e})")),
+                },
             }
         }
     }

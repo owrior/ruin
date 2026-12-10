@@ -1,0 +1,43 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (column_group))"
+---
+#0 + add column readings.lo
+      lo int
+#1 + add column readings.hi
+      hi int
+#2 + add column readings.total
+      total int
+#3 + create sync trigger _ruin_sync_readings_lo_5233dc50 on readings  (after #0, #1, #2)
+      writes to {raw} fill {lo, hi}
+        lo = raw % 10
+        hi = raw - raw % 10
+      writes to {lo, hi} fill {raw}
+        raw = coalesce(hi, 0) + coalesce(lo, 0)
+#4 + create sync trigger _ruin_sync_readings_total_cc8b261a on readings  (after #0, #1, #2)
+      writes to {tens, units} fill {total}
+        total = coalesce(tens, 0) + coalesce(units, 0)
+      writes to {total} fill {tens, units}
+        tens = total - total % 10
+        units = total % 10
+
+Plan: 5 to add, 0 to change, 0 to destroy.
+
+-- #0
+ALTER TABLE "readings" ADD COLUMN "lo" INTEGER;
+
+-- #1
+ALTER TABLE "readings" ADD COLUMN "hi" INTEGER;
+
+-- #2
+ALTER TABLE "readings" ADD COLUMN "total" INTEGER;
+
+-- #3
+CREATE TRIGGER "_ruin_sync_readings_lo_5233dc50_ins" AFTER INSERT ON "readings" BEGIN UPDATE "readings" SET "raw" = (coalesce(hi, 0) + coalesce(lo, 0)) WHERE "id" = NEW."id" AND (NEW."lo" IS NOT NULL OR NEW."hi" IS NOT NULL); UPDATE "readings" SET "lo" = (raw % 10), "hi" = (raw - raw % 10) WHERE "id" = NEW."id" AND NEW."lo" IS NULL AND NEW."hi" IS NULL AND (NEW."raw" IS NOT NULL); END;
+CREATE TRIGGER "_ruin_sync_readings_lo_5233dc50_fwd" AFTER UPDATE OF "raw" ON "readings" WHEN (NEW."raw" IS NOT OLD."raw") AND NEW."lo" IS OLD."lo" AND NEW."hi" IS OLD."hi" AND NOT (NEW."raw" IS (coalesce(NEW.hi, 0) + coalesce(NEW.lo, 0))) BEGIN UPDATE "readings" SET "lo" = (raw % 10), "hi" = (raw - raw % 10) WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_readings_lo_5233dc50_rev" AFTER UPDATE OF "lo", "hi" ON "readings" WHEN (NEW."lo" IS NOT OLD."lo" OR NEW."hi" IS NOT OLD."hi") AND NEW."raw" IS OLD."raw" AND NOT (NEW."lo" IS (NEW.raw % 10) AND NEW."hi" IS (NEW.raw - NEW.raw % 10)) BEGIN UPDATE "readings" SET "raw" = (coalesce(hi, 0) + coalesce(lo, 0)) WHERE "id" = NEW."id"; END;
+
+-- #4
+CREATE TRIGGER "_ruin_sync_readings_total_cc8b261a_ins" AFTER INSERT ON "readings" BEGIN UPDATE "readings" SET "tens" = (total - total % 10), "units" = (total % 10) WHERE "id" = NEW."id" AND (NEW."total" IS NOT NULL); UPDATE "readings" SET "total" = (coalesce(tens, 0) + coalesce(units, 0)) WHERE "id" = NEW."id" AND NEW."total" IS NULL AND (NEW."tens" IS NOT NULL OR NEW."units" IS NOT NULL); END;
+CREATE TRIGGER "_ruin_sync_readings_total_cc8b261a_fwd" AFTER UPDATE OF "tens", "units" ON "readings" WHEN (NEW."tens" IS NOT OLD."tens" OR NEW."units" IS NOT OLD."units") AND NEW."total" IS OLD."total" AND NOT (NEW."tens" IS (NEW.total - NEW.total % 10) AND NEW."units" IS (NEW.total % 10)) BEGIN UPDATE "readings" SET "total" = (coalesce(tens, 0) + coalesce(units, 0)) WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_readings_total_cc8b261a_rev" AFTER UPDATE OF "total" ON "readings" WHEN (NEW."total" IS NOT OLD."total") AND NEW."tens" IS OLD."tens" AND NEW."units" IS OLD."units" AND NOT (NEW."total" IS (coalesce(NEW.tens, 0) + coalesce(NEW.units, 0))) BEGIN UPDATE "readings" SET "tens" = (total - total % 10), "units" = (total % 10) WHERE "id" = NEW."id"; END;

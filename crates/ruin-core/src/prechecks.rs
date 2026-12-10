@@ -397,9 +397,13 @@ pub fn derive(logical: &LogicalPlan, current: &Schema, dialect: &dyn Dialect, sa
                     }
                 }
             }
-            LogicalOp::Backfill { table, column, .. } => {
-                changed
-                    .insert((table.clone(), column.clone()), format!("{column} is backfilled by this plan"));
+            LogicalOp::Backfill { table, .. } => {
+                for column in op.backfilled() {
+                    changed.insert(
+                        (table.clone(), column.to_string()),
+                        format!("{column} is backfilled by this plan"),
+                    );
+                }
             }
             LogicalOp::CopyAcross { link, .. } => {
                 for (_, column) in &link.columns {
@@ -1209,6 +1213,7 @@ mod tests {
                     locator: false,
                 }],
                 batch_size: 100,
+                group: Vec::new(),
             },
             LogicalOp::VerifyFilled { table: "users".into(), column: "mail".into() },
             LogicalOp::AlterColumn {
