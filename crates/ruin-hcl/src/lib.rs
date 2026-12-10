@@ -3033,7 +3033,7 @@ impl Parser<'_> {
 /// renamed by `feature`. Whether it changed; an error where the view may read `from` but its SQL
 /// can't be parsed to rewrite (left as it is, it would break once the table's name changes).
 fn map_view(view: &mut View, from: &str, to: &str, feature: &str, hint: &str) -> Result<bool> {
-    match ruin_core::views::rename_table_in_view(&view.sql, from, to) {
+    match ruin_core::views::rename_table_in_view(&view.sql, from, to, None) {
         Some(sql) if sql != view.sql => {
             view.sql = sql;
             Ok(true)

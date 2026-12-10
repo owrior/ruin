@@ -372,6 +372,7 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
             extension: row.get(2),
         });
     }
+    schema.namespace = client.query_one("SELECT current_schema()", &[]).map_err(pg_err)?.get(0);
     Ok(schema)
 }
 

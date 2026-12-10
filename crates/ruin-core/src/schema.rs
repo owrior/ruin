@@ -89,6 +89,10 @@ pub struct Schema {
     /// [`crate::table_replaces`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_replaces_started: Vec<crate::table_replaces::Started>,
+    /// Current state: the schema (Postgres), database (MySQL) or attached database (SQLite,
+    /// `main`) ruin manages, as views may qualify table names with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 /// An object created by an extension (`CREATE EXTENSION`), in the managed schema.

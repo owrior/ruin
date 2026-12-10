@@ -146,6 +146,7 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
         }
     }
     schema.unmanaged = refused;
+    schema.namespace = Some("main".into());
     Ok(schema)
 }
 

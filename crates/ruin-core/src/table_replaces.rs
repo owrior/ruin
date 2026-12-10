@@ -219,6 +219,17 @@ pub fn resolve(current: &mut Schema, desired: &mut Schema, dialect: &dyn Dialect
             desired.views.insert(r.old.clone(), view);
         }
 
+        // Views naming the table qualified with the managed schema (`public.users`): the schema
+        // files' loading rewrote the unqualified names, but only the database knows which
+        // qualifier is this schema's.
+        if let Some(ns) = current.namespace.clone() {
+            let (from, to) = if r.stage >= Stage::Expand { (&r.old, &r.new) } else { (&r.new, &r.old) };
+            for view in desired.views.values_mut().filter(|v| v.compat.is_none()) {
+                if let Some(sql) = crate::views::rename_table_in_view(&view.sql, from, to, Some(&ns)) {
+                    view.sql = sql;
+                }
+            }
+        }
         let has_table = |s: &Schema, n: &str| s.tables.contains_key(n);
         let has_view = |s: &Schema, n: &str| s.views.contains_key(n);
         let forward = r.stage >= Stage::Expand;
@@ -434,7 +445,11 @@ fn rename_table(schema: &mut Schema, old: &str, new: &str, follow: bool) {
 /// rename back to the old name) while a view it leaves or creates still reads that name: the view
 /// would break (on MySQL, be lost, the plan having committed its drops). The schema files'
 /// views are rewritten to the name the table has at each stage; this catches any they missed.
-pub fn refuse_stranded_views(logical: &crate::logical::LogicalPlan, desired: &Schema) -> Result<()> {
+pub fn refuse_stranded_views(
+    logical: &crate::logical::LogicalPlan,
+    desired: &Schema,
+    namespace: Option<&str>,
+) -> Result<()> {
     let recreated: std::collections::BTreeSet<&str> = logical
         .ops()
         .filter_map(|op| match op {
@@ -453,12 +468,18 @@ pub fn refuse_stranded_views(logical: &crate::logical::LogicalPlan, desired: &Sc
             LogicalOp::RenameFromView { from, view, .. } => {
                 Some((from.as_str(), view.compat.as_ref().map_or("", |c| c.feature.as_str())))
             }
+            // A forced rollback from contract renames the table straight back.
+            LogicalOp::RenameTable { from, to } => desired
+                .table_replaces
+                .iter()
+                .find(|r| r.new == *from && r.old == *to)
+                .map(|r| (from.as_str(), r.feature.as_str())),
             _ => None,
         })
         .collect();
     for (name, feature) in gone {
         for view in desired.views.values().filter(|v| v.compat.is_none()) {
-            let reads = match crate::views::reads_table(&view.sql, name) {
+            let reads = match crate::views::reads_table(&view.sql, name, namespace) {
                 Some(reads) => reads,
                 None => crate::views::names_word(&view.sql, name),
             };

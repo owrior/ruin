@@ -374,7 +374,7 @@ pub fn plan(
     );
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
-    crate::table_replaces::refuse_stranded_views(&logical, &desired_n)?;
+    crate::table_replaces::refuse_stranded_views(&logical, &desired_n, current.namespace.as_deref())?;
     crate::ignore::check_plan(&logical, &current_n.unmanaged)?;
     // A sync trigger runs a lookup on writes to its own table only.
     for node in &logical.nodes {
@@ -1207,6 +1207,10 @@ fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dial
 /// that adopts or creates one fails at apply if it changed, without harm.
 pub fn fingerprint(schema: &Schema) -> String {
     let mut schema = std::borrow::Cow::Borrowed(schema);
+    // Where the database is, not what is in it (and unknown for one not created yet).
+    if schema.namespace.is_some() {
+        schema.to_mut().namespace = None;
+    }
     if schema.roles.values().any(|r| !r.managed) {
         let s = schema.to_mut();
         s.roles.retain(|_, r| r.managed);

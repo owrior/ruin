@@ -5952,6 +5952,13 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn table_rename_leaves_other_schemas_alone() {
+            let mut db = $db;
+            $crate::table_rename_leaves_other_schemas_alone(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn table_rename_is_checked() {
             let mut db = $db;
             $crate::table_rename_is_checked(&mut *db);

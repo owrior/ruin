@@ -495,9 +495,12 @@ Built in #66 (`ruin_core::table_replaces`). Where it settles details this doc le
 - **A stranded view is refused at planning.** A plan that takes a name away (contract's drop of
   the view, a rollback renaming the table back) refuses while any view it leaves or creates still
   reads that name, by parsed reference or, for SQL ruin can't parse, by word: a missed rewrite
-  fails safe instead of losing the view. View references qualified with a schema
-  (`public.users`, `<db>.users`) are rewritten keeping the qualifier; one qualified further is
-  refused at loading.
+  fails safe instead of losing the view. View references qualified with the managed schema
+  (`public.users`, `<db>.users`; introspection reports which, `Schema::namespace`) are rewritten
+  by the planner, keeping the qualifier, while loading rewrites unqualified ones; a table of the
+  same name in another schema or database is left alone. `feature finish` rewrites only
+  unqualified references in the files: a qualified one is left for the user (the next plan then
+  fails to replace the view, rather than lose it).
 - **Refused: a column feature's contract under the old table name.** An old-form view reading a
   column another feature retires, where that feature reaches contract while the rename is still
   at off, fails to load (`reads users.name, which does not exist`): the view is mapped to the new

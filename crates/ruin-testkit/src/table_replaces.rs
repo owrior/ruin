@@ -738,37 +738,32 @@ pub fn stranded_views_are_refused(db: &mut dyn Database) {
     for stage in [Stage::Off, Stage::Expand, Stage::Migrate] {
         apply_stage(db, TABLE_RENAME, FEATURE, stage).unwrap();
     }
-    let overrides = [(FEATURE.to_string(), "contract".to_string())].into_iter().collect();
-    let mut loaded = ruin_hcl::parse_str_with(TABLE_RENAME, &overrides).unwrap();
-    loaded
-        .schema
-        .views
-        .insert("stranded".into(), ruin_core::View::new("stranded", "SELECT u.id FROM users u", Vec::new()));
-    let current = ruin_core::state::current_state_for(db, &loaded.schema).unwrap();
-    let options = ruin_core::PlanOptions {
-        bindings: loaded.bindings.clone(),
-        feature_stages: loaded.stages.clone(),
-        recorded_stages: ruin_core::state::read_feature_stages(db).unwrap(),
-        ..ruin_core::PlanOptions::default()
+    // A reference no rewrite can take (qualified with a catalog too), and SQL that doesn't parse.
+    let ns = ruin_core::state::current_state(db).unwrap().namespace.unwrap_or_default();
+    let refused = |db: &mut dyn Database, stage: &str, sql: String, name: &str| {
+        let overrides = [(FEATURE.to_string(), stage.to_string())].into_iter().collect();
+        let mut loaded = ruin_hcl::parse_str_with(TABLE_RENAME, &overrides).unwrap();
+        loaded
+            .schema
+            .views
+            .insert("stranded".into(), ruin_core::View::new("stranded", sql.clone(), Vec::new()));
+        let current = ruin_core::state::current_state_for(db, &loaded.schema).unwrap();
+        let options = ruin_core::PlanOptions {
+            bindings: loaded.bindings.clone(),
+            feature_stages: loaded.stages.clone(),
+            recorded_stages: ruin_core::state::read_feature_stages(db).unwrap(),
+            ..ruin_core::PlanOptions::default()
+        };
+        let err = ruin_core::plan(&current, &loaded.schema, db.dialect(), &options).unwrap_err().to_string();
+        assert!(err.contains(&format!("view stranded: still reads {name}")), "{sql}: {err}");
     };
-    let err = ruin_core::plan(&current, &loaded.schema, db.dialect(), &options).unwrap_err().to_string();
-    assert!(err.contains("view stranded: still reads users"), "{err}");
-    // The same for a rollback renaming the table back while a view reads the new name.
-    let overrides = [(FEATURE.to_string(), "off".to_string())].into_iter().collect();
-    let mut loaded = ruin_hcl::parse_str_with(TABLE_RENAME, &overrides).unwrap();
-    loaded.schema.views.insert(
-        "stranded".into(),
-        ruin_core::View::new("stranded", "SELECT a.id FROM accounts a", Vec::new()),
-    );
-    let current = ruin_core::state::current_state_for(db, &loaded.schema).unwrap();
-    let options = ruin_core::PlanOptions {
-        bindings: loaded.bindings.clone(),
-        feature_stages: loaded.stages.clone(),
-        recorded_stages: ruin_core::state::read_feature_stages(db).unwrap(),
-        ..ruin_core::PlanOptions::default()
-    };
-    let err = ruin_core::plan(&current, &loaded.schema, db.dialect(), &options).unwrap_err().to_string();
-    assert!(err.contains("view stranded: still reads accounts"), "{err}");
+    refused(db, "contract", format!("SELECT u.id FROM cat.{ns}.users u"), "users");
+    refused(db, "contract", "SELECT id FROM users WHERE id = ??? 1".into(), "users");
+    // A rollback renaming the table back while a view reads the new name.
+    refused(db, "off", format!("SELECT a.id FROM cat.{ns}.accounts a"), "accounts");
+    // And a forced one from contract, which renames the table straight back.
+    apply_stage(db, TABLE_RENAME, FEATURE, Stage::Contract).unwrap();
+    refused(db, "off", format!("SELECT a.id FROM cat.{ns}.accounts a"), "accounts");
 }
 
 /// Old-form views naming the table with its schema (`public.users`, `<db>.users`, `main.users`)
@@ -809,4 +804,50 @@ pub fn table_rename_self_named_ctes(db: &mut dyn Database) {
         apply_stage(db, &schema, FEATURE, stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
         assert_eq!(count(db, "SELECT count(*) FROM own"), 1, "{stage}");
     }
+}
+
+/// A view reading a table of the same name in another schema (Postgres) or database (MySQL) is
+/// not the renamed table's: it is left as written at every stage, and through a forced
+/// rollback from contract.
+pub fn table_rename_leaves_other_schemas_alone(db: &mut dyn Database) {
+    let other = format!(
+        "ruin_archive_{}_{}",
+        std::process::id(),
+        crate::NEXT_ROLE_SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let (create, drop) = match db.dialect().name() {
+        "postgres" => (
+            format!(
+                "CREATE SCHEMA {other}; CREATE TABLE {other}.users (id int); INSERT INTO {other}.users VALUES (7), (8)"
+            ),
+            format!("DROP SCHEMA {other} CASCADE"),
+        ),
+        "mysql" => (
+            format!(
+                "CREATE DATABASE {other}; CREATE TABLE {other}.users (id int); INSERT INTO {other}.users VALUES (7), (8)"
+            ),
+            format!("DROP DATABASE {other}"),
+        ),
+        _ => return,
+    };
+    db.execute_script(&create).unwrap();
+    let schema = format!(
+        "{TABLE_RENAME}\nview \"archived\" {{\n  sql = \"SELECT a.id FROM {other}.users a\"\n}}\n\
+         view \"current_ids\" {{\n  sql = \"SELECT u.id FROM users u\"\n}}\n"
+    );
+    apply_stage(db, &schema, FEATURE, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    let check = |db: &mut dyn Database, what: &str| {
+        assert_eq!(count(db, "SELECT count(*) FROM archived"), 2, "{what}");
+        assert_eq!(count(db, "SELECT count(*) FROM current_ids"), 1, "{what}");
+    };
+    for stage in [Stage::Expand, Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &schema, FEATURE, stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        check(db, stage.as_str());
+    }
+    apply_stage_forced(db, &schema, FEATURE, Stage::Off, true).unwrap_or_else(|e| panic!("forced off: {e}"));
+    check(db, "forced back to off");
+    // The views go first: the other schema's table is held by one.
+    apply_stage(db, TABLE_RENAME, FEATURE, Stage::Off).unwrap();
+    db.execute_script(&drop).unwrap();
 }

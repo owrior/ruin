@@ -81,6 +81,7 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         sync.incomplete = !inserts.contains(base);
     }
     schema.unmanaged = refused;
+    schema.namespace = Some(database);
     Ok(schema)
 }
 
