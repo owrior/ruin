@@ -758,7 +758,10 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
         }
         _ => None,
     };
-    let is_view = matches!(op, LogicalOp::CreateView { .. } | LogicalOp::DropView { .. });
+    let is_view = matches!(
+        op,
+        LogicalOp::CreateView { .. } | LogicalOp::DropView { .. } | LogicalOp::ReplaceView { .. }
+    );
     let is_enum = matches!(
         op,
         LogicalOp::CreateEnum { .. }

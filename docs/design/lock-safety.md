@@ -111,7 +111,9 @@ unique constraint, index or sync trigger), rebuilds a table, recreates an enum, 
 step ahead of a constraint. The validation runs outside the transaction, so it would commit the
 removal first, and a failed validation would leave the view or key gone; what follows a data
 step ahead of a constraint must roll back with the constraint. A plain drop (the old column at a
-`replaces` contract) is the end state: committing it early loses nothing, so it doesn't count. The
+`replaces` contract) is the end state: committing it early loses nothing, so it doesn't count.
+Neither does a view replaced in place (`ReplaceView`, `CREATE OR REPLACE VIEW`, #63): it is never
+missing. The
 Postgres dialect lowers a plan knowing this (`Dialect::lower` overridden,
 `explain_lowering_in`); the planner applies the rule again once data steps that run ahead of a
 constraint are placed, since the optimizer runs before.

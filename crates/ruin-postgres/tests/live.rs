@@ -1151,25 +1151,27 @@ fn unique_and_primary_key_from_concurrent_indexes() {
 }
 
 /// A plan that drops something first stays one transaction: NOT NULL failing on a NULL leaves a
-/// view dropped for its new query in place, not committed gone.
+/// view dropped for its new query (its output column renamed, so not replaceable in place) in
+/// place, not committed gone.
 #[test]
 #[ignore = "needs a Postgres server: set RUIN_PG_URL"]
 fn not_null_stays_in_a_plan_that_drops_a_view() {
     use ruin_core::{PlanOptions, plan};
-    let schema = |null: &str, filter: &str| {
+    let schema = |null: &str, alias: &str| {
         ruin_hcl::parse_str(&format!(
             "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{\n    type = text{null}\n  }}\n  \
-             primary_key {{ columns = [column.id] }}\n}}\nview \"v\" {{\n  sql = \"SELECT id, n FROM t{filter}\"\n}}\n"
+             primary_key {{ columns = [column.id] }}\n}}\nview \"v\" {{\n  sql = \"SELECT id, n{alias} FROM t\"\n}}\n"
         ))
         .unwrap()
     };
     let mut db = fresh_db();
     ruin_testkit::apply_converged(&mut *db, &schema("", ""), &PlanOptions::default());
     db.execute_script("INSERT INTO t VALUES (1, NULL)").unwrap();
-    let desired = schema("\n    null = false", " WHERE id > 0");
+    let desired = schema("\n    null = false", " AS name");
     let current = ruin_core::state::current_state(&mut *db).unwrap();
     let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
     let sql = p.physical.to_sql();
+    assert!(sql.contains("DROP VIEW"), "{sql}");
     assert!(!sql.contains("__ruin_not_null") && !sql.contains("outside transaction"), "{sql}");
     ruin_core::state::apply(&mut *db, &p).unwrap_err();
     assert_eq!(db.query_scalar("SELECT count(*) FROM v").unwrap().as_deref(), Some("1"), "the view is gone");
@@ -1332,4 +1334,174 @@ fn views_are_locked_up_front_without_what_they_read() {
         step(1, check, StepKind::Check { expect: "0/0".into(), message: "skipped".into() }, Vec::new());
     db.execute(&p).unwrap();
     assert_eq!(db.query_scalar("SELECT to_regclass('v')::text").unwrap(), None);
+}
+
+/// A view switched by a column replace is replaced in place (`CREATE OR REPLACE VIEW`): its
+/// grants and the views reading it stay as they are, untouched by the plan, at expand, contract
+/// and rollback (#63, docs/design/view-switching.md).
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn switched_view_keeps_grants_and_dependents() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::{VIEW_SWITCH, apply_stage};
+
+    let mut db = fresh_db();
+    let role = format!("ruin_switch_{}_{}", std::process::id(), NEXT_DB.fetch_add(1, Ordering::SeqCst));
+    let schema = format!(
+        "{VIEW_SWITCH}\nview \"v_dep\" {{\n  sql = \"SELECT id, email_address FROM v_new\"\n}}\n\
+         role \"{role}\" {{\n  login = false\n}}\n\
+         grant {{\n  role       = role.{role}\n  privileges = [\"select\"]\n  on         = [view.v_new, view.v_old, view.v_dep]\n}}\n"
+    );
+    let untouched = |plan: &ruin_core::Plan| {
+        let touched: Vec<String> = plan
+            .logical
+            .ops()
+            .filter(|op| {
+                matches!(
+                    op,
+                    LogicalOp::DropView { .. }
+                        | LogicalOp::CreateView { .. }
+                        | LogicalOp::GrantPrivileges { .. }
+                        | LogicalOp::RevokePrivileges { .. }
+                )
+            })
+            .map(LogicalOp::headline)
+            .collect();
+        assert!(touched.is_empty(), "{touched:?}\n{}", plan.logical.explain());
+        assert!(!plan.logical.keeps_transactions_whole(), "{}", plan.logical.explain());
+    };
+    let granted = |db: &mut dyn Database, view: &str| {
+        db.query_scalar(&format!("SELECT has_table_privilege('{role}', '{view}', 'SELECT')::text"))
+            .unwrap()
+            .as_deref()
+            == Some("true")
+    };
+
+    apply_stage(&mut *db, &schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x')").unwrap();
+    for (stage, replaced) in [
+        (Stage::Expand, "v_new"),
+        (Stage::Off, "v_new"),
+        (Stage::Expand, "v_new"),
+        (Stage::Migrate, ""),
+        (Stage::Contract, "v_old"),
+    ] {
+        let (plan, _) = apply_stage(&mut *db, &schema, "f", stage).unwrap();
+        untouched(&plan);
+        if !replaced.is_empty() {
+            assert!(
+                plan.logical
+                    .ops()
+                    .any(|op| matches!(op, LogicalOp::ReplaceView { to, .. } if to.name == replaced)),
+                "{stage}: {replaced} not replaced:\n{}",
+                plan.logical.explain()
+            );
+        }
+        for view in ["v_new", "v_old", "v_dep"] {
+            assert!(granted(&mut *db, view), "{stage}: {view} lost its grant");
+        }
+        assert_eq!(
+            db.query_scalar("SELECT email_address FROM v_dep").unwrap().as_deref(),
+            Some("a@x"),
+            "{stage}"
+        );
+    }
+
+    drop(db);
+    let mut admin = PostgresDatabase::connect(&std::env::var("RUIN_PG_URL").unwrap()).unwrap();
+    let _ = admin.execute_script(&format!("DROP ROLE IF EXISTS \"{role}\""));
+}
+
+/// A column with a collation other than its type's default (`COLLATE "C"`, which ruin doesn't
+/// manage) can't be switched in place: Postgres refuses `cannot change collation of view
+/// column`. The view is dropped and created instead, at expand and at contract (#63).
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn collated_column_switches_by_drop_and_create() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::{VIEW_SWITCH, apply_stage};
+
+    let mut db = fresh_db();
+    apply_stage(&mut *db, VIEW_SWITCH, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "DROP VIEW v_new; DROP VIEW v_old; ALTER TABLE users ALTER COLUMN email TYPE varchar(255) COLLATE \"C\"; \
+         INSERT INTO users (id, email) VALUES (1, 'a@x')",
+    )
+    .unwrap();
+    apply_stage(&mut *db, VIEW_SWITCH, "f", Stage::Off).unwrap();
+    for (stage, view) in [(Stage::Expand, "v_new"), (Stage::Migrate, ""), (Stage::Contract, "v_old")] {
+        let (plan, _) = apply_stage(&mut *db, VIEW_SWITCH, "f", stage).unwrap();
+        let replaced =
+            plan.logical.ops().any(|op| matches!(op, LogicalOp::ReplaceView { to, .. } if to.name == view));
+        let dropped =
+            plan.logical.ops().any(|op| matches!(op, LogicalOp::DropView { view: v } if v.name == view));
+        assert!(view.is_empty() || (!replaced && dropped), "{stage}:\n{}", plan.logical.explain());
+    }
+    assert_eq!(db.query_scalar("SELECT email FROM v_old").unwrap().as_deref(), Some("a@x"));
+}
+
+/// An enum recreated (a value removed) in the plan that switches a view reading its column, the
+/// view dropped and created after the backfill: the view is still dropped before the enum's
+/// column is converted, and created after (#63 review).
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn enum_recreated_beside_a_late_view_switch() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::apply_stage;
+
+    let schema = |values: &str| {
+        format!(
+            r#"
+feature "f" {{ lifecycle = true }}
+enum "st" {{
+  values = [{values}]
+}}
+table "users" {{
+  column "id" {{ type = int }}
+  column "st" {{ type = enum.st }}
+  column "email" {{
+    type  = varchar(100)
+    until = f
+  }}
+  column "email_address" {{
+    type = varchar(255)
+    replaces {{
+      column  = column.email
+      feature = f
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+view "v_new" {{
+  sql = "SELECT id, email_address, st FROM users"
+}}
+view "v_dep" {{
+  sql = "SELECT id, email_address, st FROM v_new"
+}}
+"#
+        )
+    };
+    let mut db = fresh_db();
+    apply_stage(&mut *db, &schema("\"a\", \"b\", \"c\""), "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, st, email) VALUES (1, 'a', 'a@x')").unwrap();
+    let (plan, _) = apply_stage(&mut *db, &schema("\"a\", \"b\""), "f", Stage::Expand).unwrap();
+    let ops: Vec<&LogicalOp> = plan.logical.ops().collect();
+    let at = |pred: &dyn Fn(&LogicalOp) -> bool| {
+        ops.iter().position(|op| pred(op)).unwrap_or_else(|| panic!("{}", plan.logical.explain()))
+    };
+    let recreate = at(&|op| matches!(op, LogicalOp::RecreateEnum { .. }));
+    let backfill = at(&|op| matches!(op, LogicalOp::Backfill { .. }));
+    for view in ["v_new", "v_dep"] {
+        let drop = at(&|op| matches!(op, LogicalOp::DropView { view: v } if v.name == view));
+        let create = at(&|op| matches!(op, LogicalOp::CreateView { view: v } if v.name == view));
+        assert!(
+            drop < recreate && recreate < create && backfill < create,
+            "{view}:\n{}",
+            plan.logical.explain()
+        );
+    }
+    assert_eq!(db.query_scalar("SELECT st::text FROM v_dep").unwrap().as_deref(), Some("a"));
 }

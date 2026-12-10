@@ -1130,7 +1130,8 @@ impl Dialect for PostgresDialect {
             | LogicalOp::DropCheck { table, .. }
             | LogicalOp::ReplaceCheck { table, .. }
             | LogicalOp::DropSync { sync: ruin_core::SyncTrigger { table, .. } } => brief(table),
-            LogicalOp::DropView { view } => brief(&view.name),
+            // `CREATE OR REPLACE VIEW` takes ACCESS EXCLUSIVE on the view alone, as a drop does.
+            LogicalOp::DropView { view } | LogicalOp::ReplaceView { to: view, .. } => brief(&view.name),
             LogicalOp::CreateSync { sync } => {
                 vec![Lock::table(&sync.table, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Brief)]
             }

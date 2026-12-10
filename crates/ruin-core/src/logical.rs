@@ -191,6 +191,16 @@ pub enum LogicalOp {
     DropView {
         view: View,
     },
+    /// Change a view's query in place, keeping its name, its grants and the views that read it
+    /// (see `docs/design/view-switching.md`): `CREATE OR REPLACE VIEW` where the engine has it
+    /// (`Dialect::replace_view`). Planned only where the engine accepts the change: on Postgres
+    /// when the view's existing output columns keep their names, types and order (new ones
+    /// appended), on MySQL for any change, on SQLite (drop and create, in the plan's
+    /// transaction) under the Postgres rule. Nothing is taken away, even for a while.
+    ReplaceView {
+        from: View,
+        to: View,
+    },
     /// See docs/design/virtual-tables.md.
     CreateVirtualTable {
         vt: crate::schema::VirtualTable,
@@ -539,6 +549,7 @@ impl LogicalOp {
             LogicalOp::RebuildTable { to, .. } => &to.name,
             LogicalOp::RenameTable { to, .. } => to,
             LogicalOp::CreateView { view } | LogicalOp::DropView { view } => &view.name,
+            LogicalOp::ReplaceView { to, .. } => &to.name,
             LogicalOp::CreateVirtualTable { vt } | LogicalOp::DropVirtualTable { vt } => &vt.name,
             LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => &sync.table,
             LogicalOp::CopyAcross { link, .. } => &link.to,
@@ -895,6 +906,7 @@ impl LogicalOp {
             | LogicalOp::RenameTable { .. }
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::RenameForeignKey { .. }
+            | LogicalOp::ReplaceView { .. }
             | LogicalOp::Backfill { .. }
             | LogicalOp::CopyAcross { .. }
             | LogicalOp::RenameEnumValue { .. }
@@ -1108,6 +1120,10 @@ impl LogicalOp {
                 view.sql.trim().lines().map(str::trim).map(String::from).collect(),
             ),
             LogicalOp::DropView { view } => (format!("drop view {}", view.name), Vec::new()),
+            LogicalOp::ReplaceView { to, .. } => (
+                format!("replace view {}", to.name),
+                to.sql.trim().lines().map(str::trim).map(String::from).collect(),
+            ),
             LogicalOp::CreateVirtualTable { vt } => (
                 format!("create virtual table {}", vt.name),
                 vec![format!("using {}({})", vt.module, vt.arg_list().join(", "))],

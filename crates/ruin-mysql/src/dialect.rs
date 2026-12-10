@@ -408,6 +408,12 @@ impl SqlWriter for MysqlDialect {
 }
 
 impl Dialect for MysqlDialect {
+    /// `CREATE OR REPLACE VIEW` accepts any change, atomically; a drop and create is two
+    /// statements each committed on its own, and readers between them find no view (`ERROR 1146`).
+    fn replaces_any_view(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "mysql"
     }
@@ -897,7 +903,9 @@ impl Dialect for MysqlDialect {
             }
             LogicalOp::AddCheck { table, .. } | LogicalOp::ReplaceCheck { table, .. } => vec![copy(table)],
             LogicalOp::DropCheck { table, .. } => vec![metadata(table, INSTANT)],
-            LogicalOp::DropView { view } => vec![metadata(&view.name, "metadata lock")],
+            LogicalOp::DropView { view } | LogicalOp::ReplaceView { to: view, .. } => {
+                vec![metadata(&view.name, "metadata lock")]
+            }
             LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => {
                 vec![metadata(&sync.table, "metadata lock")]
             }

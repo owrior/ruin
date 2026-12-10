@@ -75,6 +75,11 @@ pub struct Schema {
     /// skips: they are the extension's, not the schema's. Schema files may not declare them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extension_objects: Vec<ExtensionObject>,
+    /// Current state: columns whose collation isn't their type's default (Postgres), by table and
+    /// column. ruin doesn't manage collations; this only tells whether a view can be replaced in
+    /// place (`views::keeps_output_columns`: Postgres refuses to change a view column's collation).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collations: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// An object created by an extension (`CREATE EXTENSION`), in the managed schema.
