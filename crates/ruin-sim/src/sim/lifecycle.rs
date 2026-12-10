@@ -877,18 +877,39 @@ impl Sim<'_> {
         self.migration = None;
         self.model.schema = schema;
         self.model.sync();
-        // A view over a split's parent keeps reading the moved column by a subquery, written as
-        // a user would after `finish` wrote ruin's derived form (cast, on Postgres): applied as a
-        // view change.
+        // "A finished feature plans no changes" held above, for the files `finish` wrote. The
+        // model then renders its views itself: a view over a split's parent reading a moved
+        // column by a subquery is written without ruin's cast (Postgres) and with its own
+        // spacing, which may plan a change to that view and nothing else. Applied, as a user
+        // tidying the finished files would; anything else fails the check.
+        // (With the views over them, which a drop and create of theirs recreates.)
+        let mut rendered: BTreeSet<String> =
+            self.model.views.iter().filter(|(_, v)| !v.moved.is_empty()).map(|(n, _)| n.clone()).collect();
+        loop {
+            let over: Vec<String> = self
+                .model
+                .views
+                .iter()
+                .filter(|(n, v)| rendered.contains(&v.source) && !rendered.contains(*n))
+                .map(|(n, _)| n.clone())
+                .collect();
+            if over.is_empty() {
+                break;
+            }
+            rendered.extend(over);
+        }
         let current = current_state(self.db).unwrap_or_else(|e| fail(self.round, check, e.to_string()));
         let p = plan(&current, &self.model.schema, self.db.dialect(), &PlanOptions::default())
             .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nplan: {e}")));
         if !p.is_empty() {
-            let only_views = p.logical.ops().all(|op| {
-                use ruin_core::logical::LogicalOp as Op;
-                matches!(op, Op::ReplaceView { .. } | Op::DropView { .. } | Op::CreateView { .. })
+            use ruin_core::logical::LogicalOp as Op;
+            let only_rendered = p.logical.ops().all(|op| match op {
+                Op::ReplaceView { to: v, .. } | Op::DropView { view: v } | Op::CreateView { view: v } => {
+                    rendered.contains(&v.name)
+                }
+                _ => false,
             });
-            if !split || !only_views {
+            if !split || !only_rendered {
                 fail(self.round, check, format!("{describe}\nafter finish:\n{}", p.logical.explain()));
             }
             if let Err(e) = apply(&mut *self.db, &p) {

@@ -2993,6 +2993,30 @@ pub fn view_before_switches_at_its_stage(db: &mut dyn Database) {
         let finished = finish_plans_nothing(db, &schema, "profile_split");
         assert!(!finished.contains("before") && finished.contains("LEFT JOIN user_profiles"), "{finished}");
     }
+
+    // Without sync, the child's copy is complete only after migrate's catch-up copy: a view
+    // switching at migrate goes after it.
+    let unsynced = format!(
+        "{}{}",
+        TABLE_SPLIT.replace("\"SYNC\"", "\"none\""),
+        VIEW_BEFORE.replace("feature = profile_split\n", "feature = profile_split.migrate\n")
+    );
+    apply_converged(db, &Schema::default(), &PlanOptions::default());
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &unsynced, "profile_split", s).unwrap().0;
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (1, 'a', 'x')").unwrap();
+    stage(db, Stage::Expand);
+    // The old version writes the parent only; nothing copies its new row until migrate.
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (2, 'b', 'y')").unwrap();
+    let migrate = stage(db, Stage::Migrate);
+    let explain = migrate.logical.explain();
+    let copy = position(&migrate, |op| matches!(op, LogicalOp::CopyAcross { .. }));
+    let ops = view_ops(&migrate, "user_bios");
+    assert!(
+        !ops.is_empty() && ops.iter().all(|&i| i > copy),
+        "user_bios switched before the catch-up:\n{explain}"
+    );
+    assert_eq!(bios(db, "user_bios"), rows(&[(1, Some("x")), (2, Some("y"))]));
 }
 
 /// A database a ruin before #68 applied with the two-blocks-one-name pattern, at each stage: the
@@ -3020,6 +3044,71 @@ pub fn two_view_blocks_upgrade_to_before(db: &mut dyn Database) {
             .1;
         let (plan, _) = plan_stage(db, &format!("{split}\n{block}\n"), "profile_split", s).unwrap();
         assert!(plan.is_empty(), "{s}: the `before` block changes the database:\n{}", plan.logical.explain());
+    }
+}
+
+/// Views joining with `USING (email)` or `NATURAL JOIN` read `users.email` without naming it
+/// qualified: widening it (which Postgres refuses under a view reading the column) drops and
+/// creates them around the change (#79 review).
+pub fn views_joining_using_follow_column_changes(db: &mut dyn Database) {
+    let schema = |width: u32| {
+        format!(
+            r#"
+table "users" {{
+  column "id" {{ type = int }}
+  column "email" {{ type = varchar({width}) }}
+  primary_key {{ columns = [column.id] }}
+}}
+table "orders" {{
+  column "id" {{ type = int }}
+  column "email" {{ type = varchar(50) }}
+  column "total" {{ type = int }}
+  primary_key {{ columns = [column.id] }}
+}}
+view "uo" {{
+  sql = "SELECT o.id, o.email, o.total FROM users u JOIN orders o USING (email)"
+}}
+view "un" {{
+  sql = "SELECT u.id, u.email FROM users u NATURAL JOIN orders o"
+}}
+"#
+        )
+    };
+    apply_converged(db, &load_str(&schema(50)), &PlanOptions::default());
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a'); INSERT INTO orders (id, email, total) VALUES (1, 'a', 5)")
+        .unwrap();
+    apply_converged(db, &load_str(&schema(100)), &PlanOptions::default());
+    assert_eq!(db.query_scalar("SELECT total FROM uo").unwrap().as_deref(), Some("5"));
+    assert_eq!(db.query_scalar("SELECT email FROM un").unwrap().as_deref(), Some("a"));
+}
+
+/// Two view blocks under one name gated by an on/off feature (`enabled = feature.v2` and
+/// `enabled = !feature.v2`) are one view at a time, as with tables: still allowed (#79 review).
+pub fn on_off_view_variants(db: &mut dyn Database) {
+    let schema = r#"
+feature "v2" { default = false }
+table "users" {
+  column "id" { type = int }
+  column "email" { type = text }
+  primary_key { columns = [column.id] }
+}
+view "emails" {
+  enabled = !feature.v2
+  sql     = "SELECT id, email FROM users"
+}
+view "emails" {
+  enabled = feature.v2
+  sql     = "SELECT id, lower(email) AS email FROM users"
+}
+"#;
+    for (v2, want) in [("off", "A"), ("on", "a"), ("off", "A")] {
+        let overrides = [("v2".to_string(), v2.to_string())].into();
+        let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("v2={v2}: {e}"));
+        apply_converged(db, &loaded.schema, &PlanOptions::default());
+        if db.query_scalar("SELECT count(*) FROM users").unwrap().as_deref() == Some("0") {
+            db.execute_script("INSERT INTO users (id, email) VALUES (1, 'A')").unwrap();
+        }
+        assert_eq!(db.query_scalar("SELECT email FROM emails").unwrap().as_deref(), Some(want), "v2={v2}");
     }
 }
 
@@ -5871,6 +5960,20 @@ macro_rules! fixture_tests {
         fn two_view_blocks_upgrade_to_before() {
             let mut db = $db;
             $crate::two_view_blocks_upgrade_to_before(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn views_joining_using_follow_column_changes() {
+            let mut db = $db;
+            $crate::views_joining_using_follow_column_changes(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn on_off_view_variants() {
+            let mut db = $db;
+            $crate::on_off_view_variants(&mut *db);
         }
 
         #[test]

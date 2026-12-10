@@ -146,6 +146,10 @@ struct ViewRefs {
     quoted: Vec<String>,
     /// Tables read with `*` or `t.*`, lowercased.
     wildcards: BTreeSet<String>,
+    /// Columns a `JOIN ... USING (...)` names: read from each side, unqualified.
+    using: Vec<String>,
+    /// A `NATURAL JOIN`: it reads whichever columns its tables share, so any of them.
+    natural: bool,
 }
 
 impl Visitor for ViewRefs {
@@ -165,6 +169,37 @@ impl Visitor for ViewRefs {
         let scope = scope(select);
         for (alias, table) in &scope {
             self.aliases.entry(alias.clone()).or_default().insert(table.to_lowercase());
+        }
+        for join in select.from.iter().flat_map(|twj| &twj.joins) {
+            use sqlparser::ast::{JoinConstraint, JoinOperator as J};
+            let constraint = match &join.join_operator {
+                J::Join(c)
+                | J::Inner(c)
+                | J::Left(c)
+                | J::LeftOuter(c)
+                | J::Right(c)
+                | J::RightOuter(c)
+                | J::FullOuter(c)
+                | J::CrossJoin(c)
+                | J::Semi(c)
+                | J::LeftSemi(c)
+                | J::RightSemi(c)
+                | J::Anti(c)
+                | J::LeftAnti(c)
+                | J::RightAnti(c)
+                | J::StraightJoin(c)
+                | J::AsOf { constraint: c, .. } => c,
+                _ => continue,
+            };
+            match constraint {
+                JoinConstraint::Using(names) => self.using.extend(
+                    names
+                        .iter()
+                        .filter_map(|n| n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
+                ),
+                JoinConstraint::Natural => self.natural = true,
+                _ => {}
+            }
         }
         for item in &select.projection {
             match item {
@@ -386,6 +421,8 @@ fn body_wildcards<'q>(
 pub fn may_read_column(sql: &str, column: &str) -> bool {
     let Some(refs) = view_refs(sql) else { return true };
     !refs.wildcards.is_empty()
+        || refs.natural
+        || refs.using.iter().any(|c| c.eq_ignore_ascii_case(column))
         || refs.unqualified.iter().chain(&refs.quoted).any(|c| c.eq_ignore_ascii_case(column))
         || refs.qualified.iter().any(|(_, c)| c.eq_ignore_ascii_case(column))
 }
@@ -397,6 +434,8 @@ pub fn may_read_column_of(sql: &str, table: &str, column: &str) -> bool {
     let Some(refs) = view_refs(sql) else { return true };
     let table = table.to_lowercase();
     refs.wildcards.contains(&table)
+        || refs.natural
+        || refs.using.iter().any(|c| c.eq_ignore_ascii_case(column))
         || refs.unqualified.iter().chain(&refs.quoted).any(|c| c.eq_ignore_ascii_case(column))
         || refs.qualified.iter().any(|(q, c)| {
             c.eq_ignore_ascii_case(column) && refs.aliases.get(q).is_none_or(|tables| tables.contains(&table))
@@ -1700,6 +1739,12 @@ mod tests {
     fn columns_read_resolve_per_table() {
         let sql = "SELECT u.id, o.email FROM users u JOIN orders o ON o.user_id = u.id";
         assert!(!may_read_column_of(sql, "users", "email"));
+        // A join's USING columns and a NATURAL join read their tables' columns unqualified.
+        let using = "SELECT o.id, o.total FROM users u JOIN orders o USING (email)";
+        assert!(may_read_column_of(using, "users", "email") && may_read_column(using, "email"));
+        assert!(!may_read_column_of(using, "users", "name"));
+        let natural = "SELECT o.id FROM users u NATURAL JOIN orders o";
+        assert!(may_read_column_of(natural, "users", "email"));
         assert!(may_read_column_of(sql, "orders", "email"));
         // Unqualified, starred or unparseable: maybe.
         assert!(may_read_column_of(

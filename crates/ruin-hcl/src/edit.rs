@@ -180,7 +180,11 @@ pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result
                 inputs.carried.iter().filter(|c| c.table == name).collect();
             write_carried(&mut block.body, &carried, &path, &mut report)?;
         }
-        if kind == "view" && shorthand_binds(&block.body, "before", feature) {
+        // (A view `until` the feature goes whole, below: not counted twice.)
+        if kind == "view"
+            && shorthand_binds(&block.body, "before", feature)
+            && !binds(&block.body, "until", feature)
+        {
             block.body.remove_blocks("before");
             report.removed_befores.push(path.clone());
         }
@@ -813,6 +817,19 @@ view "bios" {
                 .contains("(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = users.id)"),
             "{out}"
         );
+
+        // A view `until` the feature goes whole: its `before` isn't counted as well.
+        let gone = src.replace(
+            "  before {\n    feature = profile_split",
+            "  until = profile_split\n  before {\n    feature = profile_split",
+        );
+        let loaded =
+            crate::parse_str_with(&gone, &[("profile_split".into(), "contract".into())].into()).unwrap();
+        let inputs = finish_inputs(&loaded, "profile_split", &|_| None).unwrap();
+        let (out, report) = finish_feature(&gone, "profile_split", &inputs).unwrap();
+        assert!(report.removed_befores.is_empty(), "{report:?}");
+        assert!(report.removed.contains(&"view user_bios".to_string()), "{report:?}");
+        assert!(!out.contains("user_bios"), "{out}");
     }
 
     #[test]

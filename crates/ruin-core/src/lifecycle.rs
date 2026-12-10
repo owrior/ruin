@@ -1146,8 +1146,9 @@ mod tests {
         assert!(!refused(Stage::Expand, Stage::Migrate));
         assert!(!refused(Stage::Expand, Stage::Off));
         assert!(!refused(Stage::Contract, Stage::Off));
-        let err =
-            refuse_star_views(&Stages::new(), &at(Stage::Expand), std::slice::from_ref(&star)).unwrap_err().to_string();
+        let err = refuse_star_views(&Stages::new(), &at(Stage::Expand), std::slice::from_ref(&star))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("view v: selects * from users") && err.ends_with("id, email_address"), "{err}");
         let unparsed = StarView { unparsed: true, ..star };
         let err = refuse_star_views(&Stages::new(), &at(Stage::Expand), &[unparsed]).unwrap_err().to_string();

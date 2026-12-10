@@ -372,7 +372,14 @@ fn check_view_names(bodies: &[(&str, Body)], features: &Features) -> Result<()> 
         }
     }
     for (name, blocks) in by_name {
-        if blocks.len() < 2 {
+        // Blocks gated only by on/off features are one view at a time, as tables are (a second
+        // one enabled with the first is "defined twice" when loading); lifecycle-bound ones were
+        // the old way of changing a view across a feature's stages.
+        let lifecycle = |b: &Block| {
+            attr(&b.body, "until").is_some()
+                || b.body.blocks().any(|c| matches!(c.identifier.as_str(), "from" | "before"))
+        };
+        if blocks.len() < 2 || !blocks.iter().any(|(_, b)| lifecycle(b)) {
             continue;
         }
         let mut files: Vec<&str> = blocks.iter().map(|(f, _)| *f).collect();
@@ -427,13 +434,19 @@ fn before_equivalent(name: &str, blocks: &[(&str, &Block)], features: &Features)
     let sql = |block: &Block| attr(&block.body, "sql").and_then(|e| string_value(e).ok());
     let (old_sql, new_sql) = (sql(old)?, sql(new)?);
     let at = if stage == Stage::Contract { feature } else { format!("{feature}.{stage}") };
-    let depends_on = match attr(&new.body, "depends_on") {
-        Some(Expression::Array(items)) => {
-            let items: Vec<String> = items.iter().filter_map(|i| hcl::format::to_string(i).ok()).collect();
-            format!("  depends_on = [{}]\n", items.join(", "))
+    // Both blocks' (`depends_on` only orders the view among the others).
+    let mut items: Vec<String> = Vec::new();
+    for block in [new, old] {
+        if let Some(Expression::Array(list)) = attr(&block.body, "depends_on") {
+            for item in list.iter().filter_map(|i| hcl::format::to_string(i).ok()) {
+                if !items.contains(&item) {
+                    items.push(item);
+                }
+            }
         }
-        _ => String::new(),
-    };
+    }
+    let depends_on =
+        if items.is_empty() { String::new() } else { format!("  depends_on = [{}]\n", items.join(", ")) };
     Some(format!(
         "view {} {{\n  sql = {}\n{depends_on}  before {{\n    feature = {at}\n    sql     = {}\n  }}\n}}",
         quote(name),
@@ -1989,8 +2002,11 @@ impl Parser<'_> {
                     })
                     .collect();
             let sql = format!("(SELECT _m.{copy} FROM {other} _m WHERE {})", on.join(" AND "));
-            // The absent column's type (an undeclared old column has the new one's).
-            let ty = declared(row, gone).unwrap_or(&m.column.ty).clone();
+            // The copy's own type: never narrowed to the absent column's (a `varchar(100)` view
+            // column over a `text` copy would truncate). Where they differ, Postgres drops and
+            // creates the view on the switch instead of replacing it in place, as for a plain
+            // copy (#74).
+            let ty = declared(other, copy).or_else(|| declared(row, gone)).unwrap_or(&m.column.ty).clone();
             let derived = Derived {
                 expr: sql.clone(),
                 from: format!("{other}.{copy} (a subquery on the key)"),
@@ -6048,16 +6064,36 @@ view "user_bios" {{
         // With a stage, and the dependencies kept.
         let at_migrate = two
             .replace("until = profile_split", "until = profile_split.migrate")
-            .replace("profile_split.contract }", "profile_split.migrate }\n  depends_on = [table.users]");
+            .replace("profile_split.contract }", "profile_split.migrate }\n  depends_on = [table.users]")
+            .replace(
+                "  until = profile_split.migrate\n",
+                "  until = profile_split.migrate\n  depends_on = [table.users, view.x]\n",
+            );
         let e = parse_str_with(&at_migrate, &flags(&[("profile_split", "off")])).unwrap_err().to_string();
         assert!(
-            e.contains("  depends_on = [table.users]\n  before {\n    feature = profile_split.migrate\n"),
+            e.contains(
+                "  depends_on = [table.users, view.x]\n  before {\n    feature = profile_split.migrate\n"
+            ),
             "{e}"
         );
         // Anything else: the shape of the fix.
         let other = two.replace("  until = profile_split\n", "  enabled = false\n");
         let e = parse_str_with(&other, &flags(&[("profile_split", "off")])).unwrap_err().to_string();
         assert!(e.contains("declared 2 times") && e.contains("feature = <feature>"), "{e}");
+        // On/off variants are one view at a time, as before; both on at once is an error.
+        let on_off = |second: &str| {
+            format!(
+                "feature \"v2\" {{ default = false }}\ntable \"t\" {{\n  column \"id\" {{ type = int }}\n}}\n\
+                 view \"v\" {{\n  enabled = !feature.v2\n  sql     = \"SELECT id FROM t\"\n}}\n\
+                 view \"v\" {{\n  enabled = {second}\n  sql     = \"SELECT id + 1 AS id FROM t\"\n}}\n"
+            )
+        };
+        for v2 in ["off", "on"] {
+            let loaded = parse_str_with(&on_off("feature.v2"), &flags(&[("v2", v2)])).unwrap();
+            assert_eq!(loaded.schema.views["v"].sql.contains("+ 1"), v2 == "on");
+        }
+        let e = parse_str_with(&on_off("true"), &flags(&[("v2", "off")])).unwrap_err().to_string();
+        assert!(e.contains("defined twice"), "{e}");
     }
 
     /// A column filled by copying has no default until contract (#21, #27); the sync knows the

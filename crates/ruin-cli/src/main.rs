@@ -3517,7 +3517,9 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     }
     .map_err(anyhow::Error::msg)?;
     let recast = one.is_none() && !inputs.cast_views.is_empty();
-    if recast {
+    // Whether any environment may be on an engine that casts derived views (postgres).
+    let casting = engines.iter().any(|e| e.as_ref().is_none_or(|e| e.name() == "postgres"));
+    if recast && casting {
         let mut named: Vec<&str> = engines.iter().flatten().map(|e| e.name()).collect();
         named.sort_unstable();
         named.dedup();
@@ -3618,7 +3620,7 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     for (path, _, new) in &edits {
         std::fs::write(path, new)?;
     }
-    if recast {
+    if recast && casting {
         println!(
             "Done. `ruin plan` in each environment should now show no changes, except on postgres, where it drops \
              and creates {} once (see the warning above).",
