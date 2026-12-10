@@ -2023,9 +2023,13 @@ impl Parser<'_> {
         // `*` reads whichever columns exist, so a view's output columns would change between
         // stages instead of being switched. A warning here; planning refuses to move a feature
         // out of off over it (`lifecycle::refuse_star_views`).
+        // A table-level `replaces` changes a table's name, not its columns: no gate of its own.
+        // But `*` over the old name reads the same table, whose columns another feature may change.
+        let renamed: Vec<(String, String)> =
+            self.table_replaces.iter().map(|(r, _)| (r.old.to_lowercase(), r.new.to_lowercase())).collect();
         let mut star_warnings = Vec::new();
         for view in self.schema.views.values() {
-            let (starred, unparsed) = match ruin_core::views::output_wildcard_tables(&view.sql) {
+            let (mut starred, unparsed) = match ruin_core::views::output_wildcard_tables(&view.sql) {
                 Some(starred) => (starred, false),
                 // SQL the parser doesn't take (`TABLE ONLY t`, ...): any changed table it names.
                 None => (
@@ -2037,6 +2041,11 @@ impl Parser<'_> {
                     true,
                 ),
             };
+            for (old, new) in &renamed {
+                if starred.contains(old) {
+                    starred.insert(new.clone());
+                }
+            }
             for (table, features) in &self.changed_tables {
                 if !starred.contains(&table.to_lowercase()) {
                     continue;
@@ -5987,6 +5996,33 @@ grant {
         assert!(off.bindings.iter().any(|b| b.element == Element::View { view: "users".into() }));
         // No pairs: every rollback keeps every write (one table, two names).
         assert!(off.pairs.is_empty());
+    }
+
+    #[test]
+    fn star_views_over_a_renamed_table() {
+        // The rename alone changes no columns: `*` over the table is fine.
+        let star =
+            format!("{TABLE_RENAME}\nview \"everything\" {{\n  sql = \"SELECT * FROM accounts\"\n}}\n");
+        let loaded = parse_str_with(&star, &flags(&[("rename_users", "off")])).unwrap();
+        assert!(loaded.star_views.is_empty(), "{:?}", loaded.warnings);
+        // `*` under the old name, over a table another feature adds a column to, is caught.
+        let src = TABLE_RENAME
+            .replace(
+                "feature \"rename_users\" { lifecycle = true }",
+                "feature \"rename_users\" { lifecycle = true }\nfeature \"add_bio\" { lifecycle = true }",
+            )
+            .replace(
+                "  column \"id\" { type = int }\n  primary_key { columns = [column.id] }\n}\n\ntable \"posts\"",
+                "  column \"id\" { type = int }\n  column \"bio\" {\n    type = text\n    from { feature = add_bio }\n  }\n  primary_key { columns = [column.id] }\n}\n\ntable \"posts\"",
+            );
+        assert!(src.contains("add_bio }"), "{src}");
+        let old_form = format!("{src}\nview \"everything\" {{\n  sql = \"SELECT * FROM users\"\n}}\n");
+        let loaded = parse_str_with(&old_form, &flags(&[("rename_users", "off")])).unwrap();
+        assert!(
+            loaded.star_views.iter().any(|s| s.features.contains(&"add_bio".to_string())),
+            "{:?}",
+            loaded.warnings
+        );
     }
 
     #[test]
