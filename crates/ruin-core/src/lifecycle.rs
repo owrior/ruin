@@ -246,6 +246,14 @@ fn qualified_sync_stem(table: &str, column: &str) -> String {
     format!("{}_{}", cut(&stem, 31), short_hash(&serde_json::json!([table, column])))
 }
 
+/// [`qualified_sync_stem`] salted: the stem a desired sync on a long-named table takes when a
+/// trigger on another table holds the qualified one already (made there while that table had
+/// this one's name), as the qualified stem is then the same.
+fn held_sync_stem(table: &str, column: &str) -> String {
+    let stem = format!("{table}_{column}");
+    format!("{}_{}", cut(&stem, 31), short_hash(&serde_json::json!([table, column, "held"])))
+}
+
 /// The stem names had before #64: `<table>_<column>` cut to 40 bytes.
 fn legacy_sync_stem(table: &str, column: &str) -> String {
     cut(&format!("{table}_{column}"), 40).to_string()
@@ -291,6 +299,7 @@ pub fn sync_name_for_column<'a>(name: &str, tables: impl IntoIterator<Item = &'a
     tables.into_iter().any(|t| {
         stem == sync_stem(t, column)
             || stem == qualified_sync_stem(t, column)
+            || stem == held_sync_stem(t, column)
             || stem == legacy_sync_stem(t, column)
     })
 }
@@ -304,7 +313,8 @@ pub fn sync_name_for_column<'a>(name: &str, tables: impl IntoIterator<Item = &'a
 ///   its table was renamed, or under the other stem form), or has the name the same definition
 ///   got before #64, when the hash covered the table.
 /// - A desired sync whose name a trigger on another table has (made there before that table was
-///   renamed) takes its [`qualified_sync_stem`] instead, which no other table's trigger has.
+///   renamed) takes its [`qualified_sync_stem`] instead, or [`held_sync_stem`] where the held
+///   name is the qualified one already (a long table name), which no other table's trigger has.
 /// - A trigger read back knows only its name and table: its column is filled in where its name
 ///   shows one of the table's columns, under the table's name or one it was renamed from, for
 ///   plan labels.
@@ -329,8 +339,12 @@ pub fn adopt_sync_names(current: &mut crate::schema::Schema, desired: &mut crate
         let (Some(have), Some(mut want)) = (current.syncs.remove(&key), desired.syncs.remove(&key)) else {
             continue;
         };
-        if let Some((_, hash)) = split_sync_name(&want.name) {
+        if let Some(hash) = split_sync_name(&want.name).map(|(_, h)| h.to_string()) {
             want.name = format!("_ruin_sync_{}_{hash}", qualified_sync_stem(&want.table, &want.column));
+            if want.name == key {
+                // A long name: the plain stem was the qualified one already.
+                want.name = format!("_ruin_sync_{}_{hash}", held_sync_stem(&want.table, &want.column));
+            }
         }
         current.syncs.insert(format!("{key} on {}", have.table), have);
         desired.syncs.insert(want.name.clone(), want);
@@ -367,12 +381,15 @@ pub fn adopt_sync_names(current: &mut crate::schema::Schema, desired: &mut crate
         }
         let names = names_of(desired, &have.table);
         let Some(table) = current.tables.get(&have.table) else { continue };
-        if let Some(column) = table
+        // Only where one column fits: names made before #64 cut the stem at 40 bytes, which can
+        // leave two columns (`email`, `email_address`) looking alike.
+        let fits: Vec<&String> = table
             .columns
             .keys()
-            .find(|c| sync_name_for_column(&have.name, names.iter().map(String::as_str), c))
-        {
-            have.column = column.clone();
+            .filter(|c| sync_name_for_column(&have.name, names.iter().map(String::as_str), c))
+            .collect();
+        if let [column] = fits.as_slice() {
+            have.column = (*column).clone();
         }
     }
 }
@@ -1436,6 +1453,44 @@ mod tests {
         let mut current = introspected(&renamed.name, "users");
         adopt_sync_names(&mut current, &mut desired3);
         assert_eq!(current.syncs.get(&users3.name).map(|s| s.name.as_str()), Some(renamed.name.as_str()));
+    }
+
+    /// [`a_name_another_table_holds_is_not_taken`] with long names: the held name is the
+    /// qualified one already, so the new table's sync takes a salted stem.
+    #[test]
+    fn a_long_name_another_table_holds_is_not_taken() {
+        let old = "customer_subscription_billing_events_archive_eu";
+        let new = "customer_subscription_billing_events_archive_emea";
+        let (mut desired, reused) = desired_with(old, &[], "email_address");
+        let (renamed_schema, renamed) = desired_with(new, &[], "email_address");
+        desired.tables.extend(renamed_schema.tables);
+        desired.syncs.extend(renamed_schema.syncs);
+        let mut current = introspected(&reused.name, new);
+
+        adopt_sync_names(&mut current, &mut desired);
+        assert_eq!(current.syncs.get(&renamed.name).map(|s| s.name.as_str()), Some(reused.name.as_str()));
+        let salted = desired.syncs.values().find(|s| s.table == old).unwrap().name.clone();
+        assert_ne!(salted, reused.name);
+        assert!(!current.syncs.values().any(|s| s.name == salted), "made, not taken");
+        assert!(salted.len() <= 63 && sync_name_for_column(&salted, [old], "email_address"), "{salted}");
+    }
+
+    /// A name made before #64 on a long table cut the stem at 40 bytes: `email` and
+    /// `email_address` both fit it, so no column is guessed.
+    #[test]
+    fn ambiguous_old_names_get_no_column() {
+        let table = "customer_subscription_billing_events";
+        let (mut desired, _) = desired_with("other", &[], "x");
+        let mut t = Table::new(table);
+        for c in ["email", "email_address"] {
+            t.columns.insert(c.into(), crate::schema::Column::new(c, crate::types::LogicalType::Text));
+        }
+        let mut current =
+            introspected(&format!("_ruin_sync_{}_0123abcd", legacy_sync_stem(table, "email")), table);
+        current.tables.insert(table.into(), t);
+        assert!(legacy_sync_stem(table, "email") == legacy_sync_stem(table, "email_address"));
+        adopt_sync_names(&mut current, &mut desired);
+        assert!(current.syncs.values().all(|s| s.column.is_empty()), "{:?}", current.syncs);
     }
 
     #[test]

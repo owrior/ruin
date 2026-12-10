@@ -1272,13 +1272,27 @@ pub fn long_table_rename_keeps_sync_triggers(db: &mut dyn Database) {
 /// with the same sync then gets a trigger of its own, named apart, rather than taking that one
 /// for its own (which left its writes unsynced).
 pub fn renamed_table_name_reused_mid_sync(db: &mut dyn Database) {
-    apply_stage(db, &recipe_tables(&[("users", None)]), "email_rename", Stage::Off).unwrap();
-    apply_stage(db, &recipe_tables(&[("users", None)]), "email_rename", Stage::Expand).unwrap();
+    reused_name_mid_sync(db, "users", "accounts");
+}
+
+/// [`renamed_table_name_reused_mid_sync`] with names long enough that the trigger's plain name is
+/// the qualified one already: the new table's takes a salted stem instead.
+pub fn long_renamed_table_name_reused_mid_sync(db: &mut dyn Database) {
+    reused_name_mid_sync(
+        db,
+        "customer_subscription_billing_events_archive_eu",
+        "customer_subscription_billing_events_archive_emea",
+    );
+}
+
+fn reused_name_mid_sync(db: &mut dyn Database, users: &str, accounts: &str) {
+    apply_stage(db, &recipe_tables(&[(users, None)]), "email_rename", Stage::Off).unwrap();
+    apply_stage(db, &recipe_tables(&[(users, None)]), "email_rename", Stage::Expand).unwrap();
     let held: Vec<String> = current_state(db).unwrap().syncs.into_keys().collect();
-    apply_stage(db, &recipe_tables(&[("accounts", Some("users"))]), "email_rename", Stage::Expand).unwrap();
+    apply_stage(db, &recipe_tables(&[(accounts, Some(users))]), "email_rename", Stage::Expand).unwrap();
 
     // The rename done, `renamed_from` goes (it would refuse a `users` table alongside).
-    let both = recipe_tables(&[("accounts", None), ("users", None)]);
+    let both = recipe_tables(&[(accounts, None), (users, None)]);
     let (plan, _) = apply_stage(db, &both, "email_rename", Stage::Expand).unwrap();
     let ops = sync_ops(&plan);
     assert!(
@@ -1287,9 +1301,9 @@ pub fn renamed_table_name_reused_mid_sync(db: &mut dyn Database) {
     );
     let syncs = current_state(db).unwrap().syncs;
     assert_eq!(syncs.len(), 2, "{syncs:?}");
-    assert!(syncs.values().any(|s| s.table == "accounts" && held.contains(&s.name)), "{syncs:?}");
-    assert_syncs(db, "accounts", 1);
-    assert_syncs(db, "users", 1);
+    assert!(syncs.values().any(|s| s.table == accounts && held.contains(&s.name)), "{syncs:?}");
+    assert_syncs(db, accounts, 1);
+    assert_syncs(db, users, 1);
 
     let (migrate, _) = apply_stage(db, &both, "email_rename", Stage::Migrate).unwrap();
     assert_eq!(sync_ops(&migrate), Vec::<String>::new(), "{}", migrate.logical.explain());
@@ -4936,6 +4950,13 @@ macro_rules! fixture_tests {
         fn renamed_table_name_reused_mid_sync() {
             let mut db = $db;
             $crate::renamed_table_name_reused_mid_sync(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn long_renamed_table_name_reused_mid_sync() {
+            let mut db = $db;
+            $crate::long_renamed_table_name_reused_mid_sync(&mut *db);
         }
 
         #[test]
