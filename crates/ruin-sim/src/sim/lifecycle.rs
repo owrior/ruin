@@ -20,8 +20,8 @@ pub(super) enum Change {
     /// A table split: `column` moves from `parent` to a `child` table keyed one to one (its `id`
     /// a foreign key to the parent's, `ON DELETE CASCADE`), with `replaces` naming the parent's
     /// column. `forward`: one-way sync (MySQL refuses two-way). `existing`: the child is a table
-    /// the model already has (one an earlier split made), with rows of its own (#24); otherwise
-    /// it is new, appearing at expand.
+    /// the model already has (one an earlier split made), which is refused on leaving off (#54);
+    /// otherwise it is new, appearing at expand.
     Split { parent: String, child: String, column: String, forward: bool, existing: bool },
 }
 
@@ -171,6 +171,12 @@ impl Sim<'_> {
                 format!("{}\n{}\n{}", m.change.describe(), p.logical.explain(), m.src),
             );
         }
+        // A split into an existing table never leaves off (#54).
+        if matches!(self.migration.as_ref().map(|m| &m.change), Some(Change::Split { existing: true, .. })) {
+            self.expect_refused(Stage::Expand);
+            self.migration = None;
+            return;
+        }
         if self.prng.chance(ratio(1, 5)) {
             self.walk(Stage::Contract);
         } else {
@@ -235,8 +241,9 @@ impl Sim<'_> {
                     };
                     let forward = self.db.dialect().name() == "mysql";
                     // Into a table keyed by the parent's id already (an earlier split's), now and
-                    // then: one no view reads, without the column, whose other columns a row
-                    // inserted with only the key and the moved column can leave NULL or default.
+                    // then, to check that it is refused (#54): one no view reads, without the
+                    // column, whose other columns a row inserted with only the key and the moved
+                    // column can leave NULL or default (else loading refuses it for that).
                     let existing: Vec<String> = model
                         .schema
                         .tables
@@ -452,8 +459,8 @@ impl Sim<'_> {
         (current, p)
     }
 
-    /// A move the transition rules refuse: a skip, or a rollback the feature's sync does not
-    /// make safe.
+    /// A move the transition rules refuse: a skip, a rollback the feature's sync does not make
+    /// safe, or leaving off with a split into an existing table (#54).
     fn expect_refused(&mut self, target: Stage) {
         let m = self.migration.as_ref().expect("a migration");
         let recorded = ruin_core::state::read_feature_stages(self.db)
@@ -734,19 +741,13 @@ impl Sim<'_> {
                     }
                 }
             }
-            Change::Split { parent, child, column, existing, .. } => {
+            Change::Split { parent, child, column, .. } => {
                 if to == Stage::Off {
-                    if existing {
-                        for row in self.model.rows.entry(child).or_default().values_mut() {
-                            row.remove(&column);
-                        }
-                    } else {
-                        self.model.rows.remove(&child);
-                    }
+                    self.model.rows.remove(&child);
                     return;
                 }
-                // Synced either way: copied at expand only, into the child rows that exist (#24)
-                // and into new ones for the parents with a value that have none.
+                // Synced either way: copied at expand only, into new child rows for the parents
+                // with a value.
                 if entering(Stage::Expand) {
                     self.model.rows.entry(child.clone()).or_default();
                     let parents = self.model.rows.get(&parent).cloned().unwrap_or_default();

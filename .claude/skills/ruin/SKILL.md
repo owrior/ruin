@@ -952,7 +952,7 @@ constraints declared, as for a same-table `replaces`).
 # Split: users.bio moves to user_profiles (a merge is the same with the roles swapped:
 # users.bio replaces table.user_profiles.column.bio, and user_profiles gets until = f).
 table "user_profiles" {
-  from { feature = profile_split }          # optional: the table appears at expand
+  from { feature = profile_split }          # required for a split: the table appears at expand
   column "user_id" { type = bigint }
   column "bio" {
     type = text
@@ -972,10 +972,12 @@ table "user_profiles" {
 }
 ```
 
-- Into a child table that already exists, the copy also fills its existing rows; it inserts rows
-  with only the key and the moved columns, so ruin refuses while another column of it is NOT
-  NULL without a default, and warns that the old version's own inserts into it must upsert and
-  that rolling back leaves the rows it created.
+- The child must be a table the feature creates (`from { feature = ... }`). A split into a table
+  that already exists is refused when the feature would leave off (no override; an empty
+  database is fine): ruin's rows there would collide with the old version's own inserts, and a
+  rollback would leave them. Split into a new table instead, or drop or rework the existing one
+  first. Merges into an existing parent are fine. (A feature already past off under an older
+  ruin carries on.)
 - A missing child row reads as NULL in every moved column: rows are copied (and created by the
   triggers) only where some moved column has a value. So the new app version inserts the parent,
   then its own child row; it should upsert child rows (`ON CONFLICT` / `ON DUPLICATE KEY`) and

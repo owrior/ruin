@@ -807,7 +807,8 @@ impl Parser<'_> {
                     BackfillSource::Column(old) => format!("{name}.{old} -> {name}.{child_name}"),
                     BackfillSource::Sql(expr) => format!("sql({expr}) -> {name}.{child_name}"),
                 };
-                let pair = Pair { feature: feature.clone(), what, sync: pair_sync(*sync) };
+                let pair =
+                    Pair { feature: feature.clone(), what, sync: pair_sync(*sync), refuses_expand: None };
                 self.column_pairs.push((pair, name.clone(), source.clone()));
             }
             if kind == "column"
@@ -995,6 +996,7 @@ impl Parser<'_> {
                 feature: m.feature.clone(),
                 what: format!("{}.{} -> {}.{}", m.from, m.from_column, m.to, m.to_column),
                 sync: pair_sync(m.sync),
+                refuses_expand: None,
             });
         }
         // One feature and one direction per pair of tables, with one sync and batch size.
@@ -1136,9 +1138,27 @@ impl Parser<'_> {
             if defaults.iter().any(Option::is_some) {
                 link.defaults = defaults;
             }
-            // A split into a table that has rows of its own: the copy and the triggers insert
-            // rows with only the key and the moved columns.
-            if link.to_child && !created && !both.is_empty() {
+            // A split into a table that already exists (one the feature does not create): the copy
+            // and the triggers would insert rows into a table the old app version writes, so its
+            // own inserts there would collide with them, and a rollback would leave them behind
+            // (#54). Refused on leaving off (by the transition rules, which know the recorded
+            // stage), so a feature already past off keeps loading.
+            if link.to_child && !created {
+                let why = format!(
+                    "{}: feature {} would move columns from {from} into {to}, which already exists. Splitting into an \
+                     existing table is not supported: the rows ruin would insert into {to} collide with the old app \
+                     version's own inserts there, and rolling back would leave them behind. Move the columns into a \
+                     new table instead (with `from {{ feature = {} }}`), or drop or rework {to} before the split",
+                    first.ctx, first.feature, first.feature
+                );
+                for m in &group {
+                    let what = format!("{}.{} -> {}.{}", m.from, m.from_column, m.to, m.to_column);
+                    for p in self.pairs.iter_mut().filter(|p| p.feature == m.feature && p.what == what) {
+                        p.refuses_expand = Some(why.clone());
+                    }
+                }
+                // A feature already past off: the rows the copy and the triggers insert carry only
+                // the key and the moved columns, so another required column would fail them.
                 let stage = self.features.stage(&first.feature).unwrap_or(Stage::Off);
                 let child = &self.schema.tables[&to];
                 let keys: Vec<&String> = link.key.iter().map(|(_, k)| k).collect();
@@ -1149,7 +1169,10 @@ impl Parser<'_> {
                     .map(|c| &c.name)
                     .filter(|c| !keys.contains(c) && !both.iter().any(|(_, t)| t == *c))
                     .collect();
-                if stage < Stage::Contract && !required.is_empty() {
+                if (Stage::Expand..Stage::Contract).contains(&stage)
+                    && !both.is_empty()
+                    && !required.is_empty()
+                {
                     return Err(invalid(format!(
                         "{}: moving columns into {to}, which already exists, means inserting {to} rows for the {from} rows \
                          that have none (with only the key and the moved columns), but {} {} NOT NULL without a default; \
@@ -1161,16 +1184,6 @@ impl Parser<'_> {
                         if required.len() == 1 { "" } else { "s" },
                         first.feature
                     )));
-                }
-                let warning = format!(
-                    "table {to}: {} moves columns from {from} into {to}, which already exists: the copy and the \
-                     triggers insert {to} rows for {from} rows with a value that have none, so the old version's own \
-                     inserts into {to} can conflict with them (have it upsert), and rolling back to off leaves those \
-                     rows behind (with the moved columns dropped)",
-                    first.feature
-                );
-                if stage < Stage::Contract && !self.warnings.contains(&warning) {
-                    self.warnings.push(warning);
                 }
             }
             if both.is_empty() {
@@ -1797,6 +1810,7 @@ impl Parser<'_> {
                     feature: feature.clone(),
                     what: format!("enum {name}: {} -> {}", r.from, r.to),
                     sync: PairSync::Rewrite,
+                    refuses_expand: None,
                 });
             }
         }
@@ -4917,8 +4931,9 @@ table "t" {{
         assert_eq!(none.schema.syncs.values().next().unwrap().default.as_deref(), Some("'d'"));
     }
 
-    /// A split into a table that already exists: refused while a column of it would block the
-    /// rows the copy inserts, warned about otherwise (#24 review).
+    /// A split into a table that already exists (#54): its pairs refuse leaving off (the
+    /// transition rules do it), and a feature already past off is still refused while a column
+    /// of the table would block the rows the copy inserts.
     #[test]
     fn splits_into_existing_tables_are_checked() {
         let src = |extra: &str| {
@@ -4952,9 +4967,18 @@ table "profiles" {{
         let required = src("column \"avatar\" {\n    type = text\n    null = false\n  }");
         let e = parse_str_with(&required, &flags(&[("f", "expand")])).unwrap_err().to_string();
         assert!(e.contains("avatar is NOT NULL without a default"), "{e}");
-        let ok =
-            parse_str_with(&src("column \"avatar\" { type = text }"), &flags(&[("f", "expand")])).unwrap();
-        let warning = ok.warnings.iter().find(|w| w.contains("which already exists")).expect("warned");
-        assert!(warning.contains("conflict") && !warning.contains("  "), "{warning}");
+        for stage in ["off", "expand", "contract"] {
+            let loaded =
+                parse_str_with(&src("column \"avatar\" { type = text }"), &flags(&[("f", stage)])).unwrap();
+            let why = loaded.pairs.iter().find_map(|p| p.refuses_expand.clone()).expect(stage);
+            assert!(why.contains("into profiles, which already exists"), "{why}");
+            assert!(why.contains("new table instead") && !why.contains("  "), "{why}");
+            assert!(loaded.warnings.iter().all(|w| !w.contains("already exists")), "{:?}", loaded.warnings);
+        }
+        // A table the feature creates is no existing table.
+        let created =
+            src("").replace("table \"profiles\" {\n", "table \"profiles\" {\n  from { feature = f }\n");
+        let loaded = parse_str_with(&created, &flags(&[("f", "off")])).unwrap();
+        assert!(loaded.pairs.iter().all(|p| p.refuses_expand.is_none()));
     }
 }

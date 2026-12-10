@@ -3087,6 +3087,9 @@ fn stage_gap(want: Stage, have: Stage, refused: Option<lifecycle::Refusal>) -> S
         (_, Some(Refusal::Requirement)) => {
             format!(" (db at {have}: apply refused: a feature it requires is behind)")
         }
+        (_, Some(Refusal::Unsupported)) => {
+            format!(" (db at {have}: apply refused: it splits columns into an existing table)")
+        }
         (Ordering::Less, Some(Refusal::Skip)) => format!(" (db at {have}: more than one stage behind)"),
         (Ordering::Less, _) => format!(" (db at {have}: apply pending)"),
         (Ordering::Greater, None) => format!(" (db at {have}: apply rolls back)"),
