@@ -76,6 +76,22 @@ fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
 }
 
+/// Adds a sync trigger to the desired schema, refusing a second one under the same name (they are
+/// keyed by name, so it would silently replace the first, whose writes would go unsynced).
+fn insert_sync(
+    syncs: &mut std::collections::BTreeMap<String, ruin_core::SyncTrigger>,
+    sync: ruin_core::SyncTrigger,
+) -> Result<()> {
+    if let Some(other) = syncs.get(&sync.name) {
+        return Err(invalid(format!(
+            "sync triggers for {}.{} and {}.{} would both be named {}",
+            other.table, other.column, sync.table, sync.column, sync.name
+        )));
+    }
+    syncs.insert(sync.name.clone(), sync);
+    Ok(())
+}
+
 /// The result of loading schema files: the resolved schema plus the flags that shaped it.
 #[derive(Debug)]
 pub struct Loaded {
@@ -294,7 +310,7 @@ fn resolve(
     parser.inherit_lifecycle();
     parser.check_primary_key_lifecycle()?;
     parser.switch_views()?;
-    parser.enum_rename_columns();
+    parser.enum_rename_columns()?;
     parser.check_disabled_references()?;
     parser.check_backfills()?;
     parser.check_data(data_sets)?;
@@ -1201,7 +1217,7 @@ impl Parser<'_> {
             }
             if let Some(mode) = first.sync {
                 for sync in ruin_core::table_moves::syncs(&link, mode == SyncMode::Bidirectional) {
-                    self.schema.syncs.insert(sync.name.clone(), sync);
+                    insert_sync(&mut self.schema.syncs, sync)?;
                 }
             }
             self.backfills.push(Backfill {
@@ -1783,7 +1799,7 @@ impl Parser<'_> {
             built.push(build_sync(table, &lookups, pending, &unique, &ctx)?);
         }
         for sync in built {
-            self.schema.syncs.insert(sync.name.clone(), sync);
+            insert_sync(&mut self.schema.syncs, sync)?;
         }
         for (feature, table, column, why) in refused {
             let target = format!(" -> {table}.{column}");
@@ -1893,7 +1909,7 @@ impl Parser<'_> {
     /// using them: until contract, a default naming a new value names the old one (app versions
     /// that know only the old value may insert relying on it); at migrate, a trigger on each
     /// column turns writes of an old value into the new one (see `ruin_core::enum_renames`).
-    fn enum_rename_columns(&mut self) {
+    fn enum_rename_columns(&mut self) -> Result<()> {
         for e in self.schema.enums.clone().values() {
             let Some(feature) = e.renamed_values.iter().find_map(|r| r.feature.as_deref()) else { continue };
             let stage = self.features.stage(feature).unwrap_or(Stage::Off);
@@ -1940,11 +1956,12 @@ impl Parser<'_> {
                             rewrite: Some(ruin_core::ValueRewrite { r#enum: e.name.clone(), values }),
                             ..ruin_core::SyncTrigger::named(name, table.name.clone())
                         };
-                        self.schema.syncs.insert(sync.name.clone(), sync);
+                        insert_sync(&mut self.schema.syncs, sync)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// `role "status_page" { login = true }`

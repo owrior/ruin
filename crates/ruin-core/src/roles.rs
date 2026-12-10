@@ -215,6 +215,7 @@ pub fn plan(
             && !ignored(&g.object)
     };
     let follow = dialect.capabilities().grants_follow_objects;
+    // A view replaced in place (`ReplaceView`) isn't dropped: it keeps its privileges.
     let dropped: BTreeSet<&str> = logical
         .ops()
         .filter_map(|op| match op {

@@ -14,7 +14,7 @@ expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
       ! may fail: users: fails if existing rows have duplicate (email_address)
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#3 + create sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #1)  [email_rename]
+#3 + create sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #1)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
@@ -47,7 +47,7 @@ CREATE UNIQUE INDEX CONCURRENTLY "users_email_address_key" ON "users" ("email_ad
 ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE USING INDEX "users_email_address_key";
 
 -- #3
-CREATE OR REPLACE FUNCTION "_ruin_sync_users_email_address_ed7b8cfa"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_users_email_address_9b89d2d6"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
 BEGIN
   IF TG_OP = 'INSERT' THEN
     IF NEW."email_address" IS NOT NULL THEN NEW."email" := NEW."email_address"; ELSE
@@ -61,7 +61,7 @@ BEGIN
   RETURN NEW;
 END
 $ruin$;
-CREATE TRIGGER "_ruin_sync_users_email_address_ed7b8cfa" BEFORE INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_email_address_ed7b8cfa"();
+CREATE TRIGGER "_ruin_sync_users_email_address_9b89d2d6" BEFORE INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_email_address_9b89d2d6"();
 
 -- #4
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
@@ -72,55 +72,57 @@ UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "
 UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
 === contract
-#0 - drop view user_emails  [email_rename]
-      lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
-#1 ? verify users.email_address has no NULL rows  (after #0)  [email_rename]
+#0 ? verify users.email_address has no NULL rows  [email_rename]
       required before it is tightened
       lock: ACCESS SHARE on users: reads and writes continue while it scans users (time grows with the table)
-#2 - drop unique users_email_key on users  (after #0, #1)  [email_rename]
+#1 - drop unique users_email_key on users  (after #0)  [email_rename]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#3 - drop sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #0, #1)  [email_rename]
+#2 - drop sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #0)  [email_rename]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#4 ~ alter column users.email_address  (after #2, #3, #0, #1)  [email_rename]
+#3 ~ alter column users.email_address  (after #1, #2, #0)  [email_rename]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
-      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans users (time grows with the table)
-#5 - drop column users.email  (after #2, #3, #0, #1)  [email_rename]
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
+#4 ~ replace view user_emails  (after #3, #1, #2, #0)  [email_rename]
+      SELECT id, email_address AS email FROM users
+      lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
+#5 - drop column users.email  (after #1, #2, #4, #0)  [email_rename]
       ! DATA LOSS: drops column users.email
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#6 + create view user_emails  (after #4, #5, #2, #3, #0, #1)  [email_rename]
-      SELECT id, email_address AS email FROM users
 
 Linked steps:
-  replace view user_emails (#0, #6)
-      its query changed: dropped and created again
-  lifecycle email_rename: migrate -> contract (#0, #1, #2, #3, #4, #5, #6)
+  lifecycle email_rename: migrate -> contract (#0, #1, #2, #3, #4, #5)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
+  alter column users.email_address (#3)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
 
-Plan: 0 to add, 1 to change, 1 to replace, 3 to destroy.
-
-Locks held until their transaction commits:
-  #0-#6 share a transaction: ACCESS EXCLUSIVE on user_emails (from #0; reads and writes wait) is held while #1 scans users and #4 scans users
+Plan: 0 to add, 2 to change, 3 to destroy.
 
 -- #0
-DROP VIEW "user_emails";
-
--- #1
 -- (check: must return 0)
 SELECT count(*) FROM "users" WHERE "email_address" IS NULL;
 
--- #2
+-- #1
 ALTER TABLE "users" DROP CONSTRAINT "users_email_key";
 
+-- #2
+DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_9b89d2d6" ON "users";
+DROP FUNCTION IF EXISTS "_ruin_sync_users_email_address_9b89d2d6"();
+
 -- #3
-DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_ed7b8cfa" ON "users";
-DROP FUNCTION IF EXISTS "_ruin_sync_users_email_address_ed7b8cfa"();
+ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_email_address__ruin_not_null";
+ALTER TABLE "users" ADD CONSTRAINT "users_email_address__ruin_not_null" CHECK ("email_address" IS NOT NULL) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_email_address__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_email_address__ruin_not_null';
+ALTER TABLE "users" ALTER COLUMN "email_address" SET NOT NULL;
+ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null";
 
 -- #4
-ALTER TABLE "users" ALTER COLUMN "email_address" SET NOT NULL;
+CREATE OR REPLACE VIEW "user_emails" AS SELECT id, email_address AS email FROM users;
 
 -- #5
 ALTER TABLE "users" DROP COLUMN "email";
-
--- #6
-CREATE VIEW "user_emails" AS SELECT id, email_address AS email FROM users;

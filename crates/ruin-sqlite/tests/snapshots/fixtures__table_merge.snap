@@ -4,7 +4,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (table_merge))"
 ---
 #0 + add column users.bio
       bio text
-#1 + create sync trigger _ruin_sync_user_profiles_bio_74eb4982 on user_profiles  (after #0)
+#1 + create sync trigger _ruin_sync_user_profiles_bio_6bb2515c on user_profiles  (after #0)
       writes to user_profiles.{bio} are written to the same users row
       deleting a user_profiles row clears them in users
 
@@ -14,6 +14,6 @@ Plan: 2 to add, 0 to change, 0 to destroy.
 ALTER TABLE "users" ADD COLUMN "bio" TEXT;
 
 -- #1
-CREATE TRIGGER "_ruin_sync_user_profiles_bio_74eb4982_ins" AFTER INSERT ON "user_profiles" BEGIN UPDATE "users" SET "bio" = coalesce("users"."bio", NEW."bio") WHERE "id" = NEW."user_id" AND ("users"."bio" IS NOT coalesce("users"."bio", NEW."bio")); END;
-CREATE TRIGGER "_ruin_sync_user_profiles_bio_74eb4982_fwd" AFTER UPDATE OF "bio" ON "user_profiles" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "users" SET "bio" = NEW."bio" WHERE "id" = NEW."user_id" AND ("bio" IS NOT NEW."bio"); END;
-CREATE TRIGGER "_ruin_sync_user_profiles_bio_74eb4982_rev" AFTER DELETE ON "user_profiles" BEGIN UPDATE "users" SET "bio" = NULL WHERE "id" = OLD."user_id" AND ("bio" IS NOT NULL); END;
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_6bb2515c_ins" AFTER INSERT ON "user_profiles" BEGIN UPDATE "users" SET "bio" = coalesce("users"."bio", NEW."bio") WHERE "id" = NEW."user_id" AND ("users"."bio" IS NOT coalesce("users"."bio", NEW."bio")); END;
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_6bb2515c_fwd" AFTER UPDATE OF "bio" ON "user_profiles" WHEN NEW."bio" IS NOT OLD."bio" BEGIN UPDATE "users" SET "bio" = NEW."bio" WHERE "id" = NEW."user_id" AND ("bio" IS NOT NEW."bio"); END;
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_6bb2515c_rev" AFTER DELETE ON "user_profiles" BEGIN UPDATE "users" SET "bio" = NULL WHERE "id" = OLD."user_id" AND ("bio" IS NOT NULL); END;

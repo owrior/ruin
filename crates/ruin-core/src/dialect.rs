@@ -89,6 +89,15 @@ pub trait Dialect: SqlWriter {
         true
     }
 
+    /// Whether every change to a view's query can be made in place (`LogicalOp::ReplaceView`):
+    /// MySQL's `CREATE OR REPLACE VIEW` accepts renamed, retyped and reordered columns. Elsewhere
+    /// a view is replaced in place only when its existing output columns keep their names, types
+    /// and order (`views::keeps_output_columns`), and dropped and created otherwise. See
+    /// docs/design/view-switching.md.
+    fn replaces_any_view(&self) -> bool {
+        false
+    }
+
     /// Canonical form of a view query: whitespace collapsed, trailing `;` removed.
     fn normalize_view(&self, sql: &str) -> String {
         sql.trim().trim_end_matches(';').split_whitespace().collect::<Vec<_>>().join(" ")

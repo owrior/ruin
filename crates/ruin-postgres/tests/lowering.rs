@@ -381,10 +381,30 @@ fn an_index_beside_a_foreign_key_change_stays_concurrent() {
     assert!(s.find("ADD CONSTRAINT \"orders_user_fk\"").unwrap() < s.find("users_name_idx").unwrap(), "{s}");
 }
 
-/// A view whose query changes, and a new index on its table: the index is built concurrently
-/// after the view is back, not while it is missing.
+/// A view whose output columns change (dropped and created), and a new index on its table: the
+/// index is built concurrently after the view is back, not while it is missing.
 #[test]
 fn an_index_beside_a_view_change_stays_concurrent() {
+    let schema = |select: &str, idx: &str| {
+        format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{ type = text }}\n  \
+             primary_key {{ columns = [column.id] }}{idx}\n}}\nview \"v\" {{\n  sql = \"SELECT {select} FROM t\"\n}}\n"
+        )
+    };
+    let s = concurrent(
+        &schema("id, n", ""),
+        &schema("id, n AS name", &index("t_n_idx", "column.n")),
+        "CREATE INDEX CONCURRENTLY \"t_n_idx\"",
+    );
+    assert!(s.find("DROP VIEW \"v\"").is_some(), "{s}");
+    assert!(s.find("CREATE VIEW \"v\"").unwrap() < s.find("CREATE INDEX CONCURRENTLY").unwrap(), "{s}");
+}
+
+/// A view whose query changes but keeps its output columns is replaced in place (`CREATE OR
+/// REPLACE VIEW`): nothing is taken away, so its table's new index stays concurrent and the plan
+/// needn't keep its transactions whole.
+#[test]
+fn a_view_replaced_in_place_opens_no_window() {
     let schema = |filter: &str, idx: &str| {
         format!(
             "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{ type = text }}\n  \
@@ -396,7 +416,8 @@ fn an_index_beside_a_view_change_stays_concurrent() {
         &schema(" WHERE id > 0", &index("t_n_idx", "column.n")),
         "CREATE INDEX CONCURRENTLY \"t_n_idx\"",
     );
-    assert!(s.find("CREATE VIEW \"v\"").unwrap() < s.find("CREATE INDEX CONCURRENTLY").unwrap(), "{s}");
+    assert!(s.contains("CREATE OR REPLACE VIEW \"v\""), "{s}");
+    assert!(!s.contains("DROP VIEW"), "{s}");
 }
 
 /// An index redefined on its own is dropped and built concurrently: a plain `DROP INDEX` would
@@ -457,12 +478,12 @@ fn an_index_redefined_beside_another_window_stays_concurrent() {
         )
     };
 
-    // E: a view on another table redefined.
+    // E: a view on another table redefined (dropped and created: its column is renamed).
     let s = redefined(&|to| {
-        let filter = if to { " WHERE id > 0" } else { "" };
+        let alias = if to { " AS key" } else { "" };
         format!(
             "table \"a\" {{\n  column \"id\" {{ type = int }}\n  primary_key {{ columns = [column.id] }}\n}}\n\
-             view \"va\" {{\n  sql = \"SELECT id FROM a{filter}\"\n}}\n"
+             view \"va\" {{\n  sql = \"SELECT id{alias} FROM a\"\n}}\n"
         )
     });
     assert!(s.find("CREATE VIEW \"va\"").unwrap() < s.find("CREATE INDEX CONCURRENTLY").unwrap(), "{s}");
@@ -491,4 +512,58 @@ fn an_index_redefined_beside_another_window_stays_concurrent() {
     let drop_idx = s.find("DROP INDEX CONCURRENTLY \"users_name_idx\"").unwrap();
     let build = s.find("CREATE INDEX CONCURRENTLY \"users_name_idx\"").unwrap();
     assert!(!(drop_fk < drop_idx && drop_idx < add_fk) && !(drop_fk < build && build < add_fk), "{s}");
+}
+
+/// The SQL of a plan from one schema to another.
+fn planned(from: &str, to: &str) -> String {
+    let dialect = PostgresDialect::default();
+    plan(
+        &ruin_hcl::parse_str(from).unwrap(),
+        &ruin_hcl::parse_str(to).unwrap(),
+        &dialect,
+        &PlanOptions::default(),
+    )
+    .unwrap()
+    .physical
+    .to_sql()
+}
+
+/// A view switched off a column that the same plan drops (contract, rollback) is replaced in
+/// place before the drop: Postgres refuses to drop a column a view reads (#63).
+#[test]
+fn a_view_switches_before_the_column_it_stops_reading_goes() {
+    let schema = |columns: &str, select: &str| {
+        format!(
+            "table \"users\" {{\n  column \"id\" {{ type = int }}\n{columns}  primary_key {{ columns = [column.id] }}\n}}\n\
+             view \"v\" {{\n  sql = \"SELECT id, {select} FROM users\"\n}}\n"
+        )
+    };
+    let both = "  column \"email\" { type = text }\n  column \"email_address\" { type = text }\n";
+    let s = planned(
+        &schema(both, "email"),
+        &schema("  column \"email_address\" { type = text }\n", "email_address AS email"),
+    );
+    assert!(!s.contains("DROP VIEW"), "{s}");
+    let replace = s.find("CREATE OR REPLACE VIEW \"v\"").expect(&s);
+    assert!(replace < s.find("DROP COLUMN \"email\"").expect(&s), "{s}");
+}
+
+/// A view whose output columns stay (so replaceable in place) but whose table changes under it
+/// otherwise (a column its filter reads retyped) is dropped and created around the change
+/// instead: Postgres can't retype a column a view reads.
+#[test]
+fn a_view_reading_a_retyped_column_is_dropped_and_created() {
+    let schema = |ty: &str, filter: &str| {
+        format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{ type = text }}\n  \
+             column \"m\" {{ type = {ty} }}\n  primary_key {{ columns = [column.id] }}\n}}\n\
+             view \"v\" {{\n  sql = \"SELECT id, n FROM t WHERE m > {filter}\"\n}}\n"
+        )
+    };
+    let s = planned(&schema("int", "0"), &schema("bigint", "1"));
+    assert!(!s.contains("CREATE OR REPLACE"), "{s}");
+    let drop = s.find("DROP VIEW \"v\"").expect(&s);
+    let alter = s.find("ALTER COLUMN \"m\"").expect(&s);
+    let create = s.find("CREATE VIEW \"v\"").expect(&s);
+    assert!(drop < alter && alter < create, "{s}");
 }

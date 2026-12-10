@@ -36,7 +36,7 @@ Plan: 2 to add, 0 to change, 0 to destroy.
       existing rows validated afterwards, without blocking writes (outside the plan's transaction)
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
       lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
-#8 + create sync trigger _ruin_sync_orders_status_id_ade764ec on orders  (after #6, #4)  [status_lookup]
+#8 + create sync trigger _ruin_sync_orders_status_id_54cd873c on orders  (after #6, #4)  [status_lookup]
       writes fill status_id = (SELECT s.id FROM statuses s WHERE s.code = CAST(status AS TEXT))
       writes to status_id fill status
       ! may fail: orders: old-app writes fail if the transform errors on a value they write (e.g. a value that does not convert); check the expression handles every value
@@ -59,7 +59,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 #0 ? verify orders.status_id has no NULL rows  [status_lookup]
       required before it is tightened
       lock: ACCESS SHARE on orders: reads and writes continue while it scans orders (time grows with the table)
-#1 - drop sync trigger _ruin_sync_orders_status_id_ade764ec on orders  (after #0)  [status_lookup]
+#1 - drop sync trigger _ruin_sync_orders_status_id_54cd873c on orders  (after #0)  [status_lookup]
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
 #2 ~ alter column orders.status_id  (after #1, #0)  [status_lookup]
       set not null

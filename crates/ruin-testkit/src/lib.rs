@@ -1103,6 +1103,315 @@ pub fn recipe_rename(db: &mut dyn Database) -> String {
     format!("=== expand\n{}\n=== contract\n{}", explain(&expand, db), explain(&contract, db))
 }
 
+/// [`RECIPE_RENAME`] with its table renamed to `accounts`.
+fn recipe_rename_on_accounts() -> String {
+    RECIPE_RENAME
+        .replace("table \"users\" {\n", "table \"accounts\" {\n  renamed_from = \"users\"\n")
+        .replace("FROM users", "FROM accounts")
+}
+
+/// Sync trigger operations in a plan.
+fn sync_ops(plan: &Plan) -> Vec<String> {
+    plan.logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::CreateSync { sync } => Some(format!("create {}", sync.name)),
+            LogicalOp::DropSync { sync } => Some(format!("drop {}", sync.name)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A table renamed while a column's sync is in flight keeps its triggers (#64): their names
+/// don't hash the table, and they are matched by the table they are on, so nothing is dropped or
+/// made again. On MySQL a replacement would leave writes unsynced between two statements.
+pub fn table_rename_keeps_sync_triggers(db: &mut dyn Database) {
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
+    let renamed = recipe_rename_on_accounts();
+
+    apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Expand).unwrap();
+    let before: Vec<String> = current_state(db).unwrap().syncs.values().map(|s| s.name.clone()).collect();
+    assert_eq!(before.len(), 1, "{before:?}");
+    db.execute_script("INSERT INTO users (id, email) VALUES (2, 'b')").unwrap();
+
+    let (plan, _) = apply_stage(db, &renamed, "email_rename", Stage::Expand).unwrap();
+    assert!(
+        plan.logical.ops().any(|op| matches!(op, LogicalOp::RenameTable { .. })),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(sync_ops(&plan), Vec::<String>::new(), "{}", plan.logical.explain());
+    let after = current_state(db).unwrap().syncs;
+    assert_eq!(after.values().map(|s| s.name.clone()).collect::<Vec<_>>(), before, "trigger kept its name");
+    assert!(after.values().all(|s| s.table == "accounts" && !s.incomplete), "{after:?}");
+
+    // Writes after the rename still sync, both ways.
+    db.execute_script("UPDATE accounts SET email = 'a2' WHERE id = 1").unwrap();
+    db.execute_script("INSERT INTO accounts (id, email) VALUES (3, 'c')").unwrap();
+    db.execute_script("INSERT INTO accounts (id, email_address) VALUES (4, 'd')").unwrap();
+    assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 1").as_deref(), Some("a2"));
+    assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 2").as_deref(), Some("b"));
+    assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 3").as_deref(), Some("c"));
+    assert_eq!(value(db, "SELECT email FROM accounts WHERE id = 4").as_deref(), Some("d"));
+
+    // The rest of the rollout recognises the trigger by table, column and hash.
+    let (migrate, _) = apply_stage(db, &renamed, "email_rename", Stage::Migrate).unwrap();
+    assert_eq!(sync_ops(&migrate), Vec::<String>::new(), "{}", migrate.logical.explain());
+    db.execute_script("UPDATE accounts SET email_address = 'd2' WHERE id = 4").unwrap();
+    assert_eq!(value(db, "SELECT email FROM accounts WHERE id = 4").as_deref(), Some("d2"));
+    let (contract, _) = apply_stage(db, &renamed, "email_rename", Stage::Contract).unwrap();
+    assert_eq!(sync_ops(&contract), before.iter().map(|n| format!("drop {n}")).collect::<Vec<_>>());
+    assert!(current_state(db).unwrap().syncs.is_empty());
+    assert_eq!(
+        value(db, "SELECT count(*) FROM accounts WHERE email_address IS NOT NULL").as_deref(),
+        Some("4")
+    );
+}
+
+/// Sync triggers made before #64, whose names hashed the table, are recognised rather than
+/// replaced (on MySQL a replacement leaves writes unsynced between two statements), also across
+/// a later rename of their table.
+pub fn legacy_sync_names_are_kept(db: &mut dyn Database) {
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
+    apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+
+    // Expand as an older ruin made it: the triggers under their old names.
+    let (mut expand, desired) = plan_stage(db, RECIPE_RENAME, "email_rename", Stage::Expand).unwrap();
+    let mut legacy = Vec::new();
+    for sync in desired.syncs.values() {
+        let old = lifecycle::legacy_sync_name(sync, &sync.table).unwrap();
+        assert_ne!(old, sync.name);
+        for step in &mut expand.physical.steps {
+            step.sql = step.sql.replace(&sync.name, &old);
+        }
+        legacy.push(old);
+    }
+    apply(db, &expand).unwrap();
+    let names = |db: &mut dyn Database| current_state(db).unwrap().syncs.into_keys().collect::<Vec<_>>();
+    assert_eq!(names(db), legacy);
+
+    let (again, _) = apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Expand).unwrap();
+    assert!(again.is_empty(), "{}", again.logical.explain());
+    let (rename, _) = apply_stage(db, &recipe_rename_on_accounts(), "email_rename", Stage::Expand).unwrap();
+    assert_eq!(sync_ops(&rename), Vec::<String>::new(), "{}", rename.logical.explain());
+    assert_eq!(names(db), legacy);
+    db.execute_script("UPDATE accounts SET email = 'a2' WHERE id = 1").unwrap();
+    assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 1").as_deref(), Some("a2"));
+}
+
+/// A lookup whose correlated column the looked-up table has too, on `table` (renamed from
+/// `from`): its stored transform keeps `<table>.code` (#62).
+fn shadowed_lookup_schema(table: &str, from: Option<&str>) -> String {
+    let renamed = from.map(|f| format!("  renamed_from = \"{f}\"\n")).unwrap_or_default();
+    format!(
+        r#"
+feature "f" {{ lifecycle = true }}
+table "statuses" {{
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "label" {{ type = varchar(20) }}
+  primary_key {{ columns = [column.id] }}
+  unique "statuses_code_key" {{ columns = [column.code] }}
+  unique "statuses_label_key" {{ columns = [column.label] }}
+}}
+table "{table}" {{
+{renamed}  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "label" {{
+    type = varchar(20)
+    replaces {{
+      column  = column.code
+      feature = f
+      using   = sql("(SELECT s.label FROM statuses s WHERE s.code = {table}.code)")
+      reverse = sql("(SELECT s.code FROM statuses s WHERE s.label = {table}.label)")
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+    )
+}
+
+/// A shadowed lookup's trigger made before #62 (named without the `qualified` flag: as #64
+/// named it, or before #64 with the table) is kept on Postgres and MySQL, whose triggers of that
+/// time read the row's column, and replaced on SQLite, whose read the lookup table's. Either way
+/// a later rename of the table keeps it.
+pub fn shadowed_lookup_names_survive_upgrade_and_rename(db: &mut dyn Database) {
+    let sqlite = db.dialect().name() == "sqlite";
+    let orders = shadowed_lookup_schema("orders", None);
+    let accounts = shadowed_lookup_schema("accounts", Some("orders"));
+    for pre_64 in [false, true] {
+        let tables = current_state(db).unwrap().tables.into_keys().collect::<Vec<_>>();
+        for t in tables {
+            db.execute_script(&format!("DROP TABLE {t}")).unwrap();
+        }
+        let _ = db.execute_script("DELETE FROM _ruin_features");
+        apply_stage(db, &orders, "f", Stage::Off).unwrap();
+        db.execute_script(
+            "INSERT INTO statuses (id, code, label) VALUES (1, 'new', 'New'), (2, 'paid', 'Paid')",
+        )
+        .unwrap();
+        db.execute_script("INSERT INTO orders (id, code) VALUES (1, 'paid')").unwrap();
+
+        // Expand as an older ruin named it.
+        let (mut expand, desired) = plan_stage(db, &orders, "f", Stage::Expand).unwrap();
+        let sync = desired.syncs.values().next().expect("one sync").clone();
+        let bare = |v: &lifecycle::BackfillSource| lifecycle::hashed_transform(v, &sync.table).0;
+        let reverse = sync.reverse.as_ref().map(|r| (r.column.clone(), bare(&r.value)));
+        let source = bare(sync.source.as_ref().unwrap());
+        let old = if pre_64 {
+            lifecycle::legacy_sync_name(&sync, &sync.table).unwrap()
+        } else {
+            lifecycle::sync_name(
+                &sync.table,
+                &sync.column,
+                &source,
+                reverse.as_ref(),
+                sync.default.as_deref(),
+            )
+        };
+        assert_ne!(old, sync.name, "the qualified flag changes the name");
+        for step in &mut expand.physical.steps {
+            step.sql = step.sql.replace(&sync.name, &old);
+        }
+        apply(db, &expand).unwrap();
+
+        let (upgrade, _) = apply_stage(db, &orders, "f", Stage::Expand).unwrap();
+        let expected =
+            if sqlite { vec![format!("drop {old}"), format!("create {}", sync.name)] } else { Vec::new() };
+        let mut ops = sync_ops(&upgrade);
+        ops.sort();
+        let mut want = expected.clone();
+        want.sort();
+        assert_eq!(ops, want, "pre_64 = {pre_64}: {}", upgrade.logical.explain());
+        let held = current_state(db).unwrap().syncs.into_keys().collect::<Vec<_>>();
+        assert_eq!(held, [if sqlite { sync.name.clone() } else { old.clone() }]);
+
+        // A later rename keeps it, whatever it is named.
+        let (rename, _) = apply_stage(db, &accounts, "f", Stage::Expand).unwrap();
+        assert_eq!(sync_ops(&rename), Vec::<String>::new(), "{}", rename.logical.explain());
+        assert_eq!(current_state(db).unwrap().syncs.into_keys().collect::<Vec<_>>(), held);
+        let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+        db.execute_script("UPDATE accounts SET code = 'new' WHERE id = 1").unwrap();
+        assert_eq!(value(db, "SELECT label FROM accounts WHERE id = 1"), "New");
+        db.execute_script("INSERT INTO accounts (id, label) VALUES (2, 'Paid')").unwrap();
+        assert_eq!(value(db, "SELECT code FROM accounts WHERE id = 2"), "paid");
+    }
+}
+
+/// A table of [`RECIPE_RENAME`]'s shape named `name` (renamed from `from`), without the view.
+fn recipe_table(name: &str, from: Option<&str>) -> String {
+    let renamed = from.map(|f| format!("  renamed_from = \"{f}\"\n")).unwrap_or_default();
+    format!(
+        "table \"{name}\" {{\n{renamed}  column \"id\" {{ type = int }}\n  column \"email_address\" {{\n    type = text\n    null = false\n    replaces {{\n      column  = column.email\n      feature = email_rename\n    }}\n  }}\n\n  primary_key {{ columns = [column.id] }}\n}}\n"
+    )
+}
+
+/// `feature "email_rename"` and these tables.
+fn recipe_tables(tables: &[(&str, Option<&str>)]) -> String {
+    let mut src = "feature \"email_rename\" { lifecycle = true }\n\n".to_string();
+    for (name, from) in tables {
+        src.push_str(&recipe_table(name, *from));
+    }
+    src
+}
+
+/// Writes to `table`'s old column reach the new one, and back.
+fn assert_syncs(db: &mut dyn Database, table: &str, id: i64) {
+    db.execute_script(&format!("INSERT INTO {table} (id, email) VALUES ({id}, 'x{id}')")).unwrap();
+    db.execute_script(&format!("INSERT INTO {table} (id, email_address) VALUES ({}, 'y{id}')", id + 1))
+        .unwrap();
+    let get = |db: &mut dyn Database, col: &str, id: i64| {
+        db.query_scalar(&format!("SELECT {col} FROM {table} WHERE id = {id}")).unwrap()
+    };
+    assert_eq!(get(db, "email_address", id).as_deref(), Some(format!("x{id}").as_str()), "{table}");
+    assert_eq!(get(db, "email", id + 1).as_deref(), Some(format!("y{id}").as_str()), "{table}");
+}
+
+/// The same sync on two tables whose names share more than the stem keeps: each gets its own
+/// trigger. With the table out of the hash, a cut stem alone named both the same, and one
+/// replaced the other in the desired schema, leaving its table's writes unsynced.
+pub fn long_table_names_keep_their_syncs_apart(db: &mut dyn Database) {
+    let eu = "customer_subscription_billing_events_archive_eu";
+    let us = "customer_subscription_billing_events_archive_us";
+    let src = recipe_tables(&[(eu, None), (us, None)]);
+    apply_stage(db, &src, "email_rename", Stage::Off).unwrap();
+    let (expand, _) = apply_stage(db, &src, "email_rename", Stage::Expand).unwrap();
+    assert_eq!(sync_ops(&expand).len(), 2, "{}", expand.logical.explain());
+    assert_eq!(current_state(db).unwrap().syncs.len(), 2);
+    assert_syncs(db, eu, 1);
+    assert_syncs(db, us, 1);
+}
+
+/// A table whose name leaves none of the column in the trigger's stem, renamed mid-sync, keeps
+/// its trigger (matched by table and hash alone).
+pub fn long_table_rename_keeps_sync_triggers(db: &mut dyn Database) {
+    let old = "customer_subscription_billing_events_archive_eu";
+    let new = "customer_subscription_billing_events_archive_emea";
+    apply_stage(db, &recipe_tables(&[(old, None)]), "email_rename", Stage::Off).unwrap();
+    apply_stage(db, &recipe_tables(&[(old, None)]), "email_rename", Stage::Expand).unwrap();
+    assert_syncs(db, old, 1);
+    let before: Vec<String> = current_state(db).unwrap().syncs.values().map(|s| s.name.clone()).collect();
+
+    let renamed = recipe_tables(&[(new, Some(old))]);
+    let (plan, _) = apply_stage(db, &renamed, "email_rename", Stage::Expand).unwrap();
+    assert_eq!(sync_ops(&plan), Vec::<String>::new(), "{}", plan.logical.explain());
+    assert_eq!(current_state(db).unwrap().syncs.values().map(|s| s.name.clone()).collect::<Vec<_>>(), before);
+    assert_syncs(db, new, 3);
+    let (contract, _) = {
+        apply_stage(db, &renamed, "email_rename", Stage::Migrate).unwrap();
+        apply_stage(db, &renamed, "email_rename", Stage::Contract).unwrap()
+    };
+    assert_eq!(sync_ops(&contract), before.iter().map(|n| format!("drop {n}")).collect::<Vec<_>>());
+}
+
+/// `users` renamed to `accounts` mid-sync keeps its trigger, named after `users`. A new `users`
+/// with the same sync then gets a trigger of its own, named apart, rather than taking that one
+/// for its own (which left its writes unsynced).
+pub fn renamed_table_name_reused_mid_sync(db: &mut dyn Database) {
+    reused_name_mid_sync(db, "users", "accounts");
+}
+
+/// [`renamed_table_name_reused_mid_sync`] with names long enough that the trigger's plain name is
+/// the qualified one already: the new table's takes a salted stem instead.
+pub fn long_renamed_table_name_reused_mid_sync(db: &mut dyn Database) {
+    reused_name_mid_sync(
+        db,
+        "customer_subscription_billing_events_archive_eu",
+        "customer_subscription_billing_events_archive_emea",
+    );
+}
+
+fn reused_name_mid_sync(db: &mut dyn Database, users: &str, accounts: &str) {
+    apply_stage(db, &recipe_tables(&[(users, None)]), "email_rename", Stage::Off).unwrap();
+    apply_stage(db, &recipe_tables(&[(users, None)]), "email_rename", Stage::Expand).unwrap();
+    let held: Vec<String> = current_state(db).unwrap().syncs.into_keys().collect();
+    apply_stage(db, &recipe_tables(&[(accounts, Some(users))]), "email_rename", Stage::Expand).unwrap();
+
+    // The rename done, `renamed_from` goes (it would refuse a `users` table alongside).
+    let both = recipe_tables(&[(accounts, None), (users, None)]);
+    let (plan, _) = apply_stage(db, &both, "email_rename", Stage::Expand).unwrap();
+    let ops = sync_ops(&plan);
+    assert!(
+        ops.len() == 1 && ops[0].starts_with("create ") && !held.contains(&ops[0][7..].to_string()),
+        "{ops:?}"
+    );
+    let syncs = current_state(db).unwrap().syncs;
+    assert_eq!(syncs.len(), 2, "{syncs:?}");
+    assert!(syncs.values().any(|s| s.table == accounts && held.contains(&s.name)), "{syncs:?}");
+    assert_syncs(db, accounts, 1);
+    assert_syncs(db, users, 1);
+
+    let (migrate, _) = apply_stage(db, &both, "email_rename", Stage::Migrate).unwrap();
+    assert_eq!(sync_ops(&migrate), Vec::<String>::new(), "{}", migrate.logical.explain());
+    let (contract, _) = apply_stage(db, &both, "email_rename", Stage::Contract).unwrap();
+    assert_eq!(sync_ops(&contract).len(), 2, "{}", contract.logical.explain());
+    assert!(current_state(db).unwrap().syncs.is_empty());
+}
+
 /// The `tighten` shorthand: fill NULLs, then add NOT NULL at contract.
 pub const RECIPE_TIGHTEN: &str = r#"
 feature "status_required" { lifecycle = true }
@@ -2249,10 +2558,10 @@ fn position(plan: &Plan, pred: impl Fn(&LogicalOp) -> bool) -> usize {
         .unwrap_or_else(|| panic!("operation not in plan:\n{}", plan.logical.explain()))
 }
 
-/// A view recreated by expand is back before the backfill starts: backfills may run outside the
-/// transaction, batch by batch, and the view must not be missing for that long.
-pub fn views_are_back_before_backfills(db: &mut dyn Database) {
-    let schema = r#"
+/// A column replace with views on both sides of it: `v_new` reads the new column (switched to
+/// read the old one before expand), `v_old` the old one (switched to read the new one at
+/// contract), and `v_ids` neither. See docs/design/view-switching.md.
+pub const VIEW_SWITCH: &str = r#"
 feature "f" { lifecycle = true }
 table "users" {
   column "id" { type = int }
@@ -2269,28 +2578,214 @@ table "users" {
 view "v_new" {
   sql = "SELECT id, email_address FROM users"
 }
+view "v_old" {
+  sql = "SELECT id, email FROM users"
+}
 view "v_ids" {
   sql = "SELECT id FROM users"
+}
+"#;
+
+/// Where the plan replaces `view` in place, if it does.
+fn replaced_view(plan: &Plan, view: &str) -> Option<usize> {
+    plan.logical.ops().position(|op| matches!(op, LogicalOp::ReplaceView { to, .. } if to.name == view))
+}
+
+/// Whether the plan drops `view`.
+fn drops_view(plan: &Plan, view: &str) -> bool {
+    plan.logical.ops().any(|op| matches!(op, LogicalOp::DropView { view: v } if v.name == view))
+}
+
+/// The in-place switch of a view that reads a replaced column, at expand and at contract
+/// (#63). Postgres and MySQL replace the view in place (`CREATE OR REPLACE VIEW`), never
+/// dropping it; SQLite drops and creates it, in the plan's transaction, or with the table where
+/// the change rebuilds it. Expand switches the view to the new column only after the backfill
+/// filled it, so it never reads NULLs; contract switches the old-form view to the new column
+/// before the old one is dropped.
+pub fn views_switch_in_place_after_backfills(db: &mut dyn Database) {
+    let in_place = db.dialect().name() != "sqlite";
+    apply_stage(db, VIEW_SWITCH, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x')").unwrap();
+
+    let (plan, _) = apply_stage(db, VIEW_SWITCH, "f", Stage::Expand).unwrap();
+    let explain = plan.logical.explain();
+    let backfill = position(&plan, |op| matches!(op, LogicalOp::Backfill { .. }));
+    match replaced_view(&plan, "v_new") {
+        Some(replace) => {
+            assert!(replace > backfill, "v_new switched before the backfill:\n{explain}");
+            assert!(!drops_view(&plan, "v_new"), "v_new dropped:\n{explain}");
+        }
+        None => assert!(!in_place, "v_new not replaced in place:\n{explain}"),
+    }
+    if in_place {
+        assert!(plan.physical.to_sql().contains("CREATE OR REPLACE VIEW"), "{}", plan.physical.to_sql());
+    }
+    assert_eq!(db.query_scalar("SELECT email_address FROM v_new").unwrap().as_deref(), Some("a@x"));
+    assert_eq!(db.query_scalar("SELECT email FROM v_old").unwrap().as_deref(), Some("a@x"));
+
+    apply_stage(db, VIEW_SWITCH, "f", Stage::Migrate).unwrap();
+    let (plan, _) = apply_stage(db, VIEW_SWITCH, "f", Stage::Contract).unwrap();
+    let explain = plan.logical.explain();
+    let drop = plan.logical.ops().position(|op| {
+        matches!(op, LogicalOp::DropColumn { table, column } if table == "users" && column.name == "email")
+    });
+    match replaced_view(&plan, "v_old") {
+        Some(replace) => {
+            if let Some(drop) = drop {
+                assert!(replace < drop, "v_old switched after its column was dropped:\n{explain}");
+            }
+            assert!(!drops_view(&plan, "v_old"), "v_old dropped:\n{explain}");
+        }
+        None => assert!(!in_place, "v_old not replaced in place:\n{explain}"),
+    }
+    assert_eq!(db.query_scalar("SELECT email FROM v_old").unwrap().as_deref(), Some("a@x"));
+    assert_eq!(db.query_scalar("SELECT email_address FROM v_new").unwrap().as_deref(), Some("a@x"));
+
+    // A view that reads neither column is left alone (unless the whole table is rebuilt).
+    let rebuilt = plan.logical.ops().any(|op| matches!(op, LogicalOp::RebuildTable { .. }));
+    let touched = plan.logical.ops().any(|op| match op {
+        LogicalOp::DropView { view } | LogicalOp::CreateView { view } => view.name == "v_ids",
+        LogicalOp::ReplaceView { to, .. } => to.name == "v_ids",
+        _ => false,
+    });
+    assert!(rebuilt || !touched, "v_ids recreated:\n{explain}");
+}
+
+/// Rolling a column replace back to off switches the view reading the new column back to the
+/// old one before the new column is dropped (#63): Postgres would refuse the drop, and MySQL
+/// would let it through and fail every read of the view after.
+pub fn views_switch_back_before_rollback_drops(db: &mut dyn Database) {
+    let in_place = db.dialect().name() != "sqlite";
+    apply_stage(db, VIEW_SWITCH, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x')").unwrap();
+    apply_stage(db, VIEW_SWITCH, "f", Stage::Expand).unwrap();
+    db.execute_script("INSERT INTO users (id, email_address) VALUES (2, 'b@x')").unwrap();
+
+    let (plan, _) = apply_stage(db, VIEW_SWITCH, "f", Stage::Off).unwrap();
+    let explain = plan.logical.explain();
+    let drop = plan.logical.ops().position(|op| {
+        matches!(op, LogicalOp::DropColumn { table, column } if table == "users" && column.name == "email_address")
+    });
+    match replaced_view(&plan, "v_new") {
+        Some(replace) => {
+            if let Some(drop) = drop {
+                assert!(replace < drop, "v_new switched back after its column was dropped:\n{explain}");
+            }
+            assert!(!drops_view(&plan, "v_new"), "v_new dropped:\n{explain}");
+        }
+        None => assert!(!in_place, "v_new not replaced in place:\n{explain}"),
+    }
+    assert_eq!(
+        db.query_scalar("SELECT email_address FROM v_new WHERE id = 2").unwrap().as_deref(),
+        Some("b@x")
+    );
+
+    // And forward again: the view switches after the backfill each time.
+    let (plan, _) = apply_stage(db, VIEW_SWITCH, "f", Stage::Expand).unwrap();
+    if let Some(replace) = replaced_view(&plan, "v_new") {
+        let backfill = position(&plan, |op| matches!(op, LogicalOp::Backfill { .. }));
+        assert!(replace > backfill, "{}", plan.logical.explain());
+    }
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM v_new WHERE email_address IS NULL").unwrap().as_deref(),
+        Some("0")
+    );
+}
+
+/// Where the plan drops, creates or replaces `view`.
+fn view_ops(plan: &Plan, view: &str) -> Vec<usize> {
+    plan.logical
+        .ops()
+        .enumerate()
+        .filter(|(_, op)| match op {
+            LogicalOp::DropView { view: v } | LogicalOp::CreateView { view: v } => v.name == view,
+            LogicalOp::ReplaceView { to, .. } => to.name == view,
+            _ => false,
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// A view switched to a new column of another type (`varchar(100)` copied to `varchar(255)`)
+/// can't be replaced in place on Postgres: it is dropped and created, with the view reading it.
+/// Both stay as they were until the backfill has filled the new column, and are dropped and
+/// created after it, so neither reads it half filled (#63). Where the table is rebuilt around
+/// them (SQLite) they go before, in the plan's one transaction.
+pub fn views_dropped_and_created_wait_for_backfills(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "email" {
+    type  = varchar(100)
+    until = f
+  }
+  column "email_address" {
+    type = varchar(255)
+    replaces {
+      column  = column.email
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "v_new" {
+  sql = "SELECT id, email_address FROM users"
+}
+view "v_dep" {
+  sql = "SELECT id, email_address FROM v_new"
 }
 "#;
     apply_stage(db, schema, "f", Stage::Off).unwrap();
     db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x')").unwrap();
     let (plan, _) = apply_stage(db, schema, "f", Stage::Expand).unwrap();
-    let create = position(&plan, |op| matches!(op, LogicalOp::CreateView { .. }));
+    let explain = plan.logical.explain();
     let backfill = position(&plan, |op| matches!(op, LogicalOp::Backfill { .. }));
-    assert!(create < backfill, "view recreated after the backfill:\n{}", plan.logical.explain());
-    assert_eq!(db.query_scalar("SELECT email_address FROM v_new").unwrap().as_deref(), Some("a@x"));
-
-    // Contract drops the old column; a view that does not read it is left alone (unless the
-    // whole table is rebuilt).
-    apply_stage(db, schema, "f", Stage::Migrate).unwrap();
-    let (plan, _) = apply_stage(db, schema, "f", Stage::Contract).unwrap();
     let rebuilt = plan.logical.ops().any(|op| matches!(op, LogicalOp::RebuildTable { .. }));
-    let touched = plan.logical.ops().any(|op| match op {
-        LogicalOp::DropView { view } | LogicalOp::CreateView { view } => view.name == "v_ids",
-        _ => false,
+    if !rebuilt {
+        for view in ["v_new", "v_dep"] {
+            assert!(
+                view_ops(&plan, view).iter().all(|&i| i > backfill),
+                "{view} before the backfill:\n{explain}"
+            );
+        }
+        assert!(!view_ops(&plan, "v_new").is_empty(), "v_new not switched:\n{explain}");
+    }
+    assert_eq!(db.query_scalar("SELECT email_address FROM v_dep").unwrap().as_deref(), Some("a@x"));
+}
+
+/// A view reading a same-named column of another table (`o.email` beside `u.email`) is switched
+/// off `users.email` before contract drops it: the other table's `email` isn't it (#63).
+pub fn view_switch_tells_tables_apart(db: &mut dyn Database) {
+    let schema = format!(
+        "{VIEW_SWITCH}\ntable \"orders\" {{\n  column \"id\" {{ type = int }}\n  column \"email\" {{ type = varchar(255) }}\n  \
+         primary_key {{ columns = [column.id] }}\n}}\n\
+         view \"v_join\" {{\n  sql = \"SELECT u.id, u.email, o.email AS order_email FROM users u JOIN orders o ON o.id = u.id\"\n}}\n"
+    );
+    let in_place = db.dialect().name() != "sqlite";
+    apply_stage(db, &schema, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id, email) VALUES (1, 'a@x'); INSERT INTO orders (id, email) VALUES (1, 'o@x')",
+    )
+    .unwrap();
+    apply_stage(db, &schema, "f", Stage::Expand).unwrap();
+    apply_stage(db, &schema, "f", Stage::Migrate).unwrap();
+    let (plan, _) = apply_stage(db, &schema, "f", Stage::Contract).unwrap();
+    let explain = plan.logical.explain();
+    let drop = plan.logical.ops().position(|op| {
+        matches!(op, LogicalOp::DropColumn { table, column } if table == "users" && column.name == "email")
     });
-    assert!(rebuilt || !touched, "v_ids recreated:\n{}", plan.logical.explain());
+    match (replaced_view(&plan, "v_join"), drop) {
+        (Some(replace), Some(drop)) => {
+            assert!(replace < drop, "v_join switched after users.email went:\n{explain}")
+        }
+        (None, _) => assert!(!in_place, "v_join not replaced in place:\n{explain}"),
+        _ => {}
+    }
+    assert_eq!(
+        db.query_rows("SELECT email, order_email FROM v_join").unwrap(),
+        vec![vec![Some("a@x".to_string()), Some("o@x".to_string())]]
+    );
 }
 
 /// A `using` transform written with table-qualified columns works inside the sync trigger, and
@@ -4699,6 +5194,55 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn table_rename_keeps_sync_triggers() {
+            let mut db = $db;
+            $crate::table_rename_keeps_sync_triggers(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn long_table_names_keep_their_syncs_apart() {
+            let mut db = $db;
+            $crate::long_table_names_keep_their_syncs_apart(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn long_table_rename_keeps_sync_triggers() {
+            let mut db = $db;
+            $crate::long_table_rename_keeps_sync_triggers(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn renamed_table_name_reused_mid_sync() {
+            let mut db = $db;
+            $crate::renamed_table_name_reused_mid_sync(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn long_renamed_table_name_reused_mid_sync() {
+            let mut db = $db;
+            $crate::long_renamed_table_name_reused_mid_sync(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn shadowed_lookup_names_survive_upgrade_and_rename() {
+            let mut db = $db;
+            $crate::shadowed_lookup_names_survive_upgrade_and_rename(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn legacy_sync_names_are_kept() {
+            let mut db = $db;
+            $crate::legacy_sync_names_are_kept(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn forward_sync_never_writes_back() {
             let mut db = $db;
             $crate::forward_sync_never_writes_back(&mut *db);
@@ -4860,9 +5404,30 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
-        fn views_are_back_before_backfills() {
+        fn views_switch_in_place_after_backfills() {
             let mut db = $db;
-            $crate::views_are_back_before_backfills(&mut *db);
+            $crate::views_switch_in_place_after_backfills(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn views_switch_back_before_rollback_drops() {
+            let mut db = $db;
+            $crate::views_switch_back_before_rollback_drops(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn views_dropped_and_created_wait_for_backfills() {
+            let mut db = $db;
+            $crate::views_dropped_and_created_wait_for_backfills(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn view_switch_tells_tables_apart() {
+            let mut db = $db;
+            $crate::view_switch_tells_tables_apart(&mut *db);
         }
 
         #[test]

@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
-assertion_line: 102
 expression: "$crate :: enum_rename_lifecycle(& mut * db)"
 ---
 === expand
@@ -17,7 +16,7 @@ Plan: 0 to add, 1 to change, 0 to destroy.
 ALTER TABLE `accounts` DROP CHECK `accounts_status_enum_825f0867`, ADD CONSTRAINT `accounts_status_enum_825f0867` CHECK (`status` IN ('pending', 'active', 'enabled', 'closed'));
 
 === migrate
-#0 + create sync trigger _ruin_sync_accounts_status_1d69a57b on accounts  [status_rename]
+#0 + create sync trigger _ruin_sync_accounts_status_290c90e1 on accounts  [status_rename]
       writes of status store "active" as "enabled"
 #1 ~ rewrite values of accounts.status  (after #0)  [status_rename]
       "active" -> "enabled"
@@ -30,8 +29,8 @@ Linked steps:
 Plan: 1 to add, 1 to change, 0 to destroy.
 
 -- #0
-CREATE TRIGGER `_ruin_sync_accounts_status_1d69a57b_upd` BEFORE UPDATE ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
-CREATE TRIGGER `_ruin_sync_accounts_status_1d69a57b_ins` BEFORE INSERT ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
+CREATE TRIGGER `_ruin_sync_accounts_status_290c90e1_upd` BEFORE UPDATE ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
+CREATE TRIGGER `_ruin_sync_accounts_status_290c90e1_ins` BEFORE INSERT ON `accounts` FOR EACH ROW BEGIN IF NEW.`status` = 'active' THEN SET NEW.`status` = 'enabled'; END IF; END;
 
 -- #1
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
@@ -45,7 +44,7 @@ UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 2;
 #0 ~ rewrite values of accounts.status  [status_rename]
       "active" -> "enabled"
       ! writes data: rewrites rows of accounts.status from "active" to "enabled", 2 rows per batch
-#1 - drop sync trigger _ruin_sync_accounts_status_1d69a57b on accounts  [status_rename]
+#1 - drop sync trigger _ruin_sync_accounts_status_290c90e1 on accounts  [status_rename]
 #2 ~ alter column accounts.status  (after #1)
       default 'active' -> 'enabled'
 #3 ± replace check accounts_status_enum_825f0867 on accounts  (after #0, #2)  [status_rename]
@@ -69,8 +68,8 @@ UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' AND `id` > 
 UPDATE `accounts` SET `status` = 'enabled' WHERE `status` = 'active' LIMIT 2;
 
 -- #1
-DROP TRIGGER IF EXISTS `_ruin_sync_accounts_status_1d69a57b_ins`;
-DROP TRIGGER IF EXISTS `_ruin_sync_accounts_status_1d69a57b_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_accounts_status_290c90e1_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_accounts_status_290c90e1_upd`;
 
 -- #2
 ALTER TABLE `accounts` MODIFY COLUMN `status` VARCHAR(255) NOT NULL DEFAULT 'enabled';

@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
-assertion_line: 102
 expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
 ---
 === expand
@@ -13,7 +12,7 @@ expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
 #2 + add unique users_email_address_key on users (email_address)  (after #0, #1)  [email_rename]
       ! may fail: users: fails if existing rows have duplicate (email_address)
       lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it builds an index on users (time grows with the table)
-#3 + create sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #1)  [email_rename]
+#3 + create sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #1)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
       lock: metadata lock on users: reads and writes wait, briefly
@@ -37,8 +36,8 @@ ALTER TABLE `users` ADD COLUMN `email_address` VARCHAR(255);
 ALTER TABLE `users` ADD CONSTRAINT `users_email_address_key` UNIQUE (`email_address`);
 
 -- #3
-CREATE TRIGGER `_ruin_sync_users_email_address_ed7b8cfa_upd` BEFORE UPDATE ON `users` FOR EACH ROW BEGIN IF (NOT (NEW.`email` <=> OLD.`email`)) AND NEW.`email_address` <=> OLD.`email_address` THEN SET NEW.`email_address` = NEW.`email`; ELSEIF NOT (NEW.`email_address` <=> OLD.`email_address`) AND NEW.`email` <=> OLD.`email` AND NOT (NEW.`email_address` <=> NEW.`email`) THEN SET NEW.`email` = NEW.`email_address`; END IF; END;
-CREATE TRIGGER `_ruin_sync_users_email_address_ed7b8cfa_ins` BEFORE INSERT ON `users` FOR EACH ROW BEGIN IF NEW.`email_address` IS NOT NULL THEN SET NEW.`email` = NEW.`email_address`; ELSE SET NEW.`email_address` = NEW.`email`; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_email_address_9b89d2d6_upd` BEFORE UPDATE ON `users` FOR EACH ROW BEGIN IF (NOT (NEW.`email` <=> OLD.`email`)) AND NEW.`email_address` <=> OLD.`email_address` THEN SET NEW.`email_address` = NEW.`email`; ELSEIF NOT (NEW.`email_address` <=> OLD.`email_address`) AND NEW.`email` <=> OLD.`email` AND NOT (NEW.`email_address` <=> NEW.`email`) THEN SET NEW.`email` = NEW.`email_address`; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_email_address_9b89d2d6_ins` BEFORE INSERT ON `users` FOR EACH ROW BEGIN IF NEW.`email_address` IS NOT NULL THEN SET NEW.`email` = NEW.`email_address`; ELSE SET NEW.`email_address` = NEW.`email`; END IF; END;
 
 -- #4
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
@@ -49,52 +48,46 @@ UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `
 UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `email` IS NOT NULL LIMIT 1000;
 
 === contract
-#0 - drop view user_emails  [email_rename]
-      lock: metadata lock on user_emails: reads and writes wait, briefly
-#1 ? verify users.email_address has no NULL rows  (after #0)  [email_rename]
+#0 ? verify users.email_address has no NULL rows  [email_rename]
       required before it is tightened
       lock: consistent read on users: reads and writes continue while it scans users (time grows with the table)
-#2 - drop unique users_email_key on users  (after #0, #1)  [email_rename]
+#1 - drop unique users_email_key on users  (after #0)  [email_rename]
       lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
-#3 - drop sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #0, #1)  [email_rename]
+#2 - drop sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #0)  [email_rename]
       lock: metadata lock on users: reads and writes wait, briefly
-#4 ~ alter column users.email_address  (after #2, #3, #0, #1)  [email_rename]
+#3 ~ alter column users.email_address  (after #1, #2, #0)  [email_rename]
       set not null
       ! may fail: users.email_address: fails if any row is NULL
       lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
-#5 - drop column users.email  (after #2, #3, #0, #1)  [email_rename]
+#4 ~ replace view user_emails  (after #3, #1, #2, #0)  [email_rename]
+      SELECT id, email_address AS email FROM users
+      lock: metadata lock on user_emails: reads and writes wait, briefly
+#5 - drop column users.email  (after #1, #2, #4, #0)  [email_rename]
       ! DATA LOSS: drops column users.email
       lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
-#6 + create view user_emails  (after #4, #5, #2, #3, #0, #1)  [email_rename]
-      SELECT id, email_address AS email FROM users
 
 Linked steps:
-  replace view user_emails (#0, #6)
-      its query changed: dropped and created again
-  lifecycle email_rename: migrate -> contract (#0, #1, #2, #3, #4, #5, #6)
+  lifecycle email_rename: migrate -> contract (#0, #1, #2, #3, #4, #5)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
 
-Plan: 0 to add, 1 to change, 1 to replace, 3 to destroy.
+Plan: 0 to add, 2 to change, 3 to destroy.
 
 -- #0
-DROP VIEW `user_emails`;
-
--- #1
 -- (check: must return 0)
 SELECT count(*) FROM `users` WHERE `email_address` IS NULL;
 
--- #2
+-- #1
 ALTER TABLE `users` DROP INDEX `users_email_key`;
 
+-- #2
+DROP TRIGGER IF EXISTS `_ruin_sync_users_email_address_9b89d2d6_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_email_address_9b89d2d6_upd`;
+
 -- #3
-DROP TRIGGER IF EXISTS `_ruin_sync_users_email_address_ed7b8cfa_ins`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_email_address_ed7b8cfa_upd`;
+ALTER TABLE `users` MODIFY COLUMN `email_address` VARCHAR(255) NOT NULL;
 
 -- #4
-ALTER TABLE `users` MODIFY COLUMN `email_address` VARCHAR(255) NOT NULL;
+CREATE OR REPLACE VIEW `user_emails` AS SELECT id, email_address AS email FROM users;
 
 -- #5
 ALTER TABLE `users` DROP COLUMN `email`;
-
--- #6
-CREATE VIEW `user_emails` AS SELECT id, email_address AS email FROM users;
