@@ -1441,3 +1441,67 @@ fn collated_column_switches_by_drop_and_create() {
     }
     assert_eq!(db.query_scalar("SELECT email FROM v_old").unwrap().as_deref(), Some("a@x"));
 }
+
+/// An enum recreated (a value removed) in the plan that switches a view reading its column, the
+/// view dropped and created after the backfill: the view is still dropped before the enum's
+/// column is converted, and created after (#63 review).
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn enum_recreated_beside_a_late_view_switch() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::apply_stage;
+
+    let schema = |values: &str| {
+        format!(
+            r#"
+feature "f" {{ lifecycle = true }}
+enum "st" {{
+  values = [{values}]
+}}
+table "users" {{
+  column "id" {{ type = int }}
+  column "st" {{ type = enum.st }}
+  column "email" {{
+    type  = varchar(100)
+    until = f
+  }}
+  column "email_address" {{
+    type = varchar(255)
+    replaces {{
+      column  = column.email
+      feature = f
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+view "v_new" {{
+  sql = "SELECT id, email_address, st FROM users"
+}}
+view "v_dep" {{
+  sql = "SELECT id, email_address, st FROM v_new"
+}}
+"#
+        )
+    };
+    let mut db = fresh_db();
+    apply_stage(&mut *db, &schema("\"a\", \"b\", \"c\""), "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, st, email) VALUES (1, 'a', 'a@x')").unwrap();
+    let (plan, _) = apply_stage(&mut *db, &schema("\"a\", \"b\""), "f", Stage::Expand).unwrap();
+    let ops: Vec<&LogicalOp> = plan.logical.ops().collect();
+    let at = |pred: &dyn Fn(&LogicalOp) -> bool| {
+        ops.iter().position(|op| pred(op)).unwrap_or_else(|| panic!("{}", plan.logical.explain()))
+    };
+    let recreate = at(&|op| matches!(op, LogicalOp::RecreateEnum { .. }));
+    let backfill = at(&|op| matches!(op, LogicalOp::Backfill { .. }));
+    for view in ["v_new", "v_dep"] {
+        let drop = at(&|op| matches!(op, LogicalOp::DropView { view: v } if v.name == view));
+        let create = at(&|op| matches!(op, LogicalOp::CreateView { view: v } if v.name == view));
+        assert!(
+            drop < recreate && recreate < create && backfill < create,
+            "{view}:\n{}",
+            plan.logical.explain()
+        );
+    }
+    assert_eq!(db.query_scalar("SELECT st::text FROM v_dep").unwrap().as_deref(), Some("a"));
+}

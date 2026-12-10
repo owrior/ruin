@@ -1352,6 +1352,13 @@ fn late_view_edge(
     {
         return Some(true);
     }
+    // An enum recreated converts the columns using it: the view reading one is dropped first,
+    // late or not (`b.table_name()` is the enum's, so the check below wouldn't see it).
+    if let (DropView { view: old }, RecreateEnum { columns, .. }) = (a, b)
+        && late.contains_key(&old.name)
+    {
+        return Some(view_reads_enum_column(old, columns));
+    }
     if let DropView { view: old } = a
         && late.contains_key(&old.name)
         && old.depends_on.iter().any(|d| d == b.table_name())
@@ -1364,7 +1371,10 @@ fn late_view_edge(
             | CreateIndex { .. }
             | DropIndex { .. } => None,
             AddColumn { table, column } | DropColumn { table, column } => Some(reads(table, &column.name)),
-            AlterColumn { table, from, to } => Some(reads(table, &from.name) || reads(table, &to.name)),
+            // Only a type change needs the view gone (Postgres); nullability or a default doesn't.
+            AlterColumn { table, from, to } => {
+                Some(from.ty != to.ty && (reads(table, &from.name) || reads(table, &to.name)))
+            }
             RenameColumn { table, from, .. } => Some(reads(table, from)),
             Backfill { .. }
             | CopyAcross { .. }
@@ -1383,6 +1393,13 @@ fn late_view_edge(
         };
     }
     None
+}
+
+/// Whether `view` may read one of `columns` (of an enum recreated).
+fn view_reads_enum_column(view: &crate::schema::View, columns: &[crate::logical::EnumColumn]) -> bool {
+    columns.iter().any(|c| {
+        view.depends_on.contains(&c.table) && crate::views::may_read_column_of(&view.sql, &c.table, &c.column)
+    })
 }
 
 /// Whether a view replaced in place (`from` to `to`) must be replaced before `op`: `op` removes
@@ -1512,6 +1529,19 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         if after {
             return true;
         }
+    }
+
+    // A view reading a column an enum recreation converts is dropped before it (Postgres can't
+    // retype a column a view reads) and created after it, not by phase alone.
+    if let (DropView { view }, RecreateEnum { columns, .. }) = (a, b)
+        && view_reads_enum_column(view, columns)
+    {
+        return true;
+    }
+    if let (RecreateEnum { columns, .. }, CreateView { view }) = (a, b)
+        && view_reads_enum_column(view, columns)
+    {
+        return true;
     }
 
     // A view is dropped before anything it reads changes (and before views it reads are
