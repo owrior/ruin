@@ -82,28 +82,32 @@ impl<'a> RowScope<'a> {
 #[derive(PartialEq, Eq)]
 enum Match {
     Exact,
-    /// Equal ignoring case, but quoted: Postgres compares quoted names case-sensitively, SQLite
-    /// and MySQL do not, so what it names depends on the engine.
+    /// Equal ignoring case, but what it names depends on the engine: a quoted name of another
+    /// case (Postgres compares quoted names case-sensitively), or a bare name for a declared
+    /// name with capitals (Postgres folds bare names to lower case). SQLite and MySQL ignore case.
     Folded,
     No,
 }
 
 fn matches(written: &Ident, name: &str) -> Match {
-    if written.value == name {
-        Match::Exact
-    } else if !written.value.eq_ignore_ascii_case(name) {
+    if !written.value.eq_ignore_ascii_case(name) {
         Match::No
     } else if written.quote_style.is_some() {
-        Match::Folded
-    } else {
+        // Case-sensitive on Postgres only.
+        if written.value == name { Match::Exact } else { Match::Folded }
+    } else if name.chars().all(|c| !c.is_uppercase()) {
+        // Postgres folds a bare name to lower case; SQLite and MySQL ignore case.
         Match::Exact
+    } else {
+        // A bare name for a declared name with capitals: Postgres reads it lower-cased.
+        Match::Folded
     }
 }
 
 fn folded_error(written: &Ident, declared: &str) -> String {
     format!(
-        "{written} matches `{declared}` only ignoring case; Postgres reads quoted names case-sensitively, SQLite \
-         and MySQL do not: write it as declared"
+        "{written} matches `{declared}` only ignoring case; Postgres reads quoted names case-sensitively and folds \
+         bare names to lower case, SQLite and MySQL ignore case: write it as declared, quoted if it has capitals"
     )
 }
 
@@ -735,6 +739,16 @@ mod tests {
         let err = reads("\"Code\" || 'x'").unwrap_err();
         assert!(err.contains("only ignoring case"), "{err}");
         assert_eq!(reads("\"code\" || orders.\"id\"").unwrap(), ["code", "id"]);
+        // A bare name for a declared name with capitals: Postgres folds it to lower case.
+        let mut s = schema();
+        let orders = s.tables.get_mut("orders").unwrap();
+        orders.columns.insert("Total".into(), Column::new("Total", LogicalType::Text));
+        assert!(row_columns("Total + 1", "orders", &s).unwrap_err().contains("only ignoring case"));
+        assert_eq!(
+            row_columns("\"Total\" + 1", "orders", &s).unwrap().into_iter().collect::<Vec<_>>(),
+            ["Total"]
+        );
+        assert_eq!(reads("CODE").unwrap(), ["code"]);
         let err = reads("(SELECT s.label FROM statuses s WHERE s.id = \"ORDERS\".status_id)").unwrap_err();
         assert!(err.contains("only ignoring case"), "{err}");
     }

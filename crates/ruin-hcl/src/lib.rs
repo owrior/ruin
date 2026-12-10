@@ -1712,9 +1712,12 @@ impl Parser<'_> {
                     .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                     .any(|word| !word.is_empty() && retired(word)),
             };
-            // A pair that refuses leaving off is kept for that check.
-            if retires || pair.refuses_expand.is_some() {
+            if retires {
                 self.pairs.push(pair);
+            } else if pair.refuses_expand.is_some() {
+                // Kept only for the leaving-off check: as one that keeps writes, so it adds no
+                // lossy-rollback refusal the feature did not have.
+                self.pairs.push(Pair { sync: PairSync::Bidirectional, ..pair });
             }
         }
     }
@@ -1794,10 +1797,13 @@ impl Parser<'_> {
             if !marked {
                 return Err(invalid(why));
             }
+            // The target stage, not the recorded one (which loading does not know): a move off
+            // the feature's `off` is refused by the transition rules, with `why`.
             if self.features.stage(&feature).unwrap_or(Stage::Off) > Stage::Off {
                 self.warnings.push(format!(
-                    "{why}. Feature {feature} is past off, so it keeps moving (it may not leave off with this \
-                     lookup): match on a unique key before the old app version writes a value that matches twice"
+                    "{why}. Feature {feature} may not leave off with this lookup; if it is already past off (planned \
+                     before this rule), it keeps moving: match on a unique key before the old app version writes a \
+                     value that matches twice"
                 ));
             }
         }
