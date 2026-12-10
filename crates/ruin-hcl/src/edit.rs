@@ -30,6 +30,12 @@ pub struct FinishInputs {
     pub moved_out: BTreeSet<(String, String)>,
     /// Views whose derived SQL (in `view_sql`) has casts, spelled as the engine given spells them.
     pub cast_views: BTreeSet<String>,
+    /// Views with a `before` block for the feature: finishing deletes the block, and leaves
+    /// `sql` (the final shape) as it is.
+    pub befores: BTreeSet<String>,
+    /// Views in `view_sql` that read a moved column from the other table by a subquery: better
+    /// rewritten as a join.
+    pub cross_table_views: BTreeSet<String>,
 }
 
 /// How `feature finish` spells a derived view's casts: the engine's
@@ -50,8 +56,19 @@ pub fn finish_inputs(
     for binding in at_contract.bindings.iter().filter(|b| b.feature == feature) {
         match &binding.element {
             // A view `until` the feature is absent at contract: finishing deletes it instead.
+            Element::View { view } if at_contract.befores.get(view).is_some_and(|f| f == feature) => {
+                inputs.befores.insert(view.clone());
+            }
             Element::View { view } => {
                 if let Some(v) = schema.views.get(view) {
+                    let moved = |c: &ruin_core::schema::ViewCast| {
+                        at_contract.moves.iter().any(|m| {
+                            m.feature == feature && m.from_table == c.table && m.from_column == c.column
+                        })
+                    };
+                    if v.casts.iter().any(moved) {
+                        inputs.cross_table_views.insert(view.clone());
+                    }
                     if !v.casts.is_empty() {
                         inputs.cast_views.insert(view.clone());
                     }
@@ -99,6 +116,8 @@ pub struct FinishReport {
     /// Views whose SQL was rewritten to read the new columns (ruin switched them at contract;
     /// after finishing there is no mapping left, so the switch is written into the file).
     pub switched_views: Vec<String>,
+    /// Views whose `before` block for the feature was deleted (their `sql` stays).
+    pub removed_befores: Vec<String>,
     /// Constraints `replaces` carried to the new columns, now written out.
     pub carried: Vec<String>,
     /// Foreign keys whose `references` moved from a removed column to its replacement.
@@ -113,6 +132,7 @@ impl FinishReport {
         self.removed.is_empty()
             && self.made_permanent.is_empty()
             && self.switched_views.is_empty()
+            && self.removed_befores.is_empty()
             && self.carried.is_empty()
             && self.retargeted.is_empty()
             && self.removed_steps.is_empty()
@@ -159,6 +179,14 @@ pub fn finish_feature(src: &str, feature: &str, inputs: &FinishInputs) -> Result
             let carried: Vec<&crate::CarriedConstraint> =
                 inputs.carried.iter().filter(|c| c.table == name).collect();
             write_carried(&mut block.body, &carried, &path, &mut report)?;
+        }
+        // (A view `until` the feature goes whole, below: not counted twice.)
+        if kind == "view"
+            && shorthand_binds(&block.body, "before", feature)
+            && !binds(&block.body, "until", feature)
+        {
+            block.body.remove_blocks("before");
+            report.removed_befores.push(path.clone());
         }
         if kind == "view"
             && let Some(sql) = inputs.view_sql.get(&name)
@@ -674,6 +702,7 @@ table "calls" {
                     "table users, column nickname".into()
                 ],
                 switched_views: vec![],
+                removed_befores: vec![],
                 carried: vec![],
                 retargeted: vec![],
                 removed_steps: vec![],
@@ -719,6 +748,88 @@ table "calls" {
         let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
         assert_eq!(schema.views["user_emails"].sql.trim(), "SELECT id, email_address AS email FROM users");
         assert!(out.contains("sql = <<-SQL"), "{out}");
+    }
+
+    /// `finish` deletes a view's `before` block for the feature and leaves `sql` as written; an
+    /// old-form view over a split's parent gets the subquery reading the moved column (#68).
+    #[test]
+    fn finishing_deletes_before_and_writes_cross_table_views() {
+        let src = r#"feature "profile_split" { lifecycle = true }
+
+table "users" {
+  column "id" { type = bigint }
+  primary_key { columns = [column.id] }
+}
+
+table "user_profiles" {
+  from { feature = profile_split }
+  column "user_id" { type = bigint }
+  column "bio" {
+    type = text
+    replaces {
+      column  = table.users.column.bio
+      feature = profile_split
+    }
+  }
+  primary_key { columns = [column.user_id] }
+  foreign_key "fk" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+
+# Joined, as the new version reads it.
+view "user_bios" {
+  # Final shape.
+  sql = "SELECT u.id, p.bio FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id"
+
+  before {
+    feature = profile_split
+    sql     = "SELECT id, bio FROM users"
+  }
+}
+
+view "bios" {
+  sql = "SELECT id, bio FROM users"
+}
+"#;
+        let loaded =
+            crate::parse_str_with(src, &[("profile_split".into(), "contract".into())].into()).unwrap();
+        let inputs = finish_inputs(&loaded, "profile_split", &|_| None).unwrap();
+        assert_eq!(inputs.befores, BTreeSet::from(["user_bios".to_string()]));
+        assert!(!inputs.view_sql.contains_key("user_bios"), "{:?}", inputs.view_sql);
+        assert_eq!(inputs.cross_table_views, BTreeSet::from(["bios".to_string()]));
+        let (out, report) = finish_feature(src, "profile_split", &inputs).unwrap();
+        assert_eq!(report.removed_befores, ["view user_bios"]);
+        assert_eq!(report.switched_views, ["view bios"]);
+        assert!(
+            out.contains(
+                "# Joined, as the new version reads it.\nview \"user_bios\" {\n  # Final shape.\n  sql = \"SELECT u.id, \
+                 p.bio FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id\"\n}\n"
+            ),
+            "{out}"
+        );
+        let schema = crate::parse_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+        assert!(
+            schema.views["bios"]
+                .sql
+                .contains("(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = users.id)"),
+            "{out}"
+        );
+
+        // A view `until` the feature goes whole: its `before` isn't counted as well.
+        let gone = src.replace(
+            "  before {\n    feature = profile_split",
+            "  until = profile_split\n  before {\n    feature = profile_split",
+        );
+        let loaded =
+            crate::parse_str_with(&gone, &[("profile_split".into(), "contract".into())].into()).unwrap();
+        let inputs = finish_inputs(&loaded, "profile_split", &|_| None).unwrap();
+        let (out, report) = finish_feature(&gone, "profile_split", &inputs).unwrap();
+        assert!(report.removed_befores.is_empty(), "{report:?}");
+        assert!(report.removed.contains(&"view user_bios".to_string()), "{report:?}");
+        assert!(!out.contains("user_bios"), "{out}");
     }
 
     #[test]

@@ -328,7 +328,7 @@ impl Features {
 
     /// A lifecycle feature reference: `name`, `name.stage`, `feature.name` or `feature.name.stage`.
     /// The stage defaults to `default` (expand for `from`, contract for `until`).
-    fn stage_ref(&self, expr: &Expression, default: Stage, ctx: &str) -> Result<(String, Stage)> {
+    pub(crate) fn stage_ref(&self, expr: &Expression, default: Stage, ctx: &str) -> Result<(String, Stage)> {
         let err = || invalid(format!("{ctx}: expected <feature> or <feature>.<expand|migrate|contract>"));
         let (root, path): (&str, Vec<&str>) = match expr {
             Expression::Variable(v) => (v.as_str(), Vec::new()),

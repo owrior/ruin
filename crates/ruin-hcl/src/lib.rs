@@ -124,6 +124,9 @@ pub struct Loaded {
     pub pairs: Vec<Pair>,
     /// Each lifecycle feature's `requires`.
     pub requires: Requires,
+    /// Views with a `before` block (present at this stage), with the feature it follows:
+    /// `feature finish` deletes the block and leaves `sql` as it is.
+    pub befores: BTreeMap<String, String>,
 }
 
 /// A column moving to another table: `replaces { column = table.<from>.column.<c> }` on a column
@@ -271,9 +274,12 @@ fn resolve(
         derivations: Vec::new(),
         declared_types: BTreeMap::new(),
         changed_tables: BTreeMap::new(),
+        reshaped: BTreeSet::new(),
         final_columns: BTreeMap::new(),
         star_views: Vec::new(),
+        befores: BTreeMap::new(),
     };
+    check_view_names(bodies, features)?;
     let mut data_sets = Vec::new();
     let mut grant_blocks = Vec::new();
     for (file, body) in bodies {
@@ -339,6 +345,7 @@ fn resolve(
         carried: parser.carried,
         pairs: parser.pairs,
         requires,
+        befores: parser.befores.iter().map(|(v, b)| (v.clone(), b.feature.clone())).collect(),
         moves: parser
             .moves
             .iter()
@@ -351,6 +358,101 @@ fn resolve(
             })
             .collect(),
     })
+}
+
+/// One block per view name, whatever its features: two blocks under one name (one `until = f`,
+/// one `from { feature = f.contract }`) were how a view changed shape across a lifecycle feature
+/// before `before` (#68). They are an error, whose message shows the `before` block that does the
+/// same: the same SQL at every stage, so the database plans no changes once it is written.
+fn check_view_names(bodies: &[(&str, Body)], features: &Features) -> Result<()> {
+    let mut by_name: BTreeMap<String, Vec<(&str, &Block)>> = BTreeMap::new();
+    for (file, body) in bodies {
+        for block in body.blocks().filter(|b| b.identifier.as_str() == "view") {
+            by_name.entry(label(block)?).or_default().push((file, block));
+        }
+    }
+    for (name, blocks) in by_name {
+        // Blocks gated only by on/off features are one view at a time, as tables are (a second
+        // one enabled with the first is "defined twice" when loading); lifecycle-bound ones were
+        // the old way of changing a view across a feature's stages.
+        let lifecycle = |b: &Block| {
+            attr(&b.body, "until").is_some()
+                || b.body.blocks().any(|c| matches!(c.identifier.as_str(), "from" | "before"))
+        };
+        if blocks.len() < 2 || !blocks.iter().any(|(_, b)| lifecycle(b)) {
+            continue;
+        }
+        let mut files: Vec<&str> = blocks.iter().map(|(f, _)| *f).collect();
+        files.dedup();
+        let lead = format!(
+            "view `{name}` is declared {} times (in {}). A view is declared once, in its final shape; for SQL \
+             that differs at the stages before a lifecycle feature's contract, give it a `before` block (two \
+             blocks under one name are no longer read)",
+            blocks.len(),
+            files.join(", ")
+        );
+        let Some(equivalent) = before_equivalent(&name, &blocks, features) else {
+            return Err(invalid(format!(
+                "{lead}:\n  view {} {{\n    sql = \"<the SQL from the feature's contract on>\"\n    before {{\n      \
+                 feature = <feature>   # or <feature>.<stage>; the stage defaults to contract\n      sql     = \
+                 \"<the SQL before it>\"\n    }}\n  }}",
+                quote(&name)
+            )));
+        };
+        return Err(invalid(format!(
+            "{lead}. These two blocks are, at every stage, the same as this one (replace them with it; the \
+             database then plans no changes):\n{equivalent}"
+        )));
+    }
+    Ok(())
+}
+
+/// The one view block with `before` that reads as the two-block form `blocks` does at every
+/// stage: one block `until = f[.s]`, the other `from { feature = f[.s] }`, at the same stage, with
+/// nothing else lifecycle-bound. `None` for any other pair.
+fn before_equivalent(name: &str, blocks: &[(&str, &Block)], features: &Features) -> Option<String> {
+    let [(_, a), (_, b)] = blocks else { return None };
+    let stage_of = |block: &Block, key: &str, default: Stage| -> Option<(String, Stage)> {
+        let expr = match key {
+            "until" => attr(&block.body, "until")?,
+            _ => attr(&block.body.blocks().find(|b| b.identifier.as_str() == "from")?.body, "feature")?,
+        };
+        features.stage_ref(expr, default, "").ok()
+    };
+    let plain = |block: &Block, key: &str| {
+        block.body.attributes().all(|a| ["sql", "depends_on", key].contains(&a.key.as_str()))
+            && block.body.blocks().all(|b| key == "from" && b.identifier.as_str() == "from")
+            && block.body.blocks().count() <= 1
+    };
+    let (old, new) = [(*a, *b), (*b, *a)]
+        .into_iter()
+        .find(|(old, new)| plain(old, "until") && plain(new, "from") && attr(&old.body, "until").is_some())?;
+    let (feature, stage) = stage_of(old, "until", Stage::Contract)?;
+    if stage_of(new, "from", Stage::Expand)? != (feature.clone(), stage) {
+        return None;
+    }
+    let sql = |block: &Block| attr(&block.body, "sql").and_then(|e| string_value(e).ok());
+    let (old_sql, new_sql) = (sql(old)?, sql(new)?);
+    let at = if stage == Stage::Contract { feature } else { format!("{feature}.{stage}") };
+    // Both blocks' (`depends_on` only orders the view among the others).
+    let mut items: Vec<String> = Vec::new();
+    for block in [new, old] {
+        if let Some(Expression::Array(list)) = attr(&block.body, "depends_on") {
+            for item in list.iter().filter_map(|i| hcl::format::to_string(i).ok()) {
+                if !items.contains(&item) {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    let depends_on =
+        if items.is_empty() { String::new() } else { format!("  depends_on = [{}]\n", items.join(", ")) };
+    Some(format!(
+        "view {} {{\n  sql = {}\n{depends_on}  before {{\n    feature = {at}\n    sql     = {}\n  }}\n}}",
+        quote(name),
+        quote(&new_sql),
+        quote(&old_sql)
+    ))
 }
 
 /// Parses HCL, keeping the source text of numeric `default` and `fill` values: HCL numbers are
@@ -458,19 +560,50 @@ struct Parser<'a> {
     /// Tables whose columns a lifecycle feature adds or removes, with those features: a view may
     /// not read them with `*`.
     changed_tables: BTreeMap<String, BTreeSet<String>>,
+    /// Columns a lifecycle feature adds or removes, as (feature, table, column), at any stage:
+    /// what a view with `before` may read of no other feature.
+    reshaped: BTreeSet<(String, String, String)>,
     /// Each present table's columns in their final shape (after every feature's contract), in
     /// declaration order: the column list a `*` view is told to write instead.
     final_columns: BTreeMap<String, Vec<String>>,
     star_views: Vec<StarView>,
+    /// Views with a `before` block, present at this stage, by name.
+    befores: BTreeMap<String, ViewBefore>,
+}
+
+/// A view's `before { feature = f[.stage], sql = ... }`: `before.sql` while `f` is below `stage`
+/// (contract by default), `sql` from then on. Neither is derived further: with `before`, the
+/// author has taken the view over for `f` (see docs/design/view-switching.md).
+#[derive(Debug, Clone)]
+struct ViewBefore {
+    feature: String,
+    stage: Stage,
+    /// Whether `before.sql` is the SQL at this stage.
+    active: bool,
+    /// Both texts, `sql` and `before.sql`: checked against other features at every stage.
+    texts: [String; 2],
 }
 
 /// What stands in for a column a view reads while it is absent (see [`Parser::switch_views`]).
 struct SwapSource {
     feature: String,
-    /// A cast stand-in: its expression and the columns of the row it reads.
-    derived: Option<(String, String)>,
-    /// The column the view reads in its final shape.
+    /// A cast stand-in (read-only through the view).
+    derived: Option<Derived>,
+    /// Whether the absent column is the final-shape one (a view written in its final shape,
+    /// derived before expand), not the one the feature removes (an old-form view, derived from
+    /// contract).
+    final_view: bool,
+    /// The column a view reads in its final shape, as `table.column`.
     final_shape: String,
+}
+
+/// A derived stand-in, for the read-only warning.
+struct Derived {
+    expr: String,
+    /// What it is derived from, for the warning (`items.{cents}`).
+    from: String,
+    /// What to write directly instead.
+    write: String,
 }
 
 /// A column filled with an expression over its table's row: `replaces { using = U, reverse =
@@ -944,6 +1077,7 @@ impl Parser<'_> {
                 }
                 if let Some(feature) = &presence.reshaped_by {
                     self.changed_tables.entry(name.clone()).or_default().insert(feature.clone());
+                    self.reshaped.insert((feature.clone(), name.clone(), child_name.clone()));
                 }
                 if presence.retired_by.is_none() {
                     self.final_columns.entry(name.clone()).or_default().push(child_name.clone());
@@ -1678,9 +1812,11 @@ impl Parser<'_> {
 
     /// Views reading a column that is absent at this stage are switched to a stand-in for it,
     /// keeping their output names (see docs/design/view-switching.md): the other column of a
-    /// plain copy (old <-> new), or the `using` (`reverse`) expression cast to the declared type
-    /// of the column it stands in for. References to an absent column with no stand-in are
-    /// errors: the view would break. So is `*` over a table a lifecycle feature changes.
+    /// plain copy (old <-> new), the `using` (`reverse`) expression cast to the declared type of
+    /// the column it stands in for, or, for a column moving to another table (a split or merge),
+    /// a correlated scalar subquery reading the other table's copy on the one-to-one key.
+    /// References to an absent column with no stand-in are errors: the view would break. So is
+    /// `*` over a table a lifecycle feature changes. A view with `before` is used as written.
     fn switch_views(&mut self) -> Result<()> {
         use ruin_core::views::{ColumnSwap, StandIn, swap_columns};
 
@@ -1689,15 +1825,17 @@ impl Parser<'_> {
         // out of off over it (`lifecycle::refuse_star_views`).
         let mut star_warnings = Vec::new();
         for view in self.schema.views.values() {
-            let starred = match ruin_core::views::output_wildcard_tables(&view.sql) {
-                Some(starred) => starred,
+            let (starred, unparsed) = match ruin_core::views::output_wildcard_tables(&view.sql) {
+                Some(starred) => (starred, false),
                 // SQL the parser doesn't take (`TABLE ONLY t`, ...): any changed table it names.
-                None => self
-                    .changed_tables
-                    .keys()
-                    .filter(|t| ruin_core::views::names_word(&view.sql, t))
-                    .map(|t| t.to_lowercase())
-                    .collect(),
+                None => (
+                    self.changed_tables
+                        .keys()
+                        .filter(|t| ruin_core::views::names_word(&view.sql, t))
+                        .map(|t| t.to_lowercase())
+                        .collect(),
+                    true,
+                ),
             };
             for (table, features) in &self.changed_tables {
                 if !starred.contains(&table.to_lowercase()) {
@@ -1708,6 +1846,7 @@ impl Parser<'_> {
                     table: table.clone(),
                     features: features.iter().cloned().collect(),
                     columns: self.final_columns.get(table).cloned().unwrap_or_default(),
+                    unparsed,
                 };
                 star_warnings.push(format!(
                     "{}\n(ruin refuses to move {} out of off while the view does)",
@@ -1718,6 +1857,8 @@ impl Parser<'_> {
             }
         }
         self.warnings.extend(star_warnings);
+
+        self.check_befores()?;
 
         // A view reading a table or view absent at this stage (`until`, `from`) would break.
         for view in self.schema.views.values() {
@@ -1733,10 +1874,16 @@ impl Parser<'_> {
                     .iter()
                     .find(|k| !k.contains(['.', '#']) && k.eq_ignore_ascii_case(&read));
                 if let (false, Some(name)) = (present, absent) {
+                    let text = match self.befores.get(&view.name) {
+                        Some(b) if b.active => "its `before.sql` ",
+                        Some(_) => "its `sql` ",
+                        None => "",
+                    };
                     return Err(invalid(format!(
-                        "view {}: reads {name}, which is absent at this stage (a lifecycle feature's from or until \
-                         leaves it out), so the view would break; give the view the same from or until, or have it \
-                         read what exists at every stage",
+                        "view {}: {text}reads {name}, which is absent at this stage (a lifecycle feature's from or \
+                         until leaves it out), so the view would break; give the view the same from or until, have \
+                         it read what exists at every stage, or give it a `before {{ feature = <feature>, sql = \
+                         \"...\" }}` block with the SQL for the stages before",
                         view.name
                     )));
                 }
@@ -1766,8 +1913,12 @@ impl Parser<'_> {
             // switch, rather than replacing it in place.
             let new = StandIn::Column(standin.clone());
             swaps.push(ColumnSwap { table: table.clone(), old: gone.clone(), new: Some(new) });
-            let source =
-                SwapSource { feature: feature.clone(), derived: None, final_shape: new_column.clone() };
+            let source = SwapSource {
+                feature: feature.clone(),
+                derived: None,
+                final_view: gone == new_column,
+                final_shape: format!("{table}.{new_column}"),
+            };
             sources.insert((table.clone(), gone.clone()), source);
         }
         for d in &self.derivations {
@@ -1799,11 +1950,80 @@ impl Parser<'_> {
                 (StandIn::Column(bare.to_string()), None)
             } else {
                 let reads = reads(&sql, &d.table);
-                (StandIn::Expr { sql: sql.clone(), ty }, Some((sql, reads)))
+                let derived = Derived {
+                    expr: sql.clone(),
+                    from: format!("{}.{{{reads}}}", d.table),
+                    write: d.table.clone(),
+                };
+                (StandIn::Expr { sql: sql.clone(), ty }, Some(derived))
             };
-            let source = SwapSource { feature: d.feature.clone(), derived, final_shape: d.column.clone() };
+            let source = SwapSource {
+                feature: d.feature.clone(),
+                derived,
+                final_view: gone == d.column,
+                final_shape: format!("{}.{}", d.table, d.column),
+            };
             sources.insert((d.table.clone(), gone.clone()), source);
             swaps.push(ColumnSwap { table: d.table.clone(), old: gone, new: Some(new) });
+        }
+        // A column moving to another table: read from the copy that exists, by a correlated scalar
+        // subquery on the one-to-one key the move requires (so at most one row, and a missing row
+        // reads as NULL, as during the move).
+        for m in &self.moves {
+            let has = |table: &str, column: &str| {
+                self.schema.tables.get(table).is_some_and(|t| t.columns.contains_key(column))
+            };
+            // (row table, absent column, other table, its copy, the row is the move's source)
+            let (row, gone, other, copy, row_is_from) =
+                if absent(&m.from, &m.from_column) && self.schema.tables.contains_key(&m.from) {
+                    (&m.from, &m.from_column, &m.to, &m.to_column, true)
+                } else if absent(&m.to, &m.to_column) && self.schema.tables.contains_key(&m.to) {
+                    (&m.to, &m.to_column, &m.from, &m.from_column, false)
+                } else {
+                    continue;
+                };
+            if !has(other, copy) || swaps.iter().any(|s: &ColumnSwap| s.table == *row && s.old == *gone) {
+                continue;
+            }
+            let Ok(link) = ruin_core::table_moves::link(&self.schema, &m.feature, &m.from, &m.to, Vec::new())
+            else {
+                continue;
+            };
+            // `link.key` pairs (from column, to column).
+            let on: Vec<String> =
+                link.key
+                    .iter()
+                    .map(|(f, t)| {
+                        if row_is_from {
+                            format!("_m.{t} = {row}.{f}")
+                        } else {
+                            format!("_m.{f} = {row}.{t}")
+                        }
+                    })
+                    .collect();
+            let sql = format!("(SELECT _m.{copy} FROM {other} _m WHERE {})", on.join(" AND "));
+            // The copy's own type: never narrowed to the absent column's (a `varchar(100)` view
+            // column over a `text` copy would truncate). Where they differ, Postgres drops and
+            // creates the view on the switch instead of replacing it in place, as for a plain
+            // copy (#74).
+            let ty = declared(other, copy).or_else(|| declared(row, gone)).unwrap_or(&m.column.ty).clone();
+            let derived = Derived {
+                expr: sql.clone(),
+                from: format!("{other}.{copy} (a subquery on the key)"),
+                write: format!("{other}.{copy}"),
+            };
+            let source = SwapSource {
+                feature: m.feature.clone(),
+                derived: Some(derived),
+                final_view: !row_is_from,
+                final_shape: format!("{}.{}", m.to, m.to_column),
+            };
+            sources.insert((row.clone(), gone.clone()), source);
+            swaps.push(ColumnSwap {
+                table: row.clone(),
+                old: gone.clone(),
+                new: Some(StandIn::Expr { sql, ty }),
+            });
         }
         for key in self.lifecycle_absent.iter().filter(|k| !k.contains('#')) {
             if let Some((table, column)) = key.split_once('.')
@@ -1825,6 +2045,30 @@ impl Parser<'_> {
         let mut warnings = Vec::new();
         for view in self.schema.views.values_mut() {
             let Some(out) = swap_columns(&view.sql, &swaps, &columns) else { continue };
+            if let Some(before) = self.befores.get(&view.name) {
+                // Used as written: say which column its text reads that this stage lacks.
+                let read = out
+                    .used
+                    .iter()
+                    .chain(&out.ambiguous)
+                    .map(|s| format!("{}.{}", s.table, s.old))
+                    .chain(out.unresolved.iter().cloned())
+                    .next();
+                if let Some(read) = read {
+                    let (text, when) = if before.active {
+                        ("before.sql", format!("while {} is below {}", before.feature, before.stage))
+                    } else {
+                        ("sql", format!("once {} reaches {}", before.feature, before.stage))
+                    };
+                    return Err(invalid(format!(
+                        "view {}: its `{text}` reads {read}, which is absent at this stage; with `before`, ruin uses \
+                         the view's two texts as written (`before.sql` while {} is below {}, `sql` from then on), so \
+                         `{text}` must read what exists {when}",
+                        view.name, before.feature, before.stage
+                    )));
+                }
+                continue;
+            }
             if let Some(swap) = out.ambiguous.first() {
                 return Err(invalid(format!(
                     "view {}: `{}` is ambiguous: {}.{1} is absent at this stage, and another table the view reads \
@@ -1845,11 +2089,16 @@ impl Parser<'_> {
                     })
                     .map(|m| (m, u))
             }) {
+                let other = if *read == format!("{}.{}", m.from, m.from_column) {
+                    format!("{}.{}", m.to, m.to_column)
+                } else {
+                    format!("{}.{}", m.from, m.from_column)
+                };
                 return Err(invalid(format!(
-                    "view {}: reads {read}, which is absent at this stage: {}.{} moves to {}.{} ({}), and ruin does not \
-                     rewrite a view to read another table. Declare the view twice under the same name: one reading \
-                     {1}.{2} with until = {5}, and one reading {3}.{4} (joining {3}) with from {{ feature = \
-                     {5}.contract }}",
+                    "view {}: reads {read}, which is absent at this stage: {}.{} moves to {}.{} ({}), and {other} \
+                     doesn't exist at this stage either, so ruin can't read it from there. Give the view a `before` \
+                     block with the SQL for the stages before {5}'s contract:\n  before {{\n    feature = {5}\n    \
+                     sql     = \"...\"\n  }}",
                     view.name, m.from, m.from_column, m.to, m.to_column, m.feature
                 )));
             }
@@ -1862,8 +2111,10 @@ impl Parser<'_> {
                 return Err(invalid(format!(
                     "view {}: reads {read}, which is absent at this stage: {}.{} replaces it with `using` and no \
                      `reverse`, so there is nothing to derive the old value from. Write the view against {1}.{2} \
-                     (its final shape: ruin derives it at the stages before), or give the replaces a `reverse`",
-                    view.name, d.table, d.column
+                     (its final shape: ruin derives it at the stages before), give the replaces a `reverse`, or \
+                     give the view a `before {{ feature = {3}, sql = \"...\" }}` block with the SQL for the stages \
+                     before",
+                    view.name, d.table, d.column, d.feature
                 )));
             }
             if !out.unresolved.is_empty() {
@@ -1876,14 +2127,14 @@ impl Parser<'_> {
             }
             for used in &out.used {
                 let Some(source) = sources.get(&(used.table.clone(), used.old.clone())) else { continue };
-                let SwapSource { feature, derived, final_shape } = source;
+                let SwapSource { feature, derived, final_view, final_shape } = source;
                 self.bindings.push(Binding {
                     feature: feature.clone(),
                     element: Element::View { view: view.name.clone() },
                 });
                 // A derived (cast) output column can't be written through the view; a plain column
                 // copy can, and so can one the view only filters or sorts by.
-                let Some((expr, reads)) = derived else { continue };
+                let Some(Derived { expr, from, write }) = derived else { continue };
                 if !out.projected.contains(used) {
                     continue;
                 }
@@ -1892,7 +2143,7 @@ impl Parser<'_> {
                 } else {
                     ""
                 };
-                let (window, fix) = if used.old == *final_shape {
+                let (window, fix) = if *final_view {
                     (
                         format!("until {feature} reaches expand (it switches after expand's backfill)"),
                         format!("or advance {feature} to shorten the window"),
@@ -1900,13 +2151,13 @@ impl Parser<'_> {
                 } else {
                     (
                         format!("from {feature}'s contract on"),
-                        format!("or write the view against {}.{final_shape}", used.table),
+                        format!("or write the view against {final_shape}"),
                     )
                 };
                 warnings.push(format!(
                     "view {}: {} is read-only through the view on postgres and mysql{mysql} {window}, where it \
-                     is derived from {}.{{{reads}}}; write {2} directly meanwhile, {fix}",
-                    view.name, used.old, used.table
+                     is derived from {from}; write {write} directly meanwhile, {fix}",
+                    view.name, used.old
                 ));
             }
             view.sql = out.sql;
@@ -1915,6 +2166,51 @@ impl Parser<'_> {
         self.warnings.extend(warnings);
         self.bindings.sort_by(|a, b| (&a.feature, &a.element).cmp(&(&b.feature, &b.element)));
         self.bindings.dedup();
+        Ok(())
+    }
+
+    /// A view with `before` follows one lifecycle feature: refused where either of its texts reads
+    /// a column or table another feature adds or removes, at any stage (it would have to be
+    /// derived for that one, and `before` takes the view out of derivation).
+    fn check_befores(&self) -> Result<()> {
+        let mut changed: Vec<(&str, &str, Option<&str>)> = self
+            .reshaped
+            .iter()
+            .chain(&self.retired)
+            .map(|(f, t, c)| (f.as_str(), t.as_str(), Some(c.as_str())))
+            .collect();
+        for m in &self.moves {
+            changed.push((&m.feature, &m.from, Some(&m.from_column)));
+            changed.push((&m.feature, &m.to, Some(&m.to_column)));
+        }
+        for b in &self.bindings {
+            if let Element::Table { table } = &b.element {
+                changed.push((&b.feature, table, None));
+            }
+        }
+        for (view, before) in &self.befores {
+            for text in &before.texts {
+                let relations = ruin_core::views::referenced_relations(text);
+                let reads = |t: &str, c: Option<&str>| {
+                    relations.iter().any(|r| r.eq_ignore_ascii_case(t))
+                        && c.is_none_or(|c| ruin_core::views::may_read_column_of(text, t, c))
+                };
+                if let Some((other, t, c)) =
+                    changed.iter().find(|(f, t, c)| *f != before.feature && reads(t, *c))
+                {
+                    let what = match c {
+                        Some(c) => format!("{t}.{c}"),
+                        None => format!("table {t}"),
+                    };
+                    return Err(invalid(format!(
+                        "view {view}: has `before` for {}, and also reads {what}, which lifecycle feature {other} \
+                         changes; a view with `before` follows one feature, so ruin won't derive it for {other}. \
+                         Declare a new view for {other} (or finish {0} first)",
+                        before.feature
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2244,8 +2540,28 @@ impl Parser<'_> {
         let name = label(block)?;
         let ctx = format!("view {name}");
         check_attrs(&block.body, &ctx, &["sql", "depends_on", "enabled", "from", "until"])?;
+        if let Some(nested) =
+            block.body.blocks().find(|b| !["from", "before"].contains(&b.identifier.as_str()))
+        {
+            return Err(invalid(format!("{ctx}: unexpected block `{}`", nested.identifier.as_str())));
+        }
         let presence = self.features.presence(&block.body, &ctx, None)?;
+        let before = self.view_before(&block.body, &ctx)?;
+        if let Some((feature, ..)) = &before
+            && let Some(other) = presence.bound_by.iter().find(|f| *f != feature)
+        {
+            return Err(invalid(format!(
+                "{ctx}: its `before` follows {feature}, and its from / until follows {other}; a view with \
+                 `before` follows one lifecycle feature. Declare a new view for {other} instead"
+            )));
+        }
         self.bind(&presence, Element::View { view: name.clone() });
+        if let Some((feature, ..)) = &before
+            && !presence.bound_by.contains(feature)
+        {
+            self.bindings
+                .push(Binding { feature: feature.clone(), element: Element::View { view: name.clone() } });
+        }
         if !self.admit(&presence, name.clone(), &block.body) {
             return Ok(());
         }
@@ -2268,8 +2584,44 @@ impl Parser<'_> {
                 .collect::<Result<_>>()?,
             Some(_) => return Err(invalid(format!("{ctx}: `depends_on` must be a list"))),
         };
+        let sql = match before {
+            Some((feature, stage, before_sql)) => {
+                let active = self.features.stage(&feature).unwrap_or(Stage::Off) < stage;
+                let texts = [sql.clone(), before_sql.clone()];
+                self.befores.insert(name.clone(), ViewBefore { feature, stage, active, texts });
+                if active { before_sql } else { sql }
+            }
+            None => sql,
+        };
         self.schema.views.insert(name.clone(), View::new(name, sql, depends_on));
         Ok(())
+    }
+
+    /// A view's `before { feature = f[.stage], sql = "..." }`, as (feature, stage, SQL): at most
+    /// one per view (see [`ViewBefore`]).
+    fn view_before(&self, body: &Body, ctx: &str) -> Result<Option<(String, Stage, String)>> {
+        let mut blocks = body.blocks().filter(|b| b.identifier.as_str() == "before");
+        let Some(block) = blocks.next() else { return Ok(None) };
+        let bctx = format!("{ctx}, before");
+        if blocks.next().is_some() {
+            return Err(invalid(format!(
+                "{bctx}: a view has at most one `before`, for one lifecycle feature; declare a new view for the \
+                 other feature instead"
+            )));
+        }
+        check_attrs(&block.body, &bctx, &["feature", "sql"])?;
+        if let Some(nested) = block.body.blocks().next() {
+            return Err(invalid(format!("{bctx}: unexpected block `{}`", nested.identifier.as_str())));
+        }
+        let Some(expr) = attr(&block.body, "feature") else {
+            return Err(invalid(format!("{bctx}: missing `feature`")));
+        };
+        let (feature, stage) = self.features.stage_ref(expr, Stage::Contract, &bctx)?;
+        let sql = match attr(&block.body, "sql") {
+            Some(expr) => string_value(expr).map_err(|e| invalid(format!("{bctx}: `sql` {e}")))?,
+            None => return Err(invalid(format!("{bctx}: missing `sql`"))),
+        };
+        Ok(Some((feature, stage, sql)))
     }
 
     /// `virtual_table "name" { using = "fts5"  args = "..." }`: passed through as written.
@@ -5480,9 +5832,268 @@ table "user_profiles" {
         assert!(e.contains("primary key"), "{e}");
         let e = err(SPLIT.replace("table.users.column.bio", "table.accounts.column.bio"));
         assert!(e.contains("table accounts is not declared"), "{e}");
-        let view = format!("{SPLIT}\nview \"bios\" {{\n  sql = \"SELECT id, bio FROM users\"\n}}\n");
-        let e = parse_str_with(&view, &flags(&[("profile_split", "contract")])).unwrap_err().to_string();
-        assert!(e.contains("moves to user_profiles.bio") && e.contains("Declare the view twice"), "{e}");
+    }
+
+    fn view_at(src: &str, feature: &str, stage: &str, view: &str) -> Result<View> {
+        parse_str_with(src, &flags(&[(feature, stage)])).map(|l| l.schema.views[view].clone())
+    }
+
+    const MERGE: &str = r#"
+feature "profile_merge" { lifecycle = true }
+table "users" {
+  column "id" { type = bigint }
+  column "bio" {
+    type = text
+    replaces {
+      column  = table.user_profiles.column.bio
+      feature = profile_merge
+      sync    = "forward"
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+table "user_profiles" {
+  until = profile_merge
+  column "user_id" { type = bigint }
+  primary_key { columns = [column.user_id] }
+  foreign_key "fk" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+
+    /// A view reading a column that moves to another table reads the other table's copy, by a
+    /// correlated scalar subquery on the one-to-one key, at the stages its own copy is absent
+    /// (#68): an old-form view over a split's parent from contract, a final-shape view over a
+    /// merge's parent before expand.
+    #[test]
+    fn views_read_moved_columns_from_the_other_table() {
+        let split = format!(
+            "{SPLIT}\nview \"bios\" {{\n  sql = \"SELECT u.id, u.bio FROM users u WHERE u.bio IS NOT NULL\"\n}}\n"
+        );
+        for stage in ["off", "expand", "migrate"] {
+            let v = view_at(&split, "profile_split", stage, "bios").unwrap();
+            assert_eq!(v.sql, "SELECT u.id, u.bio FROM users u WHERE u.bio IS NOT NULL", "{stage}");
+        }
+        let loaded = split_at(&split, "contract");
+        let v = &loaded.schema.views["bios"];
+        let read = "(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = u.id)";
+        assert!(v.sql.contains(&format!("CAST(({read}) AS ruin_cast_0) AS bio")), "{}", v.sql);
+        assert!(v.sql.contains(&format!("WHERE CAST(({read}) AS ruin_cast_1) IS NOT NULL")), "{}", v.sql);
+        assert_eq!(v.casts.len(), 2);
+        assert_eq!((v.casts[0].table.as_str(), v.casts[0].column.as_str()), ("users", "bio"));
+        assert!(
+            loaded
+                .bindings
+                .iter()
+                .any(|b| b.feature == "profile_split" && b.element == Element::View { view: "bios".into() })
+        );
+        let warning =
+            loaded.warnings.iter().find(|w| w.starts_with("view bios:")).expect("a read-only warning");
+        assert!(
+            warning.contains("on mysql the whole view")
+                && warning.contains("from profile_split's contract on")
+                && warning.contains("derived from user_profiles.bio (a subquery on the key)")
+                && warning.contains("write user_profiles.bio directly")
+                && warning.contains("against user_profiles.bio"),
+            "{warning}"
+        );
+
+        // The view's own `_m` doesn't capture the subquery's.
+        let taken =
+            format!("{SPLIT}\nview \"bios\" {{\n  sql = \"SELECT _m.id, _m.bio FROM users _m\"\n}}\n");
+        let v = view_at(&taken, "profile_split", "contract", "bios").unwrap();
+        assert!(
+            v.sql
+                .contains("(SELECT _ruin__m.bio FROM user_profiles _ruin__m WHERE _ruin__m.user_id = _m.id)"),
+            "{}",
+            v.sql
+        );
+
+        // A merge: the final-shape view reads the child's copy before expand.
+        let merge = format!("{MERGE}\nview \"bios\" {{\n  sql = \"SELECT id, bio FROM users\"\n}}\n");
+        let v = view_at(&merge, "profile_merge", "off", "bios").unwrap();
+        assert!(
+            v.sql.contains("CAST(((SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = users.id)) AS ruin_cast_0) AS bio"),
+            "{}",
+            v.sql
+        );
+        for stage in ["expand", "migrate", "contract"] {
+            let v = view_at(&merge, "profile_merge", stage, "bios").unwrap();
+            assert_eq!(v.sql, "SELECT id, bio FROM users", "{stage}");
+        }
+        let loaded = parse_str_with(&merge, &flags(&[("profile_merge", "off")])).unwrap();
+        let warning =
+            loaded.warnings.iter().find(|w| w.starts_with("view bios:")).expect("a read-only warning");
+        assert!(warning.contains("until profile_merge reaches expand"), "{warning}");
+
+        // An old-form view over the merged child has nowhere to read from once it goes: `before`.
+        let child =
+            format!("{MERGE}\nview \"bios\" {{\n  sql = \"SELECT user_id, bio FROM user_profiles\"\n}}\n");
+        assert!(view_at(&child, "profile_merge", "migrate", "bios").is_ok());
+        let e = view_at(&child, "profile_merge", "contract", "bios").unwrap_err().to_string();
+        assert!(e.contains("reads user_profiles, which is absent") && e.contains("`before"), "{e}");
+        // Nor a final-shape view over a split's new child before it exists.
+        let new_child =
+            format!("{SPLIT}\nview \"bios\" {{\n  sql = \"SELECT user_id, bio FROM user_profiles\"\n}}\n");
+        let e = view_at(&new_child, "profile_split", "off", "bios").unwrap_err().to_string();
+        assert!(e.contains("reads user_profiles, which is absent") && e.contains("`before"), "{e}");
+    }
+
+    const BEFORE: &str = r#"
+view "user_bios" {
+  sql = "SELECT u.id, p.bio FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id"
+  before {
+    feature = profile_split
+    sql     = "SELECT id, bio FROM users"
+  }
+}
+"#;
+
+    /// `before { feature = f[.stage], sql }`: `before.sql` while the feature is below the stage
+    /// (contract by default), `sql` from then on, neither derived (#68).
+    #[test]
+    fn before_overrides_a_view_for_one_feature() {
+        let src = format!("{SPLIT}{BEFORE}");
+        let final_sql = "SELECT u.id, p.bio FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id";
+        for (stage, sql) in [
+            ("off", "SELECT id, bio FROM users"),
+            ("expand", "SELECT id, bio FROM users"),
+            ("migrate", "SELECT id, bio FROM users"),
+            ("contract", final_sql),
+        ] {
+            let loaded = split_at(&src, stage);
+            assert_eq!(loaded.schema.views["user_bios"].sql, sql, "{stage}");
+            assert!(loaded.schema.views["user_bios"].casts.is_empty());
+            assert_eq!(loaded.befores.get("user_bios").map(String::as_str), Some("profile_split"));
+            let bound = Binding {
+                feature: "profile_split".into(),
+                element: Element::View { view: "user_bios".into() },
+            };
+            assert!(loaded.bindings.contains(&bound), "{stage}");
+        }
+        // With a stage.
+        let at_migrate =
+            src.replace("feature = profile_split\n    sql", "feature = profile_split.migrate\n    sql");
+        assert_eq!(
+            view_at(&at_migrate, "profile_split", "expand", "user_bios").unwrap().sql,
+            "SELECT id, bio FROM users"
+        );
+        assert_eq!(view_at(&at_migrate, "profile_split", "migrate", "user_bios").unwrap().sql, final_sql);
+        // `off` is not a stage to switch at.
+        let at_off = src.replace("feature = profile_split\n    sql", "feature = profile_split.off\n    sql");
+        assert!(
+            view_at(&at_off, "profile_split", "off", "user_bios").unwrap_err().to_string().contains("before")
+        );
+
+        // Each text must read what exists where it is used.
+        let stale = src.replace(final_sql, "SELECT id, bio FROM users");
+        assert!(view_at(&stale, "profile_split", "migrate", "user_bios").is_ok());
+        let e = view_at(&stale, "profile_split", "contract", "user_bios").unwrap_err().to_string();
+        assert!(e.contains("its `sql` reads users.bio, which is absent at this stage"), "{e}");
+        let wrong =
+            src.replace("\"SELECT id, bio FROM users\"", "\"SELECT user_id, bio FROM user_profiles\"");
+        let e = view_at(&wrong, "profile_split", "off", "user_bios").unwrap_err().to_string();
+        assert!(e.contains("its `before.sql` reads user_profiles, which is absent"), "{e}");
+
+        let err = |src: &str| view_at(src, "profile_split", "off", "user_bios").unwrap_err().to_string();
+        let two = src.replace(
+            "  before {",
+            "  before {\n    feature = profile_split\n    sql     = \"SELECT 1\"\n  }\n  before {",
+        );
+        assert!(err(&two).contains("at most one `before`"), "{}", err(&two));
+        assert!(
+            err(&src.replace("    sql     = \"SELECT id, bio FROM users\"\n", "")).contains("missing `sql`")
+        );
+        assert!(
+            err(&src.replace("    feature = profile_split\n    sql", "    sql"))
+                .contains("missing `feature`")
+        );
+        assert!(err(&src.replace("  before {", "  after {")).contains("unexpected block `after`"));
+
+        // A second feature: refused at every stage, with the suggestion of a new view.
+        let rename = r#"
+feature "email_rename" { lifecycle = true }
+"#;
+        let second = format!("{SPLIT}{rename}{}", BEFORE.replace("SELECT id, bio FROM users", "SELECT id, bio, email FROM users"))
+            .replace(
+                "  column \"email\" { type = text }",
+                "  column \"email\" { type = text }\n  column \"email_address\" {\n    type = text\n    replaces {\n      column  = column.email\n      feature = email_rename\n    }\n  }",
+            );
+        let e = parse_str_with(&second, &flags(&[("profile_split", "off"), ("email_rename", "off")]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("view user_bios: has `before` for profile_split, and also reads users.email")
+                && e.contains("Declare a new view for email_rename"),
+            "{e}"
+        );
+        let until =
+            format!("{SPLIT}{rename}{}", BEFORE.replace("  before {", "  until = email_rename\n  before {"));
+        let e = parse_str_with(&until, &flags(&[("profile_split", "off")])).unwrap_err().to_string();
+        assert!(
+            e.contains("follows one lifecycle feature") && e.contains("new view for email_rename"),
+            "{e}"
+        );
+    }
+
+    /// The two-blocks-one-name pattern is an error, showing the `before` block that reads the
+    /// same at every stage (#68).
+    #[test]
+    fn two_view_blocks_under_one_name_point_at_before() {
+        let two = format!(
+            r#"{SPLIT}
+view "user_bios" {{
+  sql   = "SELECT id, bio FROM users"
+  until = profile_split
+}}
+view "user_bios" {{
+  sql = "SELECT u.id, p.bio FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id"
+  from {{ feature = profile_split.contract }}
+}}
+"#
+        );
+        for stage in ["off", "contract"] {
+            let e = parse_str_with(&two, &flags(&[("profile_split", stage)])).unwrap_err().to_string();
+            assert!(e.contains("view `user_bios` is declared 2 times"), "{e}");
+            let block = e.split_once("plans no changes):\n").expect("the equivalent block").1;
+            assert_eq!(block, BEFORE.trim(), "{e}");
+        }
+        // With a stage, and the dependencies kept.
+        let at_migrate = two
+            .replace("until = profile_split", "until = profile_split.migrate")
+            .replace("profile_split.contract }", "profile_split.migrate }\n  depends_on = [table.users]")
+            .replace(
+                "  until = profile_split.migrate\n",
+                "  until = profile_split.migrate\n  depends_on = [table.users, view.x]\n",
+            );
+        let e = parse_str_with(&at_migrate, &flags(&[("profile_split", "off")])).unwrap_err().to_string();
+        assert!(
+            e.contains(
+                "  depends_on = [table.users, view.x]\n  before {\n    feature = profile_split.migrate\n"
+            ),
+            "{e}"
+        );
+        // Anything else: the shape of the fix.
+        let other = two.replace("  until = profile_split\n", "  enabled = false\n");
+        let e = parse_str_with(&other, &flags(&[("profile_split", "off")])).unwrap_err().to_string();
+        assert!(e.contains("declared 2 times") && e.contains("feature = <feature>"), "{e}");
+        // On/off variants are one view at a time, as before; both on at once is an error.
+        let on_off = |second: &str| {
+            format!(
+                "feature \"v2\" {{ default = false }}\ntable \"t\" {{\n  column \"id\" {{ type = int }}\n}}\n\
+                 view \"v\" {{\n  enabled = !feature.v2\n  sql     = \"SELECT id FROM t\"\n}}\n\
+                 view \"v\" {{\n  enabled = {second}\n  sql     = \"SELECT id + 1 AS id FROM t\"\n}}\n"
+            )
+        };
+        for v2 in ["off", "on"] {
+            let loaded = parse_str_with(&on_off("feature.v2"), &flags(&[("v2", v2)])).unwrap();
+            assert_eq!(loaded.schema.views["v"].sql.contains("+ 1"), v2 == "on");
+        }
+        let e = parse_str_with(&on_off("true"), &flags(&[("v2", "off")])).unwrap_err().to_string();
+        assert!(e.contains("defined twice"), "{e}");
     }
 
     /// A column filled by copying has no default until contract (#21, #27); the sync knows the

@@ -4,7 +4,9 @@ Issue #36. This redesigns how views get through a lifecycle feature. Reviewed de
 owner's decisions are recorded under [Decisions](#decisions) and applied throughout. Slice 1
 is built: items 1 and 2 (switch after the backfill, `ReplaceView` with the shared rule) in #63,
 items 3 to 5 (`CAST`/`COLLATE` derivation, `validate`, the `SELECT *` error) in #65 (see
-[As built](#as-built-slice-1b)). Phase 2 isn't yet. Where it describes current behaviour, it says so. The SQL it relies on was
+[As built](#as-built-slice-1b)). Phase 2 (`before`, cross-table derivation, the two-blocks
+pattern removed) is built in #68 (see [As built, phase 2](#as-built-phase-2)). Where it describes
+the behaviour before the redesign, it says so ("today"). The SQL it relies on was
 checked on Postgres 17, MySQL 8.4 and SQLite 3.53 (see [Verification](#verification)).
 
 Revised after the first review. The changes: the `SELECT *` claim is corrected, the merge and
@@ -559,6 +561,82 @@ reader-during-switch test like the one in [Verification](#verification).
   It doesn't yet generate `using`/`reverse` replaces (its model would have to compute the
   transforms its sync triggers apply) or moves back from contract. Splits still avoid viewed
   tables (cross-table derivation is phase 2).
+
+## As built (phase 2)
+
+#68 built phase 2. Where it settles something the sections above leave open:
+
+- **`before`** is a block on a view: `before { feature = f[.stage], sql = "..." }`, the stage
+  defaulting to contract (not off: `before` at off would never be used). `before.sql` is the
+  view's SQL while `f` is below the stage, `sql` from it on; neither is derived, and the view is
+  bound to `f` (plans label it `[f]`). Each text is checked at the stages it is used at: a
+  reference to a column or table absent there is an error naming the text (`its \`before.sql\`
+  reads user_profiles, which is absent`). The switch is an ordinary view change: in place where
+  the in-place rule allows it (a join reading the same names and types, say), else dropped and
+  created; either way before the old column is dropped.
+- **One feature per `before`.** A second `before` block is an error, and so is a view whose
+  `before` follows one feature while either text reads a column or table another feature adds or
+  removes (`from`, `until`, `replaces`, a move; not `tighten`, which changes no shape), at every
+  stage, not only where it would need deriving: `has \`before\` for f, and also reads
+  users.email, which lifecycle feature g changes ... Declare a new view for g (or finish f
+  first)`. So is `from`/`until` on such a view for another feature.
+- **Two blocks under one name** are an error when loading, where either is lifecycle-bound: `view
+  \`user_bios\` is declared 2 times`. Where they are the pattern (one `until = f[.s]`, one `from
+  { feature = f[.s] }` at the same stage, with nothing else lifecycle-bound), the message prints
+  the one block that is the same at every stage, `sql` from the `from` block and `before.sql`
+  from the `until` one (both blocks' `depends_on` kept); otherwise the shape of the fix.
+- **Upgrading** (decided: a clear load error, not a silent rewrite). A database a ruin before
+  #68 applied with the two-block pattern, at any stage, gets that error from the unchanged
+  files; with the printed block in their place it plans no changes, since each stage's SQL is
+  the same (`two_view_blocks_upgrade_to_before`, on every engine). Single-block files plan as
+  before: a view reading a moved column at a stage lacking it was an error before #68, so no
+  database holds one, and nothing else about deriving changed.
+- **Cross-table stand-in.** A reference to a moved column whose own copy is absent, where the
+  other table and its copy exist, reads `CAST(((SELECT _m.<copy> FROM <other> _m WHERE _m.<k> =
+  <qualifier>.<k'>)) AS <type>)`, the key pairs from the one-to-one foreign key the move requires
+  (the child's whole primary key), in whichever direction the row is. It goes through the same
+  machinery as a `using` stand-in: the row's key column is qualified with the view's name for the
+  table, a view reading the table as `_m` gets the lookup renamed (`_ruin__m`), and MySQL and
+  SQLite read it bare. The cast is to the copy's own type, never narrowed to the absent column's
+  (a `varchar(100)` view column over a `text` copy would truncate): where the two types are the
+  same, Postgres replaces the view in place across the switch; where they differ, it drops and
+  creates it, as for a plain copy of another type (#74). Directions: an old-form view over a split's parent from contract; a
+  final-shape view over a merge's parent before expand (switching after expand's copy, and back
+  before a rollback drops the column); a view over an existing child before expand (such splits
+  are refused on leaving off, #54). An old-form view over a merge's child at contract, and a
+  final-shape view over a split's new child before expand, read a table that is absent then: the
+  absent-relation error now suggests `before`.
+- **Collation after contract** (Postgres), as for slice 1b's `COLLATE`: the cast says the
+  collation of the column it stands in for, as introspected. Once a split's contract has dropped
+  the parent's column, its collation is no longer known (`"default"`), so where it had another
+  one, a re-plan of the old-form view drops and creates it once.
+- **`before` at `.migrate` without sync** switches after migrate's catch-up copy (the existing
+  edge after a `CopyAcross` or `Backfill` of a column the new SQL reads), so the view never reads
+  the child's copy before it is complete.
+- **On/off variants.** Two view blocks under one name gated only by on/off features (`enabled =
+  feature.v2` / `enabled = !feature.v2`) are one view at a time, as tables are, and still load
+  (both enabled at once is "defined twice"). Only groups where a block is lifecycle-bound
+  (`until`, `from`, `before`) are the removed pattern.
+- **`JOIN ... USING` and `NATURAL JOIN`** count as reading the joined columns (of each side) when
+  deciding whether a view is recreated around a column change, and before a drop.
+- **Read-only warnings** for the subquery name the other table's copy (`derived from
+  user_profiles.bio (a subquery on the key); write user_profiles.bio directly meanwhile`) and
+  MySQL's whole-view case.
+- **`feature finish`** deletes a `before` block for the feature (its comments go with it; `sql`
+  and the rest of the view stay as written) and never writes the view's SQL. An old-form
+  cross-table view gets its derived subquery written, as any old-form view, and the command
+  suggests rewriting it as a `LEFT JOIN`.
+- **Recreating views around a column change** now asks whether the view reads that table's
+  column (`may_read_column_of`), not any table's column of that name: a split's view joining the
+  child (`p.bio`) is no longer dropped and created when the parent's `bio` goes.
+- **ruin-sim** splits columns of tables views read. A view over the parent reads the moved column
+  through the subquery from contract, as ruin derives it. "A finished feature plans no changes"
+  holds for the files `finish` writes; the sim then renders those views itself (uncast, its own
+  spacing), and a plan changing only them (and views over them) is applied, as a user tidying
+  the finished files would. Any other change still fails the check. A column read that way isn't replaced or split again.
+- From #76: the `*` gate's message for SQL ruin can't parse says so instead of "selects *";
+  `finish` with mixed or unknown engines no longer ends by promising that every environment
+  plans no changes.
 
 ## Decisions
 

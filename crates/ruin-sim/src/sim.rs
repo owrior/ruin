@@ -250,16 +250,28 @@ struct ViewSpec {
     read: BTreeMap<String, String>,
     /// A column of the source.
     filter: Option<String>,
+    /// Source columns a split moved to another table, read from there by a subquery on `id`
+    /// (as ruin derives the view from the split's contract, and `feature finish` writes it):
+    /// source column -> (table, its column).
+    moved: BTreeMap<String, (String, String)>,
 }
 
 impl ViewSpec {
     fn sql(&self) -> String {
+        let read = |column: &str| match self.moved.get(column) {
+            Some((table, c)) => format!("(SELECT _m.{c} FROM {table} _m WHERE _m.id = {}.id)", self.source),
+            None => column.to_string(),
+        };
         let mut cols = vec!["id".to_string()];
-        cols.extend(self.columns.iter().map(|c| match self.read.get(c) {
-            Some(source) => format!("{source} AS {c}"),
-            None => c.clone(),
+        cols.extend(self.columns.iter().map(|c| {
+            match (self.read.get(c), self.moved.contains_key(self.reads(c))) {
+                (_, true) => format!("{} AS {c}", read(self.reads(c))),
+                (Some(source), false) => format!("{source} AS {c}"),
+                (None, false) => c.clone(),
+            }
         }));
-        let filter = self.filter.as_ref().map(|c| format!(" WHERE {c} IS NOT NULL")).unwrap_or_default();
+        let filter =
+            self.filter.as_ref().map(|c| format!(" WHERE {} IS NOT NULL", read(c))).unwrap_or_default();
         format!("SELECT {} FROM {}{filter}", cols.join(", "), self.source)
     }
 
@@ -281,6 +293,13 @@ impl Model {
     /// A column renamed in `source` (a table or view): renamed in every view reading it, and in
     /// views over those.
     fn rename_column_in_views(&mut self, source: &str, old: &str, new: &str) {
+        for v in self.views.values_mut() {
+            for (table, c) in v.moved.values_mut() {
+                if table == source && c == old {
+                    *c = new.to_string();
+                }
+            }
+        }
         let readers: Vec<String> =
             self.views.iter().filter(|(_, v)| v.source == source).map(|(n, _)| n.clone()).collect();
         for name in readers {
@@ -318,14 +337,21 @@ impl Model {
                     changed = true;
                     continue;
                 };
+                // A moved column is there while the table it moved to has it.
+                let tables = &self.schema.tables;
                 let v = self.views.get_mut(&name).expect("listed");
                 let before = v.clone();
-                let read = v.read.clone();
-                v.columns.retain(|c| available.contains(read.get(c).unwrap_or(c)));
+                v.moved.retain(|_, (t, c)| tables.get(t).is_some_and(|t| t.columns.contains_key(c)));
+                let (read, moved) = (v.read.clone(), v.moved.clone());
+                let has = |c: &String| available.contains(c) || moved.contains_key(c);
+                v.columns.retain(|c| has(read.get(c).unwrap_or(c)));
                 v.read.retain(|c, _| v.columns.contains(c));
-                if v.filter.as_ref().is_some_and(|f| !available.contains(f)) {
+                if v.filter.as_ref().is_some_and(|f| !has(f)) {
                     v.filter = None;
                 }
+                let used: BTreeSet<String> =
+                    v.columns.iter().map(|c| v.reads(c).to_string()).chain(v.filter.clone()).collect();
+                v.moved.retain(|c, _| used.contains(c));
                 changed |= *v != before;
             }
             if !changed {
@@ -361,6 +387,15 @@ impl Model {
         };
         source
             .into_iter()
+            .map(|(id, mut r)| {
+                // Moved columns, read from their table's row of the same id.
+                for (c, (table, moved)) in &v.moved {
+                    let value =
+                        self.rows.get(table).and_then(|rows| rows.get(&id)).and_then(|row| row.get(moved));
+                    r.insert(c.clone(), value.cloned().flatten());
+                }
+                (id, r)
+            })
             .filter(|(_, r)| v.filter.as_ref().is_none_or(|f| r.get(f).is_some_and(Option::is_some)))
             .map(|(id, r)| {
                 let mut out = Row::new();
@@ -902,6 +937,11 @@ recovered after a crash after unit {k} of {}",
                 for v in cand.views.values_mut() {
                     if v.source == old {
                         v.source = new.clone();
+                    }
+                    for (table, _) in v.moved.values_mut() {
+                        if *table == old {
+                            *table = new.clone();
+                        }
                     }
                 }
                 Some(Effect { description: format!("rename table {old} -> {new}"), ..Default::default() })
@@ -1686,7 +1726,7 @@ recovered after a crash after unit {k} of {}",
             .then(|| self.prng.pick(&available).clone());
         let n = self.prng.int_inclusive(available.len().min(3) as u64) as usize;
         available.truncate(n);
-        ViewSpec { source, columns: available, read: BTreeMap::new(), filter }
+        ViewSpec { source, columns: available, read: BTreeMap::new(), filter, moved: BTreeMap::new() }
     }
 
     /// A user column (never `id`). With `for_existing`, a `NOT NULL` column always has a default,
