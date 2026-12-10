@@ -1349,7 +1349,40 @@ pub fn rename_column_in_expr(expr: &str, old: &str, new: &str) -> Option<String>
 /// still resolve. For the stages before a table-level `replaces` renames a table (see
 /// `table_replaces`). The SQL is returned as written where it names no `from`; `None` if it
 /// can't be parsed.
-pub fn rename_table_in_view(sql: &str, from: &str, to: &str, schema: Option<&str>) -> Option<String> {
+/// Which qualified table names count as the managed schema's (see [`rename_table_in_view`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InSchema<'a> {
+    /// None: the managed schema isn't known, so only unqualified names count.
+    Unknown,
+    /// Those qualified with this schema, an unquoted qualifier folded as `Fold` says.
+    Named(&'a str, Fold),
+    /// Any qualifier (to find qualified references at all).
+    Any,
+}
+
+/// How an engine folds an unquoted identifier before comparing it (quoted ones are exact).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    /// To lower case (Postgres).
+    Lower,
+    /// Not at all (MySQL with `lower_case_table_names = 0`).
+    Exact,
+    /// Compared ignoring case (SQLite).
+    AnyCase,
+}
+
+impl Fold {
+    /// For the engine `dialect` names.
+    pub fn of(dialect: &str) -> Fold {
+        match dialect {
+            "postgres" => Fold::Lower,
+            "mysql" => Fold::Exact,
+            _ => Fold::AnyCase,
+        }
+    }
+}
+
+pub fn rename_table_in_view(sql: &str, from: &str, to: &str, schema: InSchema<'_>) -> Option<String> {
     let mut statements = parse_view(sql)?;
     let mut renamer = TableRefs::new(from, Some(to), schema);
     let _ = VisitMut::visit(&mut statements, &mut renamer);
@@ -1365,7 +1398,7 @@ pub fn rename_table_in_view(sql: &str, from: &str, to: &str, schema: Option<&str
 
 /// Whether a view's query reads table `name` (not a CTE of that name in scope; a quoted name
 /// only as spelled). `None` if it can't be parsed.
-pub fn reads_table(sql: &str, name: &str, schema: Option<&str>) -> Option<bool> {
+pub fn reads_table(sql: &str, name: &str, schema: InSchema<'_>) -> Option<bool> {
     let mut statements = parse_view(sql)?;
     let mut refs = TableRefs::new(name, None, schema);
     let _ = VisitMut::visit(&mut statements, &mut refs);
@@ -1388,7 +1421,7 @@ fn parse_view(sql: &str) -> Option<Vec<sqlparser::ast::Statement>> {
 struct TableRefs<'a> {
     name: &'a str,
     to: Option<&'a str>,
-    schema: Option<&'a str>,
+    schema: InSchema<'a>,
     /// The CTE names in scope, per enclosing query.
     ctes: Vec<Vec<String>>,
     /// Each enclosing query's `WITH`, taken out while its body is visited (its CTEs are visited
@@ -1399,7 +1432,7 @@ struct TableRefs<'a> {
 }
 
 impl<'a> TableRefs<'a> {
-    fn new(name: &'a str, to: Option<&'a str>, schema: Option<&'a str>) -> Self {
+    fn new(name: &'a str, to: Option<&'a str>, schema: InSchema<'a>) -> Self {
         TableRefs { name, to, schema, ctes: Vec::new(), withs: Vec::new(), found: 0, unknown: 0 }
     }
 }
@@ -1431,15 +1464,19 @@ impl VisitorMut for TableRefs<'_> {
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
         let TableFactor::Table { name, alias, .. } = factor else { return ControlFlow::Continue(()) };
         let parts = name.0.len();
-        let is = |part: Option<&sqlparser::ast::ObjectNamePart>, want: &str| match part
-            .and_then(|p| p.as_ident())
-        {
-            Some(i) if i.quote_style.is_some() => i.value == want,
-            Some(i) => i.value.eq_ignore_ascii_case(want),
-            None => false,
+        let in_schema = |part: Option<&sqlparser::ast::ObjectNamePart>| {
+            let Some(i) = part.and_then(|p| p.as_ident()) else { return false };
+            match self.schema {
+                InSchema::Unknown => false,
+                InSchema::Any => true,
+                InSchema::Named(want, _) if i.quote_style.is_some() => i.value == want,
+                InSchema::Named(want, Fold::Lower) => i.value.to_lowercase() == want,
+                InSchema::Named(want, Fold::Exact) => i.value == want,
+                InSchema::Named(want, Fold::AnyCase) => i.value.eq_ignore_ascii_case(want),
+            }
         };
         // Qualified: ours only in the managed schema.
-        let in_schema = parts < 2 || self.schema.is_some_and(|s| is(name.0.get(parts - 2), s));
+        let in_schema = parts < 2 || in_schema(name.0.get(parts - 2));
         if !in_schema {
             return ControlFlow::Continue(());
         }
@@ -1520,7 +1557,9 @@ mod tests {
 
     #[test]
     fn views_read_a_renamed_table_under_its_old_name() {
-        let r = |sql: &str| rename_table_in_view(sql, "accounts", "users", Some("public")).unwrap();
+        let r = |sql: &str| {
+            rename_table_in_view(sql, "accounts", "users", InSchema::Named("public", Fold::Lower)).unwrap()
+        };
         assert_eq!(r("SELECT accounts.id FROM accounts"), "SELECT accounts.id FROM users AS accounts");
         assert_eq!(
             r("SELECT a.id FROM accounts a JOIN posts p ON p.uid = a.id"),
@@ -1531,16 +1570,21 @@ mod tests {
         let cte = "WITH accounts AS (SELECT id FROM users WHERE id > 1) SELECT accounts.id FROM accounts";
         assert_eq!(r(cte), cte);
         assert_eq!(
-            rename_table_in_view(r#"SELECT 1 FROM "Accounts""#, "accounts", "users", None).unwrap(),
+            rename_table_in_view(r#"SELECT 1 FROM "Accounts""#, "accounts", "users", InSchema::Unknown)
+                .unwrap(),
             r#"SELECT 1 FROM "Accounts""#
         );
         // MySQL's own syntax.
-        let forced =
-            rename_table_in_view("SELECT id FROM users FORCE INDEX (PRIMARY)", "users", "accounts", None)
-                .unwrap();
+        let forced = rename_table_in_view(
+            "SELECT id FROM users FORCE INDEX (PRIMARY)",
+            "users",
+            "accounts",
+            InSchema::Unknown,
+        )
+        .unwrap();
         assert!(forced.contains("accounts AS users"), "{forced}");
-        assert_eq!(reads_table(&forced, "users", None), Some(false));
-        assert_eq!(reads_table("SELECT 1 FROM users", "users", None), Some(true));
+        assert_eq!(reads_table(&forced, "users", InSchema::Unknown), Some(false));
+        assert_eq!(reads_table("SELECT 1 FROM users", "users", InSchema::Unknown), Some(true));
         // A non-recursive CTE's own body reads the real table; the main query reads the CTE.
         let own = "WITH accounts AS (SELECT id FROM accounts WHERE id > 1) SELECT accounts.id FROM accounts";
         assert_eq!(
@@ -1552,14 +1596,43 @@ mod tests {
         // Qualified with a schema: renamed, the qualifier kept; qualified further: can't tell.
         assert_eq!(r("SELECT a.id FROM public.accounts a"), "SELECT a.id FROM public.users a");
         assert_eq!(
-            rename_table_in_view("SELECT 1 FROM c.public.accounts", "accounts", "users", Some("public")),
+            rename_table_in_view(
+                "SELECT 1 FROM c.public.accounts",
+                "accounts",
+                "users",
+                InSchema::Named("public", Fold::Lower)
+            ),
             None
         );
-        assert_eq!(reads_table("SELECT 1 FROM db.users", "users", Some("db")), Some(true));
+        assert_eq!(
+            reads_table("SELECT 1 FROM db.users", "users", InSchema::Named("db", Fold::Exact)),
+            Some(true)
+        );
         // Another schema's table of that name is not this one.
         assert_eq!(r("SELECT a.id FROM archive.accounts a"), "SELECT a.id FROM archive.accounts a");
-        assert_eq!(reads_table("SELECT 1 FROM archive.users", "users", Some("db")), Some(false));
-        assert_eq!(reads_table("SELECT 1 FROM db.users", "users", None), Some(false));
+        assert_eq!(
+            reads_table("SELECT 1 FROM archive.users", "users", InSchema::Named("db", Fold::Exact)),
+            Some(false)
+        );
+        // Folding: unquoted Sales is sales on Postgres, not the schema "Sales".
+        assert_eq!(
+            reads_table("SELECT 1 FROM Sales.users", "users", InSchema::Named("Sales", Fold::Lower)),
+            Some(false)
+        );
+        assert_eq!(
+            reads_table(r#"SELECT 1 FROM "Sales".users"#, "users", InSchema::Named("Sales", Fold::Lower)),
+            Some(true)
+        );
+        assert_eq!(
+            reads_table("SELECT 1 FROM Sales.users", "users", InSchema::Named("Sales", Fold::Exact)),
+            Some(true)
+        );
+        assert_eq!(
+            reads_table("SELECT 1 FROM sales.users", "users", InSchema::Named("Sales", Fold::Exact)),
+            Some(false)
+        );
+        assert_eq!(reads_table("SELECT 1 FROM x.users", "users", InSchema::Any), Some(true));
+        assert_eq!(reads_table("SELECT 1 FROM db.users", "users", InSchema::Unknown), Some(false));
     }
 
     #[test]

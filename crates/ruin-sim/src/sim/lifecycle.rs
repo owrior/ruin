@@ -902,7 +902,15 @@ impl Sim<'_> {
         let at_contract = self.load_at(&m.src, &self.stages_at(Stage::Contract), &m.change);
         let dialect = self.db.dialect();
         let cast_type = |ty: &LogicalType| dialect.view_cast_type(ty);
-        let inputs = ruin_hcl::finish_inputs(&at_contract, feature, &cast_type)
+        let mut inputs = ruin_hcl::finish_inputs(&at_contract, feature, &cast_type)
+            .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nfinish: {e}\n{}", m.src)));
+        let namespace = current_state(self.db).ok().and_then(|s| s.namespace);
+        let fold = ruin_core::views::Fold::of(self.db.dialect().name());
+        let in_schema = match &namespace {
+            Some(ns) => ruin_core::views::InSchema::Named(ns, fold),
+            None => ruin_core::views::InSchema::Unknown,
+        };
+        ruin_hcl::finish_qualified_views(&at_contract, feature, &mut inputs, in_schema)
             .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nfinish: {e}\n{}", m.src)));
         let (out, _) = ruin_hcl::finish_feature(&m.src, feature, &inputs)
             .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nfinish: {e}\n{}", m.src)));

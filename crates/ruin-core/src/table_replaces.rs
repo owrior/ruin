@@ -225,7 +225,12 @@ pub fn resolve(current: &mut Schema, desired: &mut Schema, dialect: &dyn Dialect
         if let Some(ns) = current.namespace.clone() {
             let (from, to) = if r.stage >= Stage::Expand { (&r.old, &r.new) } else { (&r.new, &r.old) };
             for view in desired.views.values_mut().filter(|v| v.compat.is_none()) {
-                if let Some(sql) = crate::views::rename_table_in_view(&view.sql, from, to, Some(&ns)) {
+                if let Some(sql) = crate::views::rename_table_in_view(
+                    &view.sql,
+                    from,
+                    to,
+                    crate::views::InSchema::Named(&ns, crate::views::Fold::of(dialect.name())),
+                ) {
                     view.sql = sql;
                 }
             }
@@ -448,7 +453,7 @@ fn rename_table(schema: &mut Schema, old: &str, new: &str, follow: bool) {
 pub fn refuse_stranded_views(
     logical: &crate::logical::LogicalPlan,
     desired: &Schema,
-    namespace: Option<&str>,
+    namespace: crate::views::InSchema<'_>,
 ) -> Result<()> {
     let recreated: std::collections::BTreeSet<&str> = logical
         .ops()

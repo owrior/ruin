@@ -5966,6 +5966,13 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn finish_rewrites_qualified_views() {
+            let mut db = $db;
+            $crate::finish_rewrites_qualified_views(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn table_rename_is_checked() {
             let mut db = $db;
             $crate::table_rename_is_checked(&mut *db);

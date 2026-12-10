@@ -3462,6 +3462,36 @@ fn project_engines(cli: &Cli, config: &Config) -> Result<Vec<Option<Box<dyn ruin
     Ok(engines)
 }
 
+/// The schema every environment's database is in (SQLite `main`, the MySQL database its url
+/// names, Postgres's `current_schema()`, read by connecting), or `--url`'s: `None` where one
+/// can't be told (a url from the environment, a server not reachable) or they differ.
+fn project_namespace(cli: &Cli, config: &Config) -> Option<String> {
+    let urls: Vec<String> = match &cli.url {
+        Some(url) => vec![url.clone()],
+        None => config.env.values().map(|e| e.url.clone()).collect(),
+    };
+    let mut found: Option<String> = None;
+    for url in urls {
+        if url.starts_with("${") {
+            return None;
+        }
+        let ns = match registry::dialect_for_url(&url).ok()?.name() {
+            "sqlite" => "main".to_string(),
+            "mysql" => {
+                let rest = &url[url.find("://")? + 3..];
+                let path = &rest[rest.find('/')? + 1..];
+                path.split('?').next().filter(|d| !d.is_empty())?.to_string()
+            }
+            _ => registry::connect(&url).ok()?.query_scalar("SELECT current_schema()").ok()??,
+        };
+        match &found {
+            Some(f) if *f != ns => return None,
+            _ => found = Some(ns),
+        }
+    }
+    found
+}
+
 fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool) -> Result<()> {
     let config = cli.config()?;
     let table = FeatureTable::load(&config, check_db, None)?;
@@ -3520,6 +3550,15 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         None => ruin_hcl::finish_inputs(&at_contract, name, &|_| None),
     }
     .map_err(anyhow::Error::msg)?;
+    let mut inputs = inputs;
+    // Views qualifying a renamed table's old name with the databases' schema (`main.users`).
+    let namespace = project_namespace(cli, &config);
+    let in_schema = match (&namespace, one) {
+        (Some(ns), Some(d)) => ruin_core::views::InSchema::Named(ns, ruin_core::views::Fold::of(d.name())),
+        _ => ruin_core::views::InSchema::Unknown,
+    };
+    ruin_hcl::finish_qualified_views(&at_contract, name, &mut inputs, in_schema)
+        .map_err(anyhow::Error::msg)?;
     let recast = one.is_none() && !inputs.cast_views.is_empty();
     // Whether any environment may be on an engine that casts derived views (postgres).
     let casting = engines.iter().any(|e| e.as_ref().is_none_or(|e| e.name() == "postgres"));

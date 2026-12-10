@@ -498,9 +498,14 @@ Built in #66 (`ruin_core::table_replaces`). Where it settles details this doc le
   fails safe instead of losing the view. View references qualified with the managed schema
   (`public.users`, `<db>.users`; introspection reports which, `Schema::namespace`) are rewritten
   by the planner, keeping the qualifier, while loading rewrites unqualified ones; a table of the
-  same name in another schema or database is left alone. `feature finish` rewrites only
-  unqualified references in the files: a qualified one is left for the user (the next plan then
-  fails to replace the view, rather than lose it).
+  same name in another schema or database is left alone. `feature finish` rewrites the
+  qualified ones too, with the schema every environment's database is in (SQLite `main`, the
+  MySQL database its url names, Postgres's `current_schema()`, read by connecting; `--url`'s
+  when given), and refuses, naming the views, where it can't tell (an environment's url comes
+  from the environment, a server can't be reached, or the environments' schemas differ). The
+  qualifier is compared as the engine folds identifiers: Postgres lower-cases an unquoted one,
+  MySQL compares exactly (as with `lower_case_table_names = 0`; elsewhere a reference it misses is
+  refused by the check above), SQLite ignores case.
 - **Refused: a column feature's contract under the old table name.** An old-form view reading a
   column another feature retires, where that feature reaches contract while the rename is still
   at off, fails to load (`reads users.name, which does not exist`): the view is mapped to the new

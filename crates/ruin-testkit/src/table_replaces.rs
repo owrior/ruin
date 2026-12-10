@@ -867,3 +867,49 @@ pub fn table_rename_with_before_views(db: &mut dyn Database) {
     apply_stage_forced(db, &schema, FEATURE, Stage::Migrate, true).unwrap();
     assert_eq!(count(db, "SELECT count(*) FROM ids"), 1, "forced back to migrate");
 }
+
+/// `feature finish` rewrites a view naming the table with the databases' schema (`main.users`,
+/// `public.users`, `<db>.users`), so the files plan clean afterwards; not knowing the schema, it
+/// refuses, naming the view.
+pub fn finish_rewrites_qualified_views(db: &mut dyn Database) {
+    let ns = ruin_core::state::current_state(db).unwrap().namespace.expect("introspection names the schema");
+    let src = format!(
+        "{TABLE_RENAME}\nview \"qualified\" {{\n  sql = \"SELECT u.id, u.email FROM {ns}.users u\"\n}}\n"
+    );
+    apply_stage(db, &src, FEATURE, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    for stage in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &src, FEATURE, stage).unwrap();
+    }
+    let overrides = [(FEATURE.to_string(), "contract".to_string())].into_iter().collect();
+    let at_contract = ruin_hcl::parse_str_with(&src, &overrides).unwrap();
+    let base = ruin_hcl::finish_inputs(&at_contract, FEATURE, &|_| None).unwrap();
+
+    let mut unknown = base.clone();
+    let err = ruin_hcl::finish_qualified_views(
+        &at_contract,
+        FEATURE,
+        &mut unknown,
+        ruin_core::views::InSchema::Unknown,
+    )
+    .unwrap_err();
+    assert!(err.contains("view qualified"), "{err}");
+
+    let mut inputs = base;
+    let fold = ruin_core::views::Fold::of(db.dialect().name());
+    ruin_hcl::finish_qualified_views(
+        &at_contract,
+        FEATURE,
+        &mut inputs,
+        ruin_core::views::InSchema::Named(&ns, fold),
+    )
+    .unwrap();
+    let (out, _) = ruin_hcl::finish_feature(&src, FEATURE, &inputs).unwrap();
+    assert!(!out.contains(&format!("{ns}.users")), "{out}");
+    let finished = ruin_hcl::parse_str(&out).unwrap();
+    let current = ruin_core::state::current_state_for(db, &finished).unwrap();
+    let plan =
+        ruin_core::plan(&current, &finished, db.dialect(), &ruin_core::PlanOptions::default()).unwrap();
+    assert!(plan.is_empty(), "after finish:\n{}\n{out}", plan.logical.explain());
+    assert_eq!(count(db, "SELECT count(*) FROM qualified"), 1);
+}

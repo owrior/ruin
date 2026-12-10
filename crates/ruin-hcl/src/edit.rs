@@ -106,6 +106,50 @@ pub fn finish_inputs(
     Ok(inputs)
 }
 
+/// Adds to `inputs` the views that still read a table `feature` (a table-level `replaces`)
+/// renamed under its old name qualified with the managed schema (`main.users`, `public.users`):
+/// loading rewrote the unqualified names, but only the database knows which qualifier is its
+/// schema. `namespace`: that schema, where known (every environment agreeing on it). Where it
+/// isn't, a view qualifying the old name at all is refused, named, rather than left to break once
+/// nothing maps the name any more.
+pub fn finish_qualified_views(
+    at_contract: &Loaded,
+    feature: &str,
+    inputs: &mut FinishInputs,
+    namespace: ruin_core::views::InSchema<'_>,
+) -> std::result::Result<(), String> {
+    use ruin_core::views::{InSchema, reads_table, rename_table_in_view};
+    let schema = &at_contract.schema;
+    let mut unknown = Vec::new();
+    for r in schema.table_replaces.iter().filter(|r| r.feature == feature) {
+        for view in schema.views.values() {
+            let sql = inputs.view_sql.get(&view.name).cloned().unwrap_or_else(|| view.sql.clone());
+            if namespace == InSchema::Unknown {
+                if reads_table(&sql, &r.old, InSchema::Any) == Some(true) {
+                    unknown.push(view.name.clone());
+                }
+                continue;
+            }
+            if let Some(new) = rename_table_in_view(&sql, &r.old, &r.new, namespace)
+                && new != sql
+            {
+                inputs.view_sql.insert(view.name.clone(), new);
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "view {} names the table {feature} renamed with a schema qualifier, and ruin can't tell which schema the \
+         databases use (give --url, or a url for every environment, all of one schema), so it can't rewrite \
+         {} to the new name; write {} against the new name, then finish",
+        unknown.join(", view "),
+        if unknown.len() == 1 { "it" } else { "them" },
+        if unknown.len() == 1 { "it" } else { "them" },
+    ))
+}
+
 /// What [`finish_feature`] changed in one file.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FinishReport {

@@ -374,7 +374,11 @@ pub fn plan(
     );
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
-    crate::table_replaces::refuse_stranded_views(&logical, &desired_n, current.namespace.as_deref())?;
+    let namespace = match current.namespace.as_deref() {
+        Some(ns) => crate::views::InSchema::Named(ns, crate::views::Fold::of(dialect.name())),
+        None => crate::views::InSchema::Unknown,
+    };
+    crate::table_replaces::refuse_stranded_views(&logical, &desired_n, namespace)?;
     crate::ignore::check_plan(&logical, &current_n.unmanaged)?;
     // A sync trigger runs a lookup on writes to its own table only.
     for node in &logical.nodes {

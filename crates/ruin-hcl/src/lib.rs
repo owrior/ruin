@@ -45,7 +45,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 pub use data::data_to_hcl;
-pub use edit::{CastType, FinishInputs, FinishReport, finish_feature, finish_inputs};
+pub use edit::{CastType, FinishInputs, FinishReport, finish_feature, finish_inputs, finish_qualified_views};
 pub use features::{FeatureDecl, FeatureOverrides, FeatureValue, FeatureValues, parse_flag};
 use features::{Features, Presence, SyncMode};
 use hcl::eval::{Context, Evaluate};
@@ -3033,7 +3033,7 @@ impl Parser<'_> {
 /// renamed by `feature`. Whether it changed; an error where the view may read `from` but its SQL
 /// can't be parsed to rewrite (left as it is, it would break once the table's name changes).
 fn map_view(view: &mut View, from: &str, to: &str, feature: &str, hint: &str) -> Result<bool> {
-    match ruin_core::views::rename_table_in_view(&view.sql, from, to, None) {
+    match ruin_core::views::rename_table_in_view(&view.sql, from, to, ruin_core::views::InSchema::Unknown) {
         Some(sql) if sql != view.sql => {
             view.sql = sql;
             Ok(true)
