@@ -77,6 +77,10 @@ fn rename_table(schema: &mut Schema, old: &str, new: &str) {
             fk.ref_table = new.to_string();
         }
     }
+    // Triggers follow the table, keeping their names (see `lifecycle::adopt_sync_names`).
+    for sync in schema.syncs.values_mut().filter(|s| s.table == old) {
+        sync.table = new.to_string();
+    }
     for dep in schema.views.values_mut().flat_map(|v| v.depends_on.iter_mut()) {
         if dep == old {
             *dep = new.to_string();

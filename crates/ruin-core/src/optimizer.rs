@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::logical::{LogicalOp, LogicalPlan, Node};
-use crate::schema::{Schema, Table};
+use crate::schema::{Schema, SyncTrigger, Table};
 
 pub struct OptContext<'a> {
     pub current: &'a Schema,
@@ -580,8 +580,11 @@ impl OptimizerRule for RestoreTriggersAfterRebuild {
         for sync in ctx.desired.syncs.values() {
             let Some(link) = &sync.link else { continue };
             if rebuilt.contains(&link.to) && !rebuilt.contains(&sync.table) && !created.contains(&sync.name) {
-                if ctx.current.syncs.contains_key(&sync.name) {
-                    ops.push(LogicalOp::DropSync { sync: sync.clone() });
+                // Under the name it has in the database (see `lifecycle::adopt_sync_names`).
+                if let Some(have) = ctx.current.syncs.get(&sync.name) {
+                    ops.push(LogicalOp::DropSync {
+                        sync: SyncTrigger { name: have.name.clone(), ..sync.clone() },
+                    });
                 }
                 ops.push(LogicalOp::CreateSync { sync: sync.clone() });
             }

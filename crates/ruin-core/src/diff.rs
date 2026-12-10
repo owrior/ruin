@@ -45,8 +45,10 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
             Some(_) => {}
         }
     }
-    for sync in current.syncs.values() {
-        if !desired.syncs.contains_key(&sync.name) {
+    // Keyed by the desired name a trigger matched, which its own name may differ from (see
+    // `lifecycle::adopt_sync_names`).
+    for (key, sync) in &current.syncs {
+        if !desired.syncs.contains_key(key) {
             ops.push(LogicalOp::DropSync { sync: sync.clone() });
         }
     }

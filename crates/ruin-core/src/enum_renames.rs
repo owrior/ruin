@@ -305,16 +305,18 @@ pub fn applied_hints(current: &Schema, desired: &Schema, dialect: &dyn Dialect) 
 }
 
 /// The lifecycle feature of an enum value rename whose trigger a plan drops (at contract). Read
-/// back from the database, a trigger knows only its name and table; its name starts with
-/// `_ruin_sync_<table>_<column>_` (see `lifecycle::rewrite_sync_name`).
+/// back from the database, a trigger knows only its name and table; its name is
+/// `_ruin_sync_<table>_<column>_<hash>` (see `lifecycle::rewrite_sync_name`), `<table>` being the
+/// name it was made under.
 pub fn label_dropped_sync(op: &LogicalOp, desired: &Schema) -> Option<String> {
     let LogicalOp::DropSync { sync } = op else { return None };
     let table = desired.tables.get(&sync.table)?;
     table.columns.values().find_map(|col| {
         let LogicalType::Enum { name } = &col.ty else { return None };
         let feature = desired.enums.get(name)?.renamed_values.iter().find_map(|r| r.feature.clone())?;
-        let prefix = format!("_ruin_sync_{}_", crate::lifecycle::sync_stem(&table.name, &col.name));
-        sync.name.starts_with(&prefix).then_some(feature)
+        let names = std::iter::once(table.name.as_str()).chain(table.renamed_from.iter().map(String::as_str));
+        (sync.column == col.name || crate::lifecycle::sync_name_for_column(&sync.name, names, &col.name))
+            .then_some(feature)
     })
 }
 

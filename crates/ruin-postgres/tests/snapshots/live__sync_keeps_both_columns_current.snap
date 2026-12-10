@@ -14,7 +14,7 @@ expression: "$crate :: sync_keeps_both_columns_current(& mut * db)"
       ! may fail: users: fails if existing rows have duplicate (email_address)
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it builds an index on users (time grows with the table); first waits for transactions already using the table, then reads it twice
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#3 + create sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #1)  [email_rename]
+#3 + create sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #1)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
@@ -47,7 +47,7 @@ CREATE UNIQUE INDEX CONCURRENTLY "users_email_address_key" ON "users" ("email_ad
 ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE USING INDEX "users_email_address_key";
 
 -- #3
-CREATE OR REPLACE FUNCTION "_ruin_sync_users_email_address_ed7b8cfa"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_users_email_address_9b89d2d6"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
 BEGIN
   IF TG_OP = 'INSERT' THEN
     IF NEW."email_address" IS NOT NULL THEN NEW."email" := NEW."email_address"; ELSE
@@ -61,7 +61,7 @@ BEGIN
   RETURN NEW;
 END
 $ruin$;
-CREATE TRIGGER "_ruin_sync_users_email_address_ed7b8cfa" BEFORE INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_email_address_ed7b8cfa"();
+CREATE TRIGGER "_ruin_sync_users_email_address_9b89d2d6" BEFORE INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_email_address_9b89d2d6"();
 
 -- #4
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
@@ -77,7 +77,7 @@ UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "us
       lock: ACCESS SHARE on users: reads and writes continue while it scans users (time grows with the table)
 #1 - drop unique users_email_key on users  (after #0)  [email_rename]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#2 - drop sync trigger _ruin_sync_users_email_address_ed7b8cfa on users  (after #0)  [email_rename]
+#2 - drop sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #0)  [email_rename]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #3 ~ alter column users.email_address  (after #1, #2, #0)  [email_rename]
       set not null
@@ -107,8 +107,8 @@ SELECT count(*) FROM "users" WHERE "email_address" IS NULL;
 ALTER TABLE "users" DROP CONSTRAINT "users_email_key";
 
 -- #2
-DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_ed7b8cfa" ON "users";
-DROP FUNCTION IF EXISTS "_ruin_sync_users_email_address_ed7b8cfa"();
+DROP TRIGGER IF EXISTS "_ruin_sync_users_email_address_9b89d2d6" ON "users";
+DROP FUNCTION IF EXISTS "_ruin_sync_users_email_address_9b89d2d6"();
 
 -- #3
 ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_email_address__ruin_not_null";
