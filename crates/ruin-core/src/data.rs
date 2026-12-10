@@ -802,11 +802,24 @@ pub struct ReadKey {
     pub ty: LogicalType,
 }
 
-fn current_table<'a>(current: &'a Schema, want: &Table) -> Option<&'a Table> {
+fn current_table<'a>(current: &'a Schema, desired: &Schema, want: &Table) -> Option<&'a Table> {
     current
         .tables
         .get(&want.name)
         .or_else(|| want.renamed_from.iter().rev().find_map(|o| current.tables.get(o)))
+        // A table-level `replaces` renaming it this plan, either way (see `table_replaces`).
+        .or_else(|| {
+            desired.table_replaces.iter().find_map(|r| {
+                let other = if r.new == want.name {
+                    &r.old
+                } else if r.old == want.name {
+                    &r.new
+                } else {
+                    return None;
+                };
+                current.tables.get(other)
+            })
+        })
 }
 
 fn current_column(have: &Table, col: &Column) -> Option<String> {
@@ -822,7 +835,7 @@ pub fn reads(current: &Schema, desired: &Schema) -> Result<Vec<DataRead>> {
     let mut out = Vec::new();
     for set in desired.data.values() {
         let Some(want) = desired.tables.get(&set.table) else { continue };
-        let Some(have) = current_table(current, want) else { continue };
+        let Some(have) = current_table(current, desired, want) else { continue };
         let rows = desired_rows(desired, set).map_err(|p| Error::Schema(p.join("\n")))?;
         let mut names: Vec<String> = set.key.clone();
         for row in &set.rows {
@@ -873,7 +886,7 @@ fn read_ref(
         want.foreign_keys.iter().find(|fk| fk.columns == [column.to_string()] && fk.ref_table == parent)?;
     let pset = desired.data.get(&parent)?;
     let pwant = desired.tables.get(&parent)?;
-    let phave = current_table(current, pwant)?;
+    let phave = current_table(current, desired, pwant)?;
     let source_column = current_column(phave, pwant.columns.get(&fk.ref_columns[0])?)?;
     let key = pset
         .key

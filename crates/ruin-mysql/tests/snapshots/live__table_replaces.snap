@@ -15,13 +15,14 @@ Plan: 0 to add, 2 to change, 0 to destroy.
 -- #0
 CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_replace:users', '{"feature":"rename_users","old":"users","new":"accounts"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
 SET SESSION lock_wait_timeout = 10;
 CREATE TABLE `accounts` LIKE `users`;
 ALTER TABLE `accounts` COMMENT = 'ruin placeholder: rename_users';
 CREATE OR REPLACE ALGORITHM = MERGE SQL SECURITY DEFINER VIEW `_ruin_compat_users` AS SELECT `id`, `email`, `name`, `status` FROM `accounts`;
 RENAME TABLE `accounts` TO `_ruin_placeholder_accounts`, `users` TO `accounts`, `_ruin_compat_users` TO `users`;
 DROP TABLE IF EXISTS `_ruin_placeholder_accounts`;
-SET SESSION lock_wait_timeout = DEFAULT;
+SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
 DELETE FROM `_ruin_meta` WHERE `key` = 'table_replace:users';
 
 -- #1

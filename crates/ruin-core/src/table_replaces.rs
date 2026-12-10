@@ -183,6 +183,7 @@ pub struct Resolved {
 pub fn resolve(current: &mut Schema, desired: &mut Schema, dialect: &dyn Dialect) -> Result<Resolved> {
     let mut out = Resolved::default();
     let transactional = dialect.capabilities().transactional_ddl;
+    let follow = dialect.capabilities().grants_follow_objects;
     for r in desired.table_replaces.clone() {
         // Under either name, or switched off: nothing to rename.
         if !desired.tables.contains_key(&r.new) && !desired.tables.contains_key(&r.old) {
@@ -271,7 +272,7 @@ pub fn resolve(current: &mut Schema, desired: &mut Schema, dialect: &dyn Dialect
                         view: view.clone(),
                         resume: SwapResume::Placeholder,
                     });
-                    rename_table(current, &r.old, &r.new);
+                    rename_table(current, &r.old, &r.new, follow);
                     current.views.insert(r.old.clone(), view);
                 } else {
                     out.ops.push(finish(Some(compat_name(&r.old)), Some(r.new.clone())));
@@ -355,13 +356,14 @@ pub fn resolve(current: &mut Schema, desired: &mut Schema, dialect: &dyn Dialect
                             view: view.clone(),
                             resume: SwapResume::Start,
                         });
-                        rename_table(current, &r.old, &r.new);
+                        rename_table(current, &r.old, &r.new, follow);
                         current.views.insert(r.old.clone(), view);
                     }
                     // Straight to contract (an empty database, or forced): no view to make.
                     None => {
                         out.ops.push(LogicalOp::RenameTable { from: r.old.clone(), to: r.new.clone() });
-                        rename_table(current, &r.old, &r.new);
+                        // A plain rename: `roles::plan` puts privileges back on the name.
+                        rename_table(current, &r.old, &r.new, true);
                     }
                 }
             }
@@ -374,11 +376,11 @@ pub fn resolve(current: &mut Schema, desired: &mut Schema, dialect: &dyn Dialect
                         view,
                         views_first: !transactional,
                     });
-                    rename_table(current, &r.new, &r.old);
+                    rename_table(current, &r.new, &r.old, follow);
                 }
                 None => {
                     out.ops.push(LogicalOp::RenameTable { from: r.new.clone(), to: r.old.clone() });
-                    rename_table(current, &r.new, &r.old);
+                    rename_table(current, &r.new, &r.old, true);
                 }
             },
             _ => {}
@@ -418,8 +420,14 @@ fn columns_of(schema: &Schema, table: &str) -> Vec<String> {
     schema.tables.get(table).map(|t| t.columns.keys().cloned().collect()).unwrap_or_default()
 }
 
-fn rename_table(schema: &mut Schema, old: &str, new: &str) {
+fn rename_table(schema: &mut Schema, old: &str, new: &str, follow: bool) {
+    let grants = schema.grants.clone();
     crate::renames::rename_table(schema, old, new);
+    // Where privileges stay on a name (MySQL), the old name's now apply to the view (or, back,
+    // the table), and the new name keeps its own.
+    if !follow {
+        schema.grants = grants;
+    }
 }
 
 /// What writing through the compatibility view does differently from writing to the table, on
@@ -430,7 +438,7 @@ pub fn limits(dialect: &str, view: &View) -> Vec<String> {
     match dialect {
         "postgres" => vec![format!(
             "through {old}: TRUNCATE fails (\"is not a table\"), and so does COPY {old} FROM (use INSERT, or COPY \
-             {table}); the view runs as its owner, so row-level security on {table} would check the owner"
+             {table})"
         )],
         "mysql" => {
             vec![format!("through {old}: TRUNCATE fails (ERROR 1146); use DELETE, or TRUNCATE {table}")]

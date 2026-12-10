@@ -1278,7 +1278,31 @@ impl Parser<'_> {
                     r.feature, r.old, m.feature, m.from, m.from_column, m.to, m.to_column
                 )));
             }
-            if r.stage != Off || !self.schema.tables.contains_key(&r.new) {
+            if r.stage != Off {
+                // Views still written against the old name read the table under its new one
+                // (the old name kept as alias): the compatibility view goes at contract, and on
+                // MySQL a view names its table by name.
+                for view in self.schema.views.values_mut() {
+                    let reads_old = ruin_core::views::referenced_relations(&view.sql)
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&r.old));
+                    if reads_old
+                        && let Some(sql) = ruin_core::views::rename_table_in_view(&view.sql, &r.old, &r.new)
+                    {
+                        view.sql = sql;
+                        // `feature finish` writes the rewritten query into the file.
+                        self.bindings.push(Binding {
+                            feature: r.feature.clone(),
+                            element: Element::View { view: view.name.clone() },
+                        });
+                    }
+                    for dep in view.depends_on.iter_mut().filter(|d| d.eq_ignore_ascii_case(&r.old)) {
+                        *dep = r.new.clone();
+                    }
+                }
+                continue;
+            }
+            if !self.schema.tables.contains_key(&r.new) {
                 continue;
             }
             let (new, old) = (r.new.as_str(), r.old.as_str());
@@ -1301,6 +1325,18 @@ impl Parser<'_> {
                 set.table = old.to_string();
                 self.schema.data.insert(old.to_string(), set);
             }
+            // `ref(table.<new>, ...)` in any data block.
+            for set in self.schema.data.values_mut() {
+                for row in &mut set.rows {
+                    for lit in row.values_mut() {
+                        if let ruin_core::data::Literal::Ref { table, .. } = lit
+                            && table == new
+                        {
+                            *table = old.to_string();
+                        }
+                    }
+                }
+            }
             let rename = |t: &mut String| {
                 if t == new {
                     *t = old.to_string();
@@ -1316,6 +1352,11 @@ impl Parser<'_> {
             }
             for b in &mut self.backfills {
                 rename(&mut b.table);
+                // A column moving to or from the table (a split or merge ahead of the rename).
+                if let Some(link) = &mut b.across {
+                    rename(&mut link.from);
+                    rename(&mut link.to);
+                }
             }
             for c in &mut self.existing_columns {
                 rename(&mut c.table);

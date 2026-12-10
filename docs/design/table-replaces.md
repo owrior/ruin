@@ -477,6 +477,21 @@ Built in #66 (`ruin_core::table_replaces`). Where it settles details this doc le
 - **The enum check** (MySQL, SQLite) keeps the name it was made under after a rename (and a
   `renamed_from` one), so the table is not copied or rebuilt to rename it. Its name keeps
   showing the old table name.
+- **Views written against the old name** read the table under its new name (the old one as
+  alias) from expand on, so contract's drop of the compatibility view leaves them intact, and
+  MySQL's are rewritten at expand. They are bound to the feature, and `feature finish` writes
+  the rewritten query into the files.
+- **Postgres view owner.** The view is made the table's owner's (where ruin's role may), so a role
+  that owns the table, and so holds no grant to copy, keeps its access through the old name;
+  where it may not, that role is granted everything on the view.
+- **Back from contract** (`--allow-backward`), the view is created again with the table's
+  privileges: Postgres copies them as at expand; MySQL grants the view what roles
+  hold on the table (the old name's own privileges went at contract).
+- **A known limit:** a user view whose query changes with the rename (written against the new
+  name, read under the old one before expand) is replaced at expand and at a rollback. Where the
+  engine can't keep its output columns (Postgres reading it in the old schema, SQLite always) it
+  is dropped and created in the plan's transaction, so readers never see it missing, but
+  privileges on it that ruin doesn't manage are lost, as with `renamed_from` today.
 - **Plan warnings** are lines under the expand step; MySQL's note about unmanaged roles holding
   privileges on the old name only is a plan note.
 

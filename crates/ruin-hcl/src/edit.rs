@@ -83,19 +83,6 @@ pub fn finish_inputs(
             _ => {}
         }
     }
-    // Views still reading a table under the name a table-level `replaces` retires (old-form
-    // views) read it under the new name, the old one kept as alias.
-    for r in schema.table_replaces.iter().filter(|r| r.feature == feature) {
-        for view in schema.views.values() {
-            if ruin_core::views::referenced_relations(&view.sql)
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(&r.old))
-                && let Some(sql) = ruin_core::views::rename_table_in_view(&view.sql, &r.old, &r.new)
-            {
-                inputs.view_sql.insert(view.name.clone(), sql);
-            }
-        }
-    }
     inputs.moved_out = at_contract
         .moves
         .iter()

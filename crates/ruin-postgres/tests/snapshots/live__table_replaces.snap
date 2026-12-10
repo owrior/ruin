@@ -5,7 +5,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (table_replaces))"
 #0 - drop view user_emails
       lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
 #1 ~ rename table users -> accounts, compatibility view users -> accounts (written through)  (after #0)  [rename_users]
-      ! through users: TRUNCATE fails ("is not a table"), and so does COPY users FROM (use INSERT, or COPY accounts); the view runs as its owner, so row-level security on accounts would check the owner
+      ! through users: TRUNCATE fails ("is not a table"), and so does COPY users FROM (use INSERT, or COPY accounts)
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #2 + create view user_emails  (after #1, #0)
       SELECT accounts.id, accounts.email FROM accounts
@@ -24,8 +24,8 @@ DROP VIEW "user_emails";
 SELECT CASE WHEN relrowsecurity THEN 'rls' ELSE 'ok' END FROM pg_class WHERE oid = '"users"'::regclass;
 ALTER TABLE "users" RENAME TO "accounts";
 CREATE VIEW "users" AS SELECT "id", "email", "name", "status" FROM "accounts";
-DO $ruin$ DECLARE r record; BEGIN FOR r IN SELECT a.privilege_type AS p, a.is_grantable AS g, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END AS who, NULL::text AS col FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = '"accounts"'::regclass AND a.grantee <> c.relowner UNION ALL SELECT a.privilege_type, a.is_grantable, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END, quote_ident(t.attname::text) FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = '"accounts"'::regclass AND t.attnum > 0 AND NOT t.attisdropped AND EXISTS (SELECT 1 FROM pg_attribute v WHERE v.attrelid = '"users"'::regclass AND v.attname = t.attname AND NOT v.attisdropped) LOOP EXECUTE format('GRANT %s%s ON %s TO %s%s', r.p, coalesce(' (' || r.col || ')', ''), '"users"', r.who, CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; END $ruin$;
 COMMENT ON VIEW "users" IS 'ruin: compatibility view for accounts (feature rename_users)';
+DO $ruin$ DECLARE r record; o name; BEGIN FOR r IN SELECT a.privilege_type AS p, a.is_grantable AS g, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END AS who, NULL::text AS col FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = '"accounts"'::regclass AND a.grantee <> c.relowner UNION ALL SELECT a.privilege_type, a.is_grantable, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END, quote_ident(t.attname::text) FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = '"accounts"'::regclass AND t.attnum > 0 AND NOT t.attisdropped AND EXISTS (SELECT 1 FROM pg_attribute v WHERE v.attrelid = '"users"'::regclass AND v.attname = t.attname AND NOT v.attisdropped) LOOP EXECUTE format('GRANT %s%s ON %s TO %s%s', r.p, coalesce(' (' || r.col || ')', ''), '"users"', r.who, CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; SELECT pg_get_userbyid(relowner) INTO o FROM pg_class WHERE oid = '"accounts"'::regclass; IF o <> current_user THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', '"users"', o); EXCEPTION WHEN insufficient_privilege THEN EXECUTE format('GRANT ALL ON %s TO %I', '"users"', o); END; END IF; END $ruin$;
 
 -- #2
 CREATE VIEW "user_emails" AS SELECT accounts.id, accounts.email FROM accounts;

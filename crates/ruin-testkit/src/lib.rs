@@ -4414,7 +4414,7 @@ table "invoices" {
 "#;
 
 /// Plans `schema` with feature `overrides` the way `ruin plan` does (flags and stages published).
-fn plan_features(db: &mut dyn Database, schema: &str, overrides: &[(&str, &str)]) -> Plan {
+pub(crate) fn plan_features(db: &mut dyn Database, schema: &str, overrides: &[(&str, &str)]) -> Plan {
     let overrides = overrides.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
     let current = current_state_for(db, &loaded.schema).unwrap();
@@ -5853,6 +5853,41 @@ macro_rules! fixture_tests {
         fn table_rename_refusals() {
             let mut db = $db;
             $crate::table_rename_refusals(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_keeps_the_owner() {
+            let mut db = $db;
+            $crate::table_rename_keeps_the_owner(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_keeps_old_form_views() {
+            let mut db = $db;
+            $crate::table_rename_keeps_old_form_views(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn renamed_enum_checks_make_way() {
+            let mut db = $db;
+            $crate::renamed_enum_checks_make_way(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_after_a_move() {
+            let mut db = $db;
+            $crate::table_rename_after_a_move(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_keeps_data_refs() {
+            let mut db = $db;
+            $crate::table_rename_keeps_data_refs(&mut *db);
         }
 
         #[test]

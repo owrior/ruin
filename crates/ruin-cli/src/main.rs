@@ -1893,13 +1893,15 @@ fn main() -> Result<()> {
                 };
                 if covered {
                     println!(
-                        "\nThis plan deletes data. {}, so `ruin apply` applies it without --allow-destructive.",
+                        "\nThis plan {}. {}, so `ruin apply` applies it without --allow-destructive.",
+                        plan.destructive_verb(),
                         disposable.as_deref().unwrap_or_default()
                     );
                 } else {
                     println!(
-                        "\nThis plan deletes data. `ruin apply` will refuse it unless given \
-                         --allow-destructive (apply all){scoped} or --apply-non-destructive (skip those changes)."
+                        "\nThis plan {}. `ruin apply` will refuse it unless given \
+                         --allow-destructive (apply all){scoped} or --apply-non-destructive (skip those changes).",
+                        plan.destructive_verb()
                     );
                 }
             }
@@ -2518,9 +2520,10 @@ fn check_destructive(plan: &Plan, approved: Option<&[String]>, rerun: &str) -> R
                 )
             };
             bail!(
-                "refusing to apply: the plan deletes data:\n{}\n\n\
+                "refusing to apply: the plan {}:\n{}\n\n\
                  Re-run with --apply-non-destructive to apply everything else, \
                  or --allow-destructive to apply all of it.{scoped}",
+                plan.destructive_verb(),
                 list(&changes)
             )
         }
@@ -2537,11 +2540,12 @@ fn check_destructive(plan: &Plan, approved: Option<&[String]>, rerun: &str) -> R
             }
             bail!(
                 "refusing to apply: --allow-destructive={} approves only changes belonging to {}, but the \
-                 plan also deletes data that does not:\n{}\n\n\
+                 plan also has destructive changes that do not (it {}):\n{}\n\n\
                  Approve these too with --allow-destructive (everything), or take them out of the schema \
                  files and apply them separately.",
                 features.join(","),
                 features.join(", "),
+                plan.destructive_verb(),
                 list(&unapproved)
             )
         }
@@ -3567,8 +3571,14 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         let mut doc: toml_edit::DocumentMut = old.parse().with_context(|| config.display().to_string())?;
         if let Some(envs) = doc.get_mut("env").and_then(|e| e.as_table_like_mut()) {
             for (_, env) in envs.iter_mut() {
-                if let Some(features) = env.get_mut("features").and_then(|f| f.as_table_like_mut()) {
-                    features.remove(name);
+                let Some(env) = env.as_table_like_mut() else { continue };
+                let emptied = env
+                    .get_mut("features")
+                    .and_then(|f| f.as_table_like_mut())
+                    .is_some_and(|features| features.remove(name).is_some() && features.is_empty());
+                // Nothing left to set there: no empty `[env.X.features]` table behind.
+                if emptied {
+                    env.remove("features");
                 }
             }
         }

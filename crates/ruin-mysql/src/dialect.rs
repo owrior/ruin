@@ -1003,6 +1003,13 @@ impl Dialect for MysqlDialect {
             LogicalOp::FinishSwap { started, drop_view, drop_table } => {
                 Ok(self.finish_swap(started, drop_view.as_deref(), drop_table.as_deref()))
             }
+            // Contract: the old name's readers hold metadata locks; wait for them only so long.
+            LogicalOp::DropView { view } if view.compat.is_some() => Ok(vec![
+                Statement::from("SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout".to_string()),
+                Statement::from(format!("SET SESSION lock_wait_timeout = {SWAP_LOCK_WAIT_SECONDS}")),
+                Statement::from(self.drop_view(view)).locks(self.locks(op)),
+                Statement::from("SET SESSION lock_wait_timeout = @ruin_lock_wait_timeout".to_string()),
+            ]),
             // One statement: dropping a primary key alone copies the table, while dropping it and
             // adding another together rebuilds it in place, letting writes through.
             LogicalOp::SetPrimaryKey { table, from: Some(_), to: Some(pk), .. } => Ok(vec![
@@ -1122,13 +1129,18 @@ impl MysqlDialect {
                 self.quote_literal(&ruin_core::table_replaces::meta_key(&started.old)),
                 self.quote_literal(&json)
             )),
+            Statement::from("SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout".to_string()),
             Statement::from(format!("SET SESSION lock_wait_timeout = {SWAP_LOCK_WAIT_SECONDS}")),
         ]
     }
 
     fn forget_swap(&self, old: &str) -> Vec<Statement> {
         vec![
-            Statement::from("SET SESSION lock_wait_timeout = DEFAULT".to_string()),
+            // Back to what the session had (the default where an earlier apply set nothing).
+            Statement::from(
+                "SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout)"
+                    .to_string(),
+            ),
             Statement::from(format!(
                 "DELETE FROM `_ruin_meta` WHERE `key` = {}",
                 self.quote_literal(&ruin_core::table_replaces::meta_key(old))
@@ -1137,7 +1149,7 @@ impl MysqlDialect {
     }
 
     /// A check that `table` has no rows: a placeholder ruin made, never a table with data.
-    fn check_empty(&self, table: &str) -> Statement {
+    fn check_empty(&self, table: &str, old: &str) -> Statement {
         Statement {
             sql: format!(
                 "SELECT CASE WHEN EXISTS (SELECT 1 FROM {}) THEN 'rows' ELSE 'empty' END",
@@ -1149,7 +1161,7 @@ impl MysqlDialect {
                 message: format!(
                     "table {table} has rows, so it is not the empty placeholder an interrupted rename left; \
                      inspect it, and delete the progress record ({}) by hand",
-                    ruin_core::table_replaces::meta_key(table)
+                    ruin_core::table_replaces::meta_key(old)
                 ),
             },
             locks: Vec::new(),
@@ -1176,7 +1188,7 @@ impl MysqlDialect {
         let rename = LogicalOp::RenameTable { from: from.to_string(), to: to.to_string() };
         let mut out = Vec::new();
         if resume == SwapResume::Placeholder {
-            out.push(self.check_empty(to));
+            out.push(self.check_empty(to, from));
         }
         out.extend(self.record_swap(&started));
         if resume == SwapResume::Start {
@@ -1238,7 +1250,7 @@ impl MysqlDialect {
             // The placeholder under the new name (not swapped in) is checked empty first; once
             // swapped out it has a reserved name nothing else uses.
             if !t.starts_with("_ruin_") {
-                out.push(self.check_empty(t));
+                out.push(self.check_empty(t, &started.old));
             }
             out.push(Statement::from(format!("DROP TABLE IF EXISTS {}", self.quote_ident(t))));
         }

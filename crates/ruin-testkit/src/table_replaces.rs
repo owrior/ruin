@@ -344,15 +344,110 @@ pub fn table_rename_keeps_privileges(db: &mut dyn Database) {
         assert!(plan.notes.iter().any(|n| n.contains(&hand)), "{:?}", plan.notes);
     }
     assert!(!plan.logical.ops().any(|op| matches!(op, LogicalOp::RevokePrivileges { .. })));
-    // A rollback and expand again keep them.
-    apply_stage(db, &schema, FEATURE, Stage::Off).unwrap();
+    // A rollback and expand again keep them, without granting again what is held.
+    let (plan, _) = apply_stage(db, &schema, FEATURE, Stage::Off).unwrap();
+    assert!(
+        !plan.logical.ops().any(|op| matches!(op, LogicalOp::GrantPrivileges { .. })),
+        "{}",
+        plan.logical.explain()
+    );
     assert!(can(db, &hand, "users", "SELECT"));
     apply_stage(db, &schema, FEATURE, Stage::Expand).unwrap();
     assert!(can(db, &hand, "users", "SELECT"));
     apply_stage(db, &schema, FEATURE, Stage::Migrate).unwrap();
     apply_stage(db, &schema, FEATURE, Stage::Contract).unwrap();
     assert!(can(db, &reader, "accounts", "SELECT"));
+    // Forced back from contract: the view comes back with the table's privileges.
+    let (plan, _) = apply_stage_forced(db, &schema, FEATURE, Stage::Migrate, true).unwrap();
+    assert!(can(db, &reader, "users", "SELECT"), "after going back:\n{}", plan.logical.explain());
+    assert!(can(db, &reader, "users", "INSERT"));
     crate::drop_roles(db, &[&reader, &hand]);
+}
+
+/// On Postgres the view's owner is the table's, so a table owned by the app's role stays usable
+/// through the old name by that role (its rights come with ownership, not a grant to copy).
+pub fn table_rename_keeps_the_owner(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let owner = format!(
+        "ruin_rn_owner_{}_{}",
+        std::process::id(),
+        crate::NEXT_ROLE_SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    crate::drop_roles(db, &[&owner]);
+    apply_stage(db, TABLE_RENAME, FEATURE, Stage::Off).unwrap();
+    db.execute_script(&format!(
+        "CREATE ROLE \"{owner}\"; ALTER TABLE users OWNER TO \"{owner}\"; ALTER TABLE posts OWNER TO \"{owner}\""
+    ))
+    .unwrap();
+    apply_stage(db, TABLE_RENAME, FEATURE, Stage::Expand).unwrap();
+    db.execute_script(&format!(
+        "SET ROLE \"{owner}\"; INSERT INTO users (id, email) VALUES (1, 'a'); UPDATE users SET email = 'b'; RESET ROLE"
+    ))
+    .unwrap_or_else(|e| {
+        let _ = db.execute_script("RESET ROLE");
+        panic!("the owner writes through the view: {e}")
+    });
+    assert_eq!(value(db, "SELECT email FROM accounts WHERE id = 1").as_deref(), Some("b"));
+    // Back to off and forward again (the view made again) and on to contract.
+    for stage in [Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, TABLE_RENAME, FEATURE, stage).unwrap();
+    }
+    db.execute_script("ALTER TABLE accounts OWNER TO CURRENT_USER; ALTER TABLE posts OWNER TO CURRENT_USER")
+        .unwrap();
+    crate::drop_roles(db, &[&owner]);
+}
+
+/// Views written against the old name keep working at every stage: from expand they read the
+/// table under its new name (the old one as alias), so contract's drop of the compatibility view
+/// leaves them intact.
+pub fn table_rename_keeps_old_form_views(db: &mut dyn Database) {
+    let schema = format!(
+        "{TABLE_RENAME}\nview \"old_form\" {{\n  sql = \"SELECT u.id, v.email FROM users u JOIN users AS v ON v.id = u.id\"\n}}\n"
+    );
+    apply_stage(db, &schema, FEATURE, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    for stage in [Stage::Expand, Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        let (plan, _) = apply_stage(db, &schema, FEATURE, stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        assert_eq!(count(db, "SELECT count(*) FROM old_form"), 1, "{stage}:\n{}", plan.logical.explain());
+    }
+}
+
+/// A generated enum check keeps its name across a rename, but gives way when a new table under
+/// the old name wants it (check names are database-wide on MySQL).
+pub fn renamed_enum_checks_make_way(db: &mut dyn Database) {
+    let users = |name: &str, extra: &str| {
+        format!(
+            "table \"{name}\" {{\n{extra}  column \"id\" {{ type = int }}\n  column \"status\" {{ type = enum.st }}\n  primary_key {{ columns = [column.id] }}\n}}\n"
+        )
+    };
+    let e = "enum \"st\" {\n  values = [\"a\", \"b\"]\n}\n";
+    let apply = |db: &mut dyn Database, src: &str| {
+        let schema = ruin_hcl::parse_str(src).unwrap();
+        crate::apply_converged(db, &schema, &ruin_core::PlanOptions::default());
+    };
+    apply(db, &format!("{e}{}", users("users", "")));
+    db.execute_script("INSERT INTO users (id, status) VALUES (1, 'a')").unwrap();
+    apply(db, &format!("{e}{}", users("accounts", "  renamed_from = \"users\"\n")));
+    apply(db, &format!("{e}{}{}", users("accounts", ""), users("users", "")));
+    db.execute_script("INSERT INTO users (id, status) VALUES (1, 'b')").unwrap();
+    assert!(
+        db.execute_script("INSERT INTO accounts (id, status) VALUES (2, 'z')").is_err(),
+        "still enforced"
+    );
+    assert!(db.execute_script("INSERT INTO users (id, status) VALUES (2, 'z')").is_err(), "enforced");
+
+    // The same through a table-level `replaces`, finished, then the old name reused.
+    let src = format!(
+        "feature \"r\" {{ lifecycle = true }}\n{e}{}",
+        users("people", "  replaces {\n    table   = table.users\n    feature = r\n  }\n")
+    );
+    for stage in [Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &src, "r", stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+    }
+    apply(db, &format!("{e}{}{}{}", users("people", ""), users("accounts", ""), users("users", "")));
+    assert!(db.execute_script("INSERT INTO people (id, status) VALUES (9, 'z')").is_err(), "enforced");
 }
 
 /// A column `replaces` in the same feature as the rename: the triggers keeping the columns in
@@ -410,4 +505,110 @@ pub fn table_rename_refusals(db: &mut dyn Database) {
     let err = apply_stage(db, TABLE_RENAME, FEATURE, Stage::Expand).unwrap_err().to_string();
     assert!(err.contains("row-level security"), "{err}");
     assert!(db.query_scalar("SELECT count(*) FROM users").is_ok(), "nothing changed");
+}
+
+/// A column moved out of a table (a split) before the table is renamed (the rename requires the
+/// move's contract): while the rename is at off the move works on the table's old name.
+pub fn table_rename_after_a_move(db: &mut dyn Database) {
+    let schema = r#"
+feature "move_bio" { lifecycle = true }
+feature "rename_users" {
+  lifecycle = true
+  requires  = [feature.move_bio.contract]
+}
+
+table "accounts" {
+  replaces {
+    table   = table.users
+    feature = rename_users
+  }
+  column "id" { type = bigint }
+  column "email" { type = varchar(100) }
+  primary_key { columns = [column.id] }
+}
+
+table "profiles" {
+  from { feature = move_bio }
+  column "id" { type = bigint }
+  column "bio" {
+    type = varchar(100)
+    replaces {
+      column  = table.accounts.column.bio
+      feature = move_bio
+      sync    = "forward"
+    }
+  }
+  primary_key { columns = [column.id] }
+  foreign_key "profiles_id_fkey" {
+    columns    = [column.id]
+    references = [table.accounts.column.id]
+    on_delete  = cascade
+  }
+}
+"#;
+    apply_stage(db, schema, "move_bio", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (1, 'a', 'hello')").unwrap();
+    for stage in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, schema, "move_bio", stage).unwrap_or_else(|e| panic!("move_bio {stage}: {e}"));
+    }
+    assert_eq!(value(db, "SELECT bio FROM profiles WHERE id = 1").as_deref(), Some("hello"));
+    let at = |db: &mut dyn Database, stage: Stage| {
+        let overrides = [("move_bio", "contract"), ("rename_users", stage.as_str())];
+        crate::plan_features(db, schema, &overrides)
+    };
+    for stage in [Stage::Expand, Stage::Migrate] {
+        let plan = at(db, stage);
+        ruin_core::state::apply(db, &plan).unwrap_or_else(|e| panic!("rename_users {stage}: {e}"));
+    }
+    db.execute_script("INSERT INTO users (id, email) VALUES (2, 'b')").unwrap();
+    assert_eq!(count(db, "SELECT count(*) FROM accounts"), 2);
+}
+
+/// A data block's `ref()` naming the renamed table follows it to the old name before expand.
+pub fn table_rename_keeps_data_refs(db: &mut dyn Database) {
+    let schema = r#"
+feature "rename_levels" { lifecycle = true }
+
+table "tiers" {
+  replaces {
+    table   = table.levels
+    feature = rename_levels
+  }
+  column "id" { type = int }
+  column "code" { type = varchar(20) }
+  primary_key { columns = [column.id] }
+  unique "tiers_code_key" { columns = [column.code] }
+}
+
+table "subs" {
+  column "id" { type = int }
+  column "tier_id" { type = int }
+  primary_key { columns = [column.id] }
+  foreign_key "subs_tier_fk" {
+    columns    = [column.tier_id]
+    references = [table.tiers.column.id]
+  }
+}
+
+data "tiers" {
+  table = table.tiers
+  key   = [column.code]
+  rows  = [
+    { id = 1, code = "free" },
+    { id = 2, code = "pro" },
+  ]
+}
+
+data "subs" {
+  table = table.subs
+  key   = [column.id]
+  rows  = [
+    { id = 10, tier_id = ref(table.tiers, "pro") },
+  ]
+}
+"#;
+    for stage in [Stage::Off, Stage::Expand, Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, schema, "rename_levels", stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        assert_eq!(value(db, "SELECT tier_id FROM subs WHERE id = 10").as_deref(), Some("2"), "{stage}");
+    }
 }

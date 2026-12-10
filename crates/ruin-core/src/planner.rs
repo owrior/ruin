@@ -923,7 +923,16 @@ fn add_enum_checks(schema: &mut Schema, current: &Schema, dialect: &dyn Dialect)
     let enums = schema.enums.clone();
     let replaced: Vec<(String, String)> =
         schema.table_replaces.iter().map(|r| (r.new.clone(), r.old.clone())).collect();
-    for table in schema.tables.values_mut() {
+    struct Wanted {
+        table: String,
+        column: String,
+        /// The name it has in the database, under this table name or an earlier one.
+        kept: Option<String>,
+        generated: String,
+        values: Vec<String>,
+    }
+    let mut wanted: Vec<Wanted> = Vec::new();
+    for table in schema.tables.values() {
         // A renamed table keeps the check it has under an earlier name: renaming it would drop and
         // add it again (on MySQL, copying the table), for nothing.
         let mut earlier: Vec<&str> = table.renamed_from.iter().map(String::as_str).collect();
@@ -932,14 +941,40 @@ fn add_enum_checks(schema: &mut Schema, current: &Schema, dialect: &dyn Dialect)
             let crate::types::LogicalType::Enum { name } = &col.ty else { continue };
             let Some(e) = enums.get(name) else { continue };
             // The check it has under this name or an earlier one (before the plan's renames).
-            let check_name = std::iter::once(table.name.as_str())
+            let kept = std::iter::once(table.name.as_str())
                 .chain(earlier.iter().copied())
                 .find_map(|t| current.tables.get(t).and_then(|have| existing_enum_check(have, &col.name)))
                 // Never one the files declare themselves.
-                .filter(|n| !table.checks.contains_key(n))
-                .unwrap_or_else(|| enum_check_name(&table.name, &col.name));
-            let expr = enum_check_expr(dialect, &col.name, &e.values);
-            table.checks.insert(check_name.clone(), crate::schema::Check { name: check_name, expr });
+                .filter(|n| !table.checks.contains_key(n));
+            let generated = enum_check_name(&table.name, &col.name);
+            wanted.push(Wanted {
+                table: table.name.clone(),
+                column: col.name.clone(),
+                kept,
+                generated,
+                values: e.values.clone(),
+            });
+        }
+    }
+    // Check names are database-wide on MySQL: a name kept from an earlier table name that another
+    // check wants (a new table under that old name, say) gives way to the generated one.
+    let mut uses: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for w in &wanted {
+        *uses.entry(w.kept.clone().unwrap_or_else(|| w.generated.clone())).or_default() += 1;
+    }
+    let generated_names: std::collections::BTreeSet<&String> = wanted.iter().map(|w| &w.generated).collect();
+    for Wanted { table, column, kept, generated, values } in &wanted {
+        let name = match kept {
+            Some(k) if k == generated => k.clone(),
+            Some(k) if uses.get(k).copied().unwrap_or(0) > 1 || generated_names.contains(k) => {
+                generated.clone()
+            }
+            Some(k) => k.clone(),
+            None => generated.clone(),
+        };
+        let expr = enum_check_expr(dialect, column, values);
+        if let Some(t) = schema.tables.get_mut(table) {
+            t.checks.insert(name.clone(), crate::schema::Check { name, expr });
         }
     }
 }
@@ -965,7 +1000,9 @@ pub fn is_enum_check(table: &str, check: &crate::schema::Check, column: &str) ->
         h.len() == 8 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     });
     let reads: Vec<String> = crate::views::referenced_columns(&check.expr).into_iter().collect();
-    hashed && reads.len() == 1 && reads[0].eq_ignore_ascii_case(column)
+    let listed = crate::state::enum_values(&check.expr, false).is_some()
+        || crate::state::enum_values(&check.expr, true).is_some();
+    hashed && listed && reads.len() == 1 && reads[0].eq_ignore_ascii_case(column)
 }
 
 /// The check enforcing an enum column where there are no enum types.
@@ -1210,6 +1247,19 @@ impl Plan {
 
     pub fn is_destructive(&self) -> bool {
         self.hazards().iter().any(Hazard::is_destructive)
+    }
+
+    /// What the plan's destructive changes do, for messages: `deletes data`, `breaks readers of
+    /// names it drops` (only compatibility views dropped), or both.
+    pub fn destructive_verb(&self) -> &'static str {
+        let hazards = self.hazards();
+        let loses = hazards.iter().any(|h| matches!(h, Hazard::DataLoss(_)));
+        let breaks = hazards.iter().any(|h| matches!(h, Hazard::BreaksReaders(_)));
+        match (loses, breaks) {
+            (false, true) => "breaks readers of names it drops",
+            (true, true) => "deletes data and breaks readers of names it drops",
+            _ => "deletes data",
+        }
     }
 
     /// Every change that deletes data, each with the lifecycle features it belongs to: a dropped
