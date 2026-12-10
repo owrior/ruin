@@ -1351,8 +1351,11 @@ pub fn rename_column_in_expr(expr: &str, old: &str, new: &str) -> Option<String>
 /// can't be parsed.
 pub fn rename_table_in_view(sql: &str, from: &str, to: &str) -> Option<String> {
     let mut statements = parse_view(sql)?;
-    let mut renamer = TableRefs { name: from, to: Some(to), ctes: Vec::new(), found: 0 };
+    let mut renamer = TableRefs::new(from, Some(to));
     let _ = VisitMut::visit(&mut statements, &mut renamer);
+    if renamer.unknown > 0 {
+        return None;
+    }
     Some(if renamer.found > 0 {
         statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
     } else {
@@ -1364,9 +1367,9 @@ pub fn rename_table_in_view(sql: &str, from: &str, to: &str) -> Option<String> {
 /// only as spelled). `None` if it can't be parsed.
 pub fn reads_table(sql: &str, name: &str) -> Option<bool> {
     let mut statements = parse_view(sql)?;
-    let mut refs = TableRefs { name, to: None, ctes: Vec::new(), found: 0 };
+    let mut refs = TableRefs::new(name, None);
     let _ = VisitMut::visit(&mut statements, &mut refs);
-    Some(refs.found > 0)
+    Some(refs.found + refs.unknown > 0)
 }
 
 /// A view's SQL, parsed by the first dialect that takes it (MySQL's last: its syntax is the most
@@ -1378,32 +1381,55 @@ fn parse_view(sql: &str) -> Option<Vec<sqlparser::ast::Statement>> {
 }
 
 /// References to table `name` in a query, renamed to `to` when given (keeping `name` as alias).
-/// A CTE of that name shadows it within its query.
+/// A CTE of that name shadows it in the query's body and the CTEs after it (in its own body
+/// too, for `WITH RECURSIVE`). A reference qualified with a schema (`public.users`, `db.users`)
+/// counts, the qualifier kept (ruin manages one schema); one qualified further can't be told
+/// apart and is counted as `unknown`.
 struct TableRefs<'a> {
     name: &'a str,
     to: Option<&'a str>,
-    /// The CTE names of each enclosing query.
+    /// The CTE names in scope, per enclosing query.
     ctes: Vec<Vec<String>>,
+    /// Each enclosing query's `WITH`, taken out while its body is visited (its CTEs are visited
+    /// first, each with its own scope).
+    withs: Vec<Option<sqlparser::ast::With>>,
     found: usize,
+    unknown: usize,
+}
+
+impl<'a> TableRefs<'a> {
+    fn new(name: &'a str, to: Option<&'a str>) -> Self {
+        TableRefs { name, to, ctes: Vec::new(), withs: Vec::new(), found: 0, unknown: 0 }
+    }
 }
 
 impl VisitorMut for TableRefs<'_> {
     type Break = ();
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        let names =
-            query.with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.clone()).collect();
+        let Some(mut with) = query.with.take() else {
+            self.ctes.push(Vec::new());
+            self.withs.push(None);
+            return ControlFlow::Continue(());
+        };
+        let names: Vec<String> = with.cte_tables.iter().map(|c| c.alias.name.value.clone()).collect();
+        for i in 0..with.cte_tables.len() {
+            let visible = if with.recursive { names.clone() } else { names[..i].to_vec() };
+            self.ctes.push(visible);
+            let _ = with.cte_tables[i].query.as_mut().visit(self);
+            self.ctes.pop();
+        }
         self.ctes.push(names);
+        self.withs.push(Some(with));
         ControlFlow::Continue(())
     }
-    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.ctes.pop();
+        query.with = self.withs.pop().flatten();
         ControlFlow::Continue(())
     }
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
         let TableFactor::Table { name, alias, .. } = factor else { return ControlFlow::Continue(()) };
-        if name.0.len() != 1 {
-            return ControlFlow::Continue(());
-        }
+        let parts = name.0.len();
         let Some(sqlparser::ast::ObjectNamePart::Identifier(ident)) = name.0.last_mut() else {
             return ControlFlow::Continue(());
         };
@@ -1411,8 +1437,12 @@ impl VisitorMut for TableRefs<'_> {
             Some(_) => ident.value == self.name,
             None => ident.value.eq_ignore_ascii_case(self.name),
         };
-        let shadowed = self.ctes.iter().flatten().any(|c| c.eq_ignore_ascii_case(&ident.value));
+        let shadowed = parts == 1 && self.ctes.iter().flatten().any(|c| c.eq_ignore_ascii_case(&ident.value));
         if !matches || shadowed {
+            return ControlFlow::Continue(());
+        }
+        if parts > 2 {
+            self.unknown += 1;
             return ControlFlow::Continue(());
         }
         self.found += 1;
@@ -1420,7 +1450,11 @@ impl VisitorMut for TableRefs<'_> {
             if alias.is_none() {
                 *alias = Some(sqlparser::ast::TableAlias {
                     explicit: true,
-                    name: ident.clone(),
+                    name: Ident {
+                        value: ident.value.clone(),
+                        quote_style: ident.quote_style,
+                        ..Ident::new("")
+                    },
                     columns: Vec::new(),
                     at: None,
                 });
@@ -1493,6 +1527,18 @@ mod tests {
         assert!(forced.contains("accounts AS users"), "{forced}");
         assert_eq!(reads_table(&forced, "users"), Some(false));
         assert_eq!(reads_table("SELECT 1 FROM users", "users"), Some(true));
+        // A non-recursive CTE's own body reads the real table; the main query reads the CTE.
+        let own = "WITH accounts AS (SELECT id FROM accounts WHERE id > 1) SELECT accounts.id FROM accounts";
+        assert_eq!(
+            r(own),
+            "WITH accounts AS (SELECT id FROM users AS accounts WHERE id > 1) SELECT accounts.id FROM accounts"
+        );
+        let recursive = "WITH RECURSIVE accounts AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM accounts WHERE id < 3) SELECT id FROM accounts";
+        assert_eq!(r(recursive), recursive);
+        // Qualified with a schema: renamed, the qualifier kept; qualified further: can't tell.
+        assert_eq!(r("SELECT a.id FROM public.accounts a"), "SELECT a.id FROM public.users a");
+        assert_eq!(rename_table_in_view("SELECT 1 FROM c.s.accounts", "accounts", "users"), None);
+        assert_eq!(reads_table("SELECT 1 FROM db.users", "users"), Some(true));
     }
 
     #[test]

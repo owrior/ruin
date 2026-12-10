@@ -3041,7 +3041,8 @@ fn map_view(view: &mut View, from: &str, to: &str, feature: &str, hint: &str) ->
         Some(_) => Ok(false),
         None if ruin_core::views::names_word(&view.sql, from) => Err(invalid(format!(
             "view {}: may read table {from}, which feature {feature} renames to {to}, but ruin can't parse its \
-             SQL to rewrite it, and it would break when the name changes: {hint}",
+             SQL to rewrite it, and it would break when the name changes: {hint} (unparseable SQL is matched by \
+             word, so a column alias or string spelled like the table counts too)",
             view.name
         ))),
         None => Ok(false),

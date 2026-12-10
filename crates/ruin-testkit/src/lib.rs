@@ -5931,6 +5931,27 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn stranded_views_are_refused() {
+            let mut db = $db;
+            $crate::stranded_views_are_refused(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_rewrites_qualified_names() {
+            let mut db = $db;
+            $crate::table_rename_rewrites_qualified_names(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_self_named_ctes() {
+            let mut db = $db;
+            $crate::table_rename_self_named_ctes(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn table_rename_is_checked() {
             let mut db = $db;
             $crate::table_rename_is_checked(&mut *db);

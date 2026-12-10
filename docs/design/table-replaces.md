@@ -492,6 +492,17 @@ Built in #66 (`ruin_core::table_replaces`). Where it settles details this doc le
 - **Back from contract** (`--allow-backward`), the view is created again with the table's
   privileges: Postgres copies them as at expand; MySQL grants the view what roles
   hold on the table (the old name's own privileges went at contract).
+- **A stranded view is refused at planning.** A plan that takes a name away (contract's drop of
+  the view, a rollback renaming the table back) refuses while any view it leaves or creates still
+  reads that name, by parsed reference or, for SQL ruin can't parse, by word: a missed rewrite
+  fails safe instead of losing the view. View references qualified with a schema
+  (`public.users`, `<db>.users`) are rewritten keeping the qualifier; one qualified further is
+  refused at loading.
+- **Refused: a column feature's contract under the old table name.** An old-form view reading a
+  column another feature retires, where that feature reaches contract while the rename is still
+  at off, fails to load (`reads users.name, which does not exist`): the view is mapped to the new
+  name only from the rename's expand. Order the features with `requires` (the column's after the
+  rename's contract), or write the view against the new name.
 - **A known limit:** a user view whose query changes with the rename (written against the new
   name, read under the old one before expand) is replaced at expand and at a rollback. Where the
   engine can't keep its output columns (Postgres reading it in the old schema, SQLite always) it

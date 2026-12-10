@@ -730,3 +730,83 @@ pub fn table_rename_rewrites_mysql_syntax(db: &mut dyn Database) {
         assert_eq!(count(db, "SELECT count(*) FROM straight"), 1, "{stage}");
     }
 }
+
+/// The plan refuses to take a name away while a view still reads it, whatever left the view
+/// that way (here the files' rewrite is bypassed: the view is put back in its old form after
+/// loading).
+pub fn stranded_views_are_refused(db: &mut dyn Database) {
+    for stage in [Stage::Off, Stage::Expand, Stage::Migrate] {
+        apply_stage(db, TABLE_RENAME, FEATURE, stage).unwrap();
+    }
+    let overrides = [(FEATURE.to_string(), "contract".to_string())].into_iter().collect();
+    let mut loaded = ruin_hcl::parse_str_with(TABLE_RENAME, &overrides).unwrap();
+    loaded
+        .schema
+        .views
+        .insert("stranded".into(), ruin_core::View::new("stranded", "SELECT u.id FROM users u", Vec::new()));
+    let current = ruin_core::state::current_state_for(db, &loaded.schema).unwrap();
+    let options = ruin_core::PlanOptions {
+        bindings: loaded.bindings.clone(),
+        feature_stages: loaded.stages.clone(),
+        recorded_stages: ruin_core::state::read_feature_stages(db).unwrap(),
+        ..ruin_core::PlanOptions::default()
+    };
+    let err = ruin_core::plan(&current, &loaded.schema, db.dialect(), &options).unwrap_err().to_string();
+    assert!(err.contains("view stranded: still reads users"), "{err}");
+    // The same for a rollback renaming the table back while a view reads the new name.
+    let overrides = [(FEATURE.to_string(), "off".to_string())].into_iter().collect();
+    let mut loaded = ruin_hcl::parse_str_with(TABLE_RENAME, &overrides).unwrap();
+    loaded.schema.views.insert(
+        "stranded".into(),
+        ruin_core::View::new("stranded", "SELECT a.id FROM accounts a", Vec::new()),
+    );
+    let current = ruin_core::state::current_state_for(db, &loaded.schema).unwrap();
+    let options = ruin_core::PlanOptions {
+        bindings: loaded.bindings.clone(),
+        feature_stages: loaded.stages.clone(),
+        recorded_stages: ruin_core::state::read_feature_stages(db).unwrap(),
+        ..ruin_core::PlanOptions::default()
+    };
+    let err = ruin_core::plan(&current, &loaded.schema, db.dialect(), &options).unwrap_err().to_string();
+    assert!(err.contains("view stranded: still reads accounts"), "{err}");
+}
+
+/// Old-form views naming the table with its schema (`public.users`, `<db>.users`, `main.users`)
+/// are rewritten too.
+pub fn table_rename_rewrites_qualified_names(db: &mut dyn Database) {
+    let schema_name = match db.dialect().name() {
+        "postgres" => value(db, "SELECT current_schema()").unwrap(),
+        "mysql" => value(db, "SELECT DATABASE()").unwrap(),
+        _ => "main".to_string(),
+    };
+    let schema = format!(
+        "{TABLE_RENAME}\nview \"qualified\" {{\n  sql = \"SELECT u.id FROM {schema_name}.users u\"\n}}\n"
+    );
+    apply_stage(db, &schema, FEATURE, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    for stage in [Stage::Expand, Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &schema, FEATURE, stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        assert_eq!(count(db, "SELECT count(*) FROM qualified"), 1, "{stage}");
+    }
+}
+
+/// A non-recursive CTE named like the table reads the real table in its own body: that body is
+/// rewritten, the main query (reading the CTE) is not.
+pub fn table_rename_self_named_ctes(db: &mut dyn Database) {
+    let schema = format!(
+        "{TABLE_RENAME}\nview \"own\" {{\n  sql = \"WITH users AS (SELECT id FROM users WHERE id > 1) SELECT users.id FROM users\"\n}}\n"
+    );
+    // SQLite resolves a CTE's own name inside its body to the CTE ("circular reference").
+    if db.dialect().name() == "sqlite" {
+        return;
+    }
+    apply_stage(db, &schema, FEATURE, Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id, email) VALUES (1, 'a'); INSERT INTO users (id, email) VALUES (2, 'b')",
+    )
+    .unwrap();
+    for stage in [Stage::Expand, Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &schema, FEATURE, stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        assert_eq!(count(db, "SELECT count(*) FROM own"), 1, "{stage}");
+    }
+}

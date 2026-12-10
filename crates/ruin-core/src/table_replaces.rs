@@ -430,6 +430,51 @@ fn rename_table(schema: &mut Schema, old: &str, new: &str, follow: bool) {
     }
 }
 
+/// Refuses a plan that takes a name away (contract's drop of a compatibility view, a rollback's
+/// rename back to the old name) while a view it leaves or creates still reads that name: the view
+/// would break (on MySQL, be lost, the plan having committed its drops). The schema files'
+/// views are rewritten to the name the table has at each stage; this catches any they missed.
+pub fn refuse_stranded_views(logical: &crate::logical::LogicalPlan, desired: &Schema) -> Result<()> {
+    let recreated: std::collections::BTreeSet<&str> = logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::CreateView { view } => Some(view.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let gone: Vec<(&str, &str)> = logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::DropView { view }
+                if view.compat.is_some() && !recreated.contains(view.name.as_str()) =>
+            {
+                Some((view.name.as_str(), view.compat.as_ref().map_or("", |c| c.feature.as_str())))
+            }
+            LogicalOp::RenameFromView { from, view, .. } => {
+                Some((from.as_str(), view.compat.as_ref().map_or("", |c| c.feature.as_str())))
+            }
+            _ => None,
+        })
+        .collect();
+    for (name, feature) in gone {
+        for view in desired.views.values().filter(|v| v.compat.is_none()) {
+            let reads = match crate::views::reads_table(&view.sql, name) {
+                Some(reads) => reads,
+                None => crate::views::names_word(&view.sql, name),
+            };
+            if reads {
+                return Err(Error::Schema(format!(
+                    "view {}: still reads {name}, which this plan takes away (feature {feature}), so the view would \
+                     break; write it against the name the table has at this stage (unparseable SQL is matched by \
+                     word, so a column alias or string spelled like the table counts too)",
+                    view.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What writing through the compatibility view does differently from writing to the table, on
 /// `dialect`, for the plan to list with the expand step.
 pub fn limits(dialect: &str, view: &View) -> Vec<String> {
