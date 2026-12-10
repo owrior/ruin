@@ -14,7 +14,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (rename_column_with_re
       email_address LIKE '%@%'
       ! may fail: users: fails if existing rows violate check users_email_has_at
       lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
-#4 ~ replace view user_emails  (after #1, #2, #0, #3)
+#4 ~ replace view user_emails  (after #1, #0, #3)
       SELECT id, email_address FROM users
       lock: metadata lock on user_emails: reads and writes wait, briefly
 

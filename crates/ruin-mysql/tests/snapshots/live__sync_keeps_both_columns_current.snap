@@ -59,7 +59,7 @@ UPDATE `users` SET `email_address` = `email` WHERE `email_address` IS NULL AND `
       set not null
       ! may fail: users.email_address: fails if any row is NULL
       lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
-#4 ~ replace view user_emails  (after #3, #1, #0)  [email_rename]
+#4 ~ replace view user_emails  (after #1)  [email_rename]
       SELECT id, email_address AS email FROM users
       lock: metadata lock on user_emails: reads and writes wait, briefly
 #5 - drop column users.email  (after #1, #2, #4, #0)  [email_rename]

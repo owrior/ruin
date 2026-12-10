@@ -1590,6 +1590,9 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
             DropView { .. } | CreateIndex { .. } | DropIndex { .. } | CreateSync { .. } | DropSync { .. } => {
                 false
             }
+            // Nor a column's nullability or default (views care about its type), nor a check.
+            AlterColumn { from, to: col, .. } if from.ty == col.ty => false,
+            VerifyFilled { .. } | VerifyEvaluates { .. } => false,
             _ => to.depends_on.iter().any(|d| d == a.table_name()),
         };
         if after {

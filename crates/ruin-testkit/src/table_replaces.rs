@@ -612,3 +612,121 @@ data "subs" {
         assert_eq!(value(db, "SELECT tier_id FROM subs WHERE id = 10").as_deref(), Some("2"), "{stage}");
     }
 }
+
+/// A CTE named like the old table shadows it: the view keeps reading the CTE at every stage.
+pub fn table_rename_leaves_ctes_alone(db: &mut dyn Database) {
+    let schema = format!(
+        "{TABLE_RENAME}\nview \"shadowed\" {{\n  sql = \"WITH users AS (SELECT id FROM accounts WHERE id > 1) SELECT users.id FROM users\"\n}}\n"
+    );
+    // (Before expand the table has the CTE's name: the view is added once it doesn't.)
+    apply_stage(db, TABLE_RENAME, FEATURE, Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id, email) VALUES (1, 'a'); INSERT INTO users (id, email) VALUES (2, 'b')",
+    )
+    .unwrap();
+    for stage in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &schema, FEATURE, stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        assert_eq!(count(db, "SELECT count(*) FROM shadowed"), 1, "{stage}");
+    }
+}
+
+/// An old-form view reading a column a `replaces` retires, in the same feature as the rename or
+/// in a later one: the view is mapped to the new table name first, then switched to the new
+/// column (keeping its output name).
+pub fn table_rename_old_form_views_follow_column_replaces(db: &mut dyn Database) {
+    let with_column = |extra_feature: &str, column_feature: &str| {
+        TABLE_RENAME
+            .replace(
+                "feature \"rename_users\" { lifecycle = true }",
+                &format!("feature \"rename_users\" {{ lifecycle = true }}\n{extra_feature}"),
+            )
+            .replace(
+                "  column \"name\" {\n    type    = varchar(100)\n    null    = false\n    default = \"anon\"\n  }\n",
+                &format!(
+                    "  column \"full_name\" {{\n    type    = varchar(100)\n    null    = false\n    default = \"anon\"\n    replaces {{\n      column  = column.name\n      feature = {column_feature}\n    }}\n  }}\n"
+                ),
+            )
+            + "\nview \"old_v\" {\n  sql = \"SELECT users.id, users.name FROM users\"\n}\n"
+    };
+    let check = |db: &mut dyn Database, what: &str| {
+        assert_eq!(value(db, "SELECT name FROM old_v WHERE id = 1").as_deref(), Some("ann"), "{what}");
+    };
+
+    // One feature renames the table and replaces the column.
+    let one = with_column("", FEATURE);
+    assert!(one.contains("full_name"), "{one}");
+    apply_stage(db, &one, FEATURE, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email, name) VALUES (1, 'a', 'ann')").unwrap();
+    for stage in [Stage::Expand, Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &one, FEATURE, stage).unwrap_or_else(|e| panic!("one feature, {stage}: {e}"));
+        check(db, &format!("one feature, {stage}"));
+    }
+}
+
+/// [`table_rename_old_form_views_follow_column_replaces`] with the column replaced by a feature
+/// that runs once the rename has reached contract.
+pub fn table_rename_then_column_replace_old_form_views(db: &mut dyn Database) {
+    let src = TABLE_RENAME
+        .replace(
+            "feature \"rename_users\" { lifecycle = true }",
+            "feature \"rename_users\" { lifecycle = true }\nfeature \"full_names\" {\n  lifecycle = true\n  requires  = [feature.rename_users.contract]\n}",
+        )
+        .replace(
+            "  column \"name\" {\n    type    = varchar(100)\n    null    = false\n    default = \"anon\"\n  }\n",
+            "  column \"full_name\" {\n    type    = varchar(100)\n    null    = false\n    default = \"anon\"\n    replaces {\n      column  = column.name\n      feature = full_names\n    }\n  }\n",
+        )
+        + "\nview \"old_v\" {\n  sql = \"SELECT users.id, users.name FROM users\"\n}\n";
+    assert!(src.contains("full_names\n    }"), "{src}");
+    let at = |db: &mut dyn Database, rename: Stage, column: Stage| {
+        let (plan, _) =
+            crate::plan_stages(db, &src, &[("rename_users", rename), ("full_names", column)], false, false)
+                .unwrap();
+        ruin_core::state::apply(db, &plan)
+            .unwrap_or_else(|e| panic!("{rename}/{column}: {e}\n{}", plan.logical.explain()));
+        assert_eq!(
+            value(db, "SELECT name FROM old_v WHERE id = 1").as_deref(),
+            Some("ann"),
+            "{rename}/{column}"
+        );
+    };
+    at_off(db, &src);
+    db.execute_script("INSERT INTO users (id, email, name) VALUES (1, 'a', 'ann')").unwrap();
+    for stage in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+        at(db, stage, Stage::Off);
+    }
+    for stage in [Stage::Expand, Stage::Migrate] {
+        at(db, Stage::Contract, stage);
+    }
+    // The column's contract fills full_name first: the catch-up has copied it by migrate.
+    at(db, Stage::Contract, Stage::Contract);
+}
+
+fn at_off(db: &mut dyn Database, src: &str) {
+    let (plan, _) = crate::plan_stages(
+        db,
+        src,
+        &[("rename_users", Stage::Off), ("full_names", Stage::Off)],
+        false,
+        false,
+    )
+    .unwrap();
+    ruin_core::state::apply(db, &plan).unwrap();
+}
+
+/// MySQL's own syntax in an old-form view is parsed and rewritten too.
+pub fn table_rename_rewrites_mysql_syntax(db: &mut dyn Database) {
+    if db.dialect().name() != "mysql" {
+        return;
+    }
+    let schema = format!(
+        "{TABLE_RENAME}\nview \"forced\" {{\n  sql = \"SELECT id FROM users FORCE INDEX (PRIMARY)\"\n}}\n\
+         view \"straight\" {{\n  sql = \"SELECT STRAIGHT_JOIN a.id FROM users a JOIN users b ON a.id = b.id\"\n}}\n"
+    );
+    apply_stage(db, &schema, FEATURE, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    for stage in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &schema, FEATURE, stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        assert_eq!(count(db, "SELECT count(*) FROM forced"), 1, "{stage}");
+        assert_eq!(count(db, "SELECT count(*) FROM straight"), 1, "{stage}");
+    }
+}

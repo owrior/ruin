@@ -1350,41 +1350,85 @@ pub fn rename_column_in_expr(expr: &str, old: &str, new: &str) -> Option<String>
 /// `table_replaces`). The SQL is returned as written where it names no `from`; `None` if it
 /// can't be parsed.
 pub fn rename_table_in_view(sql: &str, from: &str, to: &str) -> Option<String> {
-    struct Renamer<'a> {
-        from: &'a str,
-        to: &'a str,
-        changed: bool,
-    }
-    impl VisitorMut for Renamer<'_> {
-        type Break = ();
-        fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
-            if let TableFactor::Table { name, alias, .. } = factor
-                && let Some(sqlparser::ast::ObjectNamePart::Identifier(ident)) = name.0.last_mut()
-                && ident.value.eq_ignore_ascii_case(self.from)
-            {
-                if alias.is_none() {
-                    *alias = Some(sqlparser::ast::TableAlias {
-                        explicit: true,
-                        name: Ident::new(ident.value.clone()),
-                        columns: Vec::new(),
-                        at: None,
-                    });
-                }
-                *ident = Ident::new(self.to);
-                self.changed = true;
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
-    let mut statements = dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok())?;
-    let mut renamer = Renamer { from, to, changed: false };
+    let mut statements = parse_view(sql)?;
+    let mut renamer = TableRefs { name: from, to: Some(to), ctes: Vec::new(), found: 0 };
     let _ = VisitMut::visit(&mut statements, &mut renamer);
-    Some(if renamer.changed {
+    Some(if renamer.found > 0 {
         statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
     } else {
         sql.to_string()
     })
+}
+
+/// Whether a view's query reads table `name` (not a CTE of that name in scope; a quoted name
+/// only as spelled). `None` if it can't be parsed.
+pub fn reads_table(sql: &str, name: &str) -> Option<bool> {
+    let mut statements = parse_view(sql)?;
+    let mut refs = TableRefs { name, to: None, ctes: Vec::new(), found: 0 };
+    let _ = VisitMut::visit(&mut statements, &mut refs);
+    Some(refs.found > 0)
+}
+
+/// A view's SQL, parsed by the first dialect that takes it (MySQL's last: its syntax is the most
+/// lenient, and `FORCE INDEX`, `STRAIGHT_JOIN` and the like are its own).
+fn parse_view(sql: &str) -> Option<Vec<sqlparser::ast::Statement>> {
+    let dialects: [&dyn ParserDialect; 4] =
+        [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}, &MySqlDialect {}];
+    dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok())
+}
+
+/// References to table `name` in a query, renamed to `to` when given (keeping `name` as alias).
+/// A CTE of that name shadows it within its query.
+struct TableRefs<'a> {
+    name: &'a str,
+    to: Option<&'a str>,
+    /// The CTE names of each enclosing query.
+    ctes: Vec<Vec<String>>,
+    found: usize,
+}
+
+impl VisitorMut for TableRefs<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let names =
+            query.with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.clone()).collect();
+        self.ctes.push(names);
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.ctes.pop();
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        let TableFactor::Table { name, alias, .. } = factor else { return ControlFlow::Continue(()) };
+        if name.0.len() != 1 {
+            return ControlFlow::Continue(());
+        }
+        let Some(sqlparser::ast::ObjectNamePart::Identifier(ident)) = name.0.last_mut() else {
+            return ControlFlow::Continue(());
+        };
+        let matches = match ident.quote_style {
+            Some(_) => ident.value == self.name,
+            None => ident.value.eq_ignore_ascii_case(self.name),
+        };
+        let shadowed = self.ctes.iter().flatten().any(|c| c.eq_ignore_ascii_case(&ident.value));
+        if !matches || shadowed {
+            return ControlFlow::Continue(());
+        }
+        self.found += 1;
+        if let Some(to) = self.to {
+            if alias.is_none() {
+                *alias = Some(sqlparser::ast::TableAlias {
+                    explicit: true,
+                    name: ident.clone(),
+                    columns: Vec::new(),
+                    at: None,
+                });
+            }
+            *ident = Ident { value: to.to_string(), ..ident.clone() };
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Fills each view's `depends_on` with the tables and views it reads (plus any declared
@@ -1436,6 +1480,19 @@ mod tests {
             "SELECT a.id FROM users a JOIN posts p ON p.uid = a.id"
         );
         assert_eq!(r("SELECT 1 FROM posts"), "SELECT 1 FROM posts");
+        // A CTE of that name shadows the table; a quoted name matches only as spelled.
+        let cte = "WITH accounts AS (SELECT id FROM users WHERE id > 1) SELECT accounts.id FROM accounts";
+        assert_eq!(r(cte), cte);
+        assert_eq!(
+            rename_table_in_view(r#"SELECT 1 FROM "Accounts""#, "accounts", "users").unwrap(),
+            r#"SELECT 1 FROM "Accounts""#
+        );
+        // MySQL's own syntax.
+        let forced =
+            rename_table_in_view("SELECT id FROM users FORCE INDEX (PRIMARY)", "users", "accounts").unwrap();
+        assert!(forced.contains("accounts AS users"), "{forced}");
+        assert_eq!(reads_table(&forced, "users"), Some(false));
+        assert_eq!(reads_table("SELECT 1 FROM users", "users"), Some(true));
     }
 
     #[test]

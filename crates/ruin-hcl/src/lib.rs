@@ -324,6 +324,7 @@ fn resolve(
     parser.carry_constraints();
     parser.inherit_lifecycle();
     parser.check_primary_key_lifecycle()?;
+    parser.map_old_form_views()?;
     parser.switch_views()?;
     parser.enum_rename_columns()?;
     parser.check_disabled_references()?;
@@ -1244,6 +1245,31 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Views still written against a table's old name read it under its new one from its
+    /// feature's expand on (the old name kept as alias): the compatibility view goes at contract,
+    /// and a MySQL view names its table by name. Before the views are switched to the columns of
+    /// the stage, so a column another `replaces` retires is switched as for any view.
+    fn map_old_form_views(&mut self) -> Result<()> {
+        use ruin_core::lifecycle::Stage::Off;
+        for (r, _) in self.table_replaces.clone().iter().filter(|(r, _)| r.stage != Off) {
+            for view in self.schema.views.values_mut() {
+                let hint =
+                    format!("write it against {}, the name the table has from {}'s expand", r.new, r.feature);
+                if map_view(view, &r.old, &r.new, &r.feature, &hint)? {
+                    // `feature finish` writes the rewritten query into the file.
+                    self.bindings.push(Binding {
+                        feature: r.feature.clone(),
+                        element: Element::View { view: view.name.clone() },
+                    });
+                }
+                for dep in view.depends_on.iter_mut().filter(|d| d.eq_ignore_ascii_case(&r.old)) {
+                    *dep = r.new.clone();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks each table-level `replaces`, and before its feature's expand gives the table its old
     /// name back, in everything that names it: foreign keys, views (reading it under the new
     /// name as alias), grants, data blocks, sync triggers, and what planning is told about it.
@@ -1279,27 +1305,6 @@ impl Parser<'_> {
                 )));
             }
             if r.stage != Off {
-                // Views still written against the old name read the table under its new one
-                // (the old name kept as alias): the compatibility view goes at contract, and on
-                // MySQL a view names its table by name.
-                for view in self.schema.views.values_mut() {
-                    let reads_old = ruin_core::views::referenced_relations(&view.sql)
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(&r.old));
-                    if reads_old
-                        && let Some(sql) = ruin_core::views::rename_table_in_view(&view.sql, &r.old, &r.new)
-                    {
-                        view.sql = sql;
-                        // `feature finish` writes the rewritten query into the file.
-                        self.bindings.push(Binding {
-                            feature: r.feature.clone(),
-                            element: Element::View { view: view.name.clone() },
-                        });
-                    }
-                    for dep in view.depends_on.iter_mut().filter(|d| d.eq_ignore_ascii_case(&r.old)) {
-                        *dep = r.new.clone();
-                    }
-                }
                 continue;
             }
             if !self.schema.tables.contains_key(&r.new) {
@@ -1317,9 +1322,12 @@ impl Parser<'_> {
                 }
             }
             for view in self.schema.views.values_mut() {
-                if let Some(sql) = ruin_core::views::rename_table_in_view(&view.sql, new, old) {
-                    view.sql = sql;
-                }
+                let hint = format!(
+                    "before {}'s expand ruin reads it under its old name, {old}; declare the view twice under one \
+                     name, reading {old} with until = {} and {new} with from {{ feature = {} }}",
+                    r.feature, r.feature, r.feature
+                );
+                map_view(view, new, old, &r.feature, &hint)?;
             }
             if let Some(mut set) = self.schema.data.remove(new) {
                 set.table = old.to_string();
@@ -2041,9 +2049,11 @@ impl Parser<'_> {
                     true,
                 ),
             };
+            // The name the view reads it under, for the message.
+            let mut written: BTreeMap<String, String> = BTreeMap::new();
             for (old, new) in &renamed {
-                if starred.contains(old) {
-                    starred.insert(new.clone());
+                if starred.contains(old) && starred.insert(new.clone()) {
+                    written.insert(new.clone(), old.clone());
                 }
             }
             for (table, features) in &self.changed_tables {
@@ -2052,7 +2062,7 @@ impl Parser<'_> {
                 }
                 let star = StarView {
                     view: view.name.clone(),
-                    table: table.clone(),
+                    table: written.get(&table.to_lowercase()).cloned().unwrap_or_else(|| table.clone()),
                     features: features.iter().cloned().collect(),
                     columns: self.final_columns.get(table).cloned().unwrap_or_default(),
                     unparsed,
@@ -3019,6 +3029,25 @@ impl Parser<'_> {
 }
 
 /// A plain string, or a template/heredoc evaluated with no variables (`<<-SQL ... SQL`).
+/// Makes `view` read table `to` where it reads `from` (keeping `from` as alias), for a table
+/// renamed by `feature`. Whether it changed; an error where the view may read `from` but its SQL
+/// can't be parsed to rewrite (left as it is, it would break once the table's name changes).
+fn map_view(view: &mut View, from: &str, to: &str, feature: &str, hint: &str) -> Result<bool> {
+    match ruin_core::views::rename_table_in_view(&view.sql, from, to) {
+        Some(sql) if sql != view.sql => {
+            view.sql = sql;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+        None if ruin_core::views::names_word(&view.sql, from) => Err(invalid(format!(
+            "view {}: may read table {from}, which feature {feature} renames to {to}, but ruin can't parse its \
+             SQL to rewrite it, and it would break when the name changes: {hint}",
+            view.name
+        ))),
+        None => Ok(false),
+    }
+}
+
 fn string_value(expr: &Expression) -> std::result::Result<String, String> {
     match expr {
         Expression::String(s) => Ok(s.clone()),
@@ -5996,6 +6025,24 @@ grant {
         assert!(off.bindings.iter().any(|b| b.element == Element::View { view: "users".into() }));
         // No pairs: every rollback keeps every write (one table, two names).
         assert!(off.pairs.is_empty());
+    }
+
+    #[test]
+    fn unparseable_views_naming_a_renamed_table_are_refused() {
+        let src = format!(
+            "{TABLE_RENAME}\nview \"odd\" {{\n  sql = \"SELECT id FROM users WHERE id = ??? 1\"\n}}\n"
+        );
+        // Off: the view reads the table as it is named.
+        assert!(parse_str_with(&src, &flags(&[("rename_users", "off")])).is_ok());
+        let e = parse_str_with(&src, &flags(&[("rename_users", "expand")])).unwrap_err().to_string();
+        assert!(
+            e.contains("view odd: may read table users") && e.contains("write it against accounts"),
+            "{e}"
+        );
+        // Written against the new name, it can't be read under the old one before expand.
+        let new_form = src.replace("FROM users WHERE", "FROM accounts WHERE");
+        let e = parse_str_with(&new_form, &flags(&[("rename_users", "off")])).unwrap_err().to_string();
+        assert!(e.contains("view odd: may read table accounts"), "{e}");
     }
 
     #[test]

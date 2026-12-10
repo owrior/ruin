@@ -536,6 +536,27 @@ pub fn plan(
         node.feature = label(&node.op, &options.bindings)
             .or_else(|| crate::enum_renames::label_dropped_sync(&node.op, &desired_n));
     }
+    // Privileges on the names a table-level `replaces` moves this plan go with its feature (the
+    // leftovers a MySQL rollback revokes, say): part of the stage move, not drift.
+    let renamed_by: std::collections::BTreeMap<String, String> = logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::RenameToView { from, to, view, .. }
+            | LogicalOp::RenameFromView { from, to, view, .. } => view
+                .compat
+                .as_ref()
+                .map(|c| [(from.clone(), c.feature.clone()), (to.clone(), c.feature.clone())]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for node in logical.nodes.iter_mut().filter(|n| n.feature.is_none()) {
+        if let LogicalOp::GrantPrivileges { object, .. } | LogicalOp::RevokePrivileges { object, .. } =
+            &node.op
+        {
+            node.feature = renamed_by.get(object).cloned();
+        }
+    }
     // A compatibility view dropped and created again (its columns changed) breaks nobody.
     let recreated: std::collections::BTreeSet<String> = logical
         .ops()

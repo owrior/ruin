@@ -599,8 +599,19 @@ pub fn plan_stage_forced(
     defer: bool,
     force: bool,
 ) -> ruin_core::Result<(Plan, Schema)> {
-    let overrides = [(feature.to_string(), stage.to_string())].into_iter().collect();
-    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stage}: {e}"));
+    plan_stages(db, schema, &[(feature, stage)], defer, force)
+}
+
+/// [`plan_stage_forced`] with several features set at once.
+pub fn plan_stages(
+    db: &mut dyn Database,
+    schema: &str,
+    stages: &[(&str, Stage)],
+    defer: bool,
+    force: bool,
+) -> ruin_core::Result<(Plan, Schema)> {
+    let overrides = stages.iter().map(|(f, s)| (f.to_string(), s.to_string())).collect();
+    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stages:?}: {e}"));
     let current = current_state_for(db, &loaded.schema)?;
     let recorded = read_feature_stages(db)?;
     let transitions = lifecycle::transitions(
@@ -5888,6 +5899,34 @@ macro_rules! fixture_tests {
         fn table_rename_keeps_data_refs() {
             let mut db = $db;
             $crate::table_rename_keeps_data_refs(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_leaves_ctes_alone() {
+            let mut db = $db;
+            $crate::table_rename_leaves_ctes_alone(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_old_form_views_follow_column_replaces() {
+            let mut db = $db;
+            $crate::table_rename_old_form_views_follow_column_replaces(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_then_column_replace_old_form_views() {
+            let mut db = $db;
+            $crate::table_rename_then_column_replace_old_form_views(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_rewrites_mysql_syntax() {
+            let mut db = $db;
+            $crate::table_rename_rewrites_mysql_syntax(&mut *db);
         }
 
         #[test]

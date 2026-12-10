@@ -476,11 +476,16 @@ Built in #66 (`ruin_core::table_replaces`). Where it settles details this doc le
   statement waits at most 10 s for its metadata lock (`lock_wait_timeout`).
 - **The enum check** (MySQL, SQLite) keeps the name it was made under after a rename (and a
   `renamed_from` one), so the table is not copied or rebuilt to rename it. Its name keeps
-  showing the old table name.
+  showing the old table name. Check names are database-wide on MySQL, so when a new table takes
+  the old name and wants that check name, the renamed table's check gives way to its generated
+  name: dropped, then added under the new name after the new table is created (an
+  `ALGORITHM=COPY` on MySQL), leaving the renamed table briefly without its enum check.
 - **Views written against the old name** read the table under its new name (the old one as
-  alias) from expand on, so contract's drop of the compatibility view leaves them intact, and
+  alias) from expand on (mapped before columns are switched, so a column another `replaces`
+  retires is switched too; a CTE of the old name is left alone), so contract's drop of the compatibility view leaves them intact, and
   MySQL's are rewritten at expand. They are bound to the feature, and `feature finish` writes
-  the rewritten query into the files.
+  the rewritten query into the files. A view that may name the table but whose SQL ruin can't
+  parse is refused at loading, at the stage where its name would change under it.
 - **Postgres view owner.** The view is made the table's owner's (where ruin's role may), so a role
   that owns the table, and so holds no grant to copy, keeps its access through the old name;
   where it may not, that role is granted everything on the view.
