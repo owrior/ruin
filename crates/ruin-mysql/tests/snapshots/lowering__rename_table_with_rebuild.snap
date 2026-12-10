@@ -12,7 +12,7 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
       set not null
       ! may fail: organizations.name: fails if any row is NULL
       lock: ALGORITHM=INPLACE, LOCK=NONE on organizations: reads and writes continue while it rewrites organizations (time grows with the table)
-#4 ~ replace view org_names  (after #0, #2, #3)
+#4 ~ replace view org_names  (after #0, #2)
       SELECT org_key, name FROM organizations
       lock: metadata lock on org_names: reads and writes wait, briefly
 

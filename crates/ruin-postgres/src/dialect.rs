@@ -562,6 +562,21 @@ impl Default for PostgresDialect {
 }
 
 impl SqlWriter for PostgresDialect {
+    /// The view, a copy of every privilege on its table (table- and column-level, any role's: the
+    /// old app's role keeps its access), and a comment saying what it is. It runs as its owner
+    /// (`security_invoker` off), so the copied privileges suffice.
+    fn create_compat_view(&self, view: &ruin_core::View) -> Vec<String> {
+        let mut out = vec![self.create_view(view)];
+        out.extend(self.compat_extras(view));
+        out
+    }
+
+    fn replace_compat_view(&self, view: &ruin_core::View) -> Vec<String> {
+        let mut out = self.replace_view(view);
+        out.extend(self.compat_extras(view));
+        out
+    }
+
     /// `timestamptz` is reported in the session's time zone; epoch seconds are not.
     fn read_value(&self, expr: &str, ty: &LogicalType) -> String {
         match ty {
@@ -810,6 +825,22 @@ impl Dialect for PostgresDialect {
 
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
         match op {
+            // The view runs as its owner, so row-level security on the table would check the
+            // owner, not the caller: refused (see docs/design/table-replaces.md).
+            LogicalOp::RenameToView { from, to, view, .. } => {
+                let mut out = vec![self.rls_check(from)];
+                let rename = LogicalOp::RenameTable { from: from.clone(), to: to.clone() };
+                out.push(Statement::from(self.rename_table(from, to)).locks(self.locks(&rename)));
+                out.extend(self.compat_statements(view, false));
+                Ok(out)
+            }
+            // Made again on its own (back from contract): checked as at expand.
+            LogicalOp::CreateView { view: v @ ruin_core::View { compat: Some(c), .. } } => {
+                let mut out = vec![self.rls_check(&c.table)];
+                out.extend(self.compat_statements(v, false));
+                Ok(out)
+            }
+            LogicalOp::ReplaceView { to, .. } if to.compat.is_some() => Ok(self.compat_statements(to, true)),
             LogicalOp::AlterColumn { table, from, to } => Ok(self.alter_column_all(table, from, to)),
             // The primary key keeps the name it was created with (renamed tables, adopted
             // databases, names Postgres truncated), so look it up rather than assume
@@ -1461,6 +1492,91 @@ fn fit_identifier(base: &str, suffix: &str) -> String {
 }
 
 /// A dollar-quote tag (`$ruin$`, `$ruin1$`, ...) that does not occur in `body`.
+impl PostgresDialect {
+    /// A compatibility view runs as its owner, so row-level security on its table would check the
+    /// owner, not the caller: refused (see docs/design/table-replaces.md).
+    fn rls_check(&self, table: &str) -> Statement {
+        Statement {
+            sql: format!(
+                "SELECT CASE WHEN relrowsecurity THEN 'rls' ELSE 'ok' END FROM pg_class WHERE oid = {}::regclass",
+                self.quote_literal(&self.quote_ident(table))
+            ),
+            transactional: true,
+            kind: ruin_core::StepKind::Check {
+                expect: "ok".into(),
+                message: format!(
+                    "table {table} has row-level security enabled: its compatibility view would run as its \
+                     owner, so the policies would check the owner, not the caller. Disable row-level security \
+                     first, or rename the table with renamed_from"
+                ),
+            },
+            locks: Vec::new(),
+        }
+    }
+
+    /// A compatibility view's statements (see `create_compat_view`), each with what it locks.
+    fn compat_statements(&self, view: &ruin_core::View, replace: bool) -> Vec<Statement> {
+        let create = if replace { self.replace_view(view) } else { vec![self.create_view(view)] };
+        let mut out: Vec<Statement> = create
+            .into_iter()
+            .map(|sql| {
+                let stmt = Statement::from(sql);
+                if replace { stmt.lock(exclusive(&view.name, Duration::Brief)) } else { stmt }
+            })
+            .collect();
+        let extras = self.compat_extras(view);
+        for (i, sql) in extras.into_iter().enumerate() {
+            let stmt = Statement::from(sql);
+            // COMMENT takes SHARE UPDATE EXCLUSIVE on the view (observed in `pg_locks`). The
+            // privileges' copy then makes the table's owner the view's (ACCESS EXCLUSIVE on the
+            // new view, where that is another role), so the owner keeps its access.
+            out.push(if i == 0 {
+                stmt.lock(Lock::table(&view.name, SHARE_UPDATE_EXCLUSIVE, Blocks::Nothing, Duration::Brief))
+            } else {
+                stmt
+            });
+        }
+        out
+    }
+
+    /// After creating or replacing a compatibility view: its table's privileges copied onto it
+    /// (columns too, where the view has the column), and its comment.
+    fn compat_extras(&self, view: &ruin_core::View) -> Vec<String> {
+        let Some(compat) = &view.compat else { return Vec::new() };
+        let reg = |name: &str| format!("{}::regclass", self.quote_literal(&self.quote_ident(name)));
+        let (table, target) = (reg(&compat.table), reg(&view.name));
+        let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
+        let body = format!(
+            "DECLARE r record; BEGIN FOR r IN \
+             SELECT a.privilege_type AS p, a.is_grantable AS g, {who} AS who, NULL::text AS col \
+             FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {table} AND a.grantee <> c.relowner \
+             UNION ALL SELECT a.privilege_type, a.is_grantable, {who}, quote_ident(t.attname::text) \
+             FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = {table} AND t.attnum > 0 \
+             AND NOT t.attisdropped AND EXISTS (SELECT 1 FROM pg_attribute v WHERE v.attrelid = {target} \
+             AND v.attname = t.attname AND NOT v.attisdropped) \
+             LOOP EXECUTE format('GRANT %s%s ON %s TO %s%s', r.p, coalesce(' (' || r.col || ')', ''), {v}, r.who, \
+             CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; \
+             SELECT pg_get_userbyid(relowner) INTO o FROM pg_class WHERE oid = {table}; \
+             IF o <> current_user THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', {v}, o); \
+             EXCEPTION WHEN insufficient_privilege THEN EXECUTE format('GRANT ALL ON %s TO %I', {v}, o); END; END IF; END",
+            v = self.quote_literal(&self.quote_ident(&view.name))
+        );
+        let body = body.replacen("DECLARE r record;", "DECLARE r record; o name;", 1);
+        let tag = dollar_tag(&body);
+        vec![
+            format!(
+                "COMMENT ON VIEW {} IS {}",
+                self.quote_ident(&view.name),
+                self.quote_literal(&format!(
+                    "ruin: compatibility view for {} (feature {})",
+                    compat.table, compat.feature
+                ))
+            ),
+            format!("DO {tag} {body} {tag}"),
+        ]
+    }
+}
+
 fn dollar_tag(body: &str) -> String {
     (0..)
         .map(|i| if i == 0 { "$ruin$".to_string() } else { format!("$ruin{i}$") })

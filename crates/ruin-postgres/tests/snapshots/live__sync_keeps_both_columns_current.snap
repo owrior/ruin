@@ -84,7 +84,7 @@ UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "us
       ! may fail: users.email_address: fails if any row is NULL
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
-#4 ~ replace view user_emails  (after #3, #1, #2, #0)  [email_rename]
+#4 ~ replace view user_emails  (after #1)  [email_rename]
       SELECT id, email_address AS email FROM users
       lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
 #5 - drop column users.email  (after #1, #2, #4, #0)  [email_rename]

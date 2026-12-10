@@ -45,7 +45,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 pub use data::data_to_hcl;
-pub use edit::{CastType, FinishInputs, FinishReport, finish_feature, finish_inputs};
+pub use edit::{CastType, FinishInputs, FinishReport, finish_feature, finish_inputs, finish_qualified_views};
 pub use features::{FeatureDecl, FeatureOverrides, FeatureValue, FeatureValues, parse_flag};
 use features::{Features, Presence, SyncMode};
 use hcl::eval::{Context, Evaluate};
@@ -278,6 +278,7 @@ fn resolve(
         final_columns: BTreeMap::new(),
         star_views: Vec::new(),
         befores: BTreeMap::new(),
+        table_replaces: Vec::new(),
     };
     check_view_names(bodies, features)?;
     let mut data_sets = Vec::new();
@@ -323,6 +324,7 @@ fn resolve(
     parser.carry_constraints();
     parser.inherit_lifecycle();
     parser.check_primary_key_lifecycle()?;
+    parser.map_old_form_views()?;
     parser.switch_views()?;
     parser.enum_rename_columns()?;
     parser.check_disabled_references()?;
@@ -331,6 +333,7 @@ fn resolve(
     steps::check(&parser.schema, features, &parser.declared_constraints)?;
     parser.check_overlaps()?;
     parser.settle_pairs();
+    parser.rename_replaced_tables()?;
 
     Ok(Loaded {
         star_views: parser.star_views,
@@ -569,6 +572,9 @@ struct Parser<'a> {
     star_views: Vec<StarView>,
     /// Views with a `before` block, present at this stage, by name.
     befores: BTreeMap<String, ViewBefore>,
+    /// Table-level `replaces` (a table renamed through a lifecycle feature), at any stage, with
+    /// the context naming each in errors.
+    table_replaces: Vec<(ruin_core::table_replaces::TableReplace, String)>,
 }
 
 /// A view's `before { feature = f[.stage], sql = ... }`: `before.sql` while `f` is below `stage`
@@ -868,7 +874,15 @@ impl Parser<'_> {
         let name = label(block)?;
         let ctx = format!("table {name}");
         check_attrs(&block.body, &ctx, &["enabled", "from", "until", "renamed_from"])?;
-        let presence = self.features.presence(&block.body, &ctx, None)?;
+        // A table-level `replaces` renames the table; the rest of the body says when it exists.
+        let own: Body = block
+            .body
+            .iter()
+            .filter(|s| !matches!(s, hcl::Structure::Block(b) if b.identifier.as_str() == "replaces"))
+            .cloned()
+            .collect();
+        let presence = self.features.presence(&own, &ctx, None)?;
+        self.table_replace(block, &name, &ctx)?;
         self.bind(&presence, Element::Table { table: name.clone() });
         if !self.admit(&presence, name.clone(), &block.body) {
             // Its columns, for checking a data block that follows the table.
@@ -965,6 +979,9 @@ impl Parser<'_> {
             }
             if kind == "dialect" {
                 return Err(invalid(format!("{ctx}: `dialect` blocks are not supported yet")));
+            }
+            if kind == "replaces" {
+                continue; // the table's own rename, read by table_replace()
             }
 
             let child_name = label(child)?;
@@ -1164,6 +1181,197 @@ impl Parser<'_> {
         }
         self.pending_syncs.extend(pending_syncs.into_iter().map(|p| (name.clone(), ctx.clone(), p)));
         self.schema.tables.insert(name, table);
+        Ok(())
+    }
+
+    /// `replaces { table = table.<old>, feature = f }` on table `name`: the table is renamed from
+    /// `old` through lifecycle feature `f`, with a compatibility view under the old name from
+    /// expand until contract (see `ruin_core::table_replaces`).
+    fn table_replace(&mut self, block: &Block, name: &str, ctx: &str) -> Result<()> {
+        let mut blocks = block.body.blocks().filter(|b| b.identifier.as_str() == "replaces");
+        let Some(rep) = blocks.next() else { return Ok(()) };
+        let rctx = format!("{ctx}, replaces");
+        if blocks.next().is_some() {
+            return Err(invalid(format!(
+                "{ctx}: more than one table-level `replaces`; a table replaces one table"
+            )));
+        }
+        if attr(&rep.body, "column").is_some() {
+            return Err(invalid(format!(
+                "{rctx}: a table-level `replaces` names a table (`table = table.<name>`); to replace a column, put \
+                 the `replaces` block in the new column"
+            )));
+        }
+        if attr(&rep.body, "mode").is_some() {
+            return Err(invalid(format!(
+                "{rctx}: `replaces` always renames the table and takes no `mode`; rebuilding a table under the same \
+                 name is a separate `rebuild` block"
+            )));
+        }
+        check_attrs(&rep.body, &rctx, &["table", "feature"])?;
+        if let Some(nested) = rep.body.blocks().next() {
+            return Err(invalid(format!("{rctx}: unexpected block `{}`", nested.identifier.as_str())));
+        }
+        let Some(old) = attr(&rep.body, "table").and_then(|e| single_ref(e, "table")) else {
+            return Err(invalid(format!(
+                "{rctx}: `table` must be table.<name>, the table this one replaces"
+            )));
+        };
+        if old == name {
+            return Err(invalid(format!("{rctx}: a table cannot replace itself")));
+        }
+        if attr(&block.body, "renamed_from").is_some() {
+            return Err(invalid(format!(
+                "{ctx}: `renamed_from` and a table-level `replaces` both rename the table; keep one (`replaces` for a \
+                 rename old and new app versions run through, `renamed_from` for an instant one)"
+            )));
+        }
+        let feature = self.features.shorthand_feature(&rep.body, &rctx)?;
+        let Some(stage) = self.features.stage(&feature) else {
+            return Err(invalid(format!("{rctx}: feature `{feature}` is not a lifecycle feature")));
+        };
+        if let Some((other, octx)) = self.table_replaces.iter().find(|(r, _)| r.old == old) {
+            return Err(invalid(format!(
+                "{rctx}: table `{old}` is already replaced by {} ({octx}); a table can be replaced once",
+                other.new
+            )));
+        }
+        self.bindings
+            .push(Binding { feature: feature.clone(), element: Element::View { view: old.clone() } });
+        self.table_replaces.push((
+            ruin_core::table_replaces::TableReplace { feature, old, new: name.to_string(), stage },
+            rctx,
+        ));
+        Ok(())
+    }
+
+    /// Views still written against a table's old name read it under its new one from its
+    /// feature's expand on (the old name kept as alias): the compatibility view goes at contract,
+    /// and a MySQL view names its table by name. Before the views are switched to the columns of
+    /// the stage, so a column another `replaces` retires is switched as for any view.
+    fn map_old_form_views(&mut self) -> Result<()> {
+        use ruin_core::lifecycle::Stage::Off;
+        for (r, _) in self.table_replaces.clone().iter().filter(|(r, _)| r.stage != Off) {
+            for view in self.schema.views.values_mut() {
+                let hint =
+                    format!("write it against {}, the name the table has from {}'s expand", r.new, r.feature);
+                if map_view(view, &r.old, &r.new, &r.feature, &hint)? {
+                    // `feature finish` writes the rewritten query into the file.
+                    self.bindings.push(Binding {
+                        feature: r.feature.clone(),
+                        element: Element::View { view: view.name.clone() },
+                    });
+                }
+                for dep in view.depends_on.iter_mut().filter(|d| d.eq_ignore_ascii_case(&r.old)) {
+                    *dep = r.new.clone();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks each table-level `replaces`, and before its feature's expand gives the table its old
+    /// name back, in everything that names it: foreign keys, views (reading it under the new
+    /// name as alias), grants, data blocks, sync triggers, and what planning is told about it.
+    fn rename_replaced_tables(&mut self) -> Result<()> {
+        use ruin_core::lifecycle::Stage::{Expand, Migrate, Off};
+        let replaces = self.table_replaces.clone();
+        for (r, rctx) in &replaces {
+            if self.schema.tables.contains_key(&r.old) || self.disabled.contains_key(&r.old) {
+                return Err(invalid(format!(
+                    "{rctx}: table `{}` is still declared; the table being replaced is not (it goes at contract, \
+                     and before expand it is this table under its old name)",
+                    r.old
+                )));
+            }
+            if self.schema.views.contains_key(&r.old) {
+                return Err(invalid(format!(
+                    "{rctx}: view `{}` is declared, but the compatibility view of feature {} takes that name; rename \
+                     the view",
+                    r.old, r.feature
+                )));
+            }
+            let in_flight = |stage: Stage| matches!(stage, Expand | Migrate);
+            if in_flight(r.stage)
+                && let Some(m) = self.moves.iter().find(|m| {
+                    [&m.from, &m.to].iter().any(|t| **t == r.new || **t == r.old)
+                        && self.features.stage(&m.feature).is_some_and(in_flight)
+                })
+            {
+                return Err(invalid(format!(
+                    "{rctx}: feature {} renames table {} while feature {} moves {}.{} to {}.{}; run one after the \
+                     other (requires = [feature.<first>.contract] on the later one)",
+                    r.feature, r.old, m.feature, m.from, m.from_column, m.to, m.to_column
+                )));
+            }
+            if r.stage != Off {
+                continue;
+            }
+            if !self.schema.tables.contains_key(&r.new) {
+                continue;
+            }
+            let (new, old) = (r.new.as_str(), r.old.as_str());
+            ruin_core::renames::rename_table(&mut self.schema, new, old);
+            for sync in self.schema.syncs.values_mut() {
+                if let Some(link) = &mut sync.link {
+                    for t in [&mut link.from, &mut link.to] {
+                        if t == new {
+                            *t = old.to_string();
+                        }
+                    }
+                }
+            }
+            for view in self.schema.views.values_mut() {
+                let hint = format!(
+                    "before {}'s expand ruin reads it under its old name, {old}; give the view a `before {{ feature \
+                     = {}.expand, sql = \"<the query reading {old}>\" }}` block",
+                    r.feature, r.feature
+                );
+                map_view(view, new, old, &r.feature, &hint)?;
+            }
+            if let Some(mut set) = self.schema.data.remove(new) {
+                set.table = old.to_string();
+                self.schema.data.insert(old.to_string(), set);
+            }
+            // `ref(table.<new>, ...)` in any data block.
+            for set in self.schema.data.values_mut() {
+                for row in &mut set.rows {
+                    for lit in row.values_mut() {
+                        if let ruin_core::data::Literal::Ref { table, .. } = lit
+                            && table == new
+                        {
+                            *table = old.to_string();
+                        }
+                    }
+                }
+            }
+            let rename = |t: &mut String| {
+                if t == new {
+                    *t = old.to_string();
+                }
+            };
+            for b in &mut self.bindings {
+                match &mut b.element {
+                    Element::Table { table }
+                    | Element::Column { table, .. }
+                    | Element::Constraint { table, .. } => rename(table),
+                    _ => {}
+                }
+            }
+            for b in &mut self.backfills {
+                rename(&mut b.table);
+                // A column moving to or from the table (a split or merge ahead of the rename).
+                if let Some(link) = &mut b.across {
+                    rename(&mut link.from);
+                    rename(&mut link.to);
+                }
+            }
+            for c in &mut self.existing_columns {
+                rename(&mut c.table);
+                rename(&mut c.new_table);
+            }
+        }
+        self.schema.table_replaces = replaces.into_iter().map(|(r, _)| r).collect();
         Ok(())
     }
 
@@ -1823,9 +2031,13 @@ impl Parser<'_> {
         // `*` reads whichever columns exist, so a view's output columns would change between
         // stages instead of being switched. A warning here; planning refuses to move a feature
         // out of off over it (`lifecycle::refuse_star_views`).
+        // A table-level `replaces` changes a table's name, not its columns: no gate of its own.
+        // But `*` over the old name reads the same table, whose columns another feature may change.
+        let renamed: Vec<(String, String)> =
+            self.table_replaces.iter().map(|(r, _)| (r.old.to_lowercase(), r.new.to_lowercase())).collect();
         let mut star_warnings = Vec::new();
         for view in self.schema.views.values() {
-            let (starred, unparsed) = match ruin_core::views::output_wildcard_tables(&view.sql) {
+            let (mut starred, unparsed) = match ruin_core::views::output_wildcard_tables(&view.sql) {
                 Some(starred) => (starred, false),
                 // SQL the parser doesn't take (`TABLE ONLY t`, ...): any changed table it names.
                 None => (
@@ -1837,13 +2049,20 @@ impl Parser<'_> {
                     true,
                 ),
             };
+            // The name the view reads it under, for the message.
+            let mut written: BTreeMap<String, String> = BTreeMap::new();
+            for (old, new) in &renamed {
+                if starred.contains(old) && starred.insert(new.clone()) {
+                    written.insert(new.clone(), old.clone());
+                }
+            }
             for (table, features) in &self.changed_tables {
                 if !starred.contains(&table.to_lowercase()) {
                     continue;
                 }
                 let star = StarView {
                     view: view.name.clone(),
-                    table: table.clone(),
+                    table: written.get(&table.to_lowercase()).cloned().unwrap_or_else(|| table.clone()),
                     features: features.iter().cloned().collect(),
                     columns: self.final_columns.get(table).cloned().unwrap_or_default(),
                     unparsed,
@@ -2810,6 +3029,26 @@ impl Parser<'_> {
 }
 
 /// A plain string, or a template/heredoc evaluated with no variables (`<<-SQL ... SQL`).
+/// Makes `view` read table `to` where it reads `from` (keeping `from` as alias), for a table
+/// renamed by `feature`. Whether it changed; an error where the view may read `from` but its SQL
+/// can't be parsed to rewrite (left as it is, it would break once the table's name changes).
+fn map_view(view: &mut View, from: &str, to: &str, feature: &str, hint: &str) -> Result<bool> {
+    match ruin_core::views::rename_table_in_view(&view.sql, from, to, ruin_core::views::InSchema::Unknown) {
+        Some(sql) if sql != view.sql => {
+            view.sql = sql;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+        None if ruin_core::views::names_word(&view.sql, from) => Err(invalid(format!(
+            "view {}: may read table {from}, which feature {feature} renames to {to}, but ruin can't parse its \
+             SQL to rewrite it, and it would break when the name changes: {hint} (unparseable SQL is matched by \
+             word, so a column alias or string spelled like the table counts too)",
+            view.name
+        ))),
+        None => Ok(false),
+    }
+}
+
 fn string_value(expr: &Expression) -> std::result::Result<String, String> {
     match expr {
         Expression::String(s) => Ok(s.clone()),
@@ -5731,6 +5970,135 @@ table "user_profiles" {
   }
 }
 "#;
+
+    const TABLE_RENAME: &str = r#"
+feature "rename_users" { lifecycle = true }
+
+table "accounts" {
+  replaces {
+    table   = table.users
+    feature = rename_users
+  }
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+
+table "posts" {
+  column "id" { type = int }
+  column "user_id" { type = int }
+  primary_key { columns = [column.id] }
+  foreign_key "posts_user_fk" {
+    columns    = [column.user_id]
+    references = [table.accounts.column.id]
+  }
+}
+
+view "account_ids" {
+  sql = "SELECT accounts.id FROM accounts"
+}
+
+role "app" {
+  login = true
+}
+
+grant {
+  role       = role.app
+  privileges = ["select"]
+  on         = [table.accounts]
+}
+"#;
+
+    #[test]
+    fn a_table_rename_has_the_old_name_before_expand() {
+        let at = |stage: &str| parse_str_with(TABLE_RENAME, &flags(&[("rename_users", stage)])).unwrap();
+        let off = at("off");
+        assert!(off.schema.tables.contains_key("users") && !off.schema.tables.contains_key("accounts"));
+        assert_eq!(off.schema.tables["posts"].foreign_keys[0].ref_table, "users");
+        assert_eq!(off.schema.views["account_ids"].sql, "SELECT accounts.id FROM users AS accounts");
+        assert!(off.schema.grants.iter().all(|g| g.object == "users"));
+        for stage in ["expand", "migrate", "contract"] {
+            let loaded = at(stage);
+            assert!(loaded.schema.tables.contains_key("accounts"), "{stage}");
+            assert_eq!(loaded.schema.tables["posts"].foreign_keys[0].ref_table, "accounts");
+            assert_eq!(loaded.schema.table_replaces.len(), 1);
+            assert_eq!(loaded.schema.table_replaces[0].old, "users");
+        }
+        assert!(off.bindings.iter().any(|b| b.element == Element::View { view: "users".into() }));
+        // No pairs: every rollback keeps every write (one table, two names).
+        assert!(off.pairs.is_empty());
+    }
+
+    #[test]
+    fn unparseable_views_naming_a_renamed_table_are_refused() {
+        let src = format!(
+            "{TABLE_RENAME}\nview \"odd\" {{\n  sql = \"SELECT id FROM users WHERE id = ??? 1\"\n}}\n"
+        );
+        // Off: the view reads the table as it is named.
+        assert!(parse_str_with(&src, &flags(&[("rename_users", "off")])).is_ok());
+        let e = parse_str_with(&src, &flags(&[("rename_users", "expand")])).unwrap_err().to_string();
+        assert!(
+            e.contains("view odd: may read table users") && e.contains("write it against accounts"),
+            "{e}"
+        );
+        // Written against the new name, it can't be read under the old one before expand.
+        let new_form = src.replace("FROM users WHERE", "FROM accounts WHERE");
+        let e = parse_str_with(&new_form, &flags(&[("rename_users", "off")])).unwrap_err().to_string();
+        assert!(e.contains("view odd: may read table accounts"), "{e}");
+    }
+
+    #[test]
+    fn star_views_over_a_renamed_table() {
+        // The rename alone changes no columns: `*` over the table is fine.
+        let star =
+            format!("{TABLE_RENAME}\nview \"everything\" {{\n  sql = \"SELECT * FROM accounts\"\n}}\n");
+        let loaded = parse_str_with(&star, &flags(&[("rename_users", "off")])).unwrap();
+        assert!(loaded.star_views.is_empty(), "{:?}", loaded.warnings);
+        // `*` under the old name, over a table another feature adds a column to, is caught.
+        let src = TABLE_RENAME
+            .replace(
+                "feature \"rename_users\" { lifecycle = true }",
+                "feature \"rename_users\" { lifecycle = true }\nfeature \"add_bio\" { lifecycle = true }",
+            )
+            .replace(
+                "  column \"id\" { type = int }\n  primary_key { columns = [column.id] }\n}\n\ntable \"posts\"",
+                "  column \"id\" { type = int }\n  column \"bio\" {\n    type = text\n    from { feature = add_bio }\n  }\n  primary_key { columns = [column.id] }\n}\n\ntable \"posts\"",
+            );
+        assert!(src.contains("add_bio }"), "{src}");
+        let old_form = format!("{src}\nview \"everything\" {{\n  sql = \"SELECT * FROM users\"\n}}\n");
+        let loaded = parse_str_with(&old_form, &flags(&[("rename_users", "off")])).unwrap();
+        assert!(
+            loaded.star_views.iter().any(|s| s.features.contains(&"add_bio".to_string())),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn table_renames_must_make_sense() {
+        let err =
+            |src: &str| parse_str_with(src, &flags(&[("rename_users", "expand")])).unwrap_err().to_string();
+        let e = err(&format!("{TABLE_RENAME}\ntable \"users\" {{\n  column \"id\" {{ type = int }}\n}}\n"));
+        assert!(e.contains("table `users` is still declared"), "{e}");
+        let e = err(&TABLE_RENAME.replace("  replaces {", "  renamed_from = \"people\"\n  replaces {"));
+        assert!(e.contains("`renamed_from` and a table-level `replaces`"), "{e}");
+        let e = err(&TABLE_RENAME
+            .replace("feature = rename_users\n  }", "feature = rename_users\n    mode = \"copy\"\n  }"));
+        assert!(e.contains("takes no `mode`"), "{e}");
+        let e = err(&TABLE_RENAME.replace("table   = table.users", "table   = table.accounts"));
+        assert!(e.contains("cannot replace itself"), "{e}");
+        let e = err(&TABLE_RENAME.replace("table   = table.users", "column  = column.id"));
+        assert!(e.contains("names a table"), "{e}");
+        let e = err(&format!("{TABLE_RENAME}\nview \"users\" {{\n  sql = \"SELECT 1\"\n}}\n"));
+        assert!(e.contains("compatibility view"), "{e}");
+        let twice = TABLE_RENAME.replace(
+            "table \"posts\" {",
+            "table \"people\" {\n  replaces {\n    table   = table.users\n    feature = rename_users\n  }\n  column \"id\" { type = int }\n}\n\ntable \"posts\" {",
+        );
+        assert!(err(&twice).contains("already replaced"), "{}", err(&twice));
+        let plain = TABLE_RENAME.replace("{ lifecycle = true }", "{ default = false }");
+        let e = parse_str(&plain).unwrap_err().to_string();
+        assert!(e.contains("lifecycle"), "{e}");
+    }
 
     fn split_at(src: &str, stage: &str) -> Loaded {
         parse_str_with(src, &flags(&[("profile_split", stage)])).unwrap_or_else(|e| panic!("{stage}: {e}"))

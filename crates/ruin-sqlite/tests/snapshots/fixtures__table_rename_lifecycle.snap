@@ -1,0 +1,125 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: table_rename_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      email varchar(100)
+      name varchar(100) not null default 'anon'
+#1 + create table posts  (after #0)
+      id int not null
+      user_id int
+#2 + create view account_emails  (after #0)
+      SELECT accounts.id, accounts.email FROM users AS accounts
+
+Plan: 3 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "users" (
+  "id" INTEGER NOT NULL,
+  "email" VARCHAR(100),
+  "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY ("id")
+);
+
+-- #1
+CREATE TABLE "posts" (
+  "id" INTEGER NOT NULL,
+  "user_id" INTEGER,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "posts_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+);
+
+-- #2
+CREATE VIEW "account_emails" AS SELECT accounts.id, accounts.email FROM users AS accounts;
+
+=== expand
+#0 - drop view account_emails
+#1 ~ rename table users -> accounts, compatibility view users -> accounts (written through)  (after #0)  [rename_users]
+      ! sqlite: writes through users go through INSTEAD OF triggers: they report 0 changed rows (ORMs checking row counts see a stale row), RETURNING gives NULL and last_insert_rowid() isn't set, and UPSERT is refused (INSERT OR REPLACE works)
+      ! sqlite: an explicit NULL inserted through users into a NOT NULL column with a default gets the default instead of an error
+#2 + create view account_emails  (after #1, #0)
+      SELECT accounts.id, accounts.email FROM accounts
+
+Linked steps:
+  replace view account_emails (#0, #2)
+      its query changed: dropped and created again
+
+Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP VIEW "account_emails";
+
+-- #1
+ALTER TABLE "users" RENAME TO "accounts";
+CREATE VIEW "users" AS SELECT "id", "email", "name" FROM "accounts";
+CREATE TRIGGER "_ruin_compat_users_ins" INSTEAD OF INSERT ON "users" BEGIN INSERT INTO "accounts" ("id", "email", "name") VALUES (NEW."id", NEW."email", coalesce(NEW."name", 'anon')); END;
+CREATE TRIGGER "_ruin_compat_users_upd" INSTEAD OF UPDATE ON "users" BEGIN UPDATE "accounts" SET "id" = NEW."id", "email" = NEW."email", "name" = NEW."name" WHERE "id" = OLD."id"; END;
+CREATE TRIGGER "_ruin_compat_users_del" INSTEAD OF DELETE ON "users" BEGIN DELETE FROM "accounts" WHERE "id" = OLD."id"; END;
+
+-- #2
+CREATE VIEW "account_emails" AS SELECT accounts.id, accounts.email FROM accounts;
+
+=== off
+#0 - drop view account_emails
+#1 ~ drop compatibility view users, rename table accounts -> users  (after #0)  [rename_users]
+#2 + create view account_emails  (after #1, #0)
+      SELECT accounts.id, accounts.email FROM users AS accounts
+
+Linked steps:
+  replace view account_emails (#0, #2)
+      its query changed: dropped and created again
+
+Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP VIEW "account_emails";
+
+-- #1
+DROP VIEW "users";
+ALTER TABLE "accounts" RENAME TO "users";
+
+-- #2
+CREATE VIEW "account_emails" AS SELECT accounts.id, accounts.email FROM users AS accounts;
+
+=== expand
+#0 - drop view account_emails
+#1 ~ rename table users -> accounts, compatibility view users -> accounts (written through)  (after #0)  [rename_users]
+      ! sqlite: writes through users go through INSTEAD OF triggers: they report 0 changed rows (ORMs checking row counts see a stale row), RETURNING gives NULL and last_insert_rowid() isn't set, and UPSERT is refused (INSERT OR REPLACE works)
+      ! sqlite: an explicit NULL inserted through users into a NOT NULL column with a default gets the default instead of an error
+#2 + create view account_emails  (after #1, #0)
+      SELECT accounts.id, accounts.email FROM accounts
+
+Linked steps:
+  replace view account_emails (#0, #2)
+      its query changed: dropped and created again
+
+Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP VIEW "account_emails";
+
+-- #1
+ALTER TABLE "users" RENAME TO "accounts";
+CREATE VIEW "users" AS SELECT "id", "email", "name" FROM "accounts";
+CREATE TRIGGER "_ruin_compat_users_ins" INSTEAD OF INSERT ON "users" BEGIN INSERT INTO "accounts" ("id", "email", "name") VALUES (NEW."id", NEW."email", coalesce(NEW."name", 'anon')); END;
+CREATE TRIGGER "_ruin_compat_users_upd" INSTEAD OF UPDATE ON "users" BEGIN UPDATE "accounts" SET "id" = NEW."id", "email" = NEW."email", "name" = NEW."name" WHERE "id" = OLD."id"; END;
+CREATE TRIGGER "_ruin_compat_users_del" INSTEAD OF DELETE ON "users" BEGIN DELETE FROM "accounts" WHERE "id" = OLD."id"; END;
+
+-- #2
+CREATE VIEW "account_emails" AS SELECT accounts.id, accounts.email FROM accounts;
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 - drop compatibility view users  [rename_users]
+      ! breaks readers of users (the compatibility view of accounts)
+
+Plan: 0 to add, 0 to change, 1 to destroy.
+
+-- #0
+DROP VIEW "users";

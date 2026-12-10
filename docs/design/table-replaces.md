@@ -1,7 +1,8 @@
 # Table-level `replaces`: renaming a table with both app versions live
 
-Issue #28. Reviewed design; the owner's decisions are recorded under [Decisions](#decisions). Nothing here is built yet. Where it describes current
-behaviour, it says so. This doc covers the **rename mode**, the first slice. Rebuilding a table
+Issue #28. Reviewed design; the owner's decisions are recorded under [Decisions](#decisions). Rename mode
+(slice 1) is built (#66): see [Implementation notes](#implementation-notes) for where the build
+differs in detail. This doc covers the **rename mode**, the first slice. Rebuilding a table
 (key changes, `int` -> `bigint`, partitioning) is a separate `rebuild` block, specified in
 [Table rebuild](table-copy.md), a later slice. The SQL was checked on Postgres 17, MySQL 8.4 and SQLite 3.53 (see
 [Verification](#verification)).
@@ -456,6 +457,67 @@ At contract:
    - a MySQL test that kills the apply after each step and checks the next plan resumes.
 
 Once it ships, the README's "compatibility views" means what it says.
+
+### Implementation notes
+
+Built in #66 (`ruin_core::table_replaces`). Where it settles details this doc left open:
+
+- **Recognising the view.** The schema files' `replaces` reaches planning at every stage
+  (`Schema::table_replaces`), so the planner derives the view, recognises a view under the old
+  name next to the renamed table as the compatibility view, and knows a view it drops at
+  contract is one (for the hazard and the roles diff), on every engine alike. Postgres still
+  gets the `COMMENT`; `_ruin_meta` holds only MySQL's progress record, cleared when the sequence
+  ends.
+- **MySQL recovery** keys on the progress record plus what introspection sees (the old and new
+  names as table or view). Reserved names (`_ruin_compat_*`, `_ruin_placeholder_*`,
+  `_ruin_drop_*`) are invisible to introspection, so the steps creating and dropping them are
+  idempotent (`CREATE OR REPLACE VIEW`, `DROP ... IF EXISTS`); a placeholder under the new name
+  must be shaped like the old table and, checked as the resumed apply runs, empty. Each
+  statement waits at most 10 s for its metadata lock (`lock_wait_timeout`).
+- **The enum check** (MySQL, SQLite) keeps the name it was made under after a rename (and a
+  `renamed_from` one), so the table is not copied or rebuilt to rename it. Its name keeps
+  showing the old table name. Check names are database-wide on MySQL, so when a new table takes
+  the old name and wants that check name, the renamed table's check gives way to its generated
+  name: dropped, then added under the new name after the new table is created (an
+  `ALGORITHM=COPY` on MySQL), leaving the renamed table briefly without its enum check.
+- **Views written against the old name** read the table under its new name (the old one as
+  alias) from expand on (mapped before columns are switched, so a column another `replaces`
+  retires is switched too; a CTE of the old name is left alone), so contract's drop of the compatibility view leaves them intact, and
+  MySQL's are rewritten at expand. They are bound to the feature, and `feature finish` writes
+  the rewritten query into the files. A view that may name the table but whose SQL ruin can't
+  parse is refused at loading, at the stage where its name would change under it.
+- **Postgres view owner.** The view is made the table's owner's (where ruin's role may), so a role
+  that owns the table, and so holds no grant to copy, keeps its access through the old name;
+  where it may not, that role is granted everything on the view.
+- **Back from contract** (`--allow-backward`), the view is created again with the table's
+  privileges: Postgres copies them as at expand; MySQL grants the view what roles
+  hold on the table (the old name's own privileges went at contract).
+- **A stranded view is refused at planning.** A plan that takes a name away (contract's drop of
+  the view, a rollback renaming the table back) refuses while any view it leaves or creates still
+  reads that name, by parsed reference or, for SQL ruin can't parse, by word: a missed rewrite
+  fails safe instead of losing the view. View references qualified with the managed schema
+  (`public.users`, `<db>.users`; introspection reports which, `Schema::namespace`) are rewritten
+  by the planner, keeping the qualifier, while loading rewrites unqualified ones; a table of the
+  same name in another schema or database is left alone. `feature finish` rewrites the
+  qualified ones too, with the schema every environment's database is in (SQLite `main`, the
+  MySQL database its url names, Postgres's `current_schema()`, read by connecting; `--url`'s
+  when given), and refuses, naming the views, where it can't tell (an environment's url comes
+  from the environment, a server can't be reached, or the environments' schemas differ). The
+  qualifier is compared as the engine folds identifiers: Postgres lower-cases an unquoted one,
+  MySQL compares exactly (as with `lower_case_table_names = 0`; elsewhere a reference it misses is
+  refused by the check above), SQLite ignores case.
+- **Refused: a column feature's contract under the old table name.** An old-form view reading a
+  column another feature retires, where that feature reaches contract while the rename is still
+  at off, fails to load (`reads users.name, which does not exist`): the view is mapped to the new
+  name only from the rename's expand. Order the features with `requires` (the column's after the
+  rename's contract), or write the view against the new name.
+- **A known limit:** a user view whose query changes with the rename (written against the new
+  name, read under the old one before expand) is replaced at expand and at a rollback. Where the
+  engine can't keep its output columns (Postgres reading it in the old schema, SQLite always) it
+  is dropped and created in the plan's transaction, so readers never see it missing, but
+  privileges on it that ruin doesn't manage are lost, as with `renamed_from` today.
+- **Plan warnings** are lines under the expand step; MySQL's note about unmanaged roles holding
+  privileges on the old name only is a plan note.
 
 ## Verification
 

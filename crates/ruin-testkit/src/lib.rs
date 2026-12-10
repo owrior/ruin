@@ -23,6 +23,9 @@ use ruin_core::lifecycle::{self, Stage};
 use ruin_core::state::{apply, current_state, current_state_for, read_feature_stages};
 use ruin_core::{Database, ExecReport, LogicalOp, Plan, PlanOptions, Schema, plan};
 
+mod table_replaces;
+pub use table_replaces::*;
+
 /// Every fixture directory, sorted. [`fixture_tests!`] generates one test per entry and checks
 /// this list against the directory, so a new fixture cannot be silently skipped.
 pub const FIXTURES: &[&str] = &[
@@ -66,6 +69,7 @@ pub const FIXTURES: &[&str] = &[
     "rich_indexes",
     "self_foreign_key_swap",
     "table_merge",
+    "table_replaces",
     "table_split",
     "tables_named_like_internals",
     "type_and_default_change",
@@ -595,8 +599,19 @@ pub fn plan_stage_forced(
     defer: bool,
     force: bool,
 ) -> ruin_core::Result<(Plan, Schema)> {
-    let overrides = [(feature.to_string(), stage.to_string())].into_iter().collect();
-    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stage}: {e}"));
+    plan_stages(db, schema, &[(feature, stage)], defer, force)
+}
+
+/// [`plan_stage_forced`] with several features set at once.
+pub fn plan_stages(
+    db: &mut dyn Database,
+    schema: &str,
+    stages: &[(&str, Stage)],
+    defer: bool,
+    force: bool,
+) -> ruin_core::Result<(Plan, Schema)> {
+    let overrides = stages.iter().map(|(f, s)| (f.to_string(), s.to_string())).collect();
+    let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap_or_else(|e| panic!("{stages:?}: {e}"));
     let current = current_state_for(db, &loaded.schema)?;
     let recorded = read_feature_stages(db)?;
     let transitions = lifecycle::transitions(
@@ -4410,7 +4425,7 @@ table "invoices" {
 "#;
 
 /// Plans `schema` with feature `overrides` the way `ruin plan` does (flags and stages published).
-fn plan_features(db: &mut dyn Database, schema: &str, overrides: &[(&str, &str)]) -> Plan {
+pub(crate) fn plan_features(db: &mut dyn Database, schema: &str, overrides: &[(&str, &str)]) -> Plan {
     let overrides = overrides.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let loaded = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
     let current = current_state_for(db, &loaded.schema).unwrap();
@@ -5227,7 +5242,7 @@ pub fn batched_step_resumes(db: &mut dyn Database) {
     assert!(plan(&after, &desired, db.dialect(), &PlanOptions::default()).unwrap().is_empty());
 }
 
-static NEXT_ROLE_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static NEXT_ROLE_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Drops roles left by an earlier run (or this one): on Postgres, their privileges here first.
 fn drop_roles(db: &mut dyn Database, names: &[&str]) {
@@ -5545,6 +5560,7 @@ macro_rules! fixture_tests {
             rich_indexes,
             self_foreign_key_swap,
             table_merge,
+            table_replaces,
             table_split,
             tables_named_like_internals,
             type_and_default_change,
@@ -5813,6 +5829,153 @@ macro_rules! fixture_tests {
         fn table_split_lifecycle() {
             let mut db = $db;
             ::insta::assert_snapshot!("table_split_lifecycle", $crate::table_split_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_lifecycle() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("table_rename_lifecycle", $crate::table_rename_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_forced_back_from_contract() {
+            let mut db = $db;
+            $crate::table_rename_forced_back_from_contract(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_keeps_privileges() {
+            let mut db = $db;
+            $crate::table_rename_keeps_privileges(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_with_a_column_replace() {
+            let mut db = $db;
+            $crate::table_rename_with_a_column_replace(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_refusals() {
+            let mut db = $db;
+            $crate::table_rename_refusals(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_keeps_the_owner() {
+            let mut db = $db;
+            $crate::table_rename_keeps_the_owner(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_keeps_old_form_views() {
+            let mut db = $db;
+            $crate::table_rename_keeps_old_form_views(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn renamed_enum_checks_make_way() {
+            let mut db = $db;
+            $crate::renamed_enum_checks_make_way(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_after_a_move() {
+            let mut db = $db;
+            $crate::table_rename_after_a_move(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_keeps_data_refs() {
+            let mut db = $db;
+            $crate::table_rename_keeps_data_refs(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_leaves_ctes_alone() {
+            let mut db = $db;
+            $crate::table_rename_leaves_ctes_alone(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_old_form_views_follow_column_replaces() {
+            let mut db = $db;
+            $crate::table_rename_old_form_views_follow_column_replaces(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_then_column_replace_old_form_views() {
+            let mut db = $db;
+            $crate::table_rename_then_column_replace_old_form_views(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_rewrites_mysql_syntax() {
+            let mut db = $db;
+            $crate::table_rename_rewrites_mysql_syntax(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn stranded_views_are_refused() {
+            let mut db = $db;
+            $crate::stranded_views_are_refused(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_rewrites_qualified_names() {
+            let mut db = $db;
+            $crate::table_rename_rewrites_qualified_names(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_self_named_ctes() {
+            let mut db = $db;
+            $crate::table_rename_self_named_ctes(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_leaves_other_schemas_alone() {
+            let mut db = $db;
+            $crate::table_rename_leaves_other_schemas_alone(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_with_before_views() {
+            let mut db = $db;
+            $crate::table_rename_with_before_views(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn finish_rewrites_qualified_views() {
+            let mut db = $db;
+            $crate::finish_rewrites_qualified_views(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_is_checked() {
+            let mut db = $db;
+            $crate::table_rename_is_checked(&mut *db);
         }
 
         #[test]

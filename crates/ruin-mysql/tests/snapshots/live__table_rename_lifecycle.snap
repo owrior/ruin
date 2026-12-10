@@ -1,0 +1,130 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: table_rename_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      email varchar(100)
+      name varchar(100) not null default 'anon'
+#1 + create table posts  (after #0)
+      id int not null
+      user_id int
+#2 + create view account_emails  (after #0)
+      SELECT accounts.id, accounts.email FROM users AS accounts
+
+Plan: 3 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE `users` (
+  `id` INT NOT NULL,
+  `email` VARCHAR(100),
+  `name` VARCHAR(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY (`id`)
+);
+
+-- #1
+CREATE TABLE `posts` (
+  `id` INT NOT NULL,
+  `user_id` INT,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `posts_user_fk` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
+);
+
+-- #2
+CREATE VIEW `account_emails` AS SELECT accounts.id, accounts.email FROM users AS accounts;
+
+=== expand
+#0 ~ rename table users -> accounts, compatibility view users -> accounts (written through)  [rename_users]
+      ! through users: TRUNCATE fails (ERROR 1146); use DELETE, or TRUNCATE accounts
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly
+      lock: metadata lock on accounts: reads and writes wait, briefly; the placeholder
+#1 ~ replace view account_emails  (after #0)
+      SELECT accounts.id, accounts.email FROM accounts
+      lock: metadata lock on account_emails: reads and writes wait, briefly
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_replace:users', '{"feature":"rename_users","old":"users","new":"accounts"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
+SET SESSION lock_wait_timeout = 10;
+CREATE TABLE `accounts` LIKE `users`;
+ALTER TABLE `accounts` COMMENT = 'ruin placeholder: rename_users';
+CREATE OR REPLACE ALGORITHM = MERGE SQL SECURITY DEFINER VIEW `_ruin_compat_users` AS SELECT `id`, `email`, `name` FROM `accounts`;
+RENAME TABLE `accounts` TO `_ruin_placeholder_accounts`, `users` TO `accounts`, `_ruin_compat_users` TO `users`;
+DROP TABLE IF EXISTS `_ruin_placeholder_accounts`;
+SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
+DELETE FROM `_ruin_meta` WHERE `key` = 'table_replace:users';
+
+-- #1
+CREATE OR REPLACE VIEW `account_emails` AS SELECT accounts.id, accounts.email FROM accounts;
+
+=== off
+#0 ~ replace view account_emails
+      SELECT accounts.id, accounts.email FROM users AS accounts
+      lock: metadata lock on account_emails: reads and writes wait, briefly
+#1 ~ drop compatibility view users, rename table accounts -> users  (after #0)  [rename_users]
+      lock: ALGORITHM=INSTANT on accounts: reads and writes wait, briefly
+      lock: metadata lock on users: reads and writes wait, briefly
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+CREATE OR REPLACE VIEW `account_emails` AS SELECT accounts.id, accounts.email FROM users AS accounts;
+
+-- #1
+CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_replace:users', '{"feature":"rename_users","old":"users","new":"accounts","rollback":true}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
+SET SESSION lock_wait_timeout = 10;
+RENAME TABLE `users` TO `_ruin_drop_users`, `accounts` TO `users`;
+DROP VIEW IF EXISTS `_ruin_drop_users`;
+SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
+DELETE FROM `_ruin_meta` WHERE `key` = 'table_replace:users';
+
+=== expand
+#0 ~ rename table users -> accounts, compatibility view users -> accounts (written through)  [rename_users]
+      ! through users: TRUNCATE fails (ERROR 1146); use DELETE, or TRUNCATE accounts
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly
+      lock: metadata lock on accounts: reads and writes wait, briefly; the placeholder
+#1 ~ replace view account_emails  (after #0)
+      SELECT accounts.id, accounts.email FROM accounts
+      lock: metadata lock on account_emails: reads and writes wait, briefly
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_replace:users', '{"feature":"rename_users","old":"users","new":"accounts"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
+SET SESSION lock_wait_timeout = 10;
+CREATE TABLE `accounts` LIKE `users`;
+ALTER TABLE `accounts` COMMENT = 'ruin placeholder: rename_users';
+CREATE OR REPLACE ALGORITHM = MERGE SQL SECURITY DEFINER VIEW `_ruin_compat_users` AS SELECT `id`, `email`, `name` FROM `accounts`;
+RENAME TABLE `accounts` TO `_ruin_placeholder_accounts`, `users` TO `accounts`, `_ruin_compat_users` TO `users`;
+DROP TABLE IF EXISTS `_ruin_placeholder_accounts`;
+SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
+DELETE FROM `_ruin_meta` WHERE `key` = 'table_replace:users';
+
+-- #1
+CREATE OR REPLACE VIEW `account_emails` AS SELECT accounts.id, accounts.email FROM accounts;
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 - drop compatibility view users  [rename_users]
+      ! breaks readers of users (the compatibility view of accounts)
+      lock: metadata lock on users: reads and writes wait, briefly
+
+Plan: 0 to add, 0 to change, 1 to destroy.
+
+-- #0
+SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
+SET SESSION lock_wait_timeout = 10;
+DROP VIEW `users`;
+SET SESSION lock_wait_timeout = @ruin_lock_wait_timeout;

@@ -257,6 +257,36 @@ pub enum LogicalOp {
         from: String,
         to: String,
     },
+    /// Rename a table and put its compatibility view (`view`) under the old name, so the old app
+    /// version keeps working through it (a table-level `replaces` at expand, see
+    /// `table_replaces`). One transaction where DDL is transactional; on MySQL a placeholder
+    /// swapped in with one `RENAME TABLE`, starting at `resume`.
+    RenameToView {
+        from: String,
+        to: String,
+        view: View,
+        #[serde(default, skip_serializing_if = "crate::table_replaces::SwapResume::is_start")]
+        resume: crate::table_replaces::SwapResume,
+    },
+    /// The reverse (a rollback to off): drop the compatibility view and give the table (`from`)
+    /// its old name (`to`) back. `views_first`: views reading the old name are pointed back at it
+    /// before, not after (MySQL, where views name tables by name).
+    RenameFromView {
+        from: String,
+        to: String,
+        view: View,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        views_first: bool,
+    },
+    /// Finish what an interrupted rename left (MySQL): drop the leftover view and table (each if
+    /// it exists; a table only if empty) and clear the progress record.
+    FinishSwap {
+        started: crate::table_replaces::Started,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_view: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_table: Option<String>,
+    },
     RenameColumn {
         table: String,
         from: String,
@@ -384,11 +414,16 @@ pub enum Hazard {
     WritesData(String),
     /// A role loses privileges: whatever uses it may stop working (not destructive).
     RevokesAccess(String),
+    /// Whatever reads a name stops working, though no data is lost (a compatibility view dropped
+    /// at contract). Destructive: gated like data loss.
+    BreaksReaders(String),
+    /// Something worth knowing about how the change behaves (not a risk to the plan).
+    Note(String),
 }
 
 impl Hazard {
     pub fn is_destructive(&self) -> bool {
-        matches!(self, Hazard::DataLoss(_))
+        matches!(self, Hazard::DataLoss(_) | Hazard::BreaksReaders(_))
     }
 }
 
@@ -401,6 +436,8 @@ impl fmt::Display for Hazard {
             Hazard::Fills(d) => write!(f, "fills existing rows: {d}"),
             Hazard::WritesData(d) => write!(f, "writes data: {d}"),
             Hazard::RevokesAccess(d) => write!(f, "revokes access: {d}"),
+            Hazard::BreaksReaders(d) => write!(f, "breaks readers of {d}"),
+            Hazard::Note(d) => write!(f, "{d}"),
         }
     }
 }
@@ -547,7 +584,10 @@ impl LogicalOp {
         match self {
             LogicalOp::CreateTable { table } | LogicalOp::DropTable { table } => &table.name,
             LogicalOp::RebuildTable { to, .. } => &to.name,
-            LogicalOp::RenameTable { to, .. } => to,
+            LogicalOp::RenameTable { to, .. }
+            | LogicalOp::RenameToView { to, .. }
+            | LogicalOp::RenameFromView { to, .. } => to,
+            LogicalOp::FinishSwap { started, .. } => &started.old,
             LogicalOp::CreateView { view } | LogicalOp::DropView { view } => &view.name,
             LogicalOp::ReplaceView { to, .. } => &to.name,
             LogicalOp::CreateVirtualTable { vt } | LogicalOp::DropVirtualTable { vt } => &vt.name,
@@ -598,6 +638,7 @@ impl LogicalOp {
     pub fn data_loss_subjects(&self) -> Vec<(String, Option<String>)> {
         match self {
             LogicalOp::DropTable { table } => vec![(table.name.clone(), None)],
+            LogicalOp::DropView { view } if view.compat.is_some() => vec![(view.name.clone(), None)],
             // A generated column's values are computed from the rest of the row: nothing is lost.
             LogicalOp::DropColumn { table, column } if !column.is_generated() => {
                 vec![(table.clone(), Some(column.name.clone()))]
@@ -624,6 +665,12 @@ impl LogicalOp {
             LogicalOp::DropTable { table } => {
                 vec![Hazard::DataLoss(format!("drops table {} and all its rows", table.name))]
             }
+            // No data in it, but whatever still reads the old name stops working.
+            LogicalOp::DropView { view } if view.compat.is_some() => vec![Hazard::BreaksReaders(format!(
+                "{} (the compatibility view of {})",
+                view.name,
+                view.compat.as_ref().map(|c| c.table.as_str()).unwrap_or_default()
+            ))],
             LogicalOp::DropColumn { table, column } if !column.is_generated() => {
                 vec![Hazard::DataLoss(format!("drops column {table}.{}", column.name))]
             }
@@ -904,6 +951,9 @@ impl LogicalOp {
             LogicalOp::AlterColumn { .. }
             | LogicalOp::SetPrimaryKey { .. }
             | LogicalOp::RenameTable { .. }
+            | LogicalOp::RenameToView { .. }
+            | LogicalOp::RenameFromView { .. }
+            | LogicalOp::FinishSwap { .. }
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::RenameForeignKey { .. }
             | LogicalOp::ReplaceView { .. }
@@ -1001,6 +1051,27 @@ impl LogicalOp {
                 (format!("verify step {name}"), lines)
             }
             LogicalOp::RenameTable { from, to } => (format!("rename table {from} -> {to}"), Vec::new()),
+            LogicalOp::RenameToView { from, to, resume, .. } => (
+                format!("rename table {from} -> {to}, compatibility view {from} -> {to} (written through)"),
+                match resume {
+                    crate::table_replaces::SwapResume::Start => Vec::new(),
+                    crate::table_replaces::SwapResume::Placeholder => {
+                        vec!["resumes an interrupted apply: the placeholder table is already there".into()]
+                    }
+                },
+            ),
+            LogicalOp::RenameFromView { from, to, .. } => {
+                (format!("drop compatibility view {to}, rename table {from} -> {to}"), Vec::new())
+            }
+            LogicalOp::FinishSwap { started, drop_view, drop_table } => {
+                let what = if started.rollback { "rollback" } else { "rename" };
+                let mut lines = Vec::new();
+                lines.extend(drop_view.iter().map(|v| format!("drop view {v} (if there)")));
+                lines.extend(
+                    drop_table.iter().map(|t| format!("drop placeholder table {t} (if there and empty)")),
+                );
+                (format!("finish the interrupted {what} of table {} -> {}", started.old, started.new), lines)
+            }
             LogicalOp::CreateRole { role } => {
                 (format!("create role {}", role.name), vec![login_line(role.login)])
             }
@@ -1119,6 +1190,9 @@ impl LogicalOp {
                 format!("create view {}", view.name),
                 view.sql.trim().lines().map(str::trim).map(String::from).collect(),
             ),
+            LogicalOp::DropView { view } if view.compat.is_some() => {
+                (format!("drop compatibility view {}", view.name), Vec::new())
+            }
             LogicalOp::DropView { view } => (format!("drop view {}", view.name), Vec::new()),
             LogicalOp::ReplaceView { to, .. } => (
                 format!("replace view {}", to.name),

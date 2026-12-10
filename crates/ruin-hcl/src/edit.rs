@@ -106,6 +106,50 @@ pub fn finish_inputs(
     Ok(inputs)
 }
 
+/// Adds to `inputs` the views that still read a table `feature` (a table-level `replaces`)
+/// renamed under its old name qualified with the managed schema (`main.users`, `public.users`):
+/// loading rewrote the unqualified names, but only the database knows which qualifier is its
+/// schema. `namespace`: that schema, where known (every environment agreeing on it). Where it
+/// isn't, a view qualifying the old name at all is refused, named, rather than left to break once
+/// nothing maps the name any more.
+pub fn finish_qualified_views(
+    at_contract: &Loaded,
+    feature: &str,
+    inputs: &mut FinishInputs,
+    namespace: ruin_core::views::InSchema<'_>,
+) -> std::result::Result<(), String> {
+    use ruin_core::views::{InSchema, reads_table, rename_table_in_view};
+    let schema = &at_contract.schema;
+    let mut unknown = Vec::new();
+    for r in schema.table_replaces.iter().filter(|r| r.feature == feature) {
+        for view in schema.views.values() {
+            let sql = inputs.view_sql.get(&view.name).cloned().unwrap_or_else(|| view.sql.clone());
+            if namespace == InSchema::Unknown {
+                if reads_table(&sql, &r.old, InSchema::Any) == Some(true) {
+                    unknown.push(view.name.clone());
+                }
+                continue;
+            }
+            if let Some(new) = rename_table_in_view(&sql, &r.old, &r.new, namespace)
+                && new != sql
+            {
+                inputs.view_sql.insert(view.name.clone(), new);
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "view {} names the table {feature} renamed with a schema qualifier, and ruin can't tell which schema the \
+         databases use (give --url, or a url for every environment, all of one schema), so it can't rewrite \
+         {} to the new name; write {} against the new name, then finish",
+        unknown.join(", view "),
+        if unknown.len() == 1 { "it" } else { "them" },
+        if unknown.len() == 1 { "it" } else { "them" },
+    ))
+}
+
 /// What [`finish_feature`] changed in one file.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FinishReport {
@@ -304,6 +348,11 @@ fn clean(
     if binds(body, "from", feature) {
         body.remove_attribute("from");
         body.remove_blocks("from");
+        report.made_permanent.push(path.to_string());
+    }
+    // A table-level `replaces`: the table has its new name everywhere by now.
+    if shorthand_binds(body, "replaces", feature) && replaced_column(body).is_none() {
+        body.remove_blocks("replaces");
         report.made_permanent.push(path.to_string());
     }
     if shorthand_binds(body, "tighten", feature) {
@@ -724,6 +773,35 @@ table "calls" {
         assert!(!users.uniques.contains_key("users_email_key"));
         assert!(!users.checks.contains_key("email_has_at"));
         assert!(users.checks.contains_key("nickname_short"));
+    }
+
+    #[test]
+    fn finishing_a_table_rename_removes_its_block_and_rewrites_old_form_views() {
+        let src = r#"feature "rename_users" { lifecycle = true }
+
+table "accounts" {
+  # The users table, renamed.
+  replaces {
+    table   = table.users
+    feature = rename_users
+  }
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+
+view "old_form" {
+  sql = "SELECT users.id FROM users"
+}
+"#;
+        let overrides = [("rename_users".to_string(), "contract".to_string())].into_iter().collect();
+        let loaded = crate::parse_str_with(src, &overrides).unwrap();
+        let inputs = finish_inputs(&loaded, "rename_users", &|_| None).unwrap();
+        let (out, report) = finish_feature(src, "rename_users", &inputs).unwrap();
+        assert!(!out.contains("replaces") && !out.contains("feature \"rename_users\""), "{out}");
+        assert!(out.contains("FROM accounts AS users"), "{out}");
+        assert!(report.made_permanent.contains(&"table accounts".to_string()), "{report:?}");
+        let after = crate::parse_str(&out).unwrap();
+        assert!(after.table_replaces.is_empty() && after.tables.contains_key("accounts"));
     }
 
     #[test]

@@ -228,6 +228,8 @@ pub fn plan(
     let renamed: BTreeMap<&str, &str> = logical
         .ops()
         .filter_map(|op| match op {
+            // Not a table-level `replaces`' renames: their privileges were left on the names
+            // (see `table_replaces::resolve`).
             LogicalOp::RenameTable { from, to } => Some((to.as_str(), from.as_str())),
             _ => None,
         })
@@ -257,9 +259,41 @@ pub fn plan(
         }
         by
     };
-    let revokes =
-        group(have.iter().filter(|g| !desired.grants.contains(g) && !retained(&g.object)).collect());
-    let grants = group(desired.grants.difference(&have).collect());
+    // A compatibility view's privileges are derived (copied from its table, or left on the name
+    // by a rename), not declared: never revoked while it exists.
+    let compat = |object: &str| {
+        desired.views.get(object).is_some_and(|v| v.compat.is_some())
+            || current.views.get(object).is_some_and(|v| v.compat.is_some()) && !dropped.contains(object)
+    };
+    let revokes = group(
+        have.iter()
+            .filter(|g| !desired.grants.contains(g) && !retained(&g.object) && !compat(&g.object))
+            .collect(),
+    );
+    // A compatibility view created on its own (back from contract) gets its table's privileges,
+    // as Postgres copies them in the statements creating it: where privileges stay on a name
+    // (MySQL), the old app's went at contract.
+    let derived: BTreeSet<Grant> = if follow {
+        BTreeSet::new()
+    } else {
+        logical
+            .ops()
+            .filter_map(|op| match op {
+                LogicalOp::CreateView { view } => view.compat.as_ref().map(|c| (view, c)),
+                _ => None,
+            })
+            .flat_map(|(view, c)| {
+                current
+                    .grants
+                    .iter()
+                    .filter(|g| g.object == c.table && !ignored(&g.object))
+                    .map(|g| Grant { object: view.name.clone(), ..g.clone() })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let wanted: BTreeSet<Grant> = desired.grants.iter().cloned().chain(derived).collect();
+    let grants = group(wanted.difference(&have).collect());
 
     out.ops.extend(changes);
     out.ops.extend(revokes.into_iter().map(|((role, object), privileges)| LogicalOp::RevokePrivileges {

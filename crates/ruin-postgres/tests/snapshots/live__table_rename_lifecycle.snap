@@ -1,0 +1,133 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: table_rename_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      email varchar(100)
+      name varchar(100) not null default 'anon'
+#1 + create table posts  (after #0)
+      id int not null
+      user_id int
+#2 + create view account_emails  (after #0)
+      SELECT accounts.id, accounts.email FROM users AS accounts
+
+Plan: 3 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "users" (
+  "id" integer NOT NULL,
+  "email" varchar(100),
+  "name" varchar(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY ("id")
+);
+
+-- #1
+CREATE TABLE "posts" (
+  "id" integer NOT NULL,
+  "user_id" integer,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "posts_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+);
+
+-- #2
+CREATE VIEW "account_emails" AS SELECT accounts.id, accounts.email FROM users AS accounts;
+
+=== expand
+#0 - drop view account_emails
+      lock: ACCESS EXCLUSIVE on account_emails: reads and writes wait, briefly
+#1 ~ rename table users -> accounts, compatibility view users -> accounts (written through)  (after #0)  [rename_users]
+      ! through users: TRUNCATE fails ("is not a table"), and so does COPY users FROM (use INSERT, or COPY accounts)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+#2 + create view account_emails  (after #1, #0)
+      SELECT accounts.id, accounts.email FROM accounts
+
+Linked steps:
+  replace view account_emails (#0, #2)
+      its query changed: dropped and created again
+
+Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP VIEW "account_emails";
+
+-- #1
+-- (check: must return ok)
+SELECT CASE WHEN relrowsecurity THEN 'rls' ELSE 'ok' END FROM pg_class WHERE oid = '"users"'::regclass;
+ALTER TABLE "users" RENAME TO "accounts";
+CREATE VIEW "users" AS SELECT "id", "email", "name" FROM "accounts";
+COMMENT ON VIEW "users" IS 'ruin: compatibility view for accounts (feature rename_users)';
+DO $ruin$ DECLARE r record; o name; BEGIN FOR r IN SELECT a.privilege_type AS p, a.is_grantable AS g, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END AS who, NULL::text AS col FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = '"accounts"'::regclass AND a.grantee <> c.relowner UNION ALL SELECT a.privilege_type, a.is_grantable, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END, quote_ident(t.attname::text) FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = '"accounts"'::regclass AND t.attnum > 0 AND NOT t.attisdropped AND EXISTS (SELECT 1 FROM pg_attribute v WHERE v.attrelid = '"users"'::regclass AND v.attname = t.attname AND NOT v.attisdropped) LOOP EXECUTE format('GRANT %s%s ON %s TO %s%s', r.p, coalesce(' (' || r.col || ')', ''), '"users"', r.who, CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; SELECT pg_get_userbyid(relowner) INTO o FROM pg_class WHERE oid = '"accounts"'::regclass; IF o <> current_user THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', '"users"', o); EXCEPTION WHEN insufficient_privilege THEN EXECUTE format('GRANT ALL ON %s TO %I', '"users"', o); END; END IF; END $ruin$;
+
+-- #2
+CREATE VIEW "account_emails" AS SELECT accounts.id, accounts.email FROM accounts;
+
+=== off
+#0 - drop view account_emails
+      lock: ACCESS EXCLUSIVE on account_emails: reads and writes wait, briefly
+#1 ~ drop compatibility view users, rename table accounts -> users  (after #0)  [rename_users]
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: ACCESS EXCLUSIVE on accounts: reads and writes wait, briefly
+#2 + create view account_emails  (after #1, #0)
+      SELECT accounts.id, accounts.email FROM users AS accounts
+
+Linked steps:
+  replace view account_emails (#0, #2)
+      its query changed: dropped and created again
+
+Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP VIEW "account_emails";
+
+-- #1
+DROP VIEW "users";
+ALTER TABLE "accounts" RENAME TO "users";
+
+-- #2
+CREATE VIEW "account_emails" AS SELECT accounts.id, accounts.email FROM users AS accounts;
+
+=== expand
+#0 - drop view account_emails
+      lock: ACCESS EXCLUSIVE on account_emails: reads and writes wait, briefly
+#1 ~ rename table users -> accounts, compatibility view users -> accounts (written through)  (after #0)  [rename_users]
+      ! through users: TRUNCATE fails ("is not a table"), and so does COPY users FROM (use INSERT, or COPY accounts)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+#2 + create view account_emails  (after #1, #0)
+      SELECT accounts.id, accounts.email FROM accounts
+
+Linked steps:
+  replace view account_emails (#0, #2)
+      its query changed: dropped and created again
+
+Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP VIEW "account_emails";
+
+-- #1
+-- (check: must return ok)
+SELECT CASE WHEN relrowsecurity THEN 'rls' ELSE 'ok' END FROM pg_class WHERE oid = '"users"'::regclass;
+ALTER TABLE "users" RENAME TO "accounts";
+CREATE VIEW "users" AS SELECT "id", "email", "name" FROM "accounts";
+COMMENT ON VIEW "users" IS 'ruin: compatibility view for accounts (feature rename_users)';
+DO $ruin$ DECLARE r record; o name; BEGIN FOR r IN SELECT a.privilege_type AS p, a.is_grantable AS g, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END AS who, NULL::text AS col FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = '"accounts"'::regclass AND a.grantee <> c.relowner UNION ALL SELECT a.privilege_type, a.is_grantable, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END, quote_ident(t.attname::text) FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = '"accounts"'::regclass AND t.attnum > 0 AND NOT t.attisdropped AND EXISTS (SELECT 1 FROM pg_attribute v WHERE v.attrelid = '"users"'::regclass AND v.attname = t.attname AND NOT v.attisdropped) LOOP EXECUTE format('GRANT %s%s ON %s TO %s%s', r.p, coalesce(' (' || r.col || ')', ''), '"users"', r.who, CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; SELECT pg_get_userbyid(relowner) INTO o FROM pg_class WHERE oid = '"accounts"'::regclass; IF o <> current_user THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', '"users"', o); EXCEPTION WHEN insufficient_privilege THEN EXECUTE format('GRANT ALL ON %s TO %I', '"users"', o); END; END IF; END $ruin$;
+
+-- #2
+CREATE VIEW "account_emails" AS SELECT accounts.id, accounts.email FROM accounts;
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 - drop compatibility view users  [rename_users]
+      ! breaks readers of users (the compatibility view of accounts)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+
+Plan: 0 to add, 0 to change, 1 to destroy.
+
+-- #0
+DROP VIEW "users";

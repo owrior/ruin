@@ -111,6 +111,19 @@ fn fresh_db_and_url() -> (Box<dyn Database>, String) {
 
 ruin_testkit::fixture_tests!(fresh_db(), #[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]);
 
+/// DDL commits statement by statement: a table rename stopped anywhere resumes (or is undone).
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn table_rename_resumes_after_each_statement() {
+    ruin_testkit::table_rename_resumes_after_each_statement(&mut fresh_db);
+}
+
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn table_rename_progress_record_is_checked() {
+    ruin_testkit::table_rename_progress_record_is_checked(&mut *fresh_db());
+}
+
 // ---------------------------------------------------------------------------------------------
 // Adopting an existing database: `dump`, then plan the dump against the database (and against a
 // fresh one). Nothing may be misread or silently changed.

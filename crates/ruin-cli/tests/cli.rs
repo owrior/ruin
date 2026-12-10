@@ -118,6 +118,37 @@ fn finish_writes_out_carried_constraints_and_moved_foreign_keys() {
     assert!(out.contains("No changes"), "{out}\n{schema}");
 }
 
+/// A table renamed through a lifecycle feature, with a view naming it `main.users` (SQLite's
+/// schema): `feature finish` rewrites it to the new name, so the files plan clean afterwards.
+#[test]
+fn finish_rewrites_schema_qualified_views_of_a_renamed_table() {
+    let schema = r#"feature "f" { lifecycle = true }
+table "accounts" {
+  replaces {
+    table   = table.users
+    feature = f
+  }
+  column "id" { type = int }
+  column "email" { type = text }
+  primary_key { columns = [column.id] }
+}
+view "emails" {
+  sql = "SELECT u.id, u.email FROM main.users u"
+}
+"#;
+    let dir = project("finish-qualified", &sqlite_toml("off"), schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    for _ in 0..3 {
+        ok(&dir, &["feature", "advance", "f", "--auto-approve", "--allow-destructive=f"]);
+    }
+    ok(&dir, &["feature", "finish", "f", "--yes"]);
+    let schema = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    assert!(!schema.contains("main.users") && !schema.contains("replaces"), "{schema}");
+    assert!(schema.contains("main.accounts"), "{schema}");
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}\n{schema}");
+}
+
 #[test]
 fn carry_constraints_false_warns_and_finish_removes_them() {
     let schema = CARRIED.replace("feature = f\n", "feature = f\n      carry_constraints = false\n");

@@ -33,7 +33,7 @@ Plan: 2 to add, 2 to change, 0 to destroy.
       ! may fail: users.email_address: fails if any row is NULL
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
-#3 ~ replace view user_emails  (after #2, #1, #0)  [email_rename]
+#3 ~ replace view user_emails  [email_rename]
       SELECT id, email_address AS email FROM users
       lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
 #4 - drop column users.email  (after #1, #3, #0)  [email_rename]

@@ -171,6 +171,10 @@ pub enum Deferred {
     DropRole {
         role: String,
     },
+    /// A compatibility view a lifecycle feature's contract drops (see `table_replaces`).
+    DropView {
+        view: String,
+    },
 }
 
 impl fmt::Display for Deferred {
@@ -191,6 +195,7 @@ impl fmt::Display for Deferred {
             Deferred::Step { name, reason } if reason.is_empty() => write!(f, "run step {name}"),
             Deferred::Step { name, reason } => write!(f, "run step {name} ({reason})"),
             Deferred::DropRole { role } => write!(f, "drop role {role}"),
+            Deferred::DropView { view } => write!(f, "drop compatibility view {view}"),
         }
     }
 }
@@ -234,8 +239,12 @@ pub fn plan(
     }
     crate::views::resolve_dependencies(&mut current_n);
     crate::views::resolve_dependencies(&mut desired_n);
-    // From here on, "current" means current with renames applied.
+    // Tables a table-level `replaces` renames, with their compatibility views (see
+    // `table_replaces`), then `renamed_from`. From here on, "current" means current with renames
+    // applied.
+    let replaced = crate::table_replaces::resolve(&mut current_n, &mut desired_n, dialect)?;
     let (mut current_n, renames) = resolve_renames(&current_n, &desired_n)?;
+    let renames: Vec<LogicalOp> = replaced.ops.into_iter().chain(renames).collect();
     // Enum values renamed in place, likewise (see `enum_renames`).
     let value_renames = crate::enum_renames::rename_in_place(&mut current_n, &desired_n, dialect)?;
     // Sync triggers are matched by table, column and hash, not by the table their name shows.
@@ -308,7 +317,7 @@ pub fn plan(
     // plan (the optimizer orders the transform after it) or already there, managed or not. A
     // name found nowhere (a typo, a table from a later stage, or something ruin can't see: a
     // catalog table, `dual`) is pointed out, not refused.
-    let mut notes = Vec::new();
+    let mut notes = replaced.notes;
     for b in &options.backfills {
         let crate::lifecycle::BackfillSource::Sql(expr) = &b.source else { continue };
         let known = |s: &Schema, t: &str| {
@@ -365,6 +374,11 @@ pub fn plan(
     );
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
+    let namespace = match current.namespace.as_deref() {
+        Some(ns) => crate::views::InSchema::Named(ns, crate::views::Fold::of(dialect.name())),
+        None => crate::views::InSchema::Unknown,
+    };
+    crate::table_replaces::refuse_stranded_views(&logical, &desired_n, namespace)?;
     crate::ignore::check_plan(&logical, &current_n.unmanaged)?;
     // A sync trigger runs a lookup on writes to its own table only.
     for node in &logical.nodes {
@@ -520,8 +534,48 @@ pub fn plan(
                     .into(),
             ));
         }
+        if let LogicalOp::RenameToView { view, .. } = &node.op {
+            node.hazards
+                .extend(crate::table_replaces::limits(dialect.name(), view).into_iter().map(Hazard::Note));
+        }
         node.feature = label(&node.op, &options.bindings)
             .or_else(|| crate::enum_renames::label_dropped_sync(&node.op, &desired_n));
+    }
+    // Privileges on the names a table-level `replaces` moves this plan go with its feature (the
+    // leftovers a MySQL rollback revokes, say): part of the stage move, not drift.
+    let renamed_by: std::collections::BTreeMap<String, String> = logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::RenameToView { from, to, view, .. }
+            | LogicalOp::RenameFromView { from, to, view, .. } => view
+                .compat
+                .as_ref()
+                .map(|c| [(from.clone(), c.feature.clone()), (to.clone(), c.feature.clone())]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for node in logical.nodes.iter_mut().filter(|n| n.feature.is_none()) {
+        if let LogicalOp::GrantPrivileges { object, .. } | LogicalOp::RevokePrivileges { object, .. } =
+            &node.op
+        {
+            node.feature = renamed_by.get(object).cloned();
+        }
+    }
+    // A compatibility view dropped and created again (its columns changed) breaks nobody.
+    let recreated: std::collections::BTreeSet<String> = logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::CreateView { view } => Some(view.name.clone()),
+            _ => None,
+        })
+        .collect();
+    for node in &mut logical.nodes {
+        if let LogicalOp::DropView { view } = &node.op
+            && recreated.contains(&view.name)
+        {
+            node.hazards.retain(|h| !matches!(h, Hazard::BreaksReaders(_)));
+        }
     }
     if options.defer_destructive && logical.hazards().iter().any(Hazard::is_destructive) {
         return Err(Error::Schema("internal: destructive operation survived retention".into()));
@@ -874,6 +928,7 @@ fn held_back_features(deferred: &[Deferred], options: &PlanOptions) -> Vec<Strin
         .filter(|b| {
             deferred.iter().any(|d| match (d, &b.element) {
                 (Deferred::DropTable { table }, Element::Table { table: t }) => t == table,
+                (Deferred::DropView { view }, Element::View { view: v }) => v == view,
                 (Deferred::DropColumn { table, column, .. }, Element::Column { table: t, column: c }) => {
                     t == table && c == column
                 }
@@ -892,17 +947,88 @@ fn held_back_features(deferred: &[Deferred], options: &PlanOptions) -> Vec<Strin
 /// A check created under the older name, `<table>_<column>_enum`, keeps that name.
 fn add_enum_checks(schema: &mut Schema, current: &Schema, dialect: &dyn Dialect) {
     let enums = schema.enums.clone();
-    for table in schema.tables.values_mut() {
+    let replaced: Vec<(String, String)> =
+        schema.table_replaces.iter().map(|r| (r.new.clone(), r.old.clone())).collect();
+    struct Wanted {
+        table: String,
+        column: String,
+        /// The name it has in the database, under this table name or an earlier one.
+        kept: Option<String>,
+        generated: String,
+        values: Vec<String>,
+    }
+    let mut wanted: Vec<Wanted> = Vec::new();
+    for table in schema.tables.values() {
+        // A renamed table keeps the check it has under an earlier name: renaming it would drop and
+        // add it again (on MySQL, copying the table), for nothing.
+        let mut earlier: Vec<&str> = table.renamed_from.iter().map(String::as_str).collect();
+        earlier.extend(replaced.iter().filter(|(new, _)| *new == table.name).map(|(_, old)| old.as_str()));
         for col in table.columns.values() {
             let crate::types::LogicalType::Enum { name } = &col.ty else { continue };
             let Some(e) = enums.get(name) else { continue };
-            let legacy = legacy_enum_check_name(&table.name, &col.name);
-            let existing = current.tables.get(&table.name).is_some_and(|t| t.checks.contains_key(&legacy));
-            let check_name = if existing { legacy } else { enum_check_name(&table.name, &col.name) };
-            let expr = enum_check_expr(dialect, &col.name, &e.values);
-            table.checks.insert(check_name.clone(), crate::schema::Check { name: check_name, expr });
+            // The check it has under this name or an earlier one (before the plan's renames).
+            let kept = std::iter::once(table.name.as_str())
+                .chain(earlier.iter().copied())
+                .find_map(|t| current.tables.get(t).and_then(|have| existing_enum_check(have, &col.name)))
+                // Never one the files declare themselves.
+                .filter(|n| !table.checks.contains_key(n));
+            let generated = enum_check_name(&table.name, &col.name);
+            wanted.push(Wanted {
+                table: table.name.clone(),
+                column: col.name.clone(),
+                kept,
+                generated,
+                values: e.values.clone(),
+            });
         }
     }
+    // Check names are database-wide on MySQL: a name kept from an earlier table name that another
+    // check wants (a new table under that old name, say) gives way to the generated one.
+    let mut uses: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for w in &wanted {
+        *uses.entry(w.kept.clone().unwrap_or_else(|| w.generated.clone())).or_default() += 1;
+    }
+    let generated_names: std::collections::BTreeSet<&String> = wanted.iter().map(|w| &w.generated).collect();
+    for Wanted { table, column, kept, generated, values } in &wanted {
+        let name = match kept {
+            Some(k) if k == generated => k.clone(),
+            Some(k) if uses.get(k).copied().unwrap_or(0) > 1 || generated_names.contains(k) => {
+                generated.clone()
+            }
+            Some(k) => k.clone(),
+            None => generated.clone(),
+        };
+        let expr = enum_check_expr(dialect, column, values);
+        if let Some(t) = schema.tables.get_mut(table) {
+            t.checks.insert(name.clone(), crate::schema::Check { name, expr });
+        }
+    }
+}
+
+/// The generated enum check `table` has for `column`: under the name [`enum_check_name`] or
+/// [`legacy_enum_check_name`] gives it, or, for a table renamed since, a name of that form made
+/// for an earlier name (`..._enum_<hash>` over that column alone).
+pub fn existing_enum_check(table: &crate::schema::Table, column: &str) -> Option<String> {
+    let names = [legacy_enum_check_name(&table.name, column), enum_check_name(&table.name, column)];
+    if let Some(n) = names.into_iter().find(|n| table.checks.contains_key(n)) {
+        return Some(n);
+    }
+    table.checks.values().find(|c| is_enum_check(&table.name, c, column)).map(|c| c.name.clone())
+}
+
+/// Whether `check` on `table` is the generated enum check of `column` (see
+/// [`existing_enum_check`]).
+pub fn is_enum_check(table: &str, check: &crate::schema::Check, column: &str) -> bool {
+    if check.name == enum_check_name(table, column) || check.name == legacy_enum_check_name(table, column) {
+        return true;
+    }
+    let hashed = check.name.rsplit_once("_enum_").is_some_and(|(_, h)| {
+        h.len() == 8 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    let reads: Vec<String> = crate::views::referenced_columns(&check.expr).into_iter().collect();
+    let listed = crate::state::enum_values(&check.expr, false).is_some()
+        || crate::state::enum_values(&check.expr, true).is_some();
+    hashed && listed && reads.len() == 1 && reads[0].eq_ignore_ascii_case(column)
 }
 
 /// The check enforcing an enum column where there are no enum types.
@@ -994,6 +1120,13 @@ fn refuse_generated_sources(current: &Schema, desired: &Schema, options: &PlanOp
 
 fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dialect) -> Vec<Deferred> {
     let mut deferred = Vec::new();
+    // Dropping a compatibility view loses no rows, but breaks whatever reads the old name.
+    for (name, have) in current.views.iter().filter(|(_, v)| v.compat.is_some()) {
+        if !desired.views.contains_key(name) && !desired.tables.contains_key(name) {
+            desired.views.insert(name.clone(), have.clone());
+            deferred.push(Deferred::DropView { view: name.clone() });
+        }
+    }
     for (name, have) in &current.tables {
         match desired.tables.get_mut(name) {
             None => {
@@ -1078,6 +1211,10 @@ fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dial
 /// that adopts or creates one fails at apply if it changed, without harm.
 pub fn fingerprint(schema: &Schema) -> String {
     let mut schema = std::borrow::Cow::Borrowed(schema);
+    // Where the database is, not what is in it (and unknown for one not created yet).
+    if schema.namespace.is_some() {
+        schema.to_mut().namespace = None;
+    }
     if schema.roles.values().any(|r| !r.managed) {
         let s = schema.to_mut();
         s.roles.retain(|_, r| r.managed);
@@ -1142,6 +1279,19 @@ impl Plan {
         self.hazards().iter().any(Hazard::is_destructive)
     }
 
+    /// What the plan's destructive changes do, for messages: `deletes data`, `breaks readers of
+    /// names it drops` (only compatibility views dropped), or both.
+    pub fn destructive_verb(&self) -> &'static str {
+        let hazards = self.hazards();
+        let loses = hazards.iter().any(|h| matches!(h, Hazard::DataLoss(_)));
+        let breaks = hazards.iter().any(|h| matches!(h, Hazard::BreaksReaders(_)));
+        match (loses, breaks) {
+            (false, true) => "breaks readers of names it drops",
+            (true, true) => "deletes data and breaks readers of names it drops",
+            _ => "deletes data",
+        }
+    }
+
     /// Every change that deletes data, each with the lifecycle features it belongs to: a dropped
     /// table to the features bound to the table, a dropped or truncated column to those bound to
     /// the column. Attributed per change, not per operation, so a table rebuild that drops one
@@ -1154,6 +1304,7 @@ impl Plan {
                 .iter()
                 .filter(|b| match (&b.element, column) {
                     (Element::Table { table: t }, None) => t == table,
+                    (Element::View { view }, None) => view == table,
                     (Element::Column { table: t, column: c }, Some(col)) => t == table && c == col,
                     _ => false,
                 })
