@@ -1151,25 +1151,27 @@ fn unique_and_primary_key_from_concurrent_indexes() {
 }
 
 /// A plan that drops something first stays one transaction: NOT NULL failing on a NULL leaves a
-/// view dropped for its new query in place, not committed gone.
+/// view dropped for its new query (its output column renamed, so not replaceable in place) in
+/// place, not committed gone.
 #[test]
 #[ignore = "needs a Postgres server: set RUIN_PG_URL"]
 fn not_null_stays_in_a_plan_that_drops_a_view() {
     use ruin_core::{PlanOptions, plan};
-    let schema = |null: &str, filter: &str| {
+    let schema = |null: &str, alias: &str| {
         ruin_hcl::parse_str(&format!(
             "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"n\" {{\n    type = text{null}\n  }}\n  \
-             primary_key {{ columns = [column.id] }}\n}}\nview \"v\" {{\n  sql = \"SELECT id, n FROM t{filter}\"\n}}\n"
+             primary_key {{ columns = [column.id] }}\n}}\nview \"v\" {{\n  sql = \"SELECT id, n{alias} FROM t\"\n}}\n"
         ))
         .unwrap()
     };
     let mut db = fresh_db();
     ruin_testkit::apply_converged(&mut *db, &schema("", ""), &PlanOptions::default());
     db.execute_script("INSERT INTO t VALUES (1, NULL)").unwrap();
-    let desired = schema("\n    null = false", " WHERE id > 0");
+    let desired = schema("\n    null = false", " AS name");
     let current = ruin_core::state::current_state(&mut *db).unwrap();
     let p = plan(&current, &desired, db.dialect(), &PlanOptions::default()).unwrap();
     let sql = p.physical.to_sql();
+    assert!(sql.contains("DROP VIEW"), "{sql}");
     assert!(!sql.contains("__ruin_not_null") && !sql.contains("outside transaction"), "{sql}");
     ruin_core::state::apply(&mut *db, &p).unwrap_err();
     assert_eq!(db.query_scalar("SELECT count(*) FROM v").unwrap().as_deref(), Some("1"), "the view is gone");
