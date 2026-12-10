@@ -296,6 +296,19 @@ pub fn may_read_column(sql: &str, column: &str) -> bool {
         || refs.qualified.iter().any(|(_, c)| c.eq_ignore_ascii_case(column))
 }
 
+/// Whether a view may read `table`'s `column`: it names the column unqualified, or qualified by
+/// `table` or an alias of it, or selects `*` from it, or cannot be parsed. False only when it
+/// certainly does not (`o.email` is not `users.email`).
+pub fn may_read_column_of(sql: &str, table: &str, column: &str) -> bool {
+    let Some(refs) = view_refs(sql) else { return true };
+    let table = table.to_lowercase();
+    refs.wildcards.contains(&table)
+        || refs.unqualified.iter().chain(&refs.quoted).any(|c| c.eq_ignore_ascii_case(column))
+        || refs.qualified.iter().any(|(q, c)| {
+            c.eq_ignore_ascii_case(column) && refs.aliases.get(q).is_none_or(|tables| tables.contains(&table))
+        })
+}
+
 /// Column references in a view that no table it reads has, as `table.column` (or the bare name
 /// when unqualified). Conservative: only references that certainly resolve to tables of
 /// `schema` are checked, so views over other views, derived tables or functions are checked
@@ -558,7 +571,7 @@ struct OutputColumn<'s> {
     expr: String,
     /// The expression is a column reference.
     column: bool,
-    reads: Option<Vec<&'s crate::schema::Column>>,
+    reads: Option<Vec<(&'s str, &'s crate::schema::Column)>>,
 }
 
 /// A view's output columns, or `None` where they can't be told for certain: anything but one
@@ -575,9 +588,10 @@ fn output_columns<'s>(sql: &str, schema: &'s Schema) -> Option<Vec<OutputColumn<
     let SetExpr::Select(select) = query.body.as_ref() else { return None };
     let scope = scope(select);
     let table = |name: &str| schema.tables.values().find(|t| t.name.eq_ignore_ascii_case(name));
-    let column_of =
-        |t: &'s crate::schema::Table, c: &str| t.columns.values().find(|k| k.name.eq_ignore_ascii_case(c));
-    let resolve = |expr: &Expr| -> Option<&'s crate::schema::Column> {
+    let column_of = |t: &'s crate::schema::Table, c: &str| {
+        t.columns.values().find(|k| k.name.eq_ignore_ascii_case(c)).map(|k| (t.name.as_str(), k))
+    };
+    let resolve = |expr: &Expr| -> Option<(&'s str, &'s crate::schema::Column)> {
         match expr {
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
                 let t = scope.get(&parts[parts.len() - 2].value.to_lowercase())?;
@@ -624,9 +638,10 @@ fn output_columns<'s>(sql: &str, schema: &'s Schema) -> Option<Vec<OutputColumn<
 /// keeps its existing output columns in name, type and order, with any new ones appended: the
 /// change Postgres's `CREATE OR REPLACE VIEW` accepts (see docs/design/view-switching.md).
 /// Conservative: each kept column must be a column reference to a column of the same type
-/// (`same_type`), or the same expression over columns of the same types, and both views
-/// plain `SELECT`s with explicit column lists over tables of the schemas. Collations are part of
-/// the column types ruin compares.
+/// (`same_type`) and collation, or the same expression over columns of the same types and
+/// collations, and both views plain `SELECT`s with explicit column lists over tables of the
+/// schemas. Collations come from `old_schema` (the current state, [`Schema::collations`]): a
+/// column it doesn't have is new, made with its type's default collation.
 pub fn keeps_output_columns(
     old_sql: &str,
     old_schema: &Schema,
@@ -638,13 +653,18 @@ pub fn keeps_output_columns(
     else {
         return false;
     };
+    let collation = |table: &str, column: &str| {
+        old_schema.collations.get(table).and_then(|cols| cols.get(column)).map(String::as_str)
+    };
     old.len() <= new.len()
         && old.iter().zip(&new).all(|(o, n)| {
             let (Some(or), Some(nr)) = (&o.reads, &n.reads) else { return false };
             o.name == n.name
                 && (o.column && n.column || o.expr == n.expr)
                 && or.len() == nr.len()
-                && or.iter().zip(nr).all(|(a, b)| same_type(a, b))
+                && or.iter().zip(nr).all(|((ta, a), (tb, b))| {
+                    same_type(a, b) && collation(ta, &a.name) == collation(tb, &b.name)
+                })
         })
 }
 
@@ -921,6 +941,38 @@ mod tests {
         assert!(!keeps("SELECT id FROM users UNION SELECT id FROM users", "SELECT id FROM users", &new));
         assert!(!keeps("SELECT id FROM other", "SELECT id FROM other WHERE id > 0", &new));
         assert!(!keeps("SELECT id + 1 AS n FROM users", "SELECT id + 2 AS n FROM users", &new));
+
+        // A column with a collation other than its type's default switched to one without:
+        // Postgres refuses to change a view column's collation in place.
+        let mut collated = old.clone();
+        collated.collations.insert("users".into(), BTreeMap::from([("email".to_string(), "C".to_string())]));
+        let switch = |from: &Schema| {
+            keeps_output_columns(
+                "SELECT id, email AS email_address FROM users",
+                from,
+                "SELECT id, email_address FROM users",
+                &new,
+                |x, y| x.ty == y.ty,
+            )
+        };
+        assert!(!switch(&collated));
+        assert!(switch(&old));
+    }
+
+    #[test]
+    fn columns_read_resolve_per_table() {
+        let sql = "SELECT u.id, o.email FROM users u JOIN orders o ON o.user_id = u.id";
+        assert!(!may_read_column_of(sql, "users", "email"));
+        assert!(may_read_column_of(sql, "orders", "email"));
+        // Unqualified, starred or unparseable: maybe.
+        assert!(may_read_column_of(
+            "SELECT email FROM users u JOIN orders o ON o.id = u.id",
+            "users",
+            "email"
+        ));
+        assert!(may_read_column_of("SELECT o.* FROM orders o", "orders", "email"));
+        assert!(!may_read_column_of("SELECT o.* FROM orders o", "users", "email"));
+        assert!(may_read_column_of("not sql at all", "users", "email"));
     }
 
     #[test]

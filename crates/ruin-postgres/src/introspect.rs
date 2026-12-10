@@ -67,7 +67,9 @@ SELECT a.attname::text,
        {generated},
        CASE WHEN t.typtype = 'd' THEN format_type(a.atttypid, NULL) END,
        a.attidentity = '' AND s.seq IS NOT NULL
-         AND pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', s.seq::text)
+         AND pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', s.seq::text),
+       CASE WHEN a.attcollation <> t.typcollation
+         THEN (SELECT co.collname::text FROM pg_collation co WHERE co.oid = a.attcollation) END
 FROM pg_attribute a
 JOIN pg_type t ON t.oid = a.atttypid
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
@@ -314,7 +316,11 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
             refused.push(unmodelled(ObjectKind::Table, None, &name, what));
             continue;
         }
-        let table = introspect_table(client, dialect, oid, &name, &mut refused)?;
+        let mut collations = BTreeMap::new();
+        let table = introspect_table(client, dialect, oid, &name, &mut refused, &mut collations)?;
+        if !collations.is_empty() {
+            schema.collations.insert(name.clone(), collations);
+        }
         schema.tables.insert(name, table);
     }
     for row in client.query(ENUMS, &[]).map_err(pg_err)? {
@@ -375,6 +381,7 @@ fn introspect_table(
     oid: u32,
     name: &str,
     refused: &mut Vec<Unmanaged>,
+    collations: &mut BTreeMap<String, String>,
 ) -> Result<Table> {
     let sql = |q: &str| catalog_sql(q, dialect.version());
     let mut columns = IndexMap::new();
@@ -389,6 +396,9 @@ fn introspect_table(
             continue;
         }
         let ty: String = row.get(1);
+        if let Some(collation) = row.get::<_, Option<String>>(8) {
+            collations.insert(col.clone(), collation);
+        }
         let not_null: bool = row.get(2);
         let serial: bool = row.get(7);
         let expr: Option<String> = row.get(3);

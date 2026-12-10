@@ -1412,3 +1412,32 @@ fn switched_view_keeps_grants_and_dependents() {
     let mut admin = PostgresDatabase::connect(&std::env::var("RUIN_PG_URL").unwrap()).unwrap();
     let _ = admin.execute_script(&format!("DROP ROLE IF EXISTS \"{role}\""));
 }
+
+/// A column with a collation other than its type's default (`COLLATE "C"`, which ruin doesn't
+/// manage) can't be switched in place: Postgres refuses `cannot change collation of view
+/// column`. The view is dropped and created instead, at expand and at contract (#63).
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn collated_column_switches_by_drop_and_create() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::{VIEW_SWITCH, apply_stage};
+
+    let mut db = fresh_db();
+    apply_stage(&mut *db, VIEW_SWITCH, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "DROP VIEW v_new; DROP VIEW v_old; ALTER TABLE users ALTER COLUMN email TYPE varchar(255) COLLATE \"C\"; \
+         INSERT INTO users (id, email) VALUES (1, 'a@x')",
+    )
+    .unwrap();
+    apply_stage(&mut *db, VIEW_SWITCH, "f", Stage::Off).unwrap();
+    for (stage, view) in [(Stage::Expand, "v_new"), (Stage::Migrate, ""), (Stage::Contract, "v_old")] {
+        let (plan, _) = apply_stage(&mut *db, VIEW_SWITCH, "f", stage).unwrap();
+        let replaced =
+            plan.logical.ops().any(|op| matches!(op, LogicalOp::ReplaceView { to, .. } if to.name == view));
+        let dropped =
+            plan.logical.ops().any(|op| matches!(op, LogicalOp::DropView { view: v } if v.name == view));
+        assert!(view.is_empty() || (!replaced && dropped), "{stage}:\n{}", plan.logical.explain());
+    }
+    assert_eq!(db.query_scalar("SELECT email FROM v_old").unwrap().as_deref(), Some("a@x"));
+}

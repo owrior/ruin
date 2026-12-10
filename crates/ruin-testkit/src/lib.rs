@@ -2383,6 +2383,102 @@ pub fn views_switch_back_before_rollback_drops(db: &mut dyn Database) {
     );
 }
 
+/// Where the plan drops, creates or replaces `view`.
+fn view_ops(plan: &Plan, view: &str) -> Vec<usize> {
+    plan.logical
+        .ops()
+        .enumerate()
+        .filter(|(_, op)| match op {
+            LogicalOp::DropView { view: v } | LogicalOp::CreateView { view: v } => v.name == view,
+            LogicalOp::ReplaceView { to, .. } => to.name == view,
+            _ => false,
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// A view switched to a new column of another type (`varchar(100)` copied to `varchar(255)`)
+/// can't be replaced in place on Postgres: it is dropped and created, with the view reading it.
+/// Both stay as they were until the backfill has filled the new column, and are dropped and
+/// created after it, so neither reads it half filled (#63). Where the table is rebuilt around
+/// them (SQLite) they go before, in the plan's one transaction.
+pub fn views_dropped_and_created_wait_for_backfills(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "email" {
+    type  = varchar(100)
+    until = f
+  }
+  column "email_address" {
+    type = varchar(255)
+    replaces {
+      column  = column.email
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "v_new" {
+  sql = "SELECT id, email_address FROM users"
+}
+view "v_dep" {
+  sql = "SELECT id, email_address FROM v_new"
+}
+"#;
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a@x')").unwrap();
+    let (plan, _) = apply_stage(db, schema, "f", Stage::Expand).unwrap();
+    let explain = plan.logical.explain();
+    let backfill = position(&plan, |op| matches!(op, LogicalOp::Backfill { .. }));
+    let rebuilt = plan.logical.ops().any(|op| matches!(op, LogicalOp::RebuildTable { .. }));
+    if !rebuilt {
+        for view in ["v_new", "v_dep"] {
+            assert!(
+                view_ops(&plan, view).iter().all(|&i| i > backfill),
+                "{view} before the backfill:\n{explain}"
+            );
+        }
+        assert!(!view_ops(&plan, "v_new").is_empty(), "v_new not switched:\n{explain}");
+    }
+    assert_eq!(db.query_scalar("SELECT email_address FROM v_dep").unwrap().as_deref(), Some("a@x"));
+}
+
+/// A view reading a same-named column of another table (`o.email` beside `u.email`) is switched
+/// off `users.email` before contract drops it: the other table's `email` isn't it (#63).
+pub fn view_switch_tells_tables_apart(db: &mut dyn Database) {
+    let schema = format!(
+        "{VIEW_SWITCH}\ntable \"orders\" {{\n  column \"id\" {{ type = int }}\n  column \"email\" {{ type = varchar(255) }}\n  \
+         primary_key {{ columns = [column.id] }}\n}}\n\
+         view \"v_join\" {{\n  sql = \"SELECT u.id, u.email, o.email AS order_email FROM users u JOIN orders o ON o.id = u.id\"\n}}\n"
+    );
+    let in_place = db.dialect().name() != "sqlite";
+    apply_stage(db, &schema, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id, email) VALUES (1, 'a@x'); INSERT INTO orders (id, email) VALUES (1, 'o@x')",
+    )
+    .unwrap();
+    apply_stage(db, &schema, "f", Stage::Expand).unwrap();
+    apply_stage(db, &schema, "f", Stage::Migrate).unwrap();
+    let (plan, _) = apply_stage(db, &schema, "f", Stage::Contract).unwrap();
+    let explain = plan.logical.explain();
+    let drop = plan.logical.ops().position(|op| {
+        matches!(op, LogicalOp::DropColumn { table, column } if table == "users" && column.name == "email")
+    });
+    match (replaced_view(&plan, "v_join"), drop) {
+        (Some(replace), Some(drop)) => {
+            assert!(replace < drop, "v_join switched after users.email went:\n{explain}")
+        }
+        (None, _) => assert!(!in_place, "v_join not replaced in place:\n{explain}"),
+        _ => {}
+    }
+    assert_eq!(
+        db.query_rows("SELECT email, order_email FROM v_join").unwrap(),
+        vec![vec![Some("a@x".to_string()), Some("o@x".to_string())]]
+    );
+}
+
 /// A `using` transform written with table-qualified columns works inside the sync trigger, and
 /// is tried on every row before the trigger is installed.
 pub fn qualified_transforms_sync(db: &mut dyn Database) {
@@ -4792,6 +4888,20 @@ macro_rules! fixture_tests {
         fn views_switch_back_before_rollback_drops() {
             let mut db = $db;
             $crate::views_switch_back_before_rollback_drops(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn views_dropped_and_created_wait_for_backfills() {
+            let mut db = $db;
+            $crate::views_dropped_and_created_wait_for_backfills(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn view_switch_tells_tables_apart() {
+            let mut db = $db;
+            $crate::view_switch_tells_tables_apart(&mut *db);
         }
 
         #[test]
