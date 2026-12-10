@@ -2,7 +2,7 @@ use ruin_core::lifecycle::BackfillSource;
 use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::LogicalOp;
 use ruin_core::physical::Statement;
-use ruin_core::schema::{Column, Schema, SyncTrigger, Table, TableLink};
+use ruin_core::schema::{Column, Schema, SyncGroup, SyncTrigger, Table, TableLink};
 use ruin_core::sql::{SqlWriter, lower_standard};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
 use ruin_core::version::{FeatureTable, Version};
@@ -163,6 +163,32 @@ fn affinity(declared: &str) -> Affinity {
 }
 
 impl SqlWriter for SqliteDialect {
+    /// As the column would store and compare it. A numeric column's affinity turns text that is
+    /// an integer (`'01'`, `' 1'`) into that integer and leaves everything else as it is (a table
+    /// that isn't STRICT stores 1.5 and `'abc'` in an INTEGER column unchanged; 1.0 and 1 compare
+    /// equal anyway), so only that text is converted: a plain CAST would truncate and report
+    /// duplicates the unique index accepts. A new column compares text with BINARY (an
+    /// expression keeps its source column's collation, NOCASE say).
+    fn key_value(&self, expr: &str, target: &Column) -> String {
+        match &target.ty {
+            LogicalType::Int { .. } | LogicalType::Decimal { .. } | LogicalType::Float { .. } => {
+                // At most one sign, then 1 to 18 digits (within a 64-bit integer); anything else
+                // is left as it is.
+                let t = format!("trim(({expr}))");
+                let digits =
+                    format!("(CASE WHEN substr({t}, 1, 1) IN ('+', '-') THEN substr({t}, 2) ELSE {t} END)");
+                format!(
+                    "(CASE WHEN typeof(({expr})) = 'text' AND length({digits}) BETWEEN 1 AND 18 \
+                     AND {digits} NOT GLOB '*[^0-9]*' THEN CAST({t} AS INTEGER) ELSE ({expr}) END)"
+                )
+            }
+            LogicalType::Text | LogicalType::Varchar { .. } | LogicalType::Char { .. } => {
+                format!("({expr}) COLLATE BINARY")
+            }
+            _ => format!("({expr})"),
+        }
+    }
+
     /// SQLite has no `CREATE OR REPLACE VIEW`: the view is dropped and created, inside the plan's
     /// single transaction, so no reader sees it missing.
     fn replace_view(&self, view: &ruin_core::View) -> Vec<String> {
@@ -699,6 +725,9 @@ impl SqliteDialect {
         if let Some(link) = &sync.link {
             return Ok(self.create_link_sync(sync, link));
         }
+        if let Some(group) = &sync.group {
+            return self.create_group_sync(sync, group);
+        }
         let Some(source) = &sync.source else {
             return Err(Error::Schema(format!("{}: sync trigger without a source", sync.name)));
         };
@@ -797,6 +826,123 @@ impl SqliteDialect {
 }
 
 impl SqliteDialect {
+    /// A column group's triggers (a split or merge, see `ruin_core::schema::SyncGroup`): `AFTER`
+    /// triggers updating the row, each `UPDATE` setting a whole side in one `SET` (evaluated
+    /// against the row before it, so the assignments are simultaneous).
+    ///
+    /// - `_ins`: one `UPDATE` per insert rule, each guarded by its condition on `NEW`, which
+    ///   keeps the inserted values throughout, so exactly one applies.
+    /// - `_fwd` (`AFTER UPDATE OF` the columns `using` reads): the new side follows a change the
+    ///   new side didn't share; skipped where every old column is what `reverse` gives for the
+    ///   new side already (the forward guard: a write-back by `_ins` or `_rev`, which fire this
+    ///   one from inside, must not be copied forward again over a lossy round trip).
+    /// - `_rev` (`AFTER UPDATE OF` the new side, with `reverse`): the old side follows a change
+    ///   it didn't share, unless the new side is what `using` gives already (the backfill's own
+    ///   writes).
+    fn create_group_sync(&self, sync: &SyncTrigger, group: &SyncGroup) -> Result<Vec<String>> {
+        let q = |c: &str| self.quote_ident(c);
+        let in_row = |s: &BackfillSource| match s {
+            BackfillSource::Column(c) => q(c),
+            BackfillSource::Sql(e) => format!("({e})"),
+        };
+        let on_new = |s: &BackfillSource| -> Result<String> {
+            match s {
+                BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
+                BackfillSource::Sql(e) => qualify_columns(e, &sync.table, "NEW", &sync.columns)
+                    .map(|e| format!("({e})"))
+                    .ok_or_else(|| Error::Schema(format!("{}: cannot parse transform `{e}`", sync.name))),
+            }
+        };
+        let t = q(&sync.table);
+        let row = if sync.key.is_empty() {
+            "rowid = NEW.rowid".to_string()
+        } else {
+            sync.key.iter().map(|k| format!("{0} = NEW.{0}", q(k))).collect::<Vec<_>>().join(" AND ")
+        };
+        let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
+        let new = group.new_columns();
+        let join = |parts: Vec<String>, sep: &str| parts.join(sep);
+        let any_set = |cols: &[String]| {
+            join(cols.iter().map(|c| format!("NEW.{} IS NOT NULL", q(c))).collect(), " OR ")
+        };
+        let none_set =
+            |cols: &[String]| join(cols.iter().map(|c| format!("NEW.{} IS NULL", q(c))).collect(), " AND ");
+        let changed = |cols: &[String]| {
+            join(cols.iter().map(|c| format!("NEW.{0} IS NOT OLD.{0}", q(c))).collect(), " OR ")
+        };
+        let unchanged = |cols: &[String]| {
+            join(cols.iter().map(|c| format!("NEW.{0} IS OLD.{0}", q(c))).collect(), " AND ")
+        };
+        let set = |pairs: &[(String, BackfillSource)]| {
+            join(pairs.iter().map(|(c, v)| format!("{} = {}", q(c), in_row(v))).collect(), ", ")
+        };
+        let matches = |pairs: &[(String, BackfillSource)]| -> Result<String> {
+            Ok(join(
+                pairs
+                    .iter()
+                    .map(|(c, v)| Ok(format!("NEW.{} IS {}", q(c), on_new(v)?)))
+                    .collect::<Result<Vec<_>>>()?,
+                " AND ",
+            ))
+        };
+        let both = !group.reverse.is_empty();
+        let neither = format!("{} AND {}", none_set(&new), none_set(&group.old));
+
+        let mut body = Vec::new();
+        if both {
+            body.push(format!("UPDATE {t} SET {} WHERE {row} AND ({});", set(&group.reverse), any_set(&new)));
+        }
+        body.push(format!(
+            "UPDATE {t} SET {} WHERE {row} AND {} AND ({});",
+            set(&group.forward),
+            none_set(&new),
+            any_set(&group.old)
+        ));
+        if !group.defaults.is_empty() {
+            let defaults: Vec<String> =
+                group.defaults.iter().map(|(c, d)| format!("{} = {d}", q(c))).collect();
+            body.push(format!("UPDATE {t} SET {} WHERE {row} AND {neither};", defaults.join(", ")));
+            if both {
+                body.push(format!("UPDATE {t} SET {} WHERE {row} AND {neither};", set(&group.reverse)));
+            }
+        }
+        let mut sql =
+            vec![format!("CREATE TRIGGER {} AFTER INSERT ON {t} BEGIN {} END", name("_ins"), body.join(" "))];
+
+        let sources = sync.group_sources();
+        let of: Vec<String> = sources.iter().map(|c| q(c)).collect();
+        // The guard only where nothing but the old side changed: a change to another column
+        // `using` reads (a `middle`, a lookup's key) is a real change to carry forward.
+        let others: Vec<String> = sources.iter().filter(|c| !group.old.contains(c)).cloned().collect();
+        let guard = match (both, others.is_empty()) {
+            (false, _) => String::new(),
+            (true, true) => format!(" AND NOT ({})", matches(&group.reverse)?),
+            (true, false) => format!(" AND (NOT ({}) OR {})", matches(&group.reverse)?, changed(&others)),
+        };
+        sql.push(format!(
+            "CREATE TRIGGER {} AFTER UPDATE OF {} ON {t} WHEN ({}) AND {}{guard} BEGIN UPDATE {t} SET {} WHERE {row}; END",
+            name("_fwd"),
+            of.join(", "),
+            changed(&sources),
+            unchanged(&new),
+            set(&group.forward)
+        ));
+        if both {
+            let of: Vec<String> = new.iter().map(|c| q(c)).collect();
+            sql.push(format!(
+                "CREATE TRIGGER {} AFTER UPDATE OF {} ON {t} WHEN ({}) AND {} AND NOT ({}) \
+                 BEGIN UPDATE {t} SET {} WHERE {row}; END",
+                name("_rev"),
+                of.join(", "),
+                changed(&new),
+                unchanged(&group.old),
+                matches(&group.forward)?,
+                set(&group.reverse)
+            ));
+        }
+        Ok(sql)
+    }
+
     /// A table move's triggers (see `ruin_core::table_moves`): after an insert (`_ins`), or an
     /// update of the moved columns (`_fwd`), the other table's row is updated where it differs
     /// (so its own trigger writing back changes nothing), and into a child table inserted if
@@ -960,6 +1106,30 @@ fn is_string_literal(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The uniqueness pre-check's key for an integer column converts only what the column's
+    /// affinity would: text that is one optional sign and up to 18 digits.
+    #[test]
+    fn integer_keys_follow_affinity() {
+        let d = SqliteDialect::default();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let key = |v: &str| -> String {
+            let sql =
+                format!("SELECT quote({})", d.key_value(v, &Column::new("c", LogicalType::Int { bits: 64 })));
+            conn.query_row(&sql, [], |r| r.get::<_, String>(0)).unwrap()
+        };
+        assert_eq!(key("'01'"), "1");
+        assert_eq!(key("' 1'"), "1");
+        assert_eq!(key("'-7'"), "-7");
+        assert_eq!(key("'+7'"), "7");
+        assert_eq!(key("1.5"), "1.5");
+        assert_eq!(key("'abc'"), "'abc'");
+        assert_eq!(key("'--1'"), "'--1'");
+        assert_eq!(key("'+-2'"), "'+-2'");
+        assert_eq!(key("'99999999999999999999'"), "'99999999999999999999'");
+        assert_eq!(key("'99999999999999999998'"), "'99999999999999999998'");
+        assert_eq!(key("''"), "''");
+    }
 
     #[test]
     fn alias_table_maps_native_spellings() {

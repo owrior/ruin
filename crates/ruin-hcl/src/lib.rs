@@ -271,6 +271,8 @@ fn resolve(
         column_pairs: Vec::new(),
         retired: BTreeSet::new(),
         pending_syncs: Vec::new(),
+        groups: Vec::new(),
+        pending_groups: Vec::new(),
         derivations: Vec::new(),
         declared_types: BTreeMap::new(),
         changed_tables: BTreeMap::new(),
@@ -555,6 +557,11 @@ struct Parser<'a> {
     /// known ([`Parser::build_syncs`]): a lookup in `using` or `reverse` resolves its names
     /// against the tables it reads.
     pending_syncs: Vec<(String, String, PendingSync)>,
+    /// Column groups (splits and merges) of present tables, at any stage.
+    groups: Vec<GroupDecl>,
+    /// Column groups whose columns are all present and synced at this stage, as (table,
+    /// group), built into one trigger each once every table is known.
+    pending_groups: Vec<(String, PendingGroup)>,
     /// Every column filled with an expression (`replaces { using }`, `from { backfill = sql() }`),
     /// at any stage: what a view reading it stands in with while it is absent.
     derivations: Vec<Derivation>,
@@ -688,6 +695,35 @@ fn scan_moves(bodies: &[(&str, Body)], features: &Features) -> Result<Vec<MoveDe
         }
     }
     Ok(out)
+}
+
+/// A column group of a table (see docs/design/multi-column-replaces.md): a split (one old
+/// column, several new ones, each with its own `replaces` naming the old column) or a merge
+/// (several old columns, declared in the `before` of the one new column's `replaces`).
+#[derive(Debug, Clone)]
+struct GroupDecl {
+    feature: String,
+    table: String,
+    old: Vec<String>,
+    new: Vec<String>,
+}
+
+/// A column group's members as read at this stage: one trigger keeps both sides in step, and
+/// one backfill fills the new side.
+#[derive(Debug, Clone)]
+struct PendingGroup {
+    feature: String,
+    old: Vec<String>,
+    new: Vec<String>,
+    /// Each new column read so far: its `using` and declared default.
+    members: Vec<(String, String, Option<String>)>,
+    /// Each old column's `reverse`.
+    reverse: Vec<(String, String)>,
+    mode: Option<SyncMode>,
+    backfill: bool,
+    batch_size: Option<u32>,
+    /// Names the group in errors.
+    ctx: String,
 }
 
 /// `column "new" { replaces { column = column.old, feature = f } }` on `table`.
@@ -915,6 +951,13 @@ impl Parser<'_> {
         for m in self.moves.iter().filter(|m| m.from == name) {
             replaced_by.insert(m.from_column.clone(), m.feature.clone());
         }
+        // Sibling `replaces` blocks naming the same old column (a split), as (new column, block).
+        let mut by_old: Vec<(String, Vec<(String, &Block)>)> = Vec::new();
+        let mut local_groups: Vec<PendingGroup> = Vec::new();
+        // `tighten` fills of group members: after the group's backfill, or they would fill the
+        // new side first, the sync would write it back over the old side, and the group's
+        // backfill would find nothing left to copy.
+        let mut group_fills: Vec<Backfill> = Vec::new();
         for column in block.body.blocks().filter(|b| b.identifier.as_str() == "column") {
             let Some(rep) = column.body.blocks().find(|b| b.identifier.as_str() == "replaces") else {
                 continue;
@@ -922,6 +965,56 @@ impl Parser<'_> {
             let new = label(column)?;
             let rctx = format!("{ctx}, column {new}, replaces");
             let feature = self.features.shorthand_feature(&rep.body, &rctx)?;
+            if attr(&rep.body, "columns").is_some() {
+                // A merge: its old columns are declared in its `before`.
+                let olds = column_list(&rep.body, &rctx)?;
+                for old in &olds {
+                    if *old == new {
+                        return Err(invalid(format!(
+                            "{rctx}: a column cannot replace itself; `columns` names the existing columns `{new}` \
+                             takes over from"
+                        )));
+                    }
+                    if declared.contains(old) {
+                        return Err(invalid(format!(
+                            "{rctx}: column `{old}` is merged into {new}, so it is declared in the replaces' `before` \
+                             block, not as a column of the table; remove its column block"
+                        )));
+                    }
+                    if replaced_by.insert(old.clone(), feature.clone()).is_some() {
+                        return Err(invalid(format!(
+                            "{ctx}: column `{old}` is replaced by more than one column; each old column can be \
+                             replaced once (a column belongs to at most one split, merge or pair)"
+                        )));
+                    }
+                    self.replacements.push(Replacement {
+                        feature: feature.clone(),
+                        table: name.clone(),
+                        new: new.clone(),
+                        old: old.clone(),
+                        carry: false,
+                        copy: false,
+                    });
+                }
+                self.groups.push(GroupDecl {
+                    feature: feature.clone(),
+                    table: name.clone(),
+                    old: olds.clone(),
+                    new: vec![new.clone()],
+                });
+                local_groups.push(PendingGroup {
+                    feature,
+                    old: olds,
+                    new: vec![new],
+                    members: Vec::new(),
+                    reverse: Vec::new(),
+                    mode: None,
+                    backfill: false,
+                    batch_size: None,
+                    ctx: rctx,
+                });
+                continue;
+            }
             if let Some(old) = attr(&rep.body, "column").and_then(|e| single_ref(e, "column")) {
                 if old == new {
                     return Err(invalid(format!(
@@ -940,21 +1033,56 @@ impl Parser<'_> {
                          keeping the columns in step would read and write it); change or drop it directly instead"
                     )));
                 }
-                if replaced_by.insert(old.clone(), feature.clone()).is_some() {
+                match by_old.iter_mut().find(|(o, _)| *o == old) {
+                    Some((_, blocks)) => blocks.push((new, rep)),
+                    None => by_old.push((old, vec![(new, rep)])),
+                }
+            }
+        }
+        for (old, blocks) in by_old {
+            let [(new, rep)] = blocks.as_slice() else {
+                let group = self.split_group(&ctx, &old, &blocks)?;
+                if replaced_by.insert(old.clone(), group.feature.clone()).is_some() {
                     return Err(invalid(format!(
                         "{ctx}: column `{old}` is replaced by more than one column; each old column can be \
-                         replaced once"
+                         replaced once (a column belongs to at most one split, merge or pair)"
                     )));
                 }
-                self.replacements.push(Replacement {
-                    feature,
+                for new in &group.new {
+                    self.replacements.push(Replacement {
+                        feature: group.feature.clone(),
+                        table: name.clone(),
+                        new: new.clone(),
+                        old: old.clone(),
+                        carry: false,
+                        copy: false,
+                    });
+                }
+                self.groups.push(GroupDecl {
+                    feature: group.feature.clone(),
                     table: name.clone(),
-                    new,
-                    old,
-                    carry: bool_attr(&rep.body, "carry_constraints", true, &rctx)?,
-                    copy: attr(&rep.body, "using").is_none(),
+                    old: group.old.clone(),
+                    new: group.new.clone(),
                 });
+                local_groups.push(group);
+                continue;
+            };
+            let rctx = format!("{ctx}, column {new}, replaces");
+            let feature = self.features.shorthand_feature(&rep.body, &rctx)?;
+            if replaced_by.insert(old.clone(), feature.clone()).is_some() {
+                return Err(invalid(format!(
+                    "{ctx}: column `{old}` is replaced by more than one column; each old column can be \
+                     replaced once"
+                )));
             }
+            self.replacements.push(Replacement {
+                feature,
+                table: name.clone(),
+                new: new.clone(),
+                old,
+                carry: bool_attr(&rep.body, "carry_constraints", true, &rctx)?,
+                copy: attr(&rep.body, "using").is_none(),
+            });
         }
 
         for child in block.body.blocks() {
@@ -1042,6 +1170,12 @@ impl Parser<'_> {
                 // Recorded even when absent, so constraints on a removed column are labelled too.
                 self.column_features.insert(format!("{name}.{child_name}"), presence.bound_by.clone());
             }
+            // A merge's old columns, declared in its `before`, whether or not the new one exists yet.
+            if kind == "column"
+                && let (Some(olds), Some(feature)) = (&presence.merges, &presence.from_feature)
+            {
+                self.merge_before(&mut table, child, olds, feature, &ctx)?;
+            }
             // The undeclared old column of a `replaces`, whether or not the new one exists yet.
             if kind == "column"
                 && let (Some(old), Some(feature)) = (&presence.replaces, &presence.from_feature)
@@ -1079,7 +1213,26 @@ impl Parser<'_> {
                 None
             };
             if let Some(col) = &parsed {
-                if let (Some((BackfillSource::Sql(using), _)), Some(feature)) =
+                if let (Some((BackfillSource::Sql(using), _)), Some(feature), Some(olds)) =
+                    (&presence.pair, &presence.from_feature, &presence.merges)
+                {
+                    // One per old column: a view reading it at contract reads its `reverse`.
+                    for old in olds {
+                        self.derivations.push(Derivation {
+                            feature: feature.clone(),
+                            table: name.clone(),
+                            column: child_name.clone(),
+                            using: using.clone(),
+                            ty: col.ty.clone(),
+                            old: Some(old.clone()),
+                            reverse: presence
+                                .merge_reverse
+                                .iter()
+                                .find(|(c, _)| c == old)
+                                .map(|(_, r)| r.clone()),
+                        });
+                    }
+                } else if let (Some((BackfillSource::Sql(using), _)), Some(feature)) =
                     (&presence.pair, &presence.from_feature)
                 {
                     self.derivations.push(Derivation {
@@ -1137,7 +1290,22 @@ impl Parser<'_> {
                         && stage.unwrap_or(Stage::Off) < until
                         && (created_by.is_none() || created_by != presence.from_feature);
                     let declared_default = if defer { col.default.take() } else { col.default.clone() };
-                    if let (Some(mode), Some(source)) = (presence.sync, &presence.backfill) {
+                    if let Some(group) = local_groups.iter_mut().find(|g| g.new.contains(&col.name)) {
+                        // One trigger and one backfill for the whole group, once all are read.
+                        if let Some(BackfillSource::Sql(using)) = &presence.backfill {
+                            group.members.push((col.name.clone(), using.clone(), declared_default));
+                        }
+                        group.mode = presence.sync;
+                        group.backfill = presence.backfill.is_some();
+                        group.batch_size = group.batch_size.or(presence.batch_size);
+                        if presence.merges.is_some() {
+                            group.reverse = presence.merge_reverse.clone();
+                        } else if let (Some(old), Some(rev)) = (&presence.replaces, &presence.reverse)
+                            && group.reverse.is_empty()
+                        {
+                            group.reverse = vec![(old.clone(), rev.clone())];
+                        }
+                    } else if let (Some(mode), Some(source)) = (presence.sync, &presence.backfill) {
                         pending_syncs.push(PendingSync {
                             feature: presence.from_feature.clone(),
                             column: col.name.clone(),
@@ -1147,7 +1315,11 @@ impl Parser<'_> {
                             default: declared_default,
                         });
                     }
-                    if let (Some(source), Some(feature)) = (&presence.backfill, &presence.from_feature) {
+                    // A group member's backfill is the group's, pushed once all are read.
+                    let grouped = local_groups.iter().any(|g| g.new.contains(&col.name));
+                    if let (false, Some(source), Some(feature)) =
+                        (grouped, &presence.backfill, &presence.from_feature)
+                    {
                         self.backfills.push(Backfill {
                             feature: feature.clone(),
                             table: name.clone(),
@@ -1156,11 +1328,14 @@ impl Parser<'_> {
                             batch_size: presence.batch_size,
                             across: None,
                             synced: presence.sync.is_some(),
+                            group: Vec::new(),
                         });
                     }
-                    // `tighten` on a column `replaces` adds: its fill runs after the copy.
+                    // `tighten` on a column `replaces` adds: its fill runs after the copy (a
+                    // group member's after the group's backfill, pushed below).
                     if let Some((feature, Some(fill), batch_size)) = &presence.tighten_fill {
-                        self.backfills.push(Backfill {
+                        let fills = if grouped { &mut group_fills } else { &mut self.backfills };
+                        fills.push(Backfill {
                             feature: feature.clone(),
                             table: name.clone(),
                             column: col.name.clone(),
@@ -1170,6 +1345,7 @@ impl Parser<'_> {
                             // Not a copy the triggers keep current: rows an old app version
                             // writes during the rollout need the catch-up at migrate.
                             synced: false,
+                            group: Vec::new(),
                         });
                     }
                     if table.columns.insert(col.name.clone(), col).is_some() {
@@ -1180,6 +1356,33 @@ impl Parser<'_> {
             }
         }
         self.pending_syncs.extend(pending_syncs.into_iter().map(|p| (name.clone(), ctx.clone(), p)));
+        // Groups whose new columns are all present and still filled at this stage.
+        for group in local_groups {
+            if group.members.is_empty() || group.members.len() != group.new.len() {
+                continue;
+            }
+            if group.backfill {
+                let (first, using, _) = &group.members[0];
+                self.backfills.push(Backfill {
+                    feature: group.feature.clone(),
+                    table: name.clone(),
+                    column: first.clone(),
+                    source: BackfillSource::Sql(using.clone()),
+                    batch_size: group.batch_size,
+                    across: None,
+                    synced: group.mode.is_some(),
+                    group: group
+                        .members
+                        .iter()
+                        .map(|(c, u, _)| (c.clone(), BackfillSource::Sql(u.clone())))
+                        .collect(),
+                });
+            }
+            if group.mode.is_some() {
+                self.pending_groups.push((name.clone(), group));
+            }
+        }
+        self.backfills.extend(group_fills);
         self.schema.tables.insert(name, table);
         Ok(())
     }
@@ -1372,6 +1575,163 @@ impl Parser<'_> {
             }
         }
         self.schema.table_replaces = replaces.into_iter().map(|(r, _)| r).collect();
+        Ok(())
+    }
+
+    /// The sibling `replaces` blocks naming one old column (a split): each needs `using`, and
+    /// they must agree on `feature`, `sync`, `reverse` and `batch_size` (given on one block, or
+    /// the same on each).
+    fn split_group(&self, ctx: &str, old: &str, blocks: &[(String, &Block)]) -> Result<PendingGroup> {
+        let names: Vec<String> = blocks.iter().map(|(n, _)| n.clone()).collect();
+        let listed = names.join(", ");
+        if let Some((new, _)) = blocks.iter().find(|(_, rep)| attr(&rep.body, "using").is_none()) {
+            return Err(invalid(format!(
+                "{ctx}: column `{old}` is replaced by more than one column ({listed}); a split needs `using` on \
+                 every column ({new} has none)"
+            )));
+        }
+        let text = |rep: &Block, key: &str| -> Option<String> {
+            attr(&rep.body, key).map(|e| {
+                let t = match e {
+                    Expression::FuncCall(call) => match call.args.as_slice() {
+                        [Expression::String(s)] => s.clone(),
+                        _ => hcl::format::to_string(e).unwrap_or_default(),
+                    },
+                    Expression::String(s) => s.clone(),
+                    _ => hcl::format::to_string(e).unwrap_or_default(),
+                };
+                t.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+        };
+        let mut feature = None;
+        for (new, rep) in blocks {
+            let rctx = format!("{ctx}, column {new}, replaces");
+            if matches!(attr(&rep.body, "carry_constraints"), Some(Expression::Bool(true))) {
+                return Err(invalid(format!(
+                    "{rctx}: `carry_constraints` can't apply to a split (a constraint on {old} has no equivalent on \
+                     the new columns); declare the constraints the new columns should have"
+                )));
+            }
+            let f = self.features.shorthand_feature(&rep.body, &rctx)?;
+            if feature.get_or_insert_with(|| f.clone()) != &f {
+                return Err(invalid(format!(
+                    "{ctx}: the replaces blocks splitting `{old}` ({listed}) name different features; a split is \
+                     one feature"
+                )));
+            }
+        }
+        for key in ["sync", "reverse"] {
+            let first = text(blocks[0].1, key);
+            if let Some((new, _)) = blocks.iter().find(|(_, rep)| text(rep, key) != first) {
+                return Err(invalid(format!(
+                    "{ctx}: the replaces blocks splitting `{old}` disagree on `{key}` ({} and {new}); every block of \
+                     a split gives the same `{key}`",
+                    blocks[0].0
+                )));
+            }
+        }
+        let sizes: BTreeSet<String> = blocks.iter().filter_map(|(_, rep)| text(rep, "batch_size")).collect();
+        if sizes.len() > 1 {
+            return Err(invalid(format!(
+                "{ctx}: the replaces blocks splitting `{old}` ({listed}) give different `batch_size`s; give it on one \
+                 block, or the same on each"
+            )));
+        }
+        Ok(PendingGroup {
+            feature: feature.expect("two blocks or more"),
+            old: vec![old.to_string()],
+            new: names,
+            members: Vec::new(),
+            reverse: Vec::new(),
+            mode: None,
+            backfill: false,
+            batch_size: None,
+            ctx: format!("{ctx}, split of {old}"),
+        })
+    }
+
+    /// A merge's old columns, as its `replaces` declares them in `before`: present until the
+    /// feature's contract, like a column marked `until`.
+    fn merge_before(
+        &mut self,
+        table: &mut Table,
+        new: &Block,
+        olds: &[String],
+        feature: &str,
+        ctx: &str,
+    ) -> Result<()> {
+        let new_name = label(new)?;
+        let rctx = format!("{ctx}, column {new_name}, replaces");
+        let rep = new.body.blocks().find(|b| b.identifier.as_str() == "replaces").expect("a merge");
+        let befores: Vec<&Block> = rep.body.blocks().filter(|b| b.identifier.as_str() == "before").collect();
+        let [before] = befores.as_slice() else {
+            return Err(invalid(format!(
+                "{rctx}: a merge declares its old columns in one `before {{ column \"<name>\" {{ ... }} }}` block \
+                 ({})",
+                olds.join(", ")
+            )));
+        };
+        let bctx = format!("{rctx}, before");
+        check_attrs(&before.body, &bctx, &[])?;
+        let mut seen = Vec::new();
+        for column in before.body.blocks() {
+            if column.identifier.as_str() != "column" {
+                return Err(invalid(format!(
+                    "{bctx}: unexpected block `{}`; `before` holds only the old columns",
+                    column.identifier.as_str()
+                )));
+            }
+            let old = label(column)?;
+            if !olds.contains(&old) {
+                return Err(invalid(format!(
+                    "{bctx}: column `{old}` is not one of `columns` ({})",
+                    olds.join(", ")
+                )));
+            }
+            if seen.contains(&old) {
+                return Err(invalid(format!("{bctx}: column `{old}` declared twice")));
+            }
+            if let Some(nested) = column.body.blocks().next() {
+                return Err(invalid(format!(
+                    "{bctx}, column {old}: unexpected block `{}`; an old column of a merge is removed at the \
+                     feature's contract",
+                    nested.identifier.as_str()
+                )));
+            }
+            for key in ["enabled", "until", "generated"] {
+                if attr(&column.body, key).is_some() {
+                    return Err(invalid(format!(
+                        "{bctx}, column {old}: `{key}` does not apply here; an old column of a merge is removed at \
+                         the feature's contract"
+                    )));
+                }
+            }
+            seen.push(old.clone());
+            let t = table.name.clone();
+            let presence = self.features.until_presence(feature);
+            self.declared_columns.insert((t.clone(), old.clone()));
+            self.retired.insert((feature.to_string(), t.clone(), old.clone()));
+            self.bind(&presence, Element::Column { table: t.clone(), column: old.clone() });
+            self.column_features.insert(format!("{t}.{old}"), presence.bound_by.clone());
+            self.changed_tables.entry(t.clone()).or_default().insert(feature.to_string());
+            let mut col = parse_column(column, ctx)?;
+            self.declared_defaults.insert((t.clone(), old.clone()), col.default.clone());
+            self.declared_types.insert((t.clone(), old.clone()), col.ty.clone());
+            if !self.admit(&presence, format!("{t}.{old}"), &column.body) {
+                continue;
+            }
+            if presence.relax_not_null && !col.identity {
+                col.nullable = true;
+            }
+            if table.columns.insert(col.name.clone(), col).is_some() {
+                return Err(invalid(format!("{ctx}: column `{old}` defined twice")));
+            }
+        }
+        if let Some(missing) = olds.iter().find(|o| !seen.contains(o)) {
+            return Err(invalid(format!(
+                "{bctx}: no column block for `{missing}`; `before` declares each old column of the merge"
+            )));
+        }
         Ok(())
     }
 
@@ -1638,6 +1998,7 @@ impl Parser<'_> {
                 batch_size: first.batch_size,
                 across: Some(link),
                 synced: first.sync.is_some(),
+                group: Vec::new(),
             });
         }
         self.warn_moved_constraints(&moves);
@@ -1958,7 +2319,56 @@ impl Parser<'_> {
                 }
             }
         }
+        self.warn_group_constraints();
         self.warn_stranded_references();
+    }
+
+    /// Nothing is carried across a split or merge (a constraint on `name` is not one on `first`
+    /// and `last`): each constraint on an old column leaves with it at contract. Warns about
+    /// those with no counterpart on the new side (the same kind over the new columns in place of
+    /// the old ones).
+    fn warn_group_constraints(&mut self) {
+        let mut warnings = Vec::new();
+        for g in &self.groups {
+            let Some(table) = self.schema.tables.get(&g.table) else { continue };
+            let mut lists: Vec<(&str, String, Vec<String>)> = Vec::new();
+            lists.extend(table.indexes.values().map(|i| ("index", i.name.clone(), i.referenced_columns())));
+            lists.extend(table.uniques.values().map(|u| ("unique", u.name.clone(), u.columns.clone())));
+            lists.extend(table.checks.values().map(|c| {
+                ("check", c.name.clone(), ruin_core::views::referenced_columns(&c.expr).into_iter().collect())
+            }));
+            lists.extend(
+                table
+                    .foreign_keys
+                    .iter()
+                    .map(|fk| ("foreign_key", fk.display_name(&table.name), fk.columns.clone())),
+            );
+            let sorted = |cols: Vec<String>| {
+                let mut cols = cols;
+                cols.sort();
+                cols.dedup();
+                cols
+            };
+            for (kind, name, cols) in &lists {
+                let Some(old) = cols.iter().find(|c| g.old.contains(c)) else { continue };
+                if cols.iter().any(|c| g.new.contains(c)) {
+                    continue;
+                }
+                let mapped =
+                    sorted(cols.iter().filter(|c| !g.old.contains(c)).chain(&g.new).cloned().collect());
+                if lists.iter().any(|(k, _, other)| k == kind && sorted(other.clone()) == mapped) {
+                    continue;
+                }
+                warnings.push(format!(
+                    "table {}: {kind} {name} on column {old} is removed with it when {} reaches contract, and \
+                     constraints are not carried across a split or merge; declare the ones {} should have",
+                    g.table,
+                    g.feature,
+                    g.new.join(", ")
+                ));
+            }
+        }
+        self.warnings.extend(warnings);
     }
 
     /// A foreign key referencing an old column moves to the new one at contract only if the
@@ -2514,8 +2924,68 @@ impl Parser<'_> {
                 let Some(feature) = pending.feature.clone() else { return Err(invalid(why)) };
                 refused.push((feature, name.clone(), pending.column.clone(), why));
             }
+            // A pair reading a column group's column (of another feature) needs them ordered, as
+            // a group reading another pair's does (see `build_group_sync`).
+            if let Some(feature) = &pending.feature {
+                let reads: BTreeSet<String> = transforms
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|e| ruin_core::row_scope::row_columns(e, &name, &lookups).unwrap_or_default())
+                    .collect();
+                for g in self.groups.iter().filter(|g| g.table == name) {
+                    let Some(c) = reads.iter().find(|c| g.old.contains(c) || g.new.contains(c)) else {
+                        continue;
+                    };
+                    if g.feature == *feature {
+                        return Err(invalid(format!(
+                            "{cctx}: reads {c}, which a split or merge of the same feature {feature} fills or replaces \
+                             too; their triggers would run in no set order. Make it a separate feature, ordered with \
+                             requires = [feature.{feature}.contract]"
+                        )));
+                    }
+                    if !self.ordered(&g.feature, feature) {
+                        return Err(invalid(format!(
+                            "{cctx}: reads {c}, which feature {} splits or merges, and neither feature waits for the \
+                             other's contract. Declare which comes first: add requires = [feature.{0}.contract] to \
+                             feature \"{feature}\" (or the other way round)",
+                            g.feature
+                        )));
+                    }
+                }
+            }
             let unique = |c: &str| self.declared_unique(&name, c);
             built.push(build_sync(table, &lookups, pending, &unique, &ctx)?);
+        }
+        for (name, group) in std::mem::take(&mut self.pending_groups) {
+            let table = &self.schema.tables[&name];
+            let transforms: Vec<&str> = group
+                .members
+                .iter()
+                .map(|(_, u, _)| u.as_str())
+                .chain(group.reverse.iter().map(|(_, r)| r.as_str()))
+                .collect();
+            if let Some(problem) = transforms.into_iter().find_map(|e| row_scope_problem(e, &lookups)) {
+                let why = format!(
+                    "{}: {problem}. A lookup in `using` or `reverse` runs inside the app's writes, where a second \
+                     match fails the write (Postgres, MySQL) or picks a row arbitrarily (SQLite)",
+                    group.ctx
+                );
+                refused.push((group.feature.clone(), name.clone(), group.new[0].clone(), why));
+            }
+            for (old, rev) in &group.reverse {
+                let lower = rev.to_lowercase();
+                let reads = ruin_core::row_scope::row_columns(rev, &name, &lookups).unwrap_or_default();
+                if reads.len() > 1 && !["coalesce", "concat_ws", "ifnull"].iter().any(|f| lower.contains(f)) {
+                    self.warnings.push(format!(
+                        "{}: the `reverse` for {old} reads {}, and a new app version that writes only some of them \
+                         leaves the others NULL; write it to tolerate NULLs (coalesce, concat_ws, ifnull)",
+                        group.ctx,
+                        reads.into_iter().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+            let sync = self.build_group_sync(table, &lookups, group)?;
+            built.push(sync);
         }
         for sync in built {
             insert_sync(&mut self.schema.syncs, sync)?;
@@ -2543,6 +3013,182 @@ impl Parser<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The trigger of a column group (a split or merge, see `ruin_core::schema::SyncGroup`),
+    /// checking what its expressions read: each `using` reads the old side and not the new one,
+    /// each `reverse` the new side and not the old one, so one pass makes every assignment
+    /// without temporaries; and nothing they read may be another feature's pair unless
+    /// `requires` orders the two.
+    fn build_group_sync(
+        &self,
+        table: &Table,
+        schema: &Schema,
+        group: PendingGroup,
+    ) -> Result<ruin_core::SyncTrigger> {
+        use ruin_core::row_scope::{self, RowScope};
+        let gctx = &group.ctx;
+        let columns: Vec<String> = table.columns.keys().cloned().collect();
+        let tables = row_scope::schema_columns(schema);
+        let scope = RowScope { table: &table.name, columns: &columns, tables: Some(&tables) };
+        let own = |s: &str| -> Result<String> {
+            match row_scope::normalize_row(s, &scope) {
+                Ok(normal) => Ok(normal),
+                Err(_) if ruin_core::views::canonical_expr(s).is_none() => Ok(s.to_string()),
+                Err(e) => Err(invalid(format!("{gctx}: {e}"))),
+            }
+        };
+        let stored = RowScope::stored(&table.name, &columns);
+        let reads = |e: &str| -> Result<BTreeSet<String>> {
+            row_scope::row_columns_in(e, &stored).map_err(|m| invalid(format!("{gctx}: {m}")))
+        };
+        let new = group.new.clone();
+        let pk: Vec<String> = table.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default();
+        for c in group.old.iter().chain(&new) {
+            if !table.columns.contains_key(c) {
+                return Err(invalid(format!("{gctx}: column `{c}` does not exist at this stage")));
+            }
+            if pk.contains(c) {
+                return Err(invalid(format!(
+                    "{gctx}: column `{c}` is in the primary key, so it can't be in a split or merge: contract would \
+                     drop or rewrite the key while rows reference it"
+                )));
+            }
+        }
+        let forward: Vec<(String, String)> =
+            group.members.iter().map(|(c, u, _)| Ok((c.clone(), own(u)?))).collect::<Result<_>>()?;
+        let reverse: Vec<(String, String)> = match group.mode {
+            Some(SyncMode::Bidirectional) => {
+                group.reverse.iter().map(|(c, r)| Ok((c.clone(), own(r)?))).collect::<Result<_>>()?
+            }
+            _ => Vec::new(),
+        };
+        if group.mode == Some(SyncMode::Bidirectional) && reverse.is_empty() {
+            return Err(invalid(format!(
+                "{gctx}: bidirectional sync needs `reverse` (the old side's value), or use sync = \"forward\""
+            )));
+        }
+        let names = |cols: &[String]| cols.join(", ");
+        let mut read = BTreeSet::new();
+        for (c, using) in &forward {
+            let r = reads(using)?;
+            if !r.iter().any(|x| group.old.contains(x)) {
+                return Err(invalid(format!(
+                    "{gctx}: the `using` of {c} must read {} (the old side)",
+                    if group.old.len() == 1 {
+                        group.old[0].clone()
+                    } else {
+                        format!("one of {}", names(&group.old))
+                    }
+                )));
+            }
+            if let Some(x) = r.iter().find(|x| new.contains(x)) {
+                return Err(invalid(format!(
+                    "{gctx}: the `using` of {c} reads {x}, a new column of the same group; `using` reads the old side \
+                     only (with other columns of the row)"
+                )));
+            }
+            read.extend(r);
+        }
+        for (c, rev) in &reverse {
+            let r = reads(rev)?;
+            let ok = if new.len() == 1 { r.contains(&new[0]) } else { r.iter().any(|x| new.contains(x)) };
+            if !ok {
+                return Err(invalid(format!(
+                    "{gctx}: the `reverse` for {c} must read {} (the new side)",
+                    if new.len() == 1 { new[0].clone() } else { format!("one of {}", names(&new)) }
+                )));
+            }
+            if let Some(x) = r.iter().find(|x| group.old.contains(x)) {
+                return Err(invalid(format!(
+                    "{gctx}: the `reverse` for {c} reads {x}, an old column of the same group; `reverse` reads the new \
+                     side only (with other columns of the row)"
+                )));
+            }
+            read.extend(r);
+        }
+        // Another pair's columns: of another feature unordered with this one, its trigger would
+        // read a column the other is rewriting; of the same feature, the two triggers would run
+        // in no set order (Postgres fires BEFORE triggers by name), so one could read a column
+        // before the other has filled or written it back.
+        for c in read.iter().filter(|c| !group.old.contains(c) && !new.contains(c)) {
+            let others = self.pair_features(&table.name, c);
+            if others.contains(&group.feature) {
+                return Err(invalid(format!(
+                    "{gctx}: reads {c}, which another replaces of feature {} fills or replaces too; their triggers \
+                     would run in no set order. Make it a separate feature, ordered with requires = \
+                     [feature.{0}.contract]",
+                    group.feature
+                )));
+            }
+            if let Some(other) = others.into_iter().find(|f| !self.ordered(f, &group.feature)) {
+                return Err(invalid(format!(
+                    "{gctx}: reads {c}, which feature {other} replaces, and neither feature waits for the other's \
+                     contract. Declare which comes first: add requires = [feature.{other}.contract] to feature \
+                     \"{}\" (or the other way round)",
+                    group.feature
+                )));
+            }
+        }
+        // Rule 3: only where a new column declares a default, no old column has one of its own (a
+        // NULL there was written on purpose), and no unique key covers either side.
+        let old_default = group.old.iter().any(|c| table.columns.get(c).is_some_and(|c| c.default.is_some()));
+        let unique = group.old.iter().chain(&new).any(|c| self.declared_unique(&table.name, c));
+        let defaults: Vec<(String, String)> = if old_default || unique {
+            Vec::new()
+        } else {
+            group.members.iter().filter_map(|(c, _, d)| d.clone().map(|d| (c.clone(), d))).collect()
+        };
+        let sql = |pairs: Vec<(String, String)>| -> Vec<(String, BackfillSource)> {
+            pairs.into_iter().map(|(c, v)| (c, BackfillSource::Sql(v))).collect()
+        };
+        let sync_group = ruin_core::SyncGroup {
+            feature: group.feature.clone(),
+            old: group.old.clone(),
+            forward: sql(forward),
+            reverse: sql(reverse),
+            defaults,
+        };
+        let name = ruin_core::lifecycle::group_sync_name(&table.name, &new[0], &sync_group);
+        Ok(ruin_core::SyncTrigger {
+            name,
+            table: table.name.clone(),
+            column: new[0].clone(),
+            source: None,
+            reverse: None,
+            default: None,
+            key: pk,
+            columns,
+            rewrite: None,
+            link: None,
+            group: Some(sync_group),
+            on_delete: false,
+            incomplete: false,
+        })
+    }
+
+    /// The features whose pairs (`replaces` of this table, or columns moving to or from it) have
+    /// `column` on either side.
+    fn pair_features(&self, table: &str, column: &str) -> Vec<String> {
+        self.replacements
+            .iter()
+            .filter(|r| r.table == table && (r.old == column || r.new == column))
+            .map(|r| r.feature.clone())
+            .chain(
+                self.moves
+                    .iter()
+                    .filter(|m| {
+                        (m.from == table && m.from_column == column)
+                            || (m.to == table && m.to_column == column)
+                    })
+                    .map(|m| m.feature.clone()),
+            )
+            .collect()
+    }
+
+    /// Whether `requires` orders two features, one waiting for the other's contract.
+    fn ordered(&self, a: &str, b: &str) -> bool {
+        a == b || self.features.after_contract_of(a, b) || self.features.after_contract_of(b, a)
     }
 
     fn check_backfills(&self) -> Result<()> {
@@ -3454,6 +4100,7 @@ fn build_sync(
         columns: table.columns.keys().cloned().collect(),
         rewrite: None,
         link: None,
+        group: None,
         on_delete: false,
         incomplete: false,
     })
@@ -3618,7 +4265,7 @@ pub(crate) fn single_ref(expr: &Expression, root: &str) -> Option<String> {
 }
 
 /// `columns = [column.a, column.b]` or `columns = ["a", "b"]`.
-fn column_list(body: &Body, ctx: &str) -> Result<Vec<String>> {
+pub(crate) fn column_list(body: &Body, ctx: &str) -> Result<Vec<String>> {
     let Some(Expression::Array(items)) = attr(body, "columns") else {
         return Err(invalid(format!("{ctx}: `columns` must be a list")));
     };
@@ -4690,6 +5337,7 @@ table "users" {
                 batch_size: None,
                 across: None,
                 synced: false,
+                group: Vec::new(),
             }]
         );
         let constraint =
@@ -5312,6 +5960,261 @@ table "users" {
   primary_key { columns = [column.id] }
 }
 "#;
+
+    const COLUMN_SPLIT: &str = r#"
+feature "f" { lifecycle = true }
+table "people" {
+  column "id" { type = int }
+  column "name" { type = text }
+  column "first" {
+    type = text
+    replaces {
+      column  = column.name
+      feature = f
+      using   = sql("split_part(name, ' ', 1)")
+      reverse = sql("concat_ws(' ', first, last)")
+    }
+  }
+  column "last" {
+    type = text
+    replaces {
+      column  = column.name
+      feature = f
+      using   = sql("split_part(name, ' ', 2)")
+      reverse = sql("concat_ws(' ', first, last)")
+    }
+  }
+  primary_key { columns = [column.id] }
+  unique "people_name_key" { columns = [column.name] }
+}
+"#;
+
+    const COLUMN_MERGE: &str = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "full_name" {
+    type = text
+    null = false
+    replaces {
+      columns = [column.first, column.last]
+      feature = f
+      using   = sql("concat_ws(' ', first, last)")
+      reverse = {
+        first = sql("split_part(full_name, ' ', 1)")
+        last  = sql("split_part(full_name, ' ', 2)")
+      }
+      before {
+        column "first" { type = text }
+        column "last"  {
+          type = text
+          null = false
+        }
+      }
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+    #[test]
+    fn splits_build_one_trigger_and_one_backfill() {
+        let loaded = parse_str_with(COLUMN_SPLIT, &flags(&[("f", "expand")])).unwrap();
+        let syncs: Vec<&ruin_core::SyncTrigger> = loaded.schema.syncs.values().collect();
+        let [sync] = syncs.as_slice() else { panic!("{syncs:?}") };
+        let group = sync.group.as_ref().unwrap();
+        assert_eq!(sync.column, "first");
+        assert_eq!(group.old, ["name"]);
+        assert_eq!(group.new_columns(), ["first", "last"]);
+        assert_eq!(group.reverse.len(), 1);
+        let [fill] = loaded.backfills.as_slice() else { panic!("{:?}", loaded.backfills) };
+        assert_eq!(fill.group.len(), 2);
+        assert!(fill.synced);
+        // Nothing is carried; the unique on name is warned about.
+        let people = &loaded.schema.tables["people"];
+        assert_eq!(people.uniques.len(), 1);
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("people_name_key") && w.contains("split or merge")),
+            "{:?}",
+            loaded.warnings
+        );
+        // At contract the old column is gone and there is no trigger.
+        let loaded = parse_str_with(COLUMN_SPLIT, &flags(&[("f", "contract")])).unwrap();
+        assert!(loaded.schema.syncs.is_empty() && loaded.backfills.is_empty());
+        assert!(!loaded.schema.tables["people"].columns.contains_key("name"));
+    }
+
+    #[test]
+    fn merges_declare_their_old_columns_in_before() {
+        let off = parse_str_with(COLUMN_MERGE, &flags(&[("f", "off")])).unwrap();
+        let users = &off.schema.tables["users"];
+        assert!(users.columns.contains_key("first") && !users.columns.contains_key("full_name"));
+        assert!(!users.columns["last"].nullable, "as declared at off");
+        let expand = parse_str_with(COLUMN_MERGE, &flags(&[("f", "expand")])).unwrap();
+        let users = &expand.schema.tables["users"];
+        assert!(users.columns["last"].nullable && users.columns["full_name"].nullable, "relaxed");
+        let sync = expand.schema.syncs.values().next().unwrap();
+        let group = sync.group.as_ref().unwrap();
+        assert_eq!(group.old, ["first", "last"]);
+        assert_eq!(group.reverse.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), ["first", "last"]);
+        let contract = parse_str_with(COLUMN_MERGE, &flags(&[("f", "contract")])).unwrap();
+        let users = &contract.schema.tables["users"];
+        assert!(!users.columns.contains_key("first") && !users.columns["full_name"].nullable);
+    }
+
+    #[test]
+    fn groups_must_make_sense() {
+        let err = |src: &str| parse_str_with(src, &flags(&[("f", "expand")])).unwrap_err().to_string();
+        let no_using = COLUMN_SPLIT.replacen("      using   = sql(\"split_part(name, ' ', 2)\")\n", "", 1);
+        let e = err(&no_using);
+        assert!(e.contains("replaced by more than one column") && e.contains("a split needs `using`"), "{e}");
+        let disagree = COLUMN_SPLIT.replacen("concat_ws(' ', first, last)", "concat_ws('-', first, last)", 1);
+        assert!(err(&disagree).contains("disagree on `reverse`"), "{}", err(&disagree));
+        // Whitespace doesn't count.
+        let spaced =
+            COLUMN_SPLIT.replacen("concat_ws(' ', first, last)", "concat_ws(' ',  first,\n last)", 1);
+        parse_str_with(&spaced, &flags(&[("f", "expand")])).unwrap();
+        let carry = COLUMN_SPLIT.replacen(
+            "      feature = f\n",
+            "      feature = f\n      carry_constraints = true\n",
+            1,
+        );
+        assert!(err(&carry).contains("`carry_constraints` can't apply to a split"), "{}", err(&carry));
+        let reads_sibling = COLUMN_SPLIT.replacen("split_part(name, ' ', 2)", "coalesce(first, name)", 1);
+        assert!(err(&reads_sibling).contains("a new column of the same group"), "{}", err(&reads_sibling));
+        let reverse_reads_old =
+            COLUMN_SPLIT.replace("concat_ws(' ', first, last)", "concat_ws(' ', name, last)");
+        assert!(
+            err(&reverse_reads_old).contains("an old column of the same group"),
+            "{}",
+            err(&reverse_reads_old)
+        );
+        let pk = COLUMN_SPLIT
+            .replace("primary_key { columns = [column.id] }", "primary_key { columns = [column.name] }");
+        assert!(err(&pk).contains("primary key"), "{}", err(&pk));
+
+        let partial = COLUMN_MERGE.replace("        last  = sql(\"split_part(full_name, ' ', 2)\")\n", "");
+        assert!(err(&partial).contains("`reverse` has no entry for last"), "{}", err(&partial));
+        let no_using = COLUMN_MERGE.replace("      using   = sql(\"concat_ws(' ', first, last)\")\n", "");
+        assert!(err(&no_using).contains("a merge needs `using`"), "{}", err(&no_using));
+        let missing = COLUMN_MERGE.replace("        column \"first\" { type = text }\n", "");
+        assert!(err(&missing).contains("no column block for `first`"), "{}", err(&missing));
+        let declared =
+            COLUMN_MERGE.replace("  primary_key", "  column \"first\" { type = text }\n  primary_key");
+        assert!(err(&declared).contains("declared in the replaces' `before` block"), "{}", err(&declared));
+        let both = COLUMN_MERGE.replace("      columns =", "      column = column.first\n      columns =");
+        assert!(err(&both).contains("not both"), "{}", err(&both));
+        let one = COLUMN_MERGE.replace("[column.first, column.last]", "[column.first]");
+        assert!(err(&one).contains("for one, write column"), "{}", err(&one));
+        let reads_new =
+            COLUMN_MERGE.replace("concat_ws(' ', first, last)", "concat_ws(' ', first, full_name)");
+        assert!(err(&reads_new).contains("a new column of the same group"), "{}", err(&reads_new));
+        let before_without_columns = REPLACED.replace(
+            "      feature = f\n",
+            "      feature = f\n      before {\n        column \"email\" { type = text }\n      }\n",
+        );
+        assert!(err(&before_without_columns).contains("`before` declares the old columns of a merge"));
+        // Forward only: no `reverse`.
+        let forward = COLUMN_MERGE
+            .replace("      reverse = {\n", "      __r = {\n")
+            .lines()
+            .filter(|l| !l.contains("__r") && !l.contains("split_part"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let forward = forward.replacen("      }\n      before", "      before", 1);
+        let loaded =
+            parse_str_with(&forward, &flags(&[("f", "expand")])).unwrap_or_else(|e| panic!("{e}\n{forward}"));
+        assert!(loaded.schema.syncs.values().next().unwrap().group.as_ref().unwrap().reverse.is_empty());
+    }
+
+    #[test]
+    fn group_views_derive_beside_view_before() {
+        // A view written in its final shape is derived from the group; one with `before` uses
+        // its own SQL until the feature's contract, and is not derived.
+        let src = format!(
+            "{COLUMN_MERGE}\nview \"v_final\" {{\n  sql = \"SELECT u.id, u.full_name FROM users u\"\n}}\n\
+             view \"v_own\" {{\n  sql = \"SELECT id, full_name FROM users\"\n  before {{\n    feature = f\n    \
+             sql     = \"SELECT id, first FROM users\"\n  }}\n}}\n\
+             view \"v_old\" {{\n  sql = \"SELECT id, first, last FROM users\"\n}}\n"
+        );
+        for stage in ["off", "expand", "migrate", "contract"] {
+            let loaded =
+                parse_str_with(&src, &flags(&[("f", stage)])).unwrap_or_else(|e| panic!("{stage}: {e}"));
+            let views = &loaded.schema.views;
+            let own = &views["v_own"].sql;
+            if stage == "contract" {
+                assert_eq!(own, "SELECT id, full_name FROM users", "{stage}");
+                assert!(views["v_old"].sql.contains("split_part"), "{stage}: {}", views["v_old"].sql);
+                assert!(!views["v_final"].sql.contains("concat_ws"), "{stage}");
+            } else {
+                assert_eq!(own, "SELECT id, first FROM users", "{stage}");
+                assert!(views["v_own"].casts.is_empty(), "{stage}: not derived");
+            }
+            if stage == "off" {
+                assert!(views["v_final"].sql.contains("concat_ws"), "{stage}: {}", views["v_final"].sql);
+            }
+        }
+    }
+
+    #[test]
+    fn groups_and_other_pairs_must_be_ordered() {
+        let src = |extra_feature: &str, reads: &str| {
+            format!(
+                r#"
+feature "f" {{ lifecycle = true }}
+{extra_feature}
+table "t" {{
+  column "id" {{ type = int }}
+  column "m" {{ type = int }}
+  column "mid" {{
+    type = int
+    replaces {{
+      column  = column.m
+      feature = g
+      using   = sql("m * 2")
+      reverse = sql("mid / 2")
+    }}
+  }}
+  column "total" {{
+    type = int
+    replaces {{
+      columns = [column.tens, column.units]
+      feature = f
+      using   = sql("coalesce(tens, 0) + coalesce(units, 0) + coalesce({reads}, 0)")
+      reverse = {{
+        tens  = sql("total - total % 10")
+        units = sql("total % 10")
+      }}
+      before {{
+        column "tens" {{ type = int }}
+        column "units" {{ type = int }}
+      }}
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+            )
+        };
+        let at = |s: &str| parse_str_with(s, &flags(&[("f", "expand"), ("g", "expand")]));
+        // Another feature, unordered: refused; ordered: fine.
+        let e = at(&src("feature \"g\" { lifecycle = true }", "mid")).unwrap_err().to_string();
+        assert!(e.contains("neither feature waits"), "{e}");
+        at(&src("feature \"g\" {\n  lifecycle = true\n  requires = [feature.f.contract]\n}", "mid")).unwrap();
+        // The same feature: refused (the triggers would run in no set order).
+        let same = src("", "mid").replace("feature = g", "feature = f");
+        let e = parse_str_with(&same, &flags(&[("f", "expand")])).unwrap_err().to_string();
+        assert!(e.contains("no set order"), "{e}");
+        // A pair reading a group's column: the other way round, also refused unordered.
+        let reverse =
+            src("feature \"g\" { lifecycle = true }", "id").replace("m * 2", "m * 2 + coalesce(tens, 0)");
+        let e = at(&reverse).unwrap_err().to_string();
+        assert!(e.contains("splits or merges") && e.contains("neither feature waits"), "{e}");
+        // ...and in the same feature, refused as the group reading the pair's column is.
+        let same = reverse.replace("feature = g", "feature = f");
+        let e = parse_str_with(&same, &flags(&[("f", "expand")])).unwrap_err().to_string();
+        assert!(e.contains("no set order"), "{e}");
+    }
 
     #[test]
     fn replaces_targets_must_make_sense() {

@@ -958,11 +958,19 @@ impl OptimizerRule for DependencyOrder {
             .map(|op| {
                 let tables = tables_read(op);
                 let mut columns = match (tables.is_empty(), op) {
-                    (false, LogicalOp::VerifyEvaluates { expr, .. })
-                    | (
-                        false,
-                        LogicalOp::Backfill { source: crate::lifecycle::BackfillSource::Sql(expr), .. },
-                    ) => crate::views::referenced_columns(expr),
+                    (false, LogicalOp::VerifyEvaluates { expr, .. }) => {
+                        crate::views::referenced_columns(expr)
+                    }
+                    (false, LogicalOp::Backfill { source, group, .. }) => std::iter::once(source)
+                        .chain(group.iter().map(|(_, v)| v))
+                        .filter_map(|v| match v {
+                            crate::lifecycle::BackfillSource::Sql(expr) => {
+                                Some(crate::views::referenced_columns(expr))
+                            }
+                            crate::lifecycle::BackfillSource::Column(_) => None,
+                        })
+                        .flatten()
+                        .collect(),
                     _ => BTreeSet::new(),
                 };
                 // The read tables' reference rows are written just before it (see
@@ -1204,13 +1212,24 @@ fn index_leads_with(index: &crate::schema::Index, columns: &[String]) -> bool {
 /// every row and the backfill that runs it. They must be in their final shape first, and hold
 /// their reference rows (see `planner::place_rows`).
 pub(crate) fn tables_read(op: &LogicalOp) -> BTreeSet<String> {
-    let expr = match op {
-        LogicalOp::VerifyEvaluates { expr, .. } => expr,
-        LogicalOp::Backfill { source: crate::lifecycle::BackfillSource::Sql(expr), .. } => expr,
+    let exprs: Vec<&String> = match op {
+        LogicalOp::VerifyEvaluates { expr, .. } => vec![expr],
+        LogicalOp::Backfill { group, .. } if !group.is_empty() => group
+            .iter()
+            .filter_map(|(_, v)| match v {
+                crate::lifecycle::BackfillSource::Sql(expr) => Some(expr),
+                crate::lifecycle::BackfillSource::Column(_) => None,
+            })
+            .collect(),
+        LogicalOp::Backfill { source: crate::lifecycle::BackfillSource::Sql(expr), .. } => vec![expr],
         _ => return BTreeSet::new(),
     };
     let own = op.table_name();
-    crate::views::expression_tables(expr).into_iter().filter(|t| !t.eq_ignore_ascii_case(own)).collect()
+    exprs
+        .into_iter()
+        .flat_map(|e| crate::views::expression_tables(e))
+        .filter(|t| !t.eq_ignore_ascii_case(own))
+        .collect()
 }
 
 /// Whether `a` changes what an operation reading the tables `reads` (and mentioning the column
@@ -1291,7 +1310,9 @@ fn late_views(ops: &[LogicalOp]) -> BTreeMap<String, BTreeSet<(String, String)>>
     let fills: Vec<(String, String)> = ops
         .iter()
         .flat_map(|op| match op {
-            LogicalOp::Backfill { table, column, .. } => vec![(table.clone(), column.clone())],
+            LogicalOp::Backfill { table, .. } => {
+                op.backfilled().into_iter().map(|c| (table.clone(), c.to_string())).collect()
+            }
             LogicalOp::CopyAcross { link, .. } => {
                 link.columns.iter().map(|(_, c)| (link.to.clone(), c.clone())).collect()
             }
@@ -1351,7 +1372,9 @@ fn late_view_edge(
 ) -> Option<bool> {
     use LogicalOp::*;
     let filled = |op: &LogicalOp, waits: &BTreeSet<(String, String)>| match op {
-        Backfill { table, column, .. } => waits.contains(&(table.clone(), column.clone())),
+        Backfill { table, .. } => {
+            op.backfilled().iter().any(|c| waits.contains(&(table.clone(), c.to_string())))
+        }
         CopyAcross { link, .. } => {
             link.columns.iter().any(|(_, c)| waits.contains(&(link.to.clone(), c.clone())))
         }
@@ -1571,8 +1594,9 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         }
         let after = match a {
             ReplaceView { to: other, .. } => to.depends_on.contains(&other.name),
-            Backfill { table, column, .. } => {
-                to.depends_on.contains(table) && crate::views::may_read_column_of(&to.sql, table, column)
+            Backfill { table, .. } => {
+                to.depends_on.contains(table)
+                    && a.backfilled().iter().any(|c| crate::views::may_read_column_of(&to.sql, table, c))
             }
             CopyAcross { link, .. } => {
                 to.depends_on.contains(&link.to)
@@ -1804,7 +1828,12 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         // A backfill runs once its column exists, before the column is tightened and before
         // its source column is dropped.
         (AddColumn { .. } | RebuildTable { .. } | CreateTable { .. }, Backfill { .. }) => true,
-        (Backfill { column, .. }, AlterColumn { to, .. }) => *column == to.name,
+        // A column group's backfill copies the old side first; a fill of one of its new columns
+        // (`tighten`) only covers the rows it leaves NULL.
+        (Backfill { table: t, group, .. }, Backfill { table, column, group: other, .. }) => {
+            t == table && !group.is_empty() && other.is_empty() && group.iter().any(|(c, _)| c == column)
+        }
+        (Backfill { .. }, AlterColumn { to, .. }) => a.backfilled().contains(&to.name.as_str()),
         (Backfill { .. }, DropColumn { .. }) => true,
         // A generated column replaced (see `diff::replaced_columns`) is dropped before it is
         // added again; one is added once the columns its expression reads are in final shape,

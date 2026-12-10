@@ -218,6 +218,11 @@ pub struct SyncTrigger {
     /// `reverse` are unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<TableLink>,
+    /// A column group's trigger instead (a split or merge, see [`SyncGroup`]): one trigger keeps
+    /// both sides of the group in step. `column` is the group's first new column (it names the
+    /// trigger and labels it); `source` and `reverse` are unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<SyncGroup>,
     /// Introspection found a delete trigger among its parts (MySQL's `_del`, which only
     /// cross-table syncs have), so dropping it drops that too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -226,6 +231,35 @@ pub struct SyncTrigger {
     /// engine where each is its own statement (MySQL). Planning replaces it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
+}
+
+/// A multi-column `replaces` (a split of one column into several, or a merge of several into
+/// one, see `docs/design/multi-column-replaces.md`): both sides are kept in step by one trigger,
+/// which evaluates every assignment from one view of the row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncGroup {
+    /// The lifecycle feature (for plan labels).
+    pub feature: String,
+    /// The old side: the replaced column (a split) or columns (a merge).
+    pub old: Vec<String>,
+    /// Each new column with its `using` (over the row, never reading the new side).
+    pub forward: Vec<(String, crate::lifecycle::BackfillSource)>,
+    /// Each old column with its `reverse` (over the row, never reading the old side). Empty:
+    /// writes to the new side are not synced back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverse: Vec<(String, crate::lifecycle::BackfillSource)>,
+    /// Each new column's declared default, for an insert that sets neither side (rule 3). Empty
+    /// where rule 3 can't apply: no new column declares one, an old column has a default of its
+    /// own, or a unique key covers a column of either side.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defaults: Vec<(String, String)>,
+}
+
+impl SyncGroup {
+    /// The new side's columns.
+    pub fn new_columns(&self) -> Vec<String> {
+        self.forward.iter().map(|(c, _)| c.clone()).collect()
+    }
 }
 
 /// Columns moving between two tables keyed one to one (a table split or merge, see
@@ -318,9 +352,33 @@ impl SyncTrigger {
             columns: Vec::new(),
             rewrite: None,
             link: None,
+            group: None,
             on_delete: false,
             incomplete: false,
         }
+    }
+
+    /// A column group's columns an update must change for the new side to follow: the old side,
+    /// and any other column of the row a `using` reads (a lookup's key, say). Never the new side.
+    pub fn group_sources(&self) -> Vec<String> {
+        let Some(group) = &self.group else { return Vec::new() };
+        let new = group.new_columns();
+        let scope = crate::row_scope::RowScope::stored(&self.table, &self.columns);
+        let mut out = group.old.clone();
+        for (_, value) in &group.forward {
+            let reads: Vec<String> = match value {
+                crate::lifecycle::BackfillSource::Column(c) => vec![c.clone()],
+                crate::lifecycle::BackfillSource::Sql(s) => crate::row_scope::row_columns_in(s, &scope)
+                    .map(|cols| cols.into_iter().collect())
+                    .unwrap_or_default(),
+            };
+            for c in reads {
+                if !new.contains(&c) && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        out
     }
 
     /// Columns the source value reads (what an update must change for the new column to follow).

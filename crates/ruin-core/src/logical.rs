@@ -217,6 +217,11 @@ pub enum LogicalOp {
         source: BackfillSource,
         key: Vec<crate::steps::KeyColumn>,
         batch_size: u32,
+        /// A column group's backfill (a split or merge): every new column with its value, set in
+        /// one `UPDATE` for rows whose new columns are all NULL; `column` and `source` are the
+        /// first's. Empty for one column.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        group: Vec<(String, BackfillSource)>,
     },
     /// Copy moved columns across to the table they move to (a table split or merge, see
     /// `table_moves`), for rows that do not have them yet, in batches of `batch_size` rows: into
@@ -252,6 +257,12 @@ pub enum LogicalOp {
         /// The column the expression fills.
         column: String,
         expr: String,
+        /// Abort instead if two rows give the same key: each transform with the column it fills,
+        /// together a unique key (one column, or a group's columns), compared as those columns
+        /// compare. The backfill (or an old-version write, through the trigger) would collide.
+        /// `column` and `expr` then list them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        distinct: Vec<(String, crate::schema::Column)>,
     },
     RenameTable {
         from: String,
@@ -577,6 +588,17 @@ impl LogicalOp {
             LogicalOp::CreateIndex { table, index, .. } => Some(("index", table, index.name.clone())),
             LogicalOp::CreateSync { sync } => Some(("sync", &sync.table, sync.name.clone())),
             _ => None,
+        }
+    }
+
+    /// The columns a `Backfill` fills: its group's, or its one column (empty for other ops).
+    pub fn backfilled(&self) -> Vec<&str> {
+        match self {
+            LogicalOp::Backfill { group, .. } if !group.is_empty() => {
+                group.iter().map(|(c, _)| c.as_str()).collect()
+            }
+            LogicalOp::Backfill { column, .. } => vec![column.as_str()],
+            _ => Vec::new(),
         }
     }
 
@@ -1099,6 +1121,22 @@ impl LogicalOp {
             LogicalOp::RevokePrivileges { role, object, privileges } => {
                 (format!("revoke {} on {object} from {role}", privileges.join(", ")), Vec::new())
             }
+            LogicalOp::Backfill { table, batch_size, group, .. } if !group.is_empty() => {
+                let cols: Vec<&str> = group.iter().map(|(c, _)| c.as_str()).collect();
+                let mut lines: Vec<String> = group
+                    .iter()
+                    .map(|(c, v)| match v {
+                        BackfillSource::Column(src) => format!("{c} from {src}"),
+                        BackfillSource::Sql(s) => format!("{c} = {s}"),
+                    })
+                    .collect();
+                let (target, unset) = match cols.as_slice() {
+                    [one] => (one.to_string(), format!("{one} is null")),
+                    _ => (format!("{{{}}}", cols.join(", ")), format!("{} are all null", cols.join(", "))),
+                };
+                lines.push(format!("where {unset}, {batch_size} rows at a time"));
+                (format!("backfill {table}.{target}"), lines)
+            }
             LogicalOp::Backfill { table, column, source, batch_size, .. } => (
                 format!("backfill {table}.{column}"),
                 vec![match source {
@@ -1153,6 +1191,24 @@ impl LogicalOp {
                 }
                 (format!("create sync trigger {} on {}", sync.name, sync.table), lines)
             }
+            LogicalOp::CreateSync { sync } if sync.group.is_some() => {
+                let group = sync.group.as_ref().expect("checked");
+                let new = group.new_columns();
+                let mut lines =
+                    vec![format!("writes to {{{}}} fill {{{}}}", group.old.join(", "), new.join(", "))];
+                lines.extend(group.forward.iter().map(|(c, v)| match v {
+                    BackfillSource::Column(src) => format!("  {c} from {src}"),
+                    BackfillSource::Sql(s) => format!("  {c} = {s}"),
+                }));
+                if !group.reverse.is_empty() {
+                    lines.push(format!("writes to {{{}}} fill {{{}}}", new.join(", "), group.old.join(", ")));
+                    lines.extend(group.reverse.iter().map(|(c, v)| match v {
+                        BackfillSource::Column(src) => format!("  {c} from {src}"),
+                        BackfillSource::Sql(s) => format!("  {c} = {s}"),
+                    }));
+                }
+                (format!("create sync trigger {} on {}", sync.name, sync.table), lines)
+            }
             LogicalOp::CreateSync { sync } => {
                 let mut lines = vec![match &sync.source {
                     Some(crate::lifecycle::BackfillSource::Column(c)) => {
@@ -1182,7 +1238,11 @@ impl LogicalOp {
                 format!("verify {table}.{column} has no NULL rows"),
                 vec!["required before it is tightened".into()],
             ),
-            LogicalOp::VerifyEvaluates { table, column, expr } => (
+            LogicalOp::VerifyEvaluates { table, column, expr, distinct } if !distinct.is_empty() => (
+                format!("verify {expr} gives no duplicate values in {table}"),
+                vec![format!("before installing the trigger that fills {column} with it (a unique key)")],
+            ),
+            LogicalOp::VerifyEvaluates { table, column, expr, .. } => (
                 format!("verify {expr} evaluates for every row of {table}"),
                 vec![format!("before installing the trigger that fills {column} with it")],
             ),

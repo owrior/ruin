@@ -26,6 +26,35 @@ pub(super) enum Change {
     /// A table-level `replaces`: table `old` is renamed `new`, with a compatibility view under the
     /// old name from expand until contract, which the old app version writes through.
     RenameTable { old: String, new: String },
+    /// A column group (#67), synced both ways, on integer columns of one type with no default,
+    /// constraint or index: a split of `old[0]` into `new` (`a = c`, `b = c + 1`, reverse
+    /// `coalesce(a, b - 1)`), or a merge of `old` into `new[0]` (`m = coalesce(x, y)`, reverse
+    /// `x = m`, `y = m`), its old columns declared in the replaces' `before`.
+    Group { table: String, old: Vec<String>, new: Vec<String> },
+}
+
+/// A column group's `using` for each new column, as the model computes it from a row.
+fn group_forward(old: &[String], new: &[String], row: &Row) -> Vec<(String, Option<String>)> {
+    let int = |c: &str| row.get(c).cloned().flatten().and_then(|v| v.parse::<i64>().ok());
+    if old.len() == 1 {
+        let c = int(&old[0]);
+        vec![(new[0].clone(), c.map(|v| v.to_string())), (new[1].clone(), c.map(|v| (v + 1).to_string()))]
+    } else {
+        let m = int(&old[0]).or(int(&old[1]));
+        vec![(new[0].clone(), m.map(|v| v.to_string()))]
+    }
+}
+
+/// A column group's `reverse` for each old column.
+fn group_reverse(old: &[String], new: &[String], row: &Row) -> Vec<(String, Option<String>)> {
+    let int = |c: &str| row.get(c).cloned().flatten().and_then(|v| v.parse::<i64>().ok());
+    if old.len() == 1 {
+        let c = int(&new[0]).or(int(&new[1]).map(|v| v - 1));
+        vec![(old[0].clone(), c.map(|v| v.to_string()))]
+    } else {
+        let m = int(&new[0]).map(|v| v.to_string());
+        old.iter().map(|o| (o.clone(), m.clone())).collect()
+    }
 }
 
 impl Change {
@@ -43,13 +72,18 @@ impl Change {
                 format!("split {parent}.{column} into {into}{child} ({sync})")
             }
             Change::RenameTable { old, new } => format!("rename table {old} -> {new}"),
+            Change::Group { table, old, new } => {
+                format!("{table}: group {{{}}} -> {{{}}}", old.join(", "), new.join(", "))
+            }
         }
     }
 
     /// The table whose rows each app version writes in its own shape.
     fn shaped_table(&self) -> Option<&str> {
         match self {
-            Change::Replace { table, .. } | Change::Tighten { table, .. } => Some(table),
+            Change::Replace { table, .. } | Change::Tighten { table, .. } | Change::Group { table, .. } => {
+                Some(table)
+            }
             Change::Split { parent, .. } => Some(parent),
             Change::RenameValue { .. } | Change::RenameTable { .. } => None,
         }
@@ -95,7 +129,10 @@ impl Migration {
     fn rollback_allowed(&self, from: Stage, to: Stage) -> bool {
         match &self.change {
             // One table under two names: every write is kept whichever way it goes.
-            Change::Replace { .. } | Change::Tighten { .. } | Change::RenameTable { .. } => true,
+            Change::Replace { .. }
+            | Change::Tighten { .. }
+            | Change::RenameTable { .. }
+            | Change::Group { .. } => true,
             Change::Split { forward, .. } => !forward,
             Change::RenameValue { .. } => to == Stage::Off || from == Stage::Expand,
         }
@@ -209,7 +246,7 @@ impl Sim<'_> {
             model.views.values().flat_map(|v| v.moved.values().cloned()).collect();
         let read_moved = |t: &Table, c: &Column| moved.contains(&(t.name.clone(), c.name.clone()));
         for _ in 0..4 {
-            let change = match self.prng.index(5) {
+            let change = match self.prng.index(6) {
                 4 => {
                     // A table no view of the model reads (the model's views name their source, and
                     // the tables moved columns are read from).
@@ -266,6 +303,47 @@ impl Sim<'_> {
                         _ => "f".to_string(),
                     };
                     Change::Tighten { table, column, fill }
+                }
+                5 => {
+                    // Integer columns nothing else uses (constraints aren't carried across a
+                    // group), with no default (rule 3 off), of a table no view reads.
+                    let viewed: BTreeSet<String> = model.views.values().map(|v| v.source.clone()).collect();
+                    let ok = |t: &Table, c: &Column| {
+                        !viewed.contains(&t.name)
+                            && !read_moved(t, c)
+                            && !pk_columns(t).contains(&c.name)
+                            && !c.identity
+                            && c.default.is_none()
+                            && matches!(c.ty, LogicalType::Int { .. })
+                            && !constrained(t, &c.name)
+                            && !t.indexes.values().any(|i| i.referenced_columns().contains(&c.name))
+                            && !t.columns.values().any(|g| {
+                                g.generated.as_ref().is_some_and(|expr| {
+                                    ruin_core::views::referenced_columns(&expr.expr).contains(&c.name)
+                                })
+                            })
+                    };
+                    let Some((table, first)) = self.pick_column(&model, ok) else { continue };
+                    let t = &model.schema.tables[&table];
+                    let ty = t.columns[&first].ty.clone();
+                    let partners: Vec<String> = t
+                        .columns
+                        .values()
+                        .filter(|c| {
+                            c.name != first && c.name != "id" && c.ty == ty && !c.is_generated() && ok(t, c)
+                        })
+                        .map(|c| c.name.clone())
+                        .collect();
+                    match self.prng.pick_opt(&partners).cloned() {
+                        Some(second) if self.prng.boolean() => {
+                            Change::Group { table, old: vec![first, second], new: vec![self.fresh("c")] }
+                        }
+                        _ => Change::Group {
+                            table,
+                            old: vec![first],
+                            new: vec![self.fresh("c"), self.fresh("c")],
+                        },
+                    }
                 }
                 3 => {
                     // A column nothing else uses (constraints don't follow it to the other table),
@@ -466,6 +544,58 @@ impl Sim<'_> {
                     format!("{}{tbl}{}\n{child_block}", &hcl[..ts], &hcl[te..])
                 }
             }
+            Change::Group { table, old, new } => {
+                let hcl = ruin_hcl::to_hcl(&schema);
+                let (ts, te) = block_range(&hcl, "", &format!("table \"{table}\"")).expect("table printed");
+                let mut tbl = hcl[ts..te].to_string();
+                let ty = match schema.tables[table].columns[&old[0]].ty {
+                    LogicalType::Int { bits: 64 } => "bigint",
+                    _ => "int",
+                };
+                let column = |name: &str, replaces: String| {
+                    format!(
+                        "  column \"{name}\" {{\n    type = {ty}\n    replaces {{\n{replaces}    }}\n  }}\n"
+                    )
+                };
+                if let [c] = old.as_slice() {
+                    let (a, b) = (&new[0], &new[1]);
+                    let block = |using: &str| {
+                        column(
+                            if using == c.as_str() { a } else { b },
+                            format!(
+                                "      column  = column.{c}\n      feature = {feature}\n      using   = sql(\"{using}\")\n      \
+                                 reverse = sql(\"coalesce({a}, {b} - 1)\"){}\n",
+                                batch_at("      ")
+                            ),
+                        )
+                    };
+                    let (_, ce) =
+                        block_range(&tbl, "  ", &format!("column \"{c}\"")).expect("column printed");
+                    tbl.insert_str(ce, &format!("{}{}", block(c), block(&format!("{c} + 1"))));
+                } else {
+                    let mut before = String::new();
+                    for o in old {
+                        let (cs, ce) =
+                            block_range(&tbl, "  ", &format!("column \"{o}\"")).expect("column printed");
+                        for line in tbl[cs..ce].lines() {
+                            before.push_str(&format!("      {line}\n"));
+                        }
+                        tbl.replace_range(cs..ce, "");
+                    }
+                    let (x, y, m) = (&old[0], &old[1], &new[0]);
+                    let block = column(
+                        m,
+                        format!(
+                            "      columns = [column.{x}, column.{y}]\n      feature = {feature}\n      using   = sql(\"coalesce({x}, {y})\")\n      \
+                             reverse = {{\n        {x} = sql(\"{m}\")\n        {y} = sql(\"{m}\")\n      }}{}\n      before {{\n{before}      }}\n",
+                            batch_at("      ")
+                        ),
+                    );
+                    let open = tbl.find('\n').expect("block opens") + 1;
+                    tbl.insert_str(open, &block);
+                }
+                format!("{}{tbl}{}", &hcl[..ts], &hcl[te..])
+            }
         };
         format!("feature \"{feature}\" {{\n  lifecycle = true\n}}\n\n{text}")
     }
@@ -631,7 +761,7 @@ impl Sim<'_> {
         }
 
         let change = &self.migration.as_ref().expect("a migration").change;
-        let moves = matches!(change, Change::Replace { .. } | Change::Split { .. });
+        let moves = matches!(change, Change::Replace { .. } | Change::Split { .. } | Change::Group { .. });
         let renames = matches!(change, Change::RenameTable { .. });
         let checked = moves || renames || matches!(change, Change::Tighten { .. });
         // A rename's contract drops the compatibility view: no data lost, but destructive all
@@ -818,6 +948,29 @@ impl Sim<'_> {
                     }
                     if to == Stage::Off {
                         row.remove(&new);
+                    }
+                }
+            }
+            Change::Group { table, old, new } => {
+                for row in self.model.rows.entry(table).or_default().values_mut() {
+                    // Synced: one backfill at expand, for rows whose new columns are all NULL.
+                    if entering(Stage::Expand) && new.iter().all(|c| row.get(c).is_none_or(Option::is_none)) {
+                        let values = group_forward(&old, &new, row);
+                        if values.iter().any(|(_, v)| v.is_some()) {
+                            row.extend(values);
+                        } else {
+                            row.extend(new.iter().map(|c| (c.clone(), None)));
+                        }
+                    }
+                    if to == Stage::Contract {
+                        for c in &old {
+                            row.remove(c);
+                        }
+                    }
+                    if to == Stage::Off {
+                        for c in &new {
+                            row.remove(c);
+                        }
                     }
                 }
             }
@@ -1037,6 +1190,51 @@ impl Sim<'_> {
                 } else if let Some(v) = row.get(&new).cloned() {
                     row.insert(old, v);
                 }
+            }
+            Change::Group { table: t, old, new } if t == table && syncing => {
+                // The group's trigger (#67): rules 1-2 on insert (no defaults: rule 3 is off),
+                // a side that changed alone carried over on update.
+                let sqlite = self.db.dialect().name() == "sqlite";
+                let current = if insert {
+                    Row::new()
+                } else {
+                    self.model.rows.get(table).and_then(|r| r.get(&id)).cloned().unwrap_or_default()
+                };
+                let mut full = current.clone();
+                full.extend(row.clone());
+                let value = |r: &Row, c: &str| r.get(c).cloned().flatten();
+                let set = |r: &Row, cols: &[String]| cols.iter().any(|c| value(r, c).is_some());
+                let changes = if insert {
+                    if set(&full, &new) {
+                        group_reverse(&old, &new, &full)
+                    } else if set(&full, &old) {
+                        group_forward(&old, &new, &full)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let changed =
+                        |cols: &[String]| cols.iter().any(|c| value(&full, c) != value(&current, c));
+                    let matches = |pairs: Vec<(String, Option<String>)>| {
+                        pairs.iter().all(|(c, v)| value(&full, c) == *v)
+                    };
+                    if changed(&old)
+                        && !changed(&new)
+                        && !(sqlite && matches(group_reverse(&old, &new, &full)))
+                    {
+                        group_forward(&old, &new, &full)
+                    } else if changed(&new) && !changed(&old) && !matches(group_forward(&old, &new, &full)) {
+                        group_reverse(&old, &new, &full)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if insert {
+                    for c in old.iter().chain(&new) {
+                        row.entry(c.clone()).or_insert(None);
+                    }
+                }
+                row.extend(changes);
             }
             Change::RenameValue { name, from, to } if m.stage >= Stage::Migrate => {
                 for (t, col) in self.model.enum_columns(&name) {

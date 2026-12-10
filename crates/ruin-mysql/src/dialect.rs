@@ -205,6 +205,21 @@ impl SqlWriter for MysqlDialect {
         vec![self.compat_view_sql(&view.name, view, true)]
     }
 
+    /// An integer column stores `'01'` and `' 1'` as 1: values that are integers, as numbers or
+    /// text, are converted. Anything else is left as it is (`'1.5'` is rounded on assignment but
+    /// truncated by a cast, so converting it could report a duplicate the column doesn't have).
+    /// Text compares under the connection's collation, which is the server's default, as a new
+    /// column's (the table's default) usually is.
+    fn key_value(&self, expr: &str, target: &Column) -> String {
+        match &target.ty {
+            LogicalType::Int { .. } => format!(
+                "(CASE WHEN ({expr}) REGEXP '^[[:space:]]*[+-]?[0-9]+[[:space:]]*$' THEN CAST(({expr}) AS SIGNED) \
+                 ELSE ({expr}) END)"
+            ),
+            _ => format!("({expr})"),
+        }
+    }
+
     fn quote_ident(&self, ident: &str) -> String {
         format!("`{}`", ident.replace('`', "``"))
     }
@@ -593,6 +608,7 @@ impl Dialect for MysqlDialect {
             )));
         }
         self.validate_moves(schema)?;
+        self.validate_groups(schema)?;
         validate_generated_foreign_keys(schema)?;
         // "Generated column can refer only to generated columns defined prior to it."
         for table in schema.tables.values() {
@@ -1424,6 +1440,9 @@ impl MysqlDialect {
         if let Some(link) = &sync.link {
             return Ok(self.create_link_sync(sync, link));
         }
+        if let Some(group) = &sync.group {
+            return self.create_group_sync(sync, group);
+        }
         let on_new = |source: &BackfillSource| -> Result<String> {
             match source {
                 BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
@@ -1502,6 +1521,123 @@ impl MysqlDialect {
 }
 
 impl MysqlDialect {
+    /// A column group's triggers (a split or merge, see `ruin_core::schema::SyncGroup`): the
+    /// same rules as Postgres' (`BEFORE INSERT` `_ins`, `BEFORE UPDATE` `_upd`), comparing with
+    /// `<=>`. Setting `NEW` writes no table, so error 1442 doesn't arise and groups sync both ways.
+    fn create_group_sync(
+        &self,
+        sync: &SyncTrigger,
+        group: &ruin_core::schema::SyncGroup,
+    ) -> Result<Vec<String>> {
+        let q = |c: &str| self.quote_ident(c);
+        let on_new = |source: &BackfillSource| -> Result<String> {
+            match source {
+                BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
+                BackfillSource::Sql(s) => qualify_columns(s, &sync.table, "NEW", &sync.columns)
+                    .map(|e| format!("({e})"))
+                    .ok_or_else(|| Error::Schema(format!("{}: cannot parse transform `{s}`", sync.name))),
+            }
+        };
+        let new = group.new_columns();
+        let any_set = |cols: &[String]| {
+            cols.iter().map(|c| format!("NEW.{} IS NOT NULL", q(c))).collect::<Vec<_>>().join(" OR ")
+        };
+        let none_set = |cols: &[String]| {
+            cols.iter().map(|c| format!("NEW.{} IS NULL", q(c))).collect::<Vec<_>>().join(" AND ")
+        };
+        let changed = |cols: &[String]| {
+            cols.iter().map(|c| format!("NOT (NEW.{0} <=> OLD.{0})", q(c))).collect::<Vec<_>>().join(" OR ")
+        };
+        let unchanged = |cols: &[String]| {
+            cols.iter().map(|c| format!("NEW.{0} <=> OLD.{0}", q(c))).collect::<Vec<_>>().join(" AND ")
+        };
+        let assign = |pairs: &[(String, BackfillSource)]| -> Result<String> {
+            Ok(pairs
+                .iter()
+                .map(|(c, v)| Ok(format!("SET NEW.{} = {};", q(c), on_new(v)?)))
+                .collect::<Result<Vec<_>>>()?
+                .join(" "))
+        };
+        let forward = assign(&group.forward)?;
+        let reverse = assign(&group.reverse)?;
+        let both = !group.reverse.is_empty();
+
+        let mut insert = Vec::new();
+        if both {
+            insert.push(format!("IF {} THEN {reverse}", any_set(&new)));
+            insert.push(format!("ELSEIF {} THEN {forward}", any_set(&group.old)));
+        } else {
+            insert.push(format!("IF ({}) AND ({}) THEN {forward}", none_set(&new), any_set(&group.old)));
+        }
+        if !group.defaults.is_empty() {
+            let defaults: Vec<String> =
+                group.defaults.iter().map(|(c, d)| format!("SET NEW.{} = {d};", q(c))).collect();
+            let rest = if both { format!(" {reverse}") } else { String::new() };
+            let cond = if both {
+                "ELSE".to_string()
+            } else {
+                format!("ELSEIF ({}) AND ({}) THEN", none_set(&new), none_set(&group.old))
+            };
+            insert.push(format!("{cond} {}{rest}", defaults.join(" ")));
+        }
+        insert.push("END IF;".into());
+
+        let sources = sync.group_sources();
+        let mut update = vec![format!("IF ({}) AND {} THEN {forward}", changed(&sources), unchanged(&new))];
+        if both {
+            let computed: Vec<String> = group
+                .forward
+                .iter()
+                .map(|(c, v)| Ok(format!("NOT (NEW.{} <=> {})", q(c), on_new(v)?)))
+                .collect::<Result<Vec<_>>>()?;
+            update.push(format!(
+                "ELSEIF ({}) AND {} AND ({}) THEN {reverse}",
+                changed(&new),
+                unchanged(&group.old),
+                computed.join(" OR ")
+            ));
+        }
+        update.push("END IF;".into());
+        let t = q(&sync.table);
+        let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
+        // The insert trigger last: introspection reads a sync without it as half made.
+        Ok(vec![
+            format!(
+                "CREATE TRIGGER {} BEFORE UPDATE ON {t} FOR EACH ROW BEGIN {} END",
+                name("_upd"),
+                update.join(" ")
+            ),
+            format!(
+                "CREATE TRIGGER {} BEFORE INSERT ON {t} FOR EACH ROW BEGIN {} END",
+                name("_ins"),
+                insert.join(" ")
+            ),
+        ])
+    }
+
+    /// A column group whose `using` reads its own table in a subquery: the batched backfill
+    /// (`UPDATE t ... (SELECT ... FROM t)`) fails with error 1093. Lookups into other tables are
+    /// fine.
+    fn validate_groups(&self, schema: &Schema) -> Result<()> {
+        for sync in schema.syncs.values() {
+            let Some(group) = &sync.group else { continue };
+            for (column, value) in &group.forward {
+                let BackfillSource::Sql(expr) = value else { continue };
+                if ruin_core::views::expression_tables(expr)
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&sync.table))
+                {
+                    return Err(Error::Schema(format!(
+                        "feature {}: {}.{column}'s `using` reads {1} in a subquery, which MySQL refuses in the \
+                         backfill's UPDATE of {1} (error 1093); look the value up in another table, or split the change",
+                        group.feature, sync.table
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A table move whose triggers write both ways: MySQL refuses a trigger writing a table
     /// the statement that fired it uses (error 1442), which the trigger writing back is.
     fn validate_moves(&self, schema: &Schema) -> Result<()> {

@@ -3,7 +3,7 @@ use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::{Hazard, LogicalOp};
 use ruin_core::physical::{Statement, StepKind};
 use ruin_core::schema::{Check, Column, Schema};
-use ruin_core::schema::{SyncTrigger, TableLink};
+use ruin_core::schema::{SyncGroup, SyncTrigger, TableLink};
 use ruin_core::sql::lower_standard;
 use ruin_core::sql::{SqlWriter, strip_wrapping_parens};
 use ruin_core::types::{Family, LogicalType, lookup_alias, split_type_name};
@@ -104,6 +104,9 @@ impl PostgresDialect {
         if let Some(link) = &sync.link {
             return Ok(self.create_link_sync(sync, link));
         }
+        if let Some(group) = &sync.group {
+            return self.create_group_sync(sync, group);
+        }
         let q = |c: &str| self.quote_ident(c);
         let on_new = |source: &BackfillSource| -> Result<String> {
             match source {
@@ -170,6 +173,98 @@ impl PostgresDialect {
             "BEGIN\n  IF TG_OP = 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;\n  RETURN NEW;\nEND",
             insert.join("\n    "),
             if update.is_empty() { "NULL;".to_string() } else { update.join("\n    ") }
+        );
+        Ok(self.trigger_function(sync, &body))
+    }
+
+    /// A column group's trigger (a split or merge, see `ruin_core::schema::SyncGroup`): one
+    /// `BEFORE INSERT OR UPDATE` function making every assignment from one view of the row. The
+    /// read rules (no `using` reads the new side, no `reverse` the old) let the assignments run
+    /// one after another. On insert: a value on the new side came from the new version, so the
+    /// old side is set from `reverse`; otherwise a value on the old side is copied forward;
+    /// otherwise (rule 3, where it applies) the new side gets its defaults and the old side their
+    /// `reverse`. On update, a side that changed alone is carried over (back only where the new
+    /// side is not what `using` gives already: the backfill's own writes).
+    fn create_group_sync(&self, sync: &SyncTrigger, group: &SyncGroup) -> Result<Vec<String>> {
+        let q = |c: &str| self.quote_ident(c);
+        let on_new = |source: &BackfillSource| -> Result<String> {
+            match source {
+                BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
+                BackfillSource::Sql(s) => qualify_columns(s, &sync.table, "NEW", &sync.columns)
+                    .map(|e| format!("({e})"))
+                    .ok_or_else(|| Error::Schema(format!("{}: cannot parse transform `{s}`", sync.name))),
+            }
+        };
+        let new = group.new_columns();
+        let any_set = |cols: &[String]| {
+            cols.iter().map(|c| format!("NEW.{} IS NOT NULL", q(c))).collect::<Vec<_>>().join(" OR ")
+        };
+        let none_set = |cols: &[String]| {
+            cols.iter().map(|c| format!("NEW.{} IS NULL", q(c))).collect::<Vec<_>>().join(" AND ")
+        };
+        let changed = |cols: &[String]| {
+            cols.iter()
+                .map(|c| format!("NEW.{0} IS DISTINCT FROM OLD.{0}", q(c)))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        };
+        let unchanged = |cols: &[String]| {
+            cols.iter()
+                .map(|c| format!("NEW.{0} IS NOT DISTINCT FROM OLD.{0}", q(c)))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let assign = |pairs: &[(String, BackfillSource)]| -> Result<String> {
+            Ok(pairs
+                .iter()
+                .map(|(c, v)| Ok(format!("NEW.{} := {};", q(c), on_new(v)?)))
+                .collect::<Result<Vec<_>>>()?
+                .join(" "))
+        };
+        let forward = assign(&group.forward)?;
+        let reverse = assign(&group.reverse)?;
+        let both = !group.reverse.is_empty();
+
+        let mut insert = Vec::new();
+        if both {
+            insert.push(format!("IF {} THEN {reverse}", any_set(&new)));
+            insert.push(format!("ELSIF {} THEN {forward}", any_set(&group.old)));
+        } else {
+            insert.push(format!("IF ({}) AND ({}) THEN {forward}", none_set(&new), any_set(&group.old)));
+        }
+        if !group.defaults.is_empty() {
+            let defaults: Vec<String> =
+                group.defaults.iter().map(|(c, d)| format!("NEW.{} := {d};", q(c))).collect();
+            let rest = if both { format!(" {reverse}") } else { String::new() };
+            let cond = if both {
+                "ELSE".to_string()
+            } else {
+                format!("ELSIF ({}) AND ({}) THEN", none_set(&new), none_set(&group.old))
+            };
+            insert.push(format!("{cond} {}{rest}", defaults.join(" ")));
+        }
+        insert.push("END IF;".into());
+
+        let sources = sync.group_sources();
+        let mut update = vec![format!("IF ({}) AND {} THEN {forward}", changed(&sources), unchanged(&new))];
+        if both {
+            let computed: Vec<String> = group
+                .forward
+                .iter()
+                .map(|(c, v)| Ok(format!("NEW.{} IS DISTINCT FROM {}", q(c), on_new(v)?)))
+                .collect::<Result<Vec<_>>>()?;
+            update.push(format!(
+                "ELSIF ({}) AND {} AND ({}) THEN {reverse}",
+                changed(&new),
+                unchanged(&group.old),
+                computed.join(" OR ")
+            ));
+        }
+        update.push("END IF;".into());
+        let body = format!(
+            "BEGIN\n  IF TG_OP = 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;\n  RETURN NEW;\nEND",
+            insert.join("\n    "),
+            update.join("\n    ")
         );
         Ok(self.trigger_function(sync, &body))
     }
@@ -575,6 +670,20 @@ impl SqlWriter for PostgresDialect {
         let mut out = self.replace_view(view);
         out.extend(self.compat_extras(view));
         out
+    }
+
+    /// Converted to the column's type (text for a length-limited one: a cast to it would cut
+    /// longer values short, where storing them fails), under the type's default collation, which
+    /// a new column has: an expression keeps its source column's, which may be nondeterministic.
+    fn key_value(&self, expr: &str, target: &Column) -> String {
+        match &target.ty {
+            LogicalType::Text | LogicalType::Varchar { .. } | LogicalType::Char { .. } => {
+                format!("CAST(({expr}) AS text) COLLATE \"default\"")
+            }
+            // An enum compares by its labels; the type may not exist yet (created in this plan).
+            LogicalType::Enum { .. } => format!("CAST(({expr}) AS text)"),
+            ty => format!("CAST(({expr}) AS {})", self.render_type(ty)),
+        }
     }
 
     /// `timestamptz` is reported in the session's time zone; epoch seconds are not.

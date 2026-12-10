@@ -1,0 +1,141 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+assertion_line: 112
+expression: "$crate :: column_split_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table people
+      id int not null
+      name varchar(100)
+#1 + create index people_name_idx on people (name)  (after #0)  [name_split]
+#2 + create view v_new  (after #0)  [name_split]
+      SELECT p.id, (substring_index(p.name, ' ', 1)) AS first, (nullif(SUBSTR(p.name, char_length(substring_index(p.name, ' ', 1)) + 2), '')) AS last FROM people p
+#3 + create view v_old  (after #0)
+      SELECT id, name FROM people
+
+Linked steps:
+  lifecycle name_split (#1, #2)
+      the structures lifecycle features control, as their stages have them
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE `people` (
+  `id` INT NOT NULL,
+  `name` VARCHAR(100),
+  PRIMARY KEY (`id`)
+);
+
+-- #1
+CREATE INDEX `people_name_idx` ON `people` (`name`);
+
+-- #2
+CREATE VIEW `v_new` AS SELECT p.id, (substring_index(p.name, ' ', 1)) AS first, (nullif(SUBSTR(p.name, char_length(substring_index(p.name, ' ', 1)) + 2), '')) AS last FROM people p;
+
+-- #3
+CREATE VIEW `v_old` AS SELECT id, name FROM people;
+
+=== expand
+#0 ? verify substring_index(name, ' ', 1) evaluates for every row of people
+      before installing the trigger that fills first with it
+      lock: consistent read on people: reads and writes continue while it scans people (time grows with the table)
+#1 ? verify nullif(substr(name, char_length(substring_index(name, ' ', 1)) + 2), '') evaluates for every row of people
+      before installing the trigger that fills last with it
+      lock: consistent read on people: reads and writes continue while it scans people (time grows with the table)
+#2 + add column people.first  (after #0, #1)  [name_split]
+      first varchar(50)
+      lock: ALGORITHM=INSTANT on people: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+#3 + add column people.last  (after #0, #1)  [name_split]
+      last varchar(50)
+      lock: ALGORITHM=INSTANT on people: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+#4 + create sync trigger _ruin_sync_people_first_ff9350c2 on people  (after #2, #3, #0, #1)  [name_split]
+      writes to {name} fill {first, last}
+        first = substring_index(name, ' ', 1)
+        last = nullif(substr(name, char_length(substring_index(name, ' ', 1)) + 2), '')
+      writes to {first, last} fill {name}
+        name = nullif(concat_ws(' ', first, last), '')
+      lock: metadata lock on people: reads and writes wait, briefly
+#5 ~ backfill people.{first, last}  (after #2, #3, #4, #0, #1)  [name_split]
+      first = substring_index(name, ' ', 1)
+      last = nullif(substr(name, char_length(substring_index(name, ' ', 1)) + 2), '')
+      where first, last are all null, 1000 rows at a time
+      lock: row locks on people: writes to those rows wait while it changes rows of people; one batch at a time, each committed on its own
+#6 ~ replace view v_new  (after #2, #3, #5)
+      SELECT p.id, p.first, p.last FROM people p
+      lock: metadata lock on v_new: reads and writes wait, briefly
+
+Linked steps:
+  lifecycle name_split: off -> expand (#2, #3, #4, #5)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+
+Plan: 3 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count((substring_index(name, ' ', 1))) * 0 FROM `people`;
+
+-- #1
+-- (check: must return 0)
+SELECT count((nullif(substr(name, char_length(substring_index(name, ' ', 1)) + 2), ''))) * 0 FROM `people`;
+
+-- #2
+ALTER TABLE `people` ADD COLUMN `first` VARCHAR(50);
+
+-- #3
+ALTER TABLE `people` ADD COLUMN `last` VARCHAR(50);
+
+-- #4
+CREATE TRIGGER `_ruin_sync_people_first_ff9350c2_upd` BEFORE UPDATE ON `people` FOR EACH ROW BEGIN IF (NOT (NEW.`name` <=> OLD.`name`)) AND NEW.`first` <=> OLD.`first` AND NEW.`last` <=> OLD.`last` THEN SET NEW.`first` = (substring_index(NEW.name, ' ', 1)); SET NEW.`last` = (nullif(SUBSTR(NEW.name, char_length(substring_index(NEW.name, ' ', 1)) + 2), '')); ELSEIF (NOT (NEW.`first` <=> OLD.`first`) OR NOT (NEW.`last` <=> OLD.`last`)) AND NEW.`name` <=> OLD.`name` AND (NOT (NEW.`first` <=> (substring_index(NEW.name, ' ', 1))) OR NOT (NEW.`last` <=> (nullif(SUBSTR(NEW.name, char_length(substring_index(NEW.name, ' ', 1)) + 2), '')))) THEN SET NEW.`name` = (nullif(concat_ws(' ', NEW.first, NEW.last), '')); END IF; END;
+CREATE TRIGGER `_ruin_sync_people_first_ff9350c2_ins` BEFORE INSERT ON `people` FOR EACH ROW BEGIN IF NEW.`first` IS NOT NULL OR NEW.`last` IS NOT NULL THEN SET NEW.`name` = (nullif(concat_ws(' ', NEW.first, NEW.last), '')); ELSEIF NEW.`name` IS NOT NULL THEN SET NEW.`first` = (substring_index(NEW.name, ' ', 1)); SET NEW.`last` = (nullif(SUBSTR(NEW.name, char_length(substring_index(NEW.name, ' ', 1)) + 2), '')); END IF; END;
+
+-- #5
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
+-- (runs outside transaction)
+SELECT `id` FROM `people` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
+UPDATE `people` SET `first` = (substring_index(name, ' ', 1)), `last` = (nullif(substr(name, char_length(substring_index(name, ' ', 1)) + 2), '')) WHERE `first` IS NULL AND `last` IS NULL AND ((substring_index(name, ' ', 1)) IS NOT NULL OR (nullif(substr(name, char_length(substring_index(name, ' ', 1)) + 2), '')) IS NOT NULL) AND `id` > :after AND `id` <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE `people` SET `first` = (substring_index(name, ' ', 1)), `last` = (nullif(substr(name, char_length(substring_index(name, ' ', 1)) + 2), '')) WHERE `first` IS NULL AND `last` IS NULL AND ((substring_index(name, ' ', 1)) IS NOT NULL OR (nullif(substr(name, char_length(substring_index(name, ' ', 1)) + 2), '')) IS NOT NULL) LIMIT 1000;
+
+-- #6
+CREATE OR REPLACE VIEW `v_new` AS SELECT p.id, p.first, p.last FROM people p;
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 - drop index people_name_idx on people  [name_split]
+      lock: ALGORITHM=INPLACE on people: reads and writes wait, briefly
+#1 - drop sync trigger _ruin_sync_people_first_ff9350c2 on people  [name_split]
+      lock: metadata lock on people: reads and writes wait, briefly
+#2 ~ replace view v_old  [name_split]
+      SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people
+      lock: metadata lock on v_old: reads and writes wait, briefly
+#3 - drop column people.name  (after #0, #1, #2)  [name_split]
+      ! DATA LOSS: drops column people.name
+      lock: ALGORITHM=INSTANT on people: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
+
+Linked steps:
+  lifecycle name_split: migrate -> contract (#0, #1, #2, #3)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 1 to change, 3 to destroy.
+
+-- #0
+DROP INDEX `people_name_idx` ON `people`;
+
+-- #1
+DROP TRIGGER IF EXISTS `_ruin_sync_people_first_ff9350c2_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_people_first_ff9350c2_upd`;
+
+-- #2
+CREATE OR REPLACE VIEW `v_old` AS SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people;
+
+-- #3
+ALTER TABLE `people` DROP COLUMN `name`;

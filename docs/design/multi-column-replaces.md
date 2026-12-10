@@ -1,6 +1,6 @@
 # Multi-column `replaces`: splitting and merging columns
 
-Status: **accepted design**, issue #34. The owner settled the open questions; their answers are
+Status: **implemented** (#67), from the accepted design of issue #34. The owner settled the open questions; their answers are
 recorded where they apply, and in [Decisions](#decisions). Built on the copy and trigger rules of
 #46 (the implementation of #27), as merged. Views follow #39 ([view switching](view-switching.md)).
 

@@ -1,0 +1,169 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+assertion_line: 116
+expression: "$crate :: column_merge_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      given varchar(50)
+      family varchar(50)
+#1 + create index users_family_idx on users (family)  (after #0)  [name_merge]
+#2 + create view v_new  (after #0)  [name_merge]
+      SELECT u.id, CAST((nullif(concat_ws(' ', u.given, u.family), '')) AS VARCHAR(100)) COLLATE "default" AS full_name FROM users u
+#3 + create view v_old  (after #0)
+      SELECT id, given, family FROM users
+
+Linked steps:
+  lifecycle name_merge (#1, #2)
+      the structures lifecycle features control, as their stages have them
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "users" (
+  "id" integer NOT NULL,
+  "given" varchar(50),
+  "family" varchar(50),
+  PRIMARY KEY ("id")
+);
+
+-- #1
+CREATE INDEX "users_family_idx" ON "users" ("family");
+
+-- #2
+CREATE VIEW "v_new" AS SELECT u.id, CAST((nullif(concat_ws(' ', u.given, u.family), '')) AS VARCHAR(100)) COLLATE "default" AS full_name FROM users u;
+
+-- #3
+CREATE VIEW "v_old" AS SELECT id, given, family FROM users;
+
+=== expand
+#0 ? verify nullif(concat_ws(' ', given, family), '') evaluates for every row of users
+      before installing the trigger that fills full_name with it
+      lock: ACCESS SHARE on users: reads and writes continue while it scans users (time grows with the table)
+#1 + add column users.full_name  (after #0)  [name_merge]
+      full_name varchar(100)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+#2 + create sync trigger _ruin_sync_users_full_name_1635171e on users  (after #1, #0)  [name_merge]
+      writes to {given, family} fill {full_name}
+        full_name = nullif(concat_ws(' ', given, family), '')
+      writes to {full_name} fill {given, family}
+        given = split_part(full_name, ' ', 1)
+        family = nullif(substr(full_name, length(split_part(full_name, ' ', 1)) + 2), '')
+      lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
+#3 ~ backfill users.full_name  (after #1, #2, #0)  [name_merge]
+      full_name = nullif(concat_ws(' ', given, family), '')
+      where full_name is null, 1000 rows at a time
+      lock: ROW EXCLUSIVE on users: writes to those rows wait while it changes rows of users; one batch at a time, each committed on its own
+#4 ~ replace view v_new  (after #1, #3)
+      SELECT u.id, u.full_name FROM users u
+      lock: ACCESS EXCLUSIVE on v_new: reads and writes wait, briefly
+
+Linked steps:
+  lifecycle name_merge: off -> expand (#1, #2, #3)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+
+Plan: 2 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count((nullif(concat_ws(' ', given, family), ''))) * 0 FROM "users";
+
+-- #1
+ALTER TABLE "users" ADD COLUMN "full_name" varchar(100);
+
+-- #2
+CREATE OR REPLACE FUNCTION "_ruin_sync_users_full_name_1635171e"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW."full_name" IS NOT NULL THEN NEW."given" := (split_part(NEW.full_name, ' ', 1)); NEW."family" := (nullif(SUBSTR(NEW.full_name, length(split_part(NEW.full_name, ' ', 1)) + 2), ''));
+    ELSIF NEW."given" IS NOT NULL OR NEW."family" IS NOT NULL THEN NEW."full_name" := (nullif(concat_ws(' ', NEW.given, NEW.family), ''));
+    END IF;
+  ELSE
+    IF (NEW."given" IS DISTINCT FROM OLD."given" OR NEW."family" IS DISTINCT FROM OLD."family") AND NEW."full_name" IS NOT DISTINCT FROM OLD."full_name" THEN NEW."full_name" := (nullif(concat_ws(' ', NEW.given, NEW.family), ''));
+    ELSIF (NEW."full_name" IS DISTINCT FROM OLD."full_name") AND NEW."given" IS NOT DISTINCT FROM OLD."given" AND NEW."family" IS NOT DISTINCT FROM OLD."family" AND (NEW."full_name" IS DISTINCT FROM (nullif(concat_ws(' ', NEW.given, NEW.family), ''))) THEN NEW."given" := (split_part(NEW.full_name, ' ', 1)); NEW."family" := (nullif(SUBSTR(NEW.full_name, length(split_part(NEW.full_name, ' ', 1)) + 2), ''));
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$ruin$;
+CREATE TRIGGER "_ruin_sync_users_full_name_1635171e" BEFORE INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_full_name_1635171e"();
+
+-- #3
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
+-- (runs outside transaction)
+SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
+UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) AND "id" > :after AND "id" <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE ctid IN (SELECT ctid FROM "users" WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) LIMIT 1000);
+
+-- #4
+CREATE OR REPLACE VIEW "v_new" AS SELECT u.id, u.full_name FROM users u;
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 ? verify users.full_name has no NULL rows  [name_merge]
+      required before it is tightened
+      lock: ACCESS SHARE on users: reads and writes continue while it scans users (time grows with the table)
+#1 - drop index users_family_idx on users  (after #0)  [name_merge]
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue; waits for transactions already using the table
+#2 - drop sync trigger _ruin_sync_users_full_name_1635171e on users  (after #0)  [name_merge]
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+#3 ~ alter column users.full_name  (after #1, #2, #0)  [name_merge]
+      set not null
+      ! may fail: users.full_name: fails if any row is NULL
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+      lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue while it scans users (time grows with the table); if rows fail, it drops the constraint again under ACCESS EXCLUSIVE, briefly
+#4 ~ replace view v_old  [name_merge]
+      SELECT id, CAST((split_part(users.full_name, ' ', 1)) AS VARCHAR(50)) COLLATE "default" AS given, CAST((nullif(SUBSTR(users.full_name, length(split_part(users.full_name, ' ', 1)) + 2), '')) AS VARCHAR(50)) COLLATE "default" AS family FROM users
+      lock: ACCESS EXCLUSIVE on v_old: reads and writes wait, briefly
+#5 - drop column users.given  (after #1, #2, #4, #0)  [name_merge]
+      ! DATA LOSS: drops column users.given
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+#6 - drop column users.family  (after #1, #2, #4, #0)  [name_merge]
+      ! DATA LOSS: drops column users.family
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
+
+Linked steps:
+  lifecycle name_merge: migrate -> contract (#0, #1, #2, #3, #4, #5, #6)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+  alter column users.full_name (#3)
+      NOT NULL goes in through a CHECK (c IS NOT NULL) added NOT VALID and validated without blocking writes, outside the plan's transaction; SET NOT NULL then skips its scan, and the check is dropped
+
+Plan: 0 to add, 2 to change, 4 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count(*) FROM "users" WHERE "full_name" IS NULL;
+
+-- #1
+-- (runs outside transaction)
+DROP INDEX CONCURRENTLY "users_family_idx";
+
+-- #2
+DROP TRIGGER IF EXISTS "_ruin_sync_users_full_name_1635171e" ON "users";
+DROP FUNCTION IF EXISTS "_ruin_sync_users_full_name_1635171e"();
+
+-- #3
+ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_full_name__ruin_not_null";
+ALTER TABLE "users" ADD CONSTRAINT "users_full_name__ruin_not_null" CHECK ("full_name" IS NOT NULL) NOT VALID;
+-- (runs outside transaction)
+DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_full_name__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_full_name__ruin_not_null"; END $ruin$;
+-- (check: must return 1)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_full_name__ruin_not_null';
+ALTER TABLE "users" ALTER COLUMN "full_name" SET NOT NULL;
+ALTER TABLE "users" DROP CONSTRAINT "users_full_name__ruin_not_null";
+
+-- #4
+CREATE OR REPLACE VIEW "v_old" AS SELECT id, CAST((split_part(users.full_name, ' ', 1)) AS VARCHAR(50)) COLLATE "default" AS given, CAST((nullif(SUBSTR(users.full_name, length(split_part(users.full_name, ' ', 1)) + 2), '')) AS VARCHAR(50)) COLLATE "default" AS family FROM users;
+
+-- #5
+ALTER TABLE "users" DROP COLUMN "given";
+
+-- #6
+ALTER TABLE "users" DROP COLUMN "family";

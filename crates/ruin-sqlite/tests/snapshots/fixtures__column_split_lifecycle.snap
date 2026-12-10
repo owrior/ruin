@@ -1,0 +1,161 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: column_split_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table people
+      id int not null
+      name varchar(100)
+#1 + create index people_name_idx on people (name)  (after #0)  [name_split]
+#2 + create view v_new  (after #0)  [name_split]
+      SELECT p.id, (CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END) AS first, (CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END) AS last FROM people p
+#3 + create view v_old  (after #0)
+      SELECT id, name FROM people
+
+Linked steps:
+  lifecycle name_split (#1, #2)
+      the structures lifecycle features control, as their stages have them
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "people" (
+  "id" INTEGER NOT NULL,
+  "name" VARCHAR(100),
+  PRIMARY KEY ("id")
+);
+
+-- #1
+CREATE INDEX "people_name_idx" ON "people" ("name");
+
+-- #2
+CREATE VIEW "v_new" AS SELECT p.id, (CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END) AS first, (CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END) AS last FROM people p;
+
+-- #3
+CREATE VIEW "v_old" AS SELECT id, name FROM people;
+
+=== expand
+#0 ? verify CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END evaluates for every row of people
+      before installing the trigger that fills first with it
+      lock: write lock on the database: writes wait while it scans people (time grows with the table)
+#1 ? verify CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END evaluates for every row of people
+      before installing the trigger that fills last with it
+      lock: write lock on the database: writes wait while it scans people (time grows with the table)
+#2 + add column people.first  (after #0, #1)  [name_split]
+      first varchar(50)
+#3 + add column people.last  (after #0, #1)  [name_split]
+      last varchar(50)
+#4 + create sync trigger _ruin_sync_people_first_5747bd97 on people  (after #2, #3, #0, #1)  [name_split]
+      writes to {name} fill {first, last}
+        first = CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END
+        last = CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END
+      writes to {first, last} fill {name}
+        name = nullif(concat_ws(' ', first, last), '')
+#5 ~ backfill people.{first, last}  (after #2, #3, #4, #0, #1)  [name_split]
+      first = CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END
+      last = CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END
+      where first, last are all null, 1000 rows at a time
+      lock: write lock on the database: writes wait while it changes rows of people
+#6 - drop view v_new  (after #5)
+#7 + create view v_new  (after #2, #3, #4, #6, #5, #0, #1)
+      SELECT p.id, p.first, p.last FROM people p
+
+Linked steps:
+  lifecycle name_split: off -> expand (#2, #3, #4, #5)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+  replace view v_new (#6, #7)
+      its query changed: dropped and created again
+
+Plan: 3 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count((CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END)) * 0 FROM "people";
+
+-- #1
+-- (check: must return 0)
+SELECT count((CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END)) * 0 FROM "people";
+
+-- #2
+ALTER TABLE "people" ADD COLUMN "first" VARCHAR(50);
+
+-- #3
+ALTER TABLE "people" ADD COLUMN "last" VARCHAR(50);
+
+-- #4
+CREATE TRIGGER "_ruin_sync_people_first_5747bd97_ins" AFTER INSERT ON "people" BEGIN UPDATE "people" SET "name" = (nullif(concat_ws(' ', first, last), '')) WHERE "id" = NEW."id" AND (NEW."first" IS NOT NULL OR NEW."last" IS NOT NULL); UPDATE "people" SET "first" = (CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END), "last" = (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) WHERE "id" = NEW."id" AND NEW."first" IS NULL AND NEW."last" IS NULL AND (NEW."name" IS NOT NULL); END;
+CREATE TRIGGER "_ruin_sync_people_first_5747bd97_fwd" AFTER UPDATE OF "name" ON "people" WHEN (NEW."name" IS NOT OLD."name") AND NEW."first" IS OLD."first" AND NEW."last" IS OLD."last" AND NOT (NEW."name" IS (nullif(concat_ws(' ', NEW.first, NEW.last), ''))) BEGIN UPDATE "people" SET "first" = (CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END), "last" = (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_people_first_5747bd97_rev" AFTER UPDATE OF "first", "last" ON "people" WHEN (NEW."first" IS NOT OLD."first" OR NEW."last" IS NOT OLD."last") AND NEW."name" IS OLD."name" AND NOT (NEW."first" IS (CASE WHEN instr(NEW.name, ' ') > 0 THEN SUBSTR(NEW.name, 1, instr(NEW.name, ' ') - 1) ELSE NEW.name END) AND NEW."last" IS (CASE WHEN instr(NEW.name, ' ') > 0 THEN nullif(SUBSTR(NEW.name, instr(NEW.name, ' ') + 1), '') END)) BEGIN UPDATE "people" SET "name" = (nullif(concat_ws(' ', first, last), '')) WHERE "id" = NEW."id"; END;
+
+-- #5
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
+SELECT rowid FROM "people" WHERE rowid > :after ORDER BY rowid LIMIT 1000;
+UPDATE "people" SET "first" = (CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END), "last" = (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) WHERE "first" IS NULL AND "last" IS NULL AND ((CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END) IS NOT NULL OR (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) IS NOT NULL) AND rowid > :after AND rowid <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "people" SET "first" = (CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END), "last" = (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) WHERE rowid IN (SELECT rowid FROM "people" WHERE "first" IS NULL AND "last" IS NULL AND ((CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END) IS NOT NULL OR (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) IS NOT NULL) LIMIT 1000);
+
+-- #6
+DROP VIEW "v_new";
+
+-- #7
+CREATE VIEW "v_new" AS SELECT p.id, p.first, p.last FROM people p;
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 - drop view v_old  [name_split]
+#1 - drop view v_new
+#2 - drop sync trigger _ruin_sync_people_first_5747bd97 on people  (after #0, #1)  [name_split]
+#3 ± rebuild table people  (after #2, #0, #1)  [name_split]
+      - name
+      ! table rewrite: people is recreated and its rows copied
+      ! DATA LOSS: drops column people.name
+      lock: write lock on the database: writes wait while it rewrites people (time grows with the table)
+#4 + create view v_old  (after #3, #2, #0)  [name_split]
+      SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people
+#5 + create view v_new  (after #3, #2, #1)
+      SELECT p.id, p.first, p.last FROM people p
+
+Linked steps:
+  rebuild table people (#0, #1, #3, #4, #5)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again, and the views reading it are dropped before and created again after
+  lifecycle name_split: migrate -> contract (#0, #2, #3, #4)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 1 to change, 2 to replace, 1 to destroy.
+
+-- #0
+DROP VIEW "v_old";
+
+-- #1
+DROP VIEW "v_new";
+
+-- #2
+DROP TRIGGER IF EXISTS "_ruin_sync_people_first_5747bd97_ins";
+DROP TRIGGER IF EXISTS "_ruin_sync_people_first_5747bd97_fwd";
+DROP TRIGGER IF EXISTS "_ruin_sync_people_first_5747bd97_rev";
+
+-- #3
+CREATE TABLE "_ruin_new_people" (
+  "id" INTEGER NOT NULL,
+  "first" VARCHAR(50),
+  "last" VARCHAR(50),
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_people" ("id", "first", "last") SELECT "id", "first", "last" FROM "people";
+DROP TABLE "people";
+ALTER TABLE "_ruin_new_people" RENAME TO "people";
+
+-- #4
+CREATE VIEW "v_old" AS SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people;
+
+-- #5
+CREATE VIEW "v_new" AS SELECT p.id, p.first, p.last FROM people p;

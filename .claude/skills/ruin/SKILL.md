@@ -987,6 +987,61 @@ enum "account_status" {
   migrate -> expand is refused (rows stay rewritten where the old version may run). `feature
   finish` removes the `replaces_values` block. Not destructive: no `--allow-destructive` needed.
 
+**Column split and merge** (multi-column `replaces`, a "column group"; design:
+`docs/design/multi-column-replaces.md`; example `examples/split-merge-columns`): one trigger per
+group keeps both sides in step, one backfill fills the new side.
+
+```hcl
+# Split: one replaces per new column, each naming the old column (which stays declared).
+column "name" { type = text }
+column "first" {
+  type = text
+  replaces {
+    column  = column.name
+    feature = name_split
+    using   = sql("split_part(name, ' ', 1)")        # reads the old column, no sibling
+    reverse = sql("concat_ws(' ', first, last)")      # same on every block; reads new columns only
+  }
+}
+column "last" { ... same feature/sync/reverse, its own using ... }
+
+# Merge: `columns`, a `reverse` map with one entry per old column, the old columns in `before`
+column "full_name" {
+  type = text
+  null = false
+  replaces {
+    columns = [column.first, column.last]
+    feature = name_merge
+    using   = sql("concat_ws(' ', first, last)")     # required; must not read full_name
+    reverse = {                                       # leave out: sync = "forward"
+      first = sql("split_part(full_name, ' ', 1)")
+      last  = sql("split_part(full_name, ' ', 2)")
+    }
+    before {                                          # exactly the old columns; not declared elsewhere
+      column "first" { type = text }
+      column "last"  { type = text }
+    }
+  }
+}
+```
+
+- Split blocks must agree on `feature`, `sync`, `reverse` (whitespace ignored) and `batch_size`
+  (or give it once); every block needs `using`. A partial `reverse` map, primary key columns,
+  `carry_constraints = true`, many-to-many and groups across tables are refused.
+- Trigger insert rules per side: a value on the new side wins (old side from `reverse`); else
+  the old side is copied forward; else the new columns' defaults (only when no old column has a
+  default and no unique key covers either side). Updates carry a side that changed alone. Write
+  `reverse` to tolerate NULLs (`concat_ws`, `coalesce`): the new app may write only some columns.
+- Backfill: rows whose new columns are all NULL, in one `UPDATE`; a `tighten { fill }` on a new
+  column runs after it. Each unique key over the new columns (one column, or several of a split)
+  is checked for duplicates over existing rows first, comparing as the columns store values.
+  MySQL refuses a `using` subquery on its own table (error 1093).
+- A group reading a column another pair replaces needs `requires` ordering the two features (the
+  other way round too); the same feature is refused (the triggers would run in no set order).
+- Nothing is carried: plans warn about constraints on old columns; declare the new ones.
+  Views over group columns switch as for single `replaces` (casts of `using`/`reverse`).
+- `feature finish` removes the blocks (and `before`), the old columns and their constraints.
+
 **Table split and merge** (moving columns between two tables keyed one to one; design:
 `docs/design/table-split-merge.md`): `replaces` names a column of the other table. Files show
 the final shape; the old column is derived when not declared (declare it, or keep its

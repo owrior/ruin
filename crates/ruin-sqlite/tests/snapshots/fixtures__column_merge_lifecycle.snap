@@ -1,0 +1,155 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: column_merge_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      given varchar(50)
+      family varchar(50)
+#1 + create index users_family_idx on users (family)  (after #0)  [name_merge]
+#2 + create view v_new  (after #0)  [name_merge]
+      SELECT u.id, (nullif(concat_ws(' ', u.given, u.family), '')) AS full_name FROM users u
+#3 + create view v_old  (after #0)
+      SELECT id, given, family FROM users
+
+Linked steps:
+  lifecycle name_merge (#1, #2)
+      the structures lifecycle features control, as their stages have them
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "users" (
+  "id" INTEGER NOT NULL,
+  "given" VARCHAR(50),
+  "family" VARCHAR(50),
+  PRIMARY KEY ("id")
+);
+
+-- #1
+CREATE INDEX "users_family_idx" ON "users" ("family");
+
+-- #2
+CREATE VIEW "v_new" AS SELECT u.id, (nullif(concat_ws(' ', u.given, u.family), '')) AS full_name FROM users u;
+
+-- #3
+CREATE VIEW "v_old" AS SELECT id, given, family FROM users;
+
+=== expand
+#0 ? verify nullif(concat_ws(' ', given, family), '') evaluates for every row of users
+      before installing the trigger that fills full_name with it
+      lock: write lock on the database: writes wait while it scans users (time grows with the table)
+#1 + add column users.full_name  (after #0)  [name_merge]
+      full_name varchar(100)
+#2 + create sync trigger _ruin_sync_users_full_name_575be676 on users  (after #1, #0)  [name_merge]
+      writes to {given, family} fill {full_name}
+        full_name = nullif(concat_ws(' ', given, family), '')
+      writes to {full_name} fill {given, family}
+        given = CASE WHEN instr(full_name, ' ') > 0 THEN substr(full_name, 1, instr(full_name, ' ') - 1) ELSE full_name END
+        family = CASE WHEN instr(full_name, ' ') > 0 THEN nullif(substr(full_name, instr(full_name, ' ') + 1), '') END
+#3 ~ backfill users.full_name  (after #1, #2, #0)  [name_merge]
+      full_name = nullif(concat_ws(' ', given, family), '')
+      where full_name is null, 1000 rows at a time
+      lock: write lock on the database: writes wait while it changes rows of users
+#4 - drop view v_new  (after #3)
+#5 + create view v_new  (after #1, #2, #4, #3, #0)
+      SELECT u.id, u.full_name FROM users u
+
+Linked steps:
+  lifecycle name_merge: off -> expand (#1, #2, #3)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+  replace view v_new (#4, #5)
+      its query changed: dropped and created again
+
+Plan: 2 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count((nullif(concat_ws(' ', given, family), ''))) * 0 FROM "users";
+
+-- #1
+ALTER TABLE "users" ADD COLUMN "full_name" VARCHAR(100);
+
+-- #2
+CREATE TRIGGER "_ruin_sync_users_full_name_575be676_ins" AFTER INSERT ON "users" BEGIN UPDATE "users" SET "given" = (CASE WHEN instr(full_name, ' ') > 0 THEN substr(full_name, 1, instr(full_name, ' ') - 1) ELSE full_name END), "family" = (CASE WHEN instr(full_name, ' ') > 0 THEN nullif(substr(full_name, instr(full_name, ' ') + 1), '') END) WHERE "id" = NEW."id" AND (NEW."full_name" IS NOT NULL); UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE "id" = NEW."id" AND NEW."full_name" IS NULL AND (NEW."given" IS NOT NULL OR NEW."family" IS NOT NULL); END;
+CREATE TRIGGER "_ruin_sync_users_full_name_575be676_fwd" AFTER UPDATE OF "given", "family" ON "users" WHEN (NEW."given" IS NOT OLD."given" OR NEW."family" IS NOT OLD."family") AND NEW."full_name" IS OLD."full_name" AND NOT (NEW."given" IS (CASE WHEN instr(NEW.full_name, ' ') > 0 THEN SUBSTR(NEW.full_name, 1, instr(NEW.full_name, ' ') - 1) ELSE NEW.full_name END) AND NEW."family" IS (CASE WHEN instr(NEW.full_name, ' ') > 0 THEN nullif(SUBSTR(NEW.full_name, instr(NEW.full_name, ' ') + 1), '') END)) BEGIN UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_users_full_name_575be676_rev" AFTER UPDATE OF "full_name" ON "users" WHEN (NEW."full_name" IS NOT OLD."full_name") AND NEW."given" IS OLD."given" AND NEW."family" IS OLD."family" AND NOT (NEW."full_name" IS (nullif(concat_ws(' ', NEW.given, NEW.family), ''))) BEGIN UPDATE "users" SET "given" = (CASE WHEN instr(full_name, ' ') > 0 THEN substr(full_name, 1, instr(full_name, ' ') - 1) ELSE full_name END), "family" = (CASE WHEN instr(full_name, ' ') > 0 THEN nullif(substr(full_name, instr(full_name, ' ') + 1), '') END) WHERE "id" = NEW."id"; END;
+
+-- #3
+-- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
+SELECT rowid FROM "users" WHERE rowid > :after ORDER BY rowid LIMIT 1000;
+UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) AND rowid > :after AND rowid <= :last;
+-- (then, if rows are still pending: repeated until no rows change)
+UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE rowid IN (SELECT rowid FROM "users" WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) LIMIT 1000);
+
+-- #4
+DROP VIEW "v_new";
+
+-- #5
+CREATE VIEW "v_new" AS SELECT u.id, u.full_name FROM users u;
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 - drop view v_old  [name_merge]
+#1 - drop view v_new
+#2 ? verify users.full_name has no NULL rows  (after #0, #1)  [name_merge]
+      required before it is tightened
+      lock: write lock on the database: writes wait while it scans users (time grows with the table)
+#3 - drop sync trigger _ruin_sync_users_full_name_575be676 on users  (after #0, #2, #1)  [name_merge]
+#4 ± rebuild table users  (after #3, #0, #2, #1)  [name_merge]
+      ~ full_name: set not null
+      - given
+      - family
+      ! table rewrite: users is recreated and its rows copied
+      ! DATA LOSS: drops column users.given
+      ! DATA LOSS: drops column users.family
+      ! may fail: users.full_name: fails if any row is NULL
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
+#5 + create view v_old  (after #4, #3, #0, #2)  [name_merge]
+      SELECT id, (CASE WHEN instr(users.full_name, ' ') > 0 THEN SUBSTR(users.full_name, 1, instr(users.full_name, ' ') - 1) ELSE users.full_name END) AS given, (CASE WHEN instr(users.full_name, ' ') > 0 THEN nullif(SUBSTR(users.full_name, instr(users.full_name, ' ') + 1), '') END) AS family FROM users
+#6 + create view v_new  (after #4, #3, #2, #1)
+      SELECT u.id, u.full_name FROM users u
+
+Linked steps:
+  rebuild table users (#0, #1, #4, #5, #6)
+      SQLite can't make these changes in place: a new table is created, the rows copied into it, the old table dropped and the new one renamed, then its indexes and triggers created again, and the views reading it are dropped before and created again after
+  lifecycle name_merge: migrate -> contract (#0, #2, #3, #4, #5)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 1 to change, 2 to replace, 1 to destroy.
+
+-- #0
+DROP VIEW "v_old";
+
+-- #1
+DROP VIEW "v_new";
+
+-- #2
+-- (check: must return 0)
+SELECT count(*) FROM "users" WHERE "full_name" IS NULL;
+
+-- #3
+DROP TRIGGER IF EXISTS "_ruin_sync_users_full_name_575be676_ins";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_full_name_575be676_fwd";
+DROP TRIGGER IF EXISTS "_ruin_sync_users_full_name_575be676_rev";
+
+-- #4
+CREATE TABLE "_ruin_new_users" (
+  "id" INTEGER NOT NULL,
+  "full_name" VARCHAR(100) NOT NULL,
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_users" ("id", "full_name") SELECT "id", "full_name" FROM "users";
+DROP TABLE "users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+
+-- #5
+CREATE VIEW "v_old" AS SELECT id, (CASE WHEN instr(users.full_name, ' ') > 0 THEN SUBSTR(users.full_name, 1, instr(users.full_name, ' ') - 1) ELSE users.full_name END) AS given, (CASE WHEN instr(users.full_name, ' ') > 0 THEN nullif(SUBSTR(users.full_name, instr(users.full_name, ' ') + 1), '') END) AS family FROM users;
+
+-- #6
+CREATE VIEW "v_new" AS SELECT u.id, u.full_name FROM users u;

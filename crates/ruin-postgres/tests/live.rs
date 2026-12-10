@@ -821,6 +821,45 @@ fn declared_locks_match_pg_locks() {
     assert!(checked > 50, "only {checked} statements checked");
 }
 
+/// A column group's expand plan (backfills, the transform and uniqueness checks, the trigger),
+/// run as `declared_locks_match_pg_locks` runs fixtures: what a plain plan leaves out.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn group_locks_match_pg_locks() {
+    use ruin_core::lifecycle::Stage;
+    use ruin_core::physical::StepKind;
+    let schema = ruin_testkit::split_schema(&*fresh_db()).replace(
+        "  index \"people_name_idx\"",
+        "  unique \"people_first_key\" { columns = [column.first] }\n  index \"people_name_idx\"",
+    );
+    let mut db = fresh_db();
+    ruin_testkit::apply_stage(&mut *db, &schema, "name_split", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO people (id, name) VALUES (1, 'Ada Lovelace'), (2, 'Alan Turing')")
+        .unwrap();
+    let existing: Vec<String> = vec!["people".into(), "v_new".into(), "v_old".into()];
+    let (plan, _) = ruin_testkit::plan_stage(&mut *db, &schema, "name_split", Stage::Expand).unwrap();
+    assert!(plan.physical.steps.iter().any(|s| s.sql.contains("ruin_dups")), "{}", plan.physical.to_sql());
+    let mut checked = 0;
+    for step in &plan.physical.steps {
+        let alone = PhysicalPlan { dialect: plan.physical.dialect.clone(), steps: vec![step.clone()] };
+        match step.kind {
+            StepKind::Data { .. } => continue,
+            StepKind::Batched { .. } | StepKind::Keyset { .. } => {
+                db.execute(&alone).unwrap();
+                continue;
+            }
+            _ if !step.transactional && step.sql.contains("CONCURRENTLY") => {
+                db.execute(&alone).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        check_locks(&mut *db, "group", step, &existing);
+        checked += 1;
+    }
+    assert!(checked >= 4, "only {checked} statements checked");
+}
+
 /// Runs `step` in a transaction of its own: Postgres holds the locks it declares, and on the
 /// tables and views in `existing` none stronger than the strongest it declares there (row reads
 /// and writes aside).

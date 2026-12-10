@@ -196,6 +196,24 @@ fn link_definition(column: &str, link: &crate::schema::TableLink) -> serde_json:
     serde_json::json!({ "column": column, "link": link, "rules": SYNC_RULES })
 }
 
+/// A column group's definition as names hash it: transforms through [`hashed_transform`], and
+/// the feature left out (renaming the feature changes nothing the trigger does).
+fn group_definition(table: &str, column: &str, group: &crate::schema::SyncGroup) -> serde_json::Value {
+    let hashed = |pairs: &[(String, BackfillSource)]| -> Vec<(String, BackfillSource)> {
+        pairs.iter().map(|(c, v)| (c.clone(), hashed_transform(v, table).0)).collect()
+    };
+    serde_json::json!({
+        "column": column,
+        "group": {
+            "old": group.old,
+            "forward": hashed(&group.forward),
+            "reverse": hashed(&group.reverse),
+            "defaults": group.defaults,
+        },
+        "rules": SYNC_RULES,
+    })
+}
+
 /// Name for a sync trigger: `_ruin_sync_<table>_<column>_<hash of the definition>`, within
 /// Postgres' 63-byte identifier limit (leaving room for SQLite's per-event suffixes). `default`
 /// is the new column's declared default. The hash leaves the table out: triggers follow a renamed
@@ -247,7 +265,7 @@ fn flag_qualified(mut definition: serde_json::Value, qualified: bool) -> serde_j
 
 /// A copy sync's [`hashed_copy`] (on the table it is on now).
 fn copy_parts(sync: &crate::schema::SyncTrigger) -> Option<(serde_json::Value, bool)> {
-    if sync.link.is_some() || sync.rewrite.is_some() {
+    if sync.link.is_some() || sync.rewrite.is_some() || sync.group.is_some() {
         return None;
     }
     let reverse = sync.reverse.as_ref().map(|r| (r.column.clone(), r.value.clone()));
@@ -327,10 +345,22 @@ pub fn link_sync_name(table: &str, column: &str, link: &crate::schema::TableLink
     format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
 }
 
+/// Name for a column group's trigger on `table` (a split or merge, see
+/// [`crate::schema::SyncGroup`]): like [`sync_name`], `column` being the group's first new
+/// column, hashing the group (its transforms as [`hashed_transform`] gives them, so a group's
+/// name survives a table rename like any other sync's).
+pub fn group_sync_name(table: &str, column: &str, group: &crate::schema::SyncGroup) -> String {
+    let hash = short_hash(&group_definition(table, column, group));
+    format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
+}
+
 /// The name `sync` had before #64, when the hash covered the table too, had it been made on
 /// `table`. Recognised so that upgrading replaces no trigger (on MySQL, a replacement leaves a
 /// window where writes are not synced).
 pub fn legacy_sync_name(sync: &crate::schema::SyncTrigger, table: &str) -> Option<String> {
+    if sync.group.is_some() {
+        return None; // groups came after #64
+    }
     let definition = if let Some(link) = &sync.link {
         link_definition(&sync.column, link)
     } else if let Some(rewrite) = &sync.rewrite {
@@ -526,6 +556,22 @@ pub struct Backfill {
     /// (which could only overwrite a NULL the new version wrote on purpose).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub synced: bool,
+    /// A column group's backfill (a split or merge): every new column with its `using`, filled
+    /// in one `UPDATE` for rows whose new columns are all NULL (`column` and `source` are the
+    /// first's). Empty for a single column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group: Vec<(String, BackfillSource)>,
+}
+
+impl Backfill {
+    /// Each column it fills, with its value: the group's members, or the one column.
+    pub fn members(&self) -> Vec<(String, BackfillSource)> {
+        if self.group.is_empty() {
+            vec![(self.column.clone(), self.source.clone())]
+        } else {
+            self.group.clone()
+        }
+    }
 }
 
 /// A column that must have no NULL rows before its feature's contract tightens it.
@@ -933,6 +979,9 @@ pub fn stale_copy_defaults(
     for b in backfills {
         let columns: Vec<(&str, &str)> = match &b.across {
             Some(link) => link.columns.iter().map(|(_, to)| (link.to.as_str(), to.as_str())).collect(),
+            None if !b.group.is_empty() => {
+                b.group.iter().map(|(c, _)| (b.table.as_str(), c.as_str())).collect()
+            }
             None => vec![(b.table.as_str(), b.column.as_str())],
         };
         for (table, column) in columns {
@@ -1740,6 +1789,7 @@ mod tests {
             batch_size: None,
             across: None,
             synced: false,
+            group: Vec::new(),
         };
         let backfills = [fill.clone()];
         let start = [Transition { feature: "f", from: Stage::Off, to: Stage::Expand }];

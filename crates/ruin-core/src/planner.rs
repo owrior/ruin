@@ -307,8 +307,9 @@ pub fn plan(
                 table: b.table.clone(),
                 column: b.column.clone(),
                 source: b.source.clone(),
-                key: key_of(&b.table, &[b.column.as_str()]),
+                key: key_of(&b.table, &b.members().iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>()),
                 batch_size: b.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
+                group: b.group.clone(),
             },
         }))
         .nodes,
@@ -318,8 +319,10 @@ pub fn plan(
     // name found nowhere (a typo, a table from a later stage, or something ruin can't see: a
     // catalog table, `dual`) is pointed out, not refused.
     let mut notes = replaced.notes;
-    for b in &options.backfills {
-        let crate::lifecycle::BackfillSource::Sql(expr) = &b.source else { continue };
+    for (b, (column, source)) in
+        options.backfills.iter().flat_map(|b| b.members().into_iter().map(move |m| (b, m)))
+    {
+        let crate::lifecycle::BackfillSource::Sql(expr) = &source else { continue };
         let known = |s: &Schema, t: &str| {
             s.tables.keys().chain(s.views.keys()).any(|name| name.eq_ignore_ascii_case(t))
                 || s.unmanaged.iter().any(|u| u.table.is_none() && u.name.eq_ignore_ascii_case(t))
@@ -335,31 +338,70 @@ pub fn plan(
                  this plan does not create it; unless the database has it outside ruin's view, its check fails \
                  at apply. Declare {missing} so it exists by the stage that runs the transform (e.g. `from {{ \
                  feature = {} }}` on table {missing})",
-                b.feature, b.table, b.column, b.feature
+                b.feature, b.table, column, b.feature
             ));
         }
     }
     // A transform a sync trigger computes is tried on every existing row first: if it fails on
     // some value, the plan stops before the trigger exists (which would fail the old app's
     // writes of such values).
+    // So is, where the column it fills is unique, whether it gives two existing rows the same
+    // value (the backfill would fail on them; and the old app's write of such a value, through
+    // the trigger).
     logical.nodes.extend(
-        LogicalPlan::from_ops(options.backfills.iter().filter_map(|b| {
-            let crate::lifecycle::BackfillSource::Sql(expr) = &b.source else { return None };
-            let synced = desired_n.syncs.values().any(|s| s.table == b.table && s.column == b.column);
-            let have = current_n.tables.get(&b.table)?;
-            let want = desired_n.tables.get(&b.table)?;
-            // The row's columns only: a lookup's own columns (`s.code`) are not this table's.
-            let reads = crate::row_scope::row_columns(expr, &b.table, &desired_n)
-                .unwrap_or_else(|_| crate::views::referenced_columns(expr));
-            let reads_existing = reads
-                .iter()
-                .filter(|c| want.columns.keys().any(|w| w.eq_ignore_ascii_case(c)))
-                .all(|c| have.columns.keys().any(|h| h.eq_ignore_ascii_case(c)));
-            (synced && reads_existing).then(|| LogicalOp::VerifyEvaluates {
-                table: b.table.clone(),
-                column: b.column.clone(),
-                expr: expr.clone(),
-            })
+        LogicalPlan::from_ops(options.backfills.iter().flat_map(|b| {
+            let mut ops = Vec::new();
+            // Transforms checked to run, with the columns they fill.
+            let mut checked: Vec<(String, String)> = Vec::new();
+            for (column, source) in b.members() {
+                let crate::lifecycle::BackfillSource::Sql(expr) = &source else { continue };
+                let synced = desired_n.syncs.values().any(|s| {
+                    s.table == b.table
+                        && (s.column == column
+                            || s.group.as_ref().is_some_and(|g| g.forward.iter().any(|(c, _)| *c == column)))
+                });
+                let (Some(have), Some(want)) =
+                    (current_n.tables.get(&b.table), desired_n.tables.get(&b.table))
+                else {
+                    continue;
+                };
+                // The row's columns only: a lookup's own columns (`s.code`) are not this table's.
+                let reads = crate::row_scope::row_columns(expr, &b.table, &desired_n)
+                    .unwrap_or_else(|_| crate::views::referenced_columns(expr));
+                let reads_existing = reads
+                    .iter()
+                    .filter(|c| want.columns.keys().any(|w| w.eq_ignore_ascii_case(c)))
+                    .all(|c| have.columns.keys().any(|h| h.eq_ignore_ascii_case(c)));
+                if !(synced && reads_existing) {
+                    continue;
+                }
+                ops.push(LogicalOp::VerifyEvaluates {
+                    table: b.table.clone(),
+                    column: column.clone(),
+                    expr: expr.clone(),
+                    distinct: Vec::new(),
+                });
+                checked.push((column, expr.clone()));
+            }
+            // Each unique key over the filled columns alone: one column, or several of a group.
+            let Some(want) = desired_n.tables.get(&b.table) else { return ops };
+            for key in unique_keys(want) {
+                let parts: Option<Vec<(String, crate::schema::Column)>> = key
+                    .iter()
+                    .map(|c| {
+                        let expr = checked.iter().find(|(k, _)| k == c).map(|(_, e)| e.clone())?;
+                        Some((expr, want.columns.get(c)?.clone()))
+                    })
+                    .collect();
+                let Some(parts) = parts else { continue };
+                ops.push(LogicalOp::VerifyEvaluates {
+                    table: b.table.clone(),
+                    column: key.join(", "),
+                    expr: parts.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", "),
+                    distinct: parts,
+                });
+            }
+            ops
         }))
         .nodes,
     );
@@ -387,8 +429,30 @@ pub fn plan(
             crate::lifecycle::BackfillSource::Sql(e) => crate::row_scope::has_subquery(e),
             crate::lifecycle::BackfillSource::Column(_) => false,
         };
-        let looked_up =
-            sync.source.as_ref().is_some_and(sql) || sync.reverse.as_ref().is_some_and(|r| sql(&r.value));
+        let looked_up = sync.source.as_ref().is_some_and(sql)
+            || sync.reverse.as_ref().is_some_and(|r| sql(&r.value))
+            || sync.group.as_ref().is_some_and(|g| g.forward.iter().chain(&g.reverse).any(|(_, v)| sql(v)));
+        // A transform filling a unique column: the old app's future writes can still collide,
+        // failing inside the trigger.
+        let transforms: Vec<&String> = match (&sync.group, &sync.source) {
+            (Some(g), _) => g
+                .forward
+                .iter()
+                .filter(|(_, v)| matches!(v, crate::lifecycle::BackfillSource::Sql(_)))
+                .map(|(c, _)| c)
+                .collect(),
+            (None, Some(crate::lifecycle::BackfillSource::Sql(_))) => vec![&sync.column],
+            _ => Vec::new(),
+        };
+        for column in transforms {
+            if desired_n.tables.get(&sync.table).is_some_and(|t| unique_alone(t, column)) {
+                notes.push(format!(
+                    "{}.{column} is unique and its sync trigger computes it with a transform: an old app version's \
+                     write that gives a value another row already has fails inside the trigger",
+                    sync.table
+                ));
+            }
+        }
         if looked_up {
             notes.push(format!(
                 "{}.{}: its transform looks values up in another table; the triggers rerun it when this row \
@@ -1057,6 +1121,38 @@ pub fn enum_check_name(table: &str, column: &str) -> String {
     prefix + &suffix
 }
 
+/// The column lists `table` keeps unique for every row (a primary key, unique constraints,
+/// unique indexes over plain columns without a predicate), each once.
+fn unique_keys(table: &crate::schema::Table) -> Vec<Vec<String>> {
+    let mut keys: Vec<Vec<String>> = table.primary_key.iter().map(|pk| pk.columns.clone()).collect();
+    keys.extend(table.uniques.values().map(|u| u.columns.clone()));
+    keys.extend(
+        table.indexes.values().filter(|i| i.is_unique_key() && i.nulls_distinct).map(|i| i.columns()),
+    );
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for k in keys {
+        let mut sorted = k.clone();
+        sorted.sort();
+        if !out.iter().any(|o| {
+            let mut s = o.clone();
+            s.sort();
+            s == sorted
+        }) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// Whether a unique key of `table` is exactly `column` (a primary key, unique constraint or
+/// unique index): the values a transform gives it must then be distinct.
+fn unique_alone(table: &crate::schema::Table, column: &str) -> bool {
+    let alone = |cols: &[String]| matches!(cols, [c] if c == column);
+    table.primary_key.as_ref().is_some_and(|pk| alone(&pk.columns))
+        || table.uniques.values().any(|u| alone(&u.columns))
+        || table.indexes.values().any(|i| i.is_unique_key() && i.predicate.is_none() && alone(&i.columns()))
+}
+
 /// The name generated enum checks had before [`enum_check_name`].
 pub fn legacy_enum_check_name(table: &str, column: &str) -> String {
     format!("{table}_{column}_enum")
@@ -1076,6 +1172,7 @@ fn refuse_generated_sources(current: &Schema, desired: &Schema, options: &PlanOp
             .link
             .as_ref()
             .map(|l| l.feature.clone())
+            .or_else(|| sync.group.as_ref().map(|g| g.feature.clone()))
             .or_else(|| {
                 options
                     .backfills
@@ -1092,6 +1189,19 @@ fn refuse_generated_sources(current: &Schema, desired: &Schema, options: &PlanOp
         }
         if !sync.column.is_empty() {
             touched.push((sync.table.clone(), sync.column.clone(), "write"));
+        }
+        if let Some(group) = &sync.group {
+            let scope = crate::row_scope::RowScope::stored(&sync.table, &sync.columns);
+            for (column, value) in group.forward.iter().chain(&group.reverse) {
+                touched.push((sync.table.clone(), column.clone(), "write"));
+                let reads = match value {
+                    crate::lifecycle::BackfillSource::Column(c) => vec![c.clone()],
+                    crate::lifecycle::BackfillSource::Sql(e) => crate::row_scope::row_columns_in(e, &scope)
+                        .map(|c| c.into_iter().collect())
+                        .unwrap_or_default(),
+                };
+                touched.extend(reads.into_iter().map(|c| (sync.table.clone(), c, "read")));
+            }
         }
         if let Some(link) = &sync.link {
             for (from, to) in &link.columns {
