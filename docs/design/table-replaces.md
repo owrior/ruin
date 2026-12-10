@@ -274,9 +274,11 @@ SQLite's `UPDATE <table>` is rewritten by `RENAME`. So:
   ignores the `<table>` part of the name, which keeps the old name after a rename until the
   definition next changes.
 
-This is a prerequisite of slice 1. It changes every sync trigger's name once, as #46's own
-rules-version bump did. Until it lands, ruin refuses a MySQL rename while any column feature on
-the table is at expand or migrate, with the reason.
+This is a prerequisite of slice 1, and landed in #64 (`lifecycle::adopt_sync_names`). It changes
+the name a new sync trigger gets, but replaces none: a trigger made under the old naming, whose
+hash covered the table, is recognised by that name (computed for the table and for each name in
+its `renamed_from`) and kept until its definition next changes, so upgrading leaves no window
+where writes go unsynced.
 
 Cross-table move triggers name the other table in their body. Moves are refused alongside a
 rename anyway (see [Table splits and merges](#table-splits-and-merges)).

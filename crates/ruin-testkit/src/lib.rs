@@ -1103,6 +1103,105 @@ pub fn recipe_rename(db: &mut dyn Database) -> String {
     format!("=== expand\n{}\n=== contract\n{}", explain(&expand, db), explain(&contract, db))
 }
 
+/// [`RECIPE_RENAME`] with its table renamed to `accounts`.
+fn recipe_rename_on_accounts() -> String {
+    RECIPE_RENAME
+        .replace("table \"users\" {\n", "table \"accounts\" {\n  renamed_from = \"users\"\n")
+        .replace("FROM users", "FROM accounts")
+}
+
+/// Sync trigger operations in a plan.
+fn sync_ops(plan: &Plan) -> Vec<String> {
+    plan.logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::CreateSync { sync } => Some(format!("create {}", sync.name)),
+            LogicalOp::DropSync { sync } => Some(format!("drop {}", sync.name)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A table renamed while a column's sync is in flight keeps its triggers (#64): their names
+/// don't hash the table, and they are matched by the table they are on, so nothing is dropped or
+/// made again. On MySQL a replacement would leave writes unsynced between two statements.
+pub fn table_rename_keeps_sync_triggers(db: &mut dyn Database) {
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
+    let renamed = recipe_rename_on_accounts();
+
+    apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Expand).unwrap();
+    let before: Vec<String> = current_state(db).unwrap().syncs.values().map(|s| s.name.clone()).collect();
+    assert_eq!(before.len(), 1, "{before:?}");
+    db.execute_script("INSERT INTO users (id, email) VALUES (2, 'b')").unwrap();
+
+    let (plan, _) = apply_stage(db, &renamed, "email_rename", Stage::Expand).unwrap();
+    assert!(
+        plan.logical.ops().any(|op| matches!(op, LogicalOp::RenameTable { .. })),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(sync_ops(&plan), Vec::<String>::new(), "{}", plan.logical.explain());
+    let after = current_state(db).unwrap().syncs;
+    assert_eq!(after.values().map(|s| s.name.clone()).collect::<Vec<_>>(), before, "trigger kept its name");
+    assert!(after.values().all(|s| s.table == "accounts" && !s.incomplete), "{after:?}");
+
+    // Writes after the rename still sync, both ways.
+    db.execute_script("UPDATE accounts SET email = 'a2' WHERE id = 1").unwrap();
+    db.execute_script("INSERT INTO accounts (id, email) VALUES (3, 'c')").unwrap();
+    db.execute_script("INSERT INTO accounts (id, email_address) VALUES (4, 'd')").unwrap();
+    assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 1").as_deref(), Some("a2"));
+    assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 2").as_deref(), Some("b"));
+    assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 3").as_deref(), Some("c"));
+    assert_eq!(value(db, "SELECT email FROM accounts WHERE id = 4").as_deref(), Some("d"));
+
+    // The rest of the rollout recognises the trigger by table, column and hash.
+    let (migrate, _) = apply_stage(db, &renamed, "email_rename", Stage::Migrate).unwrap();
+    assert_eq!(sync_ops(&migrate), Vec::<String>::new(), "{}", migrate.logical.explain());
+    db.execute_script("UPDATE accounts SET email_address = 'd2' WHERE id = 4").unwrap();
+    assert_eq!(value(db, "SELECT email FROM accounts WHERE id = 4").as_deref(), Some("d2"));
+    let (contract, _) = apply_stage(db, &renamed, "email_rename", Stage::Contract).unwrap();
+    assert_eq!(sync_ops(&contract), before.iter().map(|n| format!("drop {n}")).collect::<Vec<_>>());
+    assert!(current_state(db).unwrap().syncs.is_empty());
+    assert_eq!(
+        value(db, "SELECT count(*) FROM accounts WHERE email_address IS NOT NULL").as_deref(),
+        Some("4")
+    );
+}
+
+/// Sync triggers made before #64, whose names hashed the table, are recognised rather than
+/// replaced (on MySQL a replacement leaves writes unsynced between two statements), also across
+/// a later rename of their table.
+pub fn legacy_sync_names_are_kept(db: &mut dyn Database) {
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap();
+    apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+
+    // Expand as an older ruin made it: the triggers under their old names.
+    let (mut expand, desired) = plan_stage(db, RECIPE_RENAME, "email_rename", Stage::Expand).unwrap();
+    let mut legacy = Vec::new();
+    for sync in desired.syncs.values() {
+        let old = lifecycle::legacy_sync_name(sync, &sync.table).unwrap();
+        assert_ne!(old, sync.name);
+        for step in &mut expand.physical.steps {
+            step.sql = step.sql.replace(&sync.name, &old);
+        }
+        legacy.push(old);
+    }
+    apply(db, &expand).unwrap();
+    let names = |db: &mut dyn Database| current_state(db).unwrap().syncs.into_keys().collect::<Vec<_>>();
+    assert_eq!(names(db), legacy);
+
+    let (again, _) = apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Expand).unwrap();
+    assert!(again.is_empty(), "{}", again.logical.explain());
+    let (rename, _) = apply_stage(db, &recipe_rename_on_accounts(), "email_rename", Stage::Expand).unwrap();
+    assert_eq!(sync_ops(&rename), Vec::<String>::new(), "{}", rename.logical.explain());
+    assert_eq!(names(db), legacy);
+    db.execute_script("UPDATE accounts SET email = 'a2' WHERE id = 1").unwrap();
+    assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 1").as_deref(), Some("a2"));
+}
+
 /// The `tighten` shorthand: fill NULLs, then add NOT NULL at contract.
 pub const RECIPE_TIGHTEN: &str = r#"
 feature "status_required" { lifecycle = true }
@@ -4713,6 +4812,20 @@ macro_rules! fixture_tests {
         fn sync_keeps_both_columns_current() {
             let mut db = $db;
             ::insta::assert_snapshot!("sync_keeps_both_columns_current", $crate::sync_keeps_both_columns_current(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_keeps_sync_triggers() {
+            let mut db = $db;
+            $crate::table_rename_keeps_sync_triggers(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn legacy_sync_names_are_kept() {
+            let mut db = $db;
+            $crate::legacy_sync_names_are_kept(&mut *db);
         }
 
         #[test]

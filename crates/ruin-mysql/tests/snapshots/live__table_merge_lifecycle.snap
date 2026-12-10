@@ -1,13 +1,12 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
-assertion_line: 102
 expression: "$crate :: table_merge_lifecycle(& mut * db)"
 ---
 === expand
 #0 + add column users.bio  [profile_merge]
       bio text
       lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
-#1 + create sync trigger _ruin_sync_user_profiles_bio_74eb4982 on user_profiles  (after #0)  [profile_merge]
+#1 + create sync trigger _ruin_sync_user_profiles_bio_6bb2515c on user_profiles  (after #0)  [profile_merge]
       writes to user_profiles.{bio} are written to the same users row
       deleting a user_profiles row clears them in users
       lock: metadata lock on user_profiles: reads and writes wait, briefly
@@ -27,9 +26,9 @@ Plan: 2 to add, 1 to change, 0 to destroy.
 ALTER TABLE `users` ADD COLUMN `bio` TEXT;
 
 -- #1
-CREATE TRIGGER `_ruin_sync_user_profiles_bio_74eb4982_upd` AFTER UPDATE ON `user_profiles` FOR EACH ROW BEGIN IF NOT (NEW.`bio` <=> OLD.`bio`) THEN UPDATE `users` SET `users`.`bio` = NEW.`bio` WHERE `users`.`id` = NEW.`user_id` AND NOT (`users`.`bio` <=> NEW.`bio`); END IF; END;
-CREATE TRIGGER `_ruin_sync_user_profiles_bio_74eb4982_del` AFTER DELETE ON `user_profiles` FOR EACH ROW BEGIN UPDATE `users` SET `users`.`bio` = NULL WHERE `users`.`id` = OLD.`user_id` AND (`users`.`bio` IS NOT NULL); END;
-CREATE TRIGGER `_ruin_sync_user_profiles_bio_74eb4982_ins` AFTER INSERT ON `user_profiles` FOR EACH ROW BEGIN UPDATE `users` SET `users`.`bio` = coalesce(`users`.`bio`, NEW.`bio`) WHERE `users`.`id` = NEW.`user_id` AND NOT (`users`.`bio` <=> coalesce(`users`.`bio`, NEW.`bio`)); END;
+CREATE TRIGGER `_ruin_sync_user_profiles_bio_6bb2515c_upd` AFTER UPDATE ON `user_profiles` FOR EACH ROW BEGIN IF NOT (NEW.`bio` <=> OLD.`bio`) THEN UPDATE `users` SET `users`.`bio` = NEW.`bio` WHERE `users`.`id` = NEW.`user_id` AND NOT (`users`.`bio` <=> NEW.`bio`); END IF; END;
+CREATE TRIGGER `_ruin_sync_user_profiles_bio_6bb2515c_del` AFTER DELETE ON `user_profiles` FOR EACH ROW BEGIN UPDATE `users` SET `users`.`bio` = NULL WHERE `users`.`id` = OLD.`user_id` AND (`users`.`bio` IS NOT NULL); END;
+CREATE TRIGGER `_ruin_sync_user_profiles_bio_6bb2515c_ins` AFTER INSERT ON `user_profiles` FOR EACH ROW BEGIN UPDATE `users` SET `users`.`bio` = coalesce(`users`.`bio`, NEW.`bio`) WHERE `users`.`id` = NEW.`user_id` AND NOT (`users`.`bio` <=> coalesce(`users`.`bio`, NEW.`bio`)); END;
 
 -- #2
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
@@ -38,7 +37,7 @@ SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 1000;
 UPDATE `users` SET `bio` = coalesce(`users`.`bio`, (SELECT _s.`bio` FROM `user_profiles` AS _s WHERE _s.`user_id` = `users`.`id`)) WHERE EXISTS (SELECT 1 FROM `user_profiles` AS _s WHERE _s.`user_id` = `users`.`id` AND ((`users`.`bio` IS NULL AND _s.`bio` IS NOT NULL))) AND `users`.`id` > :after AND `users`.`id` <= :last;
 
 === contract
-#0 - drop sync trigger _ruin_sync_user_profiles_bio_74eb4982 on user_profiles  [profile_merge]
+#0 - drop sync trigger _ruin_sync_user_profiles_bio_6bb2515c on user_profiles  [profile_merge]
       lock: metadata lock on user_profiles: reads and writes wait, briefly
 #1 - drop table user_profiles  (after #0)  [profile_merge]
       ! DATA LOSS: drops table user_profiles and all its rows
@@ -51,9 +50,9 @@ Linked steps:
 Plan: 0 to add, 0 to change, 2 to destroy.
 
 -- #0
-DROP TRIGGER IF EXISTS `_ruin_sync_user_profiles_bio_74eb4982_ins`;
-DROP TRIGGER IF EXISTS `_ruin_sync_user_profiles_bio_74eb4982_upd`;
-DROP TRIGGER IF EXISTS `_ruin_sync_user_profiles_bio_74eb4982_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_user_profiles_bio_6bb2515c_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_user_profiles_bio_6bb2515c_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_user_profiles_bio_6bb2515c_del`;
 
 -- #1
 DROP TABLE `user_profiles`;

@@ -435,8 +435,9 @@ A rebuild drops the table's triggers, and ruin recreates them afterwards, as tod
   syncs do. `source` and `reverse` are unset.
 - Name: `_ruin_sync_<table>_<first new column>_<hash>`, from a `group_sync_name` next to
   `link_sync_name`. As in #46, the hash covers the rules version and the defaults, so a
-  database whose triggers were made by an older ruin gets them replaced. Introspection finds the
-  trigger by prefix, and SQLite's / MySQL's per-event suffixes work as today. A changed group is
+  database whose triggers were made by an older ruin gets them replaced. As for every sync since
+  #64, the hash leaves the table out, and introspection matches the trigger by its table, column
+  and hash, and SQLite's / MySQL's per-event suffixes work as today. A changed group is
   a drop plus a create.
 - Ordering is unchanged:
   - triggers are created after every column of the group exists, and before the backfill;

@@ -269,7 +269,8 @@ Implementation:
   match.
 - **Schema objects.** Triggers exist only during expand and migrate. Their names embed a hash of
   the definition (`_ruin_sync_users_email_address_321cb93e`), so a changed definition is a drop
-  plus a create. Introspection finds them by prefix.
+  plus a create. The hash leaves the table out (#64): a trigger is matched by the table it is
+  on, its column and its hash, so it survives a table rename under the name it was made with.
 - **Ordering.** They are created after the column exists and before the backfill, and dropped
   before contract drops the old column.
 - **SQLite rebuilds.** A rebuild drops a table's triggers, so ruin recreates them after any
