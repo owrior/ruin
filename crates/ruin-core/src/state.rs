@@ -273,6 +273,7 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     schema.step_records = crate::steps::read_records(db)?;
     schema.feature_records = crate::features::read(db)?;
     schema.value_renames_started = read_value_renames(db)?;
+    schema.table_replaces_started = crate::table_replaces::read_started(db)?;
     crate::roles::read(db, &mut schema)?;
     Ok(schema)
 }
@@ -314,7 +315,7 @@ pub fn dump_state(db: &mut dyn Database) -> Result<Schema> {
 /// as recorded in `_ruin_meta`, else `<table>_<column>`. A check that is not exactly what ruin
 /// would generate, or columns of one enum that disagree on its values, are left as they are.
 pub fn restore_enums(schema: &mut Schema, meta: &ExpressionMeta, dialect: &dyn Dialect) {
-    use crate::planner::{enum_check_expr, enum_check_name, legacy_enum_check_name};
+    use crate::planner::enum_check_expr;
 
     if dialect.capabilities().native_enums {
         return;
@@ -323,9 +324,11 @@ pub fn restore_enums(schema: &mut Schema, meta: &ExpressionMeta, dialect: &dyn D
     let mut found: Vec<(String, String, String, String, Vec<String>)> = Vec::new();
     for table in schema.tables.values() {
         for col in table.columns.values() {
-            let names =
-                [enum_check_name(&table.name, &col.name), legacy_enum_check_name(&table.name, &col.name)];
-            let Some(check) = names.iter().find_map(|n| table.checks.get(n)) else { continue };
+            let Some(check) =
+                crate::planner::existing_enum_check(table, &col.name).and_then(|n| table.checks.get(&n))
+            else {
+                continue;
+            };
             let backslash_escapes = dialect.quote_literal("\\").len() > 3;
             let Some(values) = enum_values(&check.expr, backslash_escapes) else { continue };
             let generated = enum_check_expr(dialect, &col.name, &values);

@@ -23,6 +23,9 @@ use ruin_core::lifecycle::{self, Stage};
 use ruin_core::state::{apply, current_state, current_state_for, read_feature_stages};
 use ruin_core::{Database, ExecReport, LogicalOp, Plan, PlanOptions, Schema, plan};
 
+mod table_replaces;
+pub use table_replaces::*;
+
 /// Every fixture directory, sorted. [`fixture_tests!`] generates one test per entry and checks
 /// this list against the directory, so a new fixture cannot be silently skipped.
 pub const FIXTURES: &[&str] = &[
@@ -66,6 +69,7 @@ pub const FIXTURES: &[&str] = &[
     "rich_indexes",
     "self_foreign_key_swap",
     "table_merge",
+    "table_replaces",
     "table_split",
     "tables_named_like_internals",
     "type_and_default_change",
@@ -5227,7 +5231,7 @@ pub fn batched_step_resumes(db: &mut dyn Database) {
     assert!(plan(&after, &desired, db.dialect(), &PlanOptions::default()).unwrap().is_empty());
 }
 
-static NEXT_ROLE_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static NEXT_ROLE_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Drops roles left by an earlier run (or this one): on Postgres, their privileges here first.
 fn drop_roles(db: &mut dyn Database, names: &[&str]) {
@@ -5545,6 +5549,7 @@ macro_rules! fixture_tests {
             rich_indexes,
             self_foreign_key_swap,
             table_merge,
+            table_replaces,
             table_split,
             tables_named_like_internals,
             type_and_default_change,
@@ -5813,6 +5818,48 @@ macro_rules! fixture_tests {
         fn table_split_lifecycle() {
             let mut db = $db;
             ::insta::assert_snapshot!("table_split_lifecycle", $crate::table_split_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_lifecycle() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("table_rename_lifecycle", $crate::table_rename_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_forced_back_from_contract() {
+            let mut db = $db;
+            $crate::table_rename_forced_back_from_contract(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_keeps_privileges() {
+            let mut db = $db;
+            $crate::table_rename_keeps_privileges(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_with_a_column_replace() {
+            let mut db = $db;
+            $crate::table_rename_with_a_column_replace(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_refusals() {
+            let mut db = $db;
+            $crate::table_rename_refusals(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rename_is_checked() {
+            let mut db = $db;
+            $crate::table_rename_is_checked(&mut *db);
         }
 
         #[test]

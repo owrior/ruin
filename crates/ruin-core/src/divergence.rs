@@ -267,7 +267,10 @@ pub fn divergence(plan: &Plan) -> Divergence {
             }
             LogicalOp::AlterColumn { table, to, .. } => tally.change(Kind::Column, in_table(table, &to.name)),
             LogicalOp::RenameColumn { table, to, .. } => tally.change(Kind::Column, in_table(table, to)),
-            LogicalOp::RenameTable { to, .. } => tally.change(Kind::Table, to.clone()),
+            LogicalOp::RenameTable { to, .. }
+            | LogicalOp::RenameToView { to, .. }
+            | LogicalOp::RenameFromView { to, .. } => tally.change(Kind::Table, to.clone()),
+            LogicalOp::FinishSwap { .. } => {}
             LogicalOp::SetPrimaryKey { table, .. } => {
                 tally.change(Kind::Constraint, in_table(table, "primary key"))
             }

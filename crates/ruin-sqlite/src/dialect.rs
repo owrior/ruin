@@ -169,6 +169,56 @@ impl SqlWriter for SqliteDialect {
         vec![self.drop_view(view), self.create_view(view)]
     }
 
+    /// Views are read-only: writes through a compatibility view go through `INSTEAD OF`
+    /// triggers writing the table, which find the row by its primary key (see
+    /// `docs/design/table-replaces.md`). Dropping the view drops them.
+    fn create_compat_view(&self, view: &ruin_core::View) -> Vec<String> {
+        let mut out = vec![self.create_view(view)];
+        let Some(compat) = &view.compat else { return out };
+        let q = |s: &str| self.quote_ident(s);
+        let written: Vec<&ruin_core::table_replaces::CompatColumn> =
+            compat.columns.iter().filter(|c| !c.generated).collect();
+        let trigger =
+            |suffix: &str| q(&format!("{}_{suffix}", ruin_core::table_replaces::compat_name(&view.name)));
+        let (name, table) = (q(&view.name), q(&compat.table));
+        let key =
+            compat.key.iter().map(|k| format!("{} = OLD.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
+        // An omitted column arrives as NULL: a NOT NULL column with a default gets it.
+        let values: Vec<String> = written
+            .iter()
+            .map(|c| match &c.default {
+                Some(d) if !c.nullable => format!("coalesce(NEW.{}, {d})", q(&c.name)),
+                _ => format!("NEW.{}", q(&c.name)),
+            })
+            .collect();
+        out.push(format!(
+            "CREATE TRIGGER {} INSTEAD OF INSERT ON {name} BEGIN INSERT INTO {table} ({}) VALUES ({}); END",
+            trigger("ins"),
+            written.iter().map(|c| q(&c.name)).collect::<Vec<_>>().join(", "),
+            values.join(", ")
+        ));
+        out.push(format!(
+            "CREATE TRIGGER {} INSTEAD OF UPDATE ON {name} BEGIN UPDATE {table} SET {} WHERE {key}; END",
+            trigger("upd"),
+            written
+                .iter()
+                .map(|c| format!("{} = NEW.{}", q(&c.name), q(&c.name)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        out.push(format!(
+            "CREATE TRIGGER {} INSTEAD OF DELETE ON {name} BEGIN DELETE FROM {table} WHERE {key}; END",
+            trigger("del")
+        ));
+        out
+    }
+
+    fn replace_compat_view(&self, view: &ruin_core::View) -> Vec<String> {
+        let mut out = vec![self.drop_view(view)];
+        out.extend(self.create_compat_view(view));
+        out
+    }
+
     fn render_type(&self, ty: &LogicalType) -> String {
         match ty {
             LogicalType::Int { bits: 16 } => "SMALLINT".into(),
@@ -385,6 +435,9 @@ impl Dialect for SqliteDialect {
             | LogicalOp::CreateIndex { .. }
             | LogicalOp::DropIndex { .. }
             | LogicalOp::RenameTable { .. }
+            | LogicalOp::RenameToView { .. }
+            | LogicalOp::RenameFromView { .. }
+            | LogicalOp::FinishSwap { .. }
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::DropView { .. }

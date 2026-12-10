@@ -67,7 +67,7 @@ fn ambiguous(target: &str, candidates: &[&String]) -> Error {
     Error::Schema(format!("{target}: renamed_from matches several existing names: {}", names.join(", ")))
 }
 
-fn rename_table(schema: &mut Schema, old: &str, new: &str) {
+pub fn rename_table(schema: &mut Schema, old: &str, new: &str) {
     if let Some(mut table) = schema.tables.remove(old) {
         table.name = new.to_string();
         schema.tables.insert(new.to_string(), table);

@@ -200,7 +200,9 @@ impl OptimizerRule for FoldIntoRebuild {
         let renamed: BTreeSet<String> = plan
             .ops()
             .filter_map(|op| match op {
-                LogicalOp::RenameTable { to, .. } => Some(to.clone()),
+                LogicalOp::RenameTable { to, .. }
+                | LogicalOp::RenameToView { to, .. }
+                | LogicalOp::RenameFromView { to, .. } => Some(to.clone()),
                 LogicalOp::RenameColumn { table, .. } => Some(table.clone()),
                 _ => None,
             })
@@ -734,6 +736,9 @@ fn is_kept_by_rebuild_fold(op: &LogicalOp) -> bool {
         LogicalOp::CreateTable { .. }
             | LogicalOp::DropTable { .. }
             | LogicalOp::RenameTable { .. }
+            | LogicalOp::RenameToView { .. }
+            | LogicalOp::RenameFromView { .. }
+            | LogicalOp::FinishSwap { .. }
             | LogicalOp::RenameColumn { .. }
             | LogicalOp::CreateView { .. }
             | LogicalOp::DropView { .. }
@@ -1089,6 +1094,9 @@ fn change_phase(op: &LogicalOp) -> u8 {
             0
         }
         LogicalOp::RenameTable { .. }
+        | LogicalOp::RenameToView { .. }
+        | LogicalOp::RenameFromView { .. }
+        | LogicalOp::FinishSwap { .. }
         | LogicalOp::RenameColumn { .. }
         | LogicalOp::RenameForeignKey { .. }
         | LogicalOp::DropView { .. }
@@ -1147,11 +1155,9 @@ fn change_phase(op: &LogicalOp) -> u8 {
 /// one-shot rename, contract, a rollback) the rows are rewritten first and the rebuild copies
 /// them (see `enum_renames`).
 fn rebuilt_admits(to: &Table, column: &str, values: &[(String, String)]) -> bool {
-    let names = [
-        crate::planner::enum_check_name(&to.name, column),
-        crate::planner::legacy_enum_check_name(&to.name, column),
-    ];
-    let Some(check) = names.iter().find_map(|n| to.checks.get(n)) else { return true };
+    let Some(check) = crate::planner::existing_enum_check(to, column).and_then(|n| to.checks.get(&n)) else {
+        return true;
+    };
     match crate::state::enum_values(&check.expr, false) {
         Some(admitted) => values.iter().all(|(old, _)| admitted.contains(old)),
         None => false,
@@ -1219,7 +1225,7 @@ fn reads_after(a: &LogicalOp, reads: &BTreeSet<String>, columns: &BTreeSet<Strin
     }
     let mentioned = |c: &str| columns.iter().any(|m| m.eq_ignore_ascii_case(c));
     match a {
-        CreateTable { .. } | RenameTable { .. } => true,
+        CreateTable { .. } | RenameTable { .. } | RenameToView { .. } | RenameFromView { .. } => true,
         AddColumn { column, .. } => mentioned(&column.name),
         AlterColumn { to, .. } => mentioned(&to.name),
         RenameColumn { to, .. } => mentioned(to),
@@ -1432,6 +1438,58 @@ fn view_replace_first(from: &crate::schema::View, to: &crate::schema::View, op: 
 fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     use LogicalOp::*;
 
+    // A table-level `replaces` (see `table_replaces`): what an interrupted apply left is cleared
+    // before the rename runs again, and where views name tables by name (MySQL), views reading
+    // the old name are pointed back at it before a rollback swaps the table in (until then the
+    // old name is the compatibility view, so they keep working).
+    if let FinishSwap { started, .. } = a
+        && matches!(b, RenameToView { from, .. } | RenameFromView { to: from, .. } if *from == started.old)
+    {
+        return true;
+    }
+    if let FinishSwap { started, .. } = b
+        && matches!(a, RenameToView { from, .. } | RenameFromView { to: from, .. } if *from == started.old)
+    {
+        return false;
+    }
+    let reads_old = |op: &LogicalOp, old: &str| match op {
+        ReplaceView { to: v, .. } | CreateView { view: v } => v.depends_on.iter().any(|d| d == old),
+        _ => false,
+    };
+    if let RenameFromView { to: old, views_first: true, .. } = b
+        && reads_old(a, old)
+    {
+        return true;
+    }
+    if let RenameFromView { to: old, views_first: true, .. } = a
+        && reads_old(b, old)
+    {
+        return false;
+    }
+    // The compatibility view a rename makes is changed (columns added) after it.
+    let on_view = |op: &LogicalOp, name: &str| matches!(op, DropView { view } | CreateView { view } | ReplaceView { to: view, .. } if view.name == name);
+    if let RenameToView { from, .. } = a
+        && on_view(b, from)
+    {
+        return true;
+    }
+    if let RenameToView { from, .. } = b
+        && on_view(a, from)
+    {
+        return false;
+    }
+    // Otherwise they order as the table rename they make.
+    let as_rename = |op: &LogicalOp| match op {
+        RenameToView { from, to, .. } | RenameFromView { from, to, .. } => {
+            Some(RenameTable { from: from.clone(), to: to.clone() })
+        }
+        _ => None,
+    };
+    match (as_rename(a), as_rename(b)) {
+        (None, None) => {}
+        (ra, rb) => return must_precede(ra.as_ref().unwrap_or(a), rb.as_ref().unwrap_or(b)),
+    }
+
     // A virtual table reading a table (FTS5 external content) is created once the table has its
     // shape, and dropped before the table goes or changes shape; one replaced is dropped first.
     if let CreateVirtualTable { vt } = b {
@@ -1528,7 +1586,10 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
                 to.depends_on.contains(table)
                     && crate::views::may_read_column_of(&to.sql, table, &column.name)
             }
-            DropView { .. } | CreateIndex { .. } | DropIndex { .. } => false,
+            // Triggers and indexes never change what a view reads.
+            DropView { .. } | CreateIndex { .. } | DropIndex { .. } | CreateSync { .. } | DropSync { .. } => {
+                false
+            }
             _ => to.depends_on.iter().any(|d| d == a.table_name()),
         };
         if after {
@@ -1585,6 +1646,8 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         CreateTable { .. }
             | RebuildTable { .. }
             | RenameTable { .. }
+            | RenameToView { .. }
+            | RenameFromView { .. }
             | RenameColumn { .. }
             | AddColumn { .. }
             | AlterColumn { .. }

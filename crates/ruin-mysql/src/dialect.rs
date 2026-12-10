@@ -195,6 +195,16 @@ fn strip_mysql_decoration(expr: &str) -> String {
 }
 
 impl SqlWriter for MysqlDialect {
+    /// `MERGE` keeps it updatable; `SQL SECURITY DEFINER` runs it with the privileges of the user
+    /// ruin connects as, so a role granted only on the old name reads and writes through it.
+    fn create_compat_view(&self, view: &ruin_core::View) -> Vec<String> {
+        vec![self.compat_view_sql(&view.name, view, false)]
+    }
+
+    fn replace_compat_view(&self, view: &ruin_core::View) -> Vec<String> {
+        vec![self.compat_view_sql(&view.name, view, true)]
+    }
+
     fn quote_ident(&self, ident: &str) -> String {
         format!("`{}`", ident.replace('`', "``"))
     }
@@ -986,6 +996,13 @@ impl Dialect for MysqlDialect {
 
     fn lower_op(&self, op: &LogicalOp) -> Result<Vec<Statement>> {
         match op {
+            LogicalOp::RenameToView { from, to, view, resume } => {
+                Ok(self.rename_to_view(from, to, view, *resume))
+            }
+            LogicalOp::RenameFromView { from, to, view, .. } => Ok(self.rename_from_view(from, to, view)),
+            LogicalOp::FinishSwap { started, drop_view, drop_table } => {
+                Ok(self.finish_swap(started, drop_view.as_deref(), drop_table.as_deref()))
+            }
             // One statement: dropping a primary key alone copies the table, while dropping it and
             // adding another together rebuilds it in place, letting writes through.
             LogicalOp::SetPrimaryKey { table, from: Some(_), to: Some(pk), .. } => Ok(vec![
@@ -1078,6 +1095,158 @@ const INSTANT_LIMIT: &str =
     "may rebuild the table instead (INPLACE, writes continue) after 64 instant changes";
 
 /// A change to the table's definition only: brief, but under an exclusive metadata lock.
+/// How long the swap's statements wait for a metadata lock before failing (each step resumes).
+const SWAP_LOCK_WAIT_SECONDS: u32 = 10;
+
+impl MysqlDialect {
+    fn compat_view_sql(&self, name: &str, view: &ruin_core::View, replace: bool) -> String {
+        format!(
+            "CREATE {}ALGORITHM = MERGE SQL SECURITY DEFINER VIEW {} AS {}",
+            if replace { "OR REPLACE " } else { "" },
+            self.quote_ident(name),
+            view.sql.trim().trim_end_matches(';')
+        )
+    }
+
+    /// Writes the progress record of a table rename (see `ruin_core::table_replaces`) before its
+    /// first statement, so the next plan can tell where an interrupted apply stopped.
+    fn record_swap(&self, started: &ruin_core::table_replaces::Started) -> Vec<Statement> {
+        let json = started.to_json();
+        vec![
+            Statement::from(
+                "CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL)"
+                    .to_string(),
+            ),
+            Statement::from(format!(
+                "INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ({}, {}) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)",
+                self.quote_literal(&ruin_core::table_replaces::meta_key(&started.old)),
+                self.quote_literal(&json)
+            )),
+            Statement::from(format!("SET SESSION lock_wait_timeout = {SWAP_LOCK_WAIT_SECONDS}")),
+        ]
+    }
+
+    fn forget_swap(&self, old: &str) -> Vec<Statement> {
+        vec![
+            Statement::from("SET SESSION lock_wait_timeout = DEFAULT".to_string()),
+            Statement::from(format!(
+                "DELETE FROM `_ruin_meta` WHERE `key` = {}",
+                self.quote_literal(&ruin_core::table_replaces::meta_key(old))
+            )),
+        ]
+    }
+
+    /// A check that `table` has no rows: a placeholder ruin made, never a table with data.
+    fn check_empty(&self, table: &str) -> Statement {
+        Statement {
+            sql: format!(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM {}) THEN 'rows' ELSE 'empty' END",
+                self.quote_ident(table)
+            ),
+            transactional: true,
+            kind: ruin_core::StepKind::Check {
+                expect: "empty".into(),
+                message: format!(
+                    "table {table} has rows, so it is not the empty placeholder an interrupted rename left; \
+                     inspect it, and delete the progress record ({}) by hand",
+                    ruin_core::table_replaces::meta_key(table)
+                ),
+            },
+            locks: Vec::new(),
+        }
+    }
+
+    /// A table-level `replaces` at expand. DDL commits statement by statement, so `RENAME TABLE`
+    /// then `CREATE VIEW` would leave a moment with no old name. Instead the view is created
+    /// first, over an empty placeholder that already has the new name, and one `RENAME TABLE`
+    /// (atomic across its pairs, and renaming views too) swaps the view and the table in.
+    fn rename_to_view(
+        &self,
+        from: &str,
+        to: &str,
+        view: &ruin_core::View,
+        resume: ruin_core::table_replaces::SwapResume,
+    ) -> Vec<Statement> {
+        use ruin_core::table_replaces::{Started, SwapResume, compat_name, placeholder_name};
+        let feature = view.compat.as_ref().map(|c| c.feature.clone()).unwrap_or_default();
+        let started =
+            Started { feature: feature.clone(), old: from.to_string(), new: to.to_string(), rollback: false };
+        let (q_from, q_to) = (self.quote_ident(from), self.quote_ident(to));
+        let (compat, placeholder) = (compat_name(from), placeholder_name(to));
+        let rename = LogicalOp::RenameTable { from: from.to_string(), to: to.to_string() };
+        let mut out = Vec::new();
+        if resume == SwapResume::Placeholder {
+            out.push(self.check_empty(to));
+        }
+        out.extend(self.record_swap(&started));
+        if resume == SwapResume::Start {
+            out.push(Statement::from(format!("CREATE TABLE {q_to} LIKE {q_from}")));
+        }
+        out.push(Statement::from(format!(
+            "ALTER TABLE {q_to} COMMENT = {}",
+            self.quote_literal(&format!("ruin placeholder: {feature}"))
+        )));
+        out.push(Statement::from(self.compat_view_sql(&compat, view, true)));
+        out.push(
+            Statement::from(format!(
+                "RENAME TABLE {q_to} TO {}, {q_from} TO {q_to}, {} TO {q_from}",
+                self.quote_ident(&placeholder),
+                self.quote_ident(&compat)
+            ))
+            .locks(self.locks(&rename))
+            .locks([metadata(to, "metadata lock").with_note("the placeholder")]),
+        );
+        out.push(Statement::from(format!("DROP TABLE IF EXISTS {}", self.quote_ident(&placeholder))));
+        out.extend(self.forget_swap(from));
+        out
+    }
+
+    /// The reverse: one `RENAME TABLE` swaps the view out and the table back in.
+    fn rename_from_view(&self, from: &str, to: &str, view: &ruin_core::View) -> Vec<Statement> {
+        use ruin_core::table_replaces::{Started, drop_name};
+        let feature = view.compat.as_ref().map(|c| c.feature.clone()).unwrap_or_default();
+        let started = Started { feature, old: to.to_string(), new: from.to_string(), rollback: true };
+        let dropped = drop_name(to);
+        let mut out = self.record_swap(&started);
+        out.push(
+            Statement::from(format!(
+                "RENAME TABLE {} TO {}, {} TO {}",
+                self.quote_ident(to),
+                self.quote_ident(&dropped),
+                self.quote_ident(from),
+                self.quote_ident(to)
+            ))
+            .locks(self.locks(&LogicalOp::RenameTable { from: from.to_string(), to: to.to_string() }))
+            .locks(self.locks(&LogicalOp::DropView { view: view.clone() })),
+        );
+        out.push(Statement::from(format!("DROP VIEW IF EXISTS {}", self.quote_ident(&dropped))));
+        out.extend(self.forget_swap(to));
+        out
+    }
+
+    fn finish_swap(
+        &self,
+        started: &ruin_core::table_replaces::Started,
+        drop_view: Option<&str>,
+        drop_table: Option<&str>,
+    ) -> Vec<Statement> {
+        let mut out = Vec::new();
+        if let Some(v) = drop_view {
+            out.push(Statement::from(format!("DROP VIEW IF EXISTS {}", self.quote_ident(v))));
+        }
+        if let Some(t) = drop_table {
+            // The placeholder under the new name (not swapped in) is checked empty first; once
+            // swapped out it has a reserved name nothing else uses.
+            if !t.starts_with("_ruin_") {
+                out.push(self.check_empty(t));
+            }
+            out.push(Statement::from(format!("DROP TABLE IF EXISTS {}", self.quote_ident(t))));
+        }
+        out.extend(self.forget_swap(&started.old));
+        out
+    }
+}
+
 fn metadata(table: &str, mode: &str) -> Lock {
     Lock::table(table, mode, Blocks::ReadsAndWrites, Duration::Brief)
 }

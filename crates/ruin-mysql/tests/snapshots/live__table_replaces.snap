@@ -1,0 +1,28 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (table_replaces))"
+---
+#0 ~ rename table users -> accounts, compatibility view users -> accounts (written through)  [rename_users]
+      ! through users: TRUNCATE fails (ERROR 1146); use DELETE, or TRUNCATE accounts
+      lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly
+      lock: metadata lock on accounts: reads and writes wait, briefly; the placeholder
+#1 ~ replace view user_emails  (after #0)
+      SELECT accounts.id, accounts.email FROM accounts
+      lock: metadata lock on user_emails: reads and writes wait, briefly
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_replace:users', '{"feature":"rename_users","old":"users","new":"accounts"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+SET SESSION lock_wait_timeout = 10;
+CREATE TABLE `accounts` LIKE `users`;
+ALTER TABLE `accounts` COMMENT = 'ruin placeholder: rename_users';
+CREATE OR REPLACE ALGORITHM = MERGE SQL SECURITY DEFINER VIEW `_ruin_compat_users` AS SELECT `id`, `email`, `name`, `status` FROM `accounts`;
+RENAME TABLE `accounts` TO `_ruin_placeholder_accounts`, `users` TO `accounts`, `_ruin_compat_users` TO `users`;
+DROP TABLE IF EXISTS `_ruin_placeholder_accounts`;
+SET SESSION lock_wait_timeout = DEFAULT;
+DELETE FROM `_ruin_meta` WHERE `key` = 'table_replace:users';
+
+-- #1
+CREATE OR REPLACE VIEW `user_emails` AS SELECT accounts.id, accounts.email FROM accounts;

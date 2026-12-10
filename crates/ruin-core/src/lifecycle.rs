@@ -1003,6 +1003,17 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
         // So do enum value rewrites, and the triggers translating renamed values belong to the
         // enum's renames.
         LogicalOp::RewriteValues { feature, .. } => return feature.clone(),
+        // So do a table-level `replaces`' renames and its compatibility view.
+        LogicalOp::RenameToView { view, .. }
+        | LogicalOp::RenameFromView { view, .. }
+        | LogicalOp::CreateView { view }
+        | LogicalOp::DropView { view }
+        | LogicalOp::ReplaceView { to: view, .. }
+            if view.compat.is_some() =>
+        {
+            return view.compat.as_ref().map(|c| c.feature.clone());
+        }
+        LogicalOp::FinishSwap { started, .. } => return Some(started.feature.clone()),
         LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } if sync.rewrite.is_some() => {
             let e = &sync.rewrite.as_ref().expect("checked").r#enum;
             let features: BTreeSet<&str> = bindings

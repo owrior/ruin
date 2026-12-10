@@ -233,11 +233,7 @@ fn renames_to(want: &Enum, r: &ValueRename) -> bool {
 
 /// The generated check enforcing an enum column (see `planner::enum_check_name`).
 fn enum_check<'a>(table: &'a Table, column: &str) -> Option<&'a Check> {
-    let names = [
-        crate::planner::enum_check_name(&table.name, column),
-        crate::planner::legacy_enum_check_name(&table.name, column),
-    ];
-    names.iter().find_map(|n| table.checks.get(n))
+    crate::planner::existing_enum_check(table, column).and_then(|n| table.checks.get(&n))
 }
 
 /// The values an enum check admits, as the engine reports it.

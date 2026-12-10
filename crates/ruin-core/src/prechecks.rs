@@ -655,10 +655,11 @@ fn past_rewrites(
             (!removed.is_empty()).then_some(Candidate::EnumValues { column, name, removed })
         }
         Candidate::Check(check) => {
-            let column = rewritten.keys().filter(|(t, _)| t == table).map(|(_, c)| c).find(|c| {
-                check.name == crate::planner::enum_check_name(table, c)
-                    || check.name == crate::planner::legacy_enum_check_name(table, c)
-            });
+            let column = rewritten
+                .keys()
+                .filter(|(t, _)| t == table)
+                .map(|(_, c)| c)
+                .find(|c| crate::planner::is_enum_check(table, &check, c));
             let Some(column) = column else { return Some(Candidate::Check(check)) };
             let old: Vec<String> =
                 moved(column).into_iter().flatten().map(|v| dialect.quote_literal(v)).collect();

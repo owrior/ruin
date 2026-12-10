@@ -23,6 +23,9 @@ pub(super) enum Change {
     /// the model already has (one an earlier split made), which is refused on leaving off (#54);
     /// otherwise it is new, appearing at expand.
     Split { parent: String, child: String, column: String, forward: bool, existing: bool },
+    /// A table-level `replaces`: table `old` is renamed `new`, with a compatibility view under the
+    /// old name from expand until contract, which the old app version writes through.
+    RenameTable { old: String, new: String },
 }
 
 impl Change {
@@ -39,6 +42,7 @@ impl Change {
                 let into = if *existing { "existing " } else { "" };
                 format!("split {parent}.{column} into {into}{child} ({sync})")
             }
+            Change::RenameTable { old, new } => format!("rename table {old} -> {new}"),
         }
     }
 
@@ -47,7 +51,7 @@ impl Change {
         match self {
             Change::Replace { table, .. } | Change::Tighten { table, .. } => Some(table),
             Change::Split { parent, .. } => Some(parent),
-            Change::RenameValue { .. } => None,
+            Change::RenameValue { .. } | Change::RenameTable { .. } => None,
         }
     }
 }
@@ -90,7 +94,8 @@ impl Migration {
     /// ways (a tighten has none), or an enum rename going to off (which rewrites rows back).
     fn rollback_allowed(&self, from: Stage, to: Stage) -> bool {
         match &self.change {
-            Change::Replace { .. } | Change::Tighten { .. } => true,
+            // One table under two names: every write is kept whichever way it goes.
+            Change::Replace { .. } | Change::Tighten { .. } | Change::RenameTable { .. } => true,
             Change::Split { forward, .. } => !forward,
             Change::RenameValue { .. } => to == Stage::Off || from == Stage::Expand,
         }
@@ -204,7 +209,25 @@ impl Sim<'_> {
             model.views.values().flat_map(|v| v.moved.values().cloned()).collect();
         let read_moved = |t: &Table, c: &Column| moved.contains(&(t.name.clone(), c.name.clone()));
         for _ in 0..4 {
-            let change = match self.prng.index(4) {
+            let change = match self.prng.index(5) {
+                4 => {
+                    // A table no view of the model reads (the model's views name their source, and
+                    // the tables moved columns are read from).
+                    let viewed: BTreeSet<String> = model
+                        .views
+                        .values()
+                        .flat_map(|v| std::iter::once(v.source.clone()).chain(v.moved.values().map(|(t, _)| t.clone())))
+                        .collect();
+                    let names: Vec<String> = model
+                        .schema
+                        .tables
+                        .values()
+                        .filter(|t| !viewed.contains(&t.name) && !pk_columns(t).is_empty())
+                        .map(|t| t.name.clone())
+                        .collect();
+                    let Some(old) = self.prng.pick_opt(&names).cloned() else { continue };
+                    Change::RenameTable { old, new: self.fresh("t") }
+                }
                 0 => {
                     // Not a primary key column. Views over the table are written against the
                     // old column, and switched to the new one at contract (#65).
@@ -397,6 +420,18 @@ impl Sim<'_> {
                     batch_at("    "),
                 );
                 format!("{}{block}{}", &hcl[..s], &hcl[e..])
+            }
+            Change::RenameTable { old, new } => {
+                // The files show the final shape: the new name everywhere.
+                ruin_core::renames::rename_table(&mut schema, old, new);
+                let hcl = ruin_hcl::to_hcl(&schema);
+                let header = format!("table \"{new}\" {{\n");
+                let at = hcl.find(&header).expect("table printed") + header.len();
+                format!(
+                    "{}  replaces {{\n    table   = table.{old}\n    feature = {feature}\n  }}\n{}",
+                    &hcl[..at],
+                    &hcl[at..]
+                )
             }
             Change::Split { parent, child, column, forward, existing } => {
                 let hcl = ruin_hcl::to_hcl(&schema);
@@ -595,8 +630,12 @@ impl Sim<'_> {
 
         let change = &self.migration.as_ref().expect("a migration").change;
         let moves = matches!(change, Change::Replace { .. } | Change::Split { .. });
-        let checked = moves || matches!(change, Change::Tighten { .. });
-        let drops = moves && (target == Stage::Contract || target == Stage::Off);
+        let renames = matches!(change, Change::RenameTable { .. });
+        let checked = moves || renames || matches!(change, Change::Tighten { .. });
+        // A rename's contract drops the compatibility view: no data lost, but destructive all
+        // the same (it breaks readers of the old name).
+        let drops = moves && (target == Stage::Contract || target == Stage::Off)
+            || renames && target == Stage::Contract && from < Stage::Contract;
         if checked && p.is_destructive() != drops {
             fail(
                 self.round,
@@ -820,6 +859,12 @@ impl Sim<'_> {
                     }
                 }
             }
+            Change::RenameTable { old, new } => {
+                let (a, b) = if to == Stage::Off { (new, old) } else { (old, new) };
+                if let Some(rows) = self.model.rows.remove(&a) {
+                    self.model.rows.insert(b, rows);
+                }
+            }
             Change::RenameValue { name, from: old, to: new } => {
                 let (a, b) = if to == Stage::Off { (new, old) } else { (old, new) };
                 if to == Stage::Off || entering(Stage::Migrate) || to == Stage::Contract {
@@ -839,6 +884,8 @@ impl Sim<'_> {
     fn end_rolled_back(&mut self) {
         let m = self.migration.take().expect("a migration");
         self.model.schema = m.old_app;
+        // The files no longer say the table is renamed.
+        self.model.schema.table_replaces.clear();
         self.model.sync();
         self.check_converged(&format!("{} rolled back, the feature deleted", m.change.describe()));
     }
@@ -1098,6 +1145,23 @@ impl Sim<'_> {
         row.insert("id".into(), Some(id.to_string()));
         row.insert(column.to_string(), v);
         row
+    }
+
+    /// The name an application write to `table` uses: while a rename keeps a compatibility view
+    /// under the old name, the old version writes through it.
+    pub(super) fn write_name(&mut self, table: &str) -> String {
+        let Some(m) = &self.migration else { return table.to_string() };
+        let Change::RenameTable { old, new } = &m.change else { return table.to_string() };
+        if new != table || !matches!(m.stage, Stage::Expand | Stage::Migrate) {
+            return table.to_string();
+        }
+        let old = old.clone();
+        // At migrate only the new version runs, but the view still serves reads.
+        if *self.prng.pick(m.versions()) == Version::Old || self.prng.chance(ratio(1, 4)) {
+            old
+        } else {
+            table.to_string()
+        }
     }
 
     pub(super) fn migrating(&self) -> bool {

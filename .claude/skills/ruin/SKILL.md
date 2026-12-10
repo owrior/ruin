@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, replaces_values, formerly rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), ruin feature advance, ruin feature set, ruin feature finish, rolling back a lifecycle feature, feature dependencies (requires), --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, replaces_values, formerly rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), renaming a table with both app versions live (table-level replaces { table = table.<old> }, compatibility view), ruin feature advance, ruin feature set, ruin feature finish, rolling back a lifecycle feature, feature dependencies (requires), --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
 ---
 
 # ruin
@@ -605,7 +605,8 @@ table rewrite, may fail).
   `--allow-destructive=email_rename` (repeatable, or comma-separated) approves only the changes
   labelled with that lifecycle feature, and still refuses any other data loss in the plan.
 - **Instant rename:** `renamed_from = "old"` on a table or column, for when no running app
-  depends on the old name.
+  depends on the old name. For a table old and new app versions both use, see **Renaming a
+  table** under zero-downtime changes (a table-level `replaces`).
 - **Renaming an enum value:** list the new name in `values` where the old one was and add
   `renamed_values = { active = "enabled" }` (old = "new"; quote keys that aren't identifiers).
   Rows move with it instead of failing the removal: Postgres `ALTER TYPE ... RENAME VALUE`
@@ -1039,6 +1040,46 @@ table "user_profiles" {
 - `feature finish` removes the `replaces` blocks, the old columns (declared ones too) with their
   constraints, an `until` table and views' `before` blocks; an old-form view over the parent gets
   the subquery written (rewrite it as a `LEFT JOIN`, which engines plan better).
+
+**Renaming a table** (design: `docs/design/table-replaces.md`): a table-level `replaces` on the
+table under its new name. Files show the final shape: foreign keys, grants, data blocks and
+views name the new table (before expand ruin maps them to the old name; a view reads
+`FROM users AS accounts`). The old table must not be declared.
+
+```hcl
+feature "rename_users" { lifecycle = true }
+
+table "accounts" {
+  replaces {
+    table   = table.users                   # the existing table; no `mode` (a rebuild is a
+    feature = rename_users                  # separate `rebuild` block, later)
+  }
+  column "id" { type = bigint }
+  ...
+}
+```
+
+- expand: the table is renamed and a *compatibility view* under the old name (every column, in
+  table order) serves the old app version, written through. Postgres and SQLite: one
+  transaction. MySQL: a placeholder table swapped in with one `RENAME TABLE` (no gap), with a
+  progress record in `_ruin_meta`; an apply stopped anywhere is finished (or, back at off,
+  undone) by the next plan. migrate changes nothing. contract drops the view: no data lost, but
+  `breaks readers of users`, so it needs `--allow-destructive=rename_users`. Every rollback
+  (to off: the view goes, the table gets its old name back) loses nothing.
+- Through the view (plans list these): TRUNCATE fails (all), Postgres `COPY users FROM` fails;
+  SQLite writes go through INSTEAD OF triggers, so they report 0 changed rows, RETURNING and
+  `last_insert_rowid()` don't work, UPSERT is refused, and an omitted nullable column with a
+  default gets NULL. SQLite needs a primary key on the table; Postgres refuses a table with
+  row-level security.
+- Privileges: Postgres copies every privilege on the table (column ones too, any role's) onto
+  the view; MySQL's stay on the old name, so they apply to the view, and the new name gets the
+  declared ones (the plan names unmanaged roles that hold privileges on the old name only). The
+  view's privileges are never revoked as undeclared. MySQL views reading the table are rewritten
+  to the new name at expand (and back before a rollback); Postgres and SQLite views follow.
+- Not with `renamed_from` on the same table, nor a column move (split/merge) of either table in
+  flight at the same time (order them with `requires`). A user view named after the old table is
+  refused. `feature finish` removes the `replaces` block and rewrites views still reading the
+  old name (`FROM accounts AS users`).
 
 `ruin features` shows where each environment is. Plans label operations `[feature]`, say where
 each stage stands (`f: ruin.toml says expand; the database recorded off: applying moves it to

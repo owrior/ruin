@@ -32,7 +32,7 @@ Plan: 2 to add, 2 to change, 0 to destroy.
       set not null
       ! may fail: users.email_address: fails if any row is NULL
       lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
-#3 ~ replace view user_emails  (after #2, #1, #0)  [email_rename]
+#3 ~ replace view user_emails  (after #2, #0)  [email_rename]
       SELECT id, email_address AS email FROM users
       lock: metadata lock on user_emails: reads and writes wait, briefly
 #4 - drop column users.email  (after #1, #3, #0)  [email_rename]

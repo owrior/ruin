@@ -113,6 +113,9 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
             let base =
                 crate::dialect::SYNC_SUFFIXES.iter().find_map(|s| name.strip_suffix(s)).unwrap_or(&name);
             schema.syncs.insert(base.to_string(), ruin_core::SyncTrigger::named(base, table));
+        } else if name.starts_with("_ruin_compat_") {
+            // A compatibility view's write triggers (see `ruin_core::table_replaces`), which come
+            // and go with it.
         } else if let Some(t) = schema.tables.get_mut(&table) {
             t.triggers.insert(name, sql);
         } else if !table.starts_with("_ruin_") {

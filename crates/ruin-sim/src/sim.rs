@@ -1870,9 +1870,10 @@ recovered after a crash after unit {k} of {}",
                 };
                 let cols: Vec<&String> = row.keys().collect();
                 let vals: Vec<String> = row.iter().map(|(c, v)| self.sql_value(table, c, v)).collect();
+                let name = self.write_name(table);
                 let _ = writeln!(
                     sql,
-                    "INSERT INTO {table} ({}) VALUES ({});",
+                    "INSERT INTO {name} ({}) VALUES ({});",
                     cols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "),
                     vals.join(", ")
                 );
@@ -1901,9 +1902,10 @@ recovered after a crash after unit {k} of {}",
                 }
                 let col = self.prng.pick(&cols).clone();
                 let v = fresh[&col].clone();
+                let name = self.write_name(table);
                 let _ = writeln!(
                     sql,
-                    "UPDATE {table} SET {col} = {} WHERE id = {id};",
+                    "UPDATE {name} SET {col} = {} WHERE id = {id};",
                     self.sql_value(table, &col, &v)
                 );
                 let mut row = self.model.rows[table][&id].clone();
@@ -1922,7 +1924,8 @@ recovered after a crash after unit {k} of {}",
                 if self.model.rows[table].contains_key(&id)
                     && !self.delete_blocked(table, id, &mut BTreeSet::new())
                 {
-                    let _ = writeln!(sql, "DELETE FROM {table} WHERE id = {id};");
+                    let name = self.write_name(table);
+                    let _ = writeln!(sql, "DELETE FROM {name} WHERE id = {id};");
                     self.delete_row(table, id);
                     writes += 1;
                 }
@@ -2176,8 +2179,9 @@ recovered after a crash after unit {k} of {}",
         for t in &tables {
             let table = &t.name;
             let cols: Vec<&String> = t.columns.keys().collect();
+            let name = self.write_name(table);
             let sql = format!(
-                "SELECT {} FROM {table} ORDER BY id",
+                "SELECT {} FROM {name} ORDER BY id",
                 cols.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")
             );
             let got = self.db_rows(&sql);

@@ -228,7 +228,9 @@ pub fn plan(
     let renamed: BTreeMap<&str, &str> = logical
         .ops()
         .filter_map(|op| match op {
-            LogicalOp::RenameTable { from, to } => Some((to.as_str(), from.as_str())),
+            LogicalOp::RenameTable { from, to }
+            | LogicalOp::RenameToView { from, to, .. }
+            | LogicalOp::RenameFromView { from, to, .. } => Some((to.as_str(), from.as_str())),
             _ => None,
         })
         .collect();
@@ -257,8 +259,17 @@ pub fn plan(
         }
         by
     };
-    let revokes =
-        group(have.iter().filter(|g| !desired.grants.contains(g) && !retained(&g.object)).collect());
+    // A compatibility view's privileges are derived (copied from its table, or left on the name
+    // by a rename), not declared: never revoked while it exists.
+    let compat = |object: &str| {
+        desired.views.get(object).is_some_and(|v| v.compat.is_some())
+            || current.views.get(object).is_some_and(|v| v.compat.is_some()) && !dropped.contains(object)
+    };
+    let revokes = group(
+        have.iter()
+            .filter(|g| !desired.grants.contains(g) && !retained(&g.object) && !compat(&g.object))
+            .collect(),
+    );
     let grants = group(desired.grants.difference(&have).collect());
 
     out.ops.extend(changes);

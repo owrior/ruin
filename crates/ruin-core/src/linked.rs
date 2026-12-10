@@ -103,16 +103,12 @@ pub fn find(plan: &LogicalPlan, dialect: &dyn Dialect, recorded: &Stages, target
     // rewritten, narrowed (see `enum_renames`).
     for (i, op) in ops.iter().enumerate() {
         let LogicalOp::RewriteValues { table, column, feature: None, .. } = op else { continue };
-        let checks = [
-            crate::planner::enum_check_name(table, column),
-            crate::planner::legacy_enum_check_name(table, column),
-        ];
         let mut nodes: Vec<NodeId> = ops
             .iter()
             .enumerate()
             .filter(|(c, o)| {
                 !taken.contains(c)
-                    && matches!(o, LogicalOp::ReplaceCheck { table: t, to, .. } if t == table && checks.contains(&to.name))
+                    && matches!(o, LogicalOp::ReplaceCheck { table: t, to, .. } if t == table && crate::planner::is_enum_check(table, to, column))
             })
             .map(|(c, _)| c)
             .collect();

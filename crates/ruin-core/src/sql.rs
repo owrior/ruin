@@ -632,6 +632,17 @@ pub trait SqlWriter {
         format!("CREATE VIEW {} AS {}", self.quote_ident(&view.name), view.sql.trim().trim_end_matches(';'))
     }
 
+    /// Statements creating a compatibility view (see `table_replaces`): the view, plus what the
+    /// engine needs for writes through it and for the old app's access.
+    fn create_compat_view(&self, view: &View) -> Vec<String> {
+        vec![self.create_view(view)]
+    }
+
+    /// Statements changing a compatibility view's query in place (`LogicalOp::ReplaceView`).
+    fn replace_compat_view(&self, view: &View) -> Vec<String> {
+        self.replace_view(view)
+    }
+
     fn drop_view(&self, view: &View) -> String {
         format!("DROP VIEW {}", self.quote_ident(&view.name))
     }
@@ -764,6 +775,23 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::CreateTable { table } => vec![(d.create_table(table, &table.name)?, None)],
         LogicalOp::DropTable { table } => vec![(d.drop_table(&table.name), None)],
         LogicalOp::RenameTable { from, to } => vec![(d.rename_table(from, to), None)],
+        // In the plan's transaction, so there is no moment without the old name.
+        LogicalOp::RenameToView { from, to, view, .. } => {
+            let mut out = vec![(
+                d.rename_table(from, to),
+                Some(LogicalOp::RenameTable { from: from.clone(), to: to.clone() }),
+            )];
+            out.extend(
+                d.create_compat_view(view)
+                    .into_iter()
+                    .map(|sql| (sql, Some(LogicalOp::CreateView { view: view.clone() }))),
+            );
+            out
+        }
+        LogicalOp::RenameFromView { from, to, view, .. } => vec![
+            (d.drop_view(view), Some(LogicalOp::DropView { view: view.clone() })),
+            (d.rename_table(from, to), Some(LogicalOp::RenameTable { from: from.clone(), to: to.clone() })),
+        ],
         LogicalOp::RenameColumn { table, from, to } => vec![(d.rename_column(table, from, to), None)],
         LogicalOp::AddColumn { table, column } => vec![(d.add_column(table, column), None)],
         LogicalOp::DropColumn { table, column } => vec![(d.drop_column(table, &column.name), None)],
@@ -852,7 +880,13 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
                 }),
             ),
         ],
+        LogicalOp::CreateView { view } if view.compat.is_some() => {
+            d.create_compat_view(view).into_iter().map(|sql| (sql, None)).collect()
+        }
         LogicalOp::CreateView { view } => vec![(d.create_view(view), None)],
+        LogicalOp::ReplaceView { to, .. } if to.compat.is_some() => {
+            d.replace_compat_view(to).into_iter().map(|sql| (sql, None)).collect()
+        }
         LogicalOp::ReplaceView { to, .. } => d.replace_view(to).into_iter().map(|sql| (sql, None)).collect(),
         LogicalOp::CreateVirtualTable { vt } => {
             let mut sql = vec![(
@@ -894,6 +928,7 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             vec![(d.revoke(role, object, privileges), None)]
         }
         LogicalOp::RebuildTable { .. }
+        | LogicalOp::FinishSwap { .. }
         | LogicalOp::AddEnumValue { .. }
         | LogicalOp::RecreateEnum { .. }
         | LogicalOp::RenameEnumValue { .. } => {

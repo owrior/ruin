@@ -80,6 +80,15 @@ pub struct Schema {
     /// place (`views::keeps_output_columns`: Postgres refuses to change a view column's collation).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub collations: BTreeMap<String, BTreeMap<String, String>>,
+    /// Desired state: tables renamed by a table-level `replaces`, at every stage (see
+    /// [`crate::table_replaces`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_replaces: Vec<crate::table_replaces::TableReplace>,
+    /// Current state: table renames an apply started and did not finish (engines whose DDL
+    /// commits statement by statement), as `_ruin_meta` records them (see
+    /// [`crate::table_replaces`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_replaces_started: Vec<crate::table_replaces::Started>,
 }
 
 /// An object created by an extension (`CREATE EXTENSION`), in the managed schema.
@@ -378,6 +387,10 @@ pub struct View {
     /// engine (`views::render_casts`), which empties it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub casts: Vec<ViewCast>,
+    /// A compatibility view ruin derives for a table renamed by a table-level `replaces`: never
+    /// in the schema files (see [`crate::table_replaces`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<crate::table_replaces::Compat>,
 }
 
 /// A derived expression's cast: to the declared type of the column it stands in for, so the
@@ -395,7 +408,7 @@ pub struct ViewCast {
 
 impl View {
     pub fn new(name: impl Into<String>, sql: impl Into<String>, depends_on: Vec<String>) -> Self {
-        View { name: name.into(), sql: sql.into(), depends_on, casts: Vec::new() }
+        View { name: name.into(), sql: sql.into(), depends_on, casts: Vec::new(), compat: None }
     }
 }
 

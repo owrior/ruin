@@ -1,0 +1,29 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (table_replaces))"
+---
+#0 - drop view user_emails
+#1 ~ rename table users -> accounts, compatibility view users -> accounts (written through)  (after #0)  [rename_users]
+      ! sqlite: writes through users go through INSTEAD OF triggers: they report 0 changed rows (ORMs checking row counts see a stale row), RETURNING gives NULL and last_insert_rowid() isn't set, and UPSERT is refused (INSERT OR REPLACE works)
+      ! sqlite: an explicit NULL inserted through users into a NOT NULL column with a default gets the default instead of an error
+#2 + create view user_emails  (after #1, #0)
+      SELECT accounts.id, accounts.email FROM accounts
+
+Linked steps:
+  replace view user_emails (#0, #2)
+      its query changed: dropped and created again
+
+Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy.
+
+-- #0
+DROP VIEW "user_emails";
+
+-- #1
+ALTER TABLE "users" RENAME TO "accounts";
+CREATE VIEW "users" AS SELECT "id", "email", "name", "status" FROM "accounts";
+CREATE TRIGGER "_ruin_compat_users_ins" INSTEAD OF INSERT ON "users" BEGIN INSERT INTO "accounts" ("id", "email", "name", "status") VALUES (NEW."id", NEW."email", coalesce(NEW."name", 'anon'), coalesce(NEW."status", 'active')); END;
+CREATE TRIGGER "_ruin_compat_users_upd" INSTEAD OF UPDATE ON "users" BEGIN UPDATE "accounts" SET "id" = NEW."id", "email" = NEW."email", "name" = NEW."name", "status" = NEW."status" WHERE "id" = OLD."id"; END;
+CREATE TRIGGER "_ruin_compat_users_del" INSTEAD OF DELETE ON "users" BEGIN DELETE FROM "accounts" WHERE "id" = OLD."id"; END;
+
+-- #2
+CREATE VIEW "user_emails" AS SELECT accounts.id, accounts.email FROM accounts;

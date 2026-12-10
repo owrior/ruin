@@ -1344,6 +1344,49 @@ pub fn rename_column_in_expr(expr: &str, old: &str, new: &str) -> Option<String>
     Some(parsed.to_string())
 }
 
+/// Makes a view read table `to` where it reads `from`, keeping `from` as the reference's alias
+/// (`FROM accounts` becomes `FROM users AS accounts`), so column references qualified with it
+/// still resolve. For the stages before a table-level `replaces` renames a table (see
+/// `table_replaces`). The SQL is returned as written where it names no `from`; `None` if it
+/// can't be parsed.
+pub fn rename_table_in_view(sql: &str, from: &str, to: &str) -> Option<String> {
+    struct Renamer<'a> {
+        from: &'a str,
+        to: &'a str,
+        changed: bool,
+    }
+    impl VisitorMut for Renamer<'_> {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, alias, .. } = factor
+                && let Some(sqlparser::ast::ObjectNamePart::Identifier(ident)) = name.0.last_mut()
+                && ident.value.eq_ignore_ascii_case(self.from)
+            {
+                if alias.is_none() {
+                    *alias = Some(sqlparser::ast::TableAlias {
+                        explicit: true,
+                        name: Ident::new(ident.value.clone()),
+                        columns: Vec::new(),
+                        at: None,
+                    });
+                }
+                *ident = Ident::new(self.to);
+                self.changed = true;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
+    let mut statements = dialects.iter().find_map(|d| Parser::parse_sql(*d, sql).ok())?;
+    let mut renamer = Renamer { from, to, changed: false };
+    let _ = VisitMut::visit(&mut statements, &mut renamer);
+    Some(if renamer.changed {
+        statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+    } else {
+        sql.to_string()
+    })
+}
+
 /// Fills each view's `depends_on` with the tables and views it reads (plus any declared
 /// explicitly), matching names case-insensitively and dropping names the schema does not define
 /// (CTEs, functions, other schemas).
@@ -1382,6 +1425,17 @@ mod tests {
             }
             other => LogicalType::Native(other.to_string()),
         }
+    }
+
+    #[test]
+    fn views_read_a_renamed_table_under_its_old_name() {
+        let r = |sql: &str| rename_table_in_view(sql, "accounts", "users").unwrap();
+        assert_eq!(r("SELECT accounts.id FROM accounts"), "SELECT accounts.id FROM users AS accounts");
+        assert_eq!(
+            r("SELECT a.id FROM accounts a JOIN posts p ON p.uid = a.id"),
+            "SELECT a.id FROM users a JOIN posts p ON p.uid = a.id"
+        );
+        assert_eq!(r("SELECT 1 FROM posts"), "SELECT 1 FROM posts");
     }
 
     #[test]

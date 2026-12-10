@@ -83,6 +83,19 @@ pub fn finish_inputs(
             _ => {}
         }
     }
+    // Views still reading a table under the name a table-level `replaces` retires (old-form
+    // views) read it under the new name, the old one kept as alias.
+    for r in schema.table_replaces.iter().filter(|r| r.feature == feature) {
+        for view in schema.views.values() {
+            if ruin_core::views::referenced_relations(&view.sql)
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&r.old))
+                && let Some(sql) = ruin_core::views::rename_table_in_view(&view.sql, &r.old, &r.new)
+            {
+                inputs.view_sql.insert(view.name.clone(), sql);
+            }
+        }
+    }
     inputs.moved_out = at_contract
         .moves
         .iter()
@@ -304,6 +317,11 @@ fn clean(
     if binds(body, "from", feature) {
         body.remove_attribute("from");
         body.remove_blocks("from");
+        report.made_permanent.push(path.to_string());
+    }
+    // A table-level `replaces`: the table has its new name everywhere by now.
+    if shorthand_binds(body, "replaces", feature) && replaced_column(body).is_none() {
+        body.remove_blocks("replaces");
         report.made_permanent.push(path.to_string());
     }
     if shorthand_binds(body, "tighten", feature) {
@@ -724,6 +742,35 @@ table "calls" {
         assert!(!users.uniques.contains_key("users_email_key"));
         assert!(!users.checks.contains_key("email_has_at"));
         assert!(users.checks.contains_key("nickname_short"));
+    }
+
+    #[test]
+    fn finishing_a_table_rename_removes_its_block_and_rewrites_old_form_views() {
+        let src = r#"feature "rename_users" { lifecycle = true }
+
+table "accounts" {
+  # The users table, renamed.
+  replaces {
+    table   = table.users
+    feature = rename_users
+  }
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+
+view "old_form" {
+  sql = "SELECT users.id FROM users"
+}
+"#;
+        let overrides = [("rename_users".to_string(), "contract".to_string())].into_iter().collect();
+        let loaded = crate::parse_str_with(src, &overrides).unwrap();
+        let inputs = finish_inputs(&loaded, "rename_users", &|_| None).unwrap();
+        let (out, report) = finish_feature(src, "rename_users", &inputs).unwrap();
+        assert!(!out.contains("replaces") && !out.contains("feature \"rename_users\""), "{out}");
+        assert!(out.contains("FROM accounts AS users"), "{out}");
+        assert!(report.made_permanent.contains(&"table accounts".to_string()), "{report:?}");
+        let after = crate::parse_str(&out).unwrap();
+        assert!(after.table_replaces.is_empty() && after.tables.contains_key("accounts"));
     }
 
     #[test]

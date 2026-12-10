@@ -52,7 +52,7 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
     }
 
     let views: Vec<(String, String)> = conn
-        .query("SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME")
+        .query("SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT LIKE '\\_ruin\\_%' ORDER BY TABLE_NAME")
         .map_err(my_err)?;
     for (name, sql) in views {
         let sql = strip_database_qualifier(&sql, &database);

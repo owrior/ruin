@@ -1,7 +1,8 @@
 # Table-level `replaces`: renaming a table with both app versions live
 
-Issue #28. Reviewed design; the owner's decisions are recorded under [Decisions](#decisions). Nothing here is built yet. Where it describes current
-behaviour, it says so. This doc covers the **rename mode**, the first slice. Rebuilding a table
+Issue #28. Reviewed design; the owner's decisions are recorded under [Decisions](#decisions). Rename mode
+(slice 1) is built (#66): see [Implementation notes](#implementation-notes) for where the build
+differs in detail. This doc covers the **rename mode**, the first slice. Rebuilding a table
 (key changes, `int` -> `bigint`, partitioning) is a separate `rebuild` block, specified in
 [Table rebuild](table-copy.md), a later slice. The SQL was checked on Postgres 17, MySQL 8.4 and SQLite 3.53 (see
 [Verification](#verification)).
@@ -456,6 +457,28 @@ At contract:
    - a MySQL test that kills the apply after each step and checks the next plan resumes.
 
 Once it ships, the README's "compatibility views" means what it says.
+
+### Implementation notes
+
+Built in #66 (`ruin_core::table_replaces`). Where it settles details this doc left open:
+
+- **Recognising the view.** The schema files' `replaces` reaches planning at every stage
+  (`Schema::table_replaces`), so the planner derives the view, recognises a view under the old
+  name next to the renamed table as the compatibility view, and knows a view it drops at
+  contract is one (for the hazard and the roles diff), on every engine alike. Postgres still
+  gets the `COMMENT`; `_ruin_meta` holds only MySQL's progress record, cleared when the sequence
+  ends.
+- **MySQL recovery** keys on the progress record plus what introspection sees (the old and new
+  names as table or view). Reserved names (`_ruin_compat_*`, `_ruin_placeholder_*`,
+  `_ruin_drop_*`) are invisible to introspection, so the steps creating and dropping them are
+  idempotent (`CREATE OR REPLACE VIEW`, `DROP ... IF EXISTS`); a placeholder under the new name
+  must be shaped like the old table and, checked as the resumed apply runs, empty. Each
+  statement waits at most 10 s for its metadata lock (`lock_wait_timeout`).
+- **The enum check** (MySQL, SQLite) keeps the name it was made under after a rename (and a
+  `renamed_from` one), so the table is not copied or rebuilt to rename it. Its name keeps
+  showing the old table name.
+- **Plan warnings** are lines under the expand step; MySQL's note about unmanaged roles holding
+  privileges on the old name only is a plan note.
 
 ## Verification
 
