@@ -397,8 +397,9 @@ triggers and a careful drop.
   (two-way sync is refused with a message: MySQL forbids a trigger writing the table whose
   statement fired it).
 - Refused: transforms across tables, moving key columns, both directions at once, a pair under
-  two features. Views are not rewritten across tables (a clear error suggests declaring the view
-  twice, `until`/`from ... .contract`); constraints don't follow (plans warn). `feature finish`
+  two features. Views reading a moved column read the other table's copy by a correlated
+  subquery on the key where theirs is absent, or take a `before` block (#68); constraints don't
+  follow (plans warn). `feature finish`
   removes the blocks, the old columns and the `until` table. Out of scope: merging same-shaped
   tables, horizontal splits (archival).
 - Tested on SQLite, Postgres 14–18 and MySQL 8.0/8.4 (two fixtures at expand, split and merge

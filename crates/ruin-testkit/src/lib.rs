@@ -2838,6 +2838,191 @@ pub fn views_derive_using_and_reverse(db: &mut dyn Database) {
     check(db, "after finish");
 }
 
+/// The rows of `view`, as `id, bio` by id.
+fn bios(db: &mut dyn Database, view: &str) -> Vec<(String, Option<String>)> {
+    db.query_rows(&format!("SELECT id, bio FROM {view} ORDER BY id"))
+        .unwrap()
+        .into_iter()
+        .map(|r| (r[0].clone().unwrap_or_default(), r[1].clone()))
+        .collect()
+}
+
+fn rows(expected: &[(u32, Option<&str>)]) -> Vec<(String, Option<String>)> {
+    expected.iter().map(|(id, bio)| (id.to_string(), bio.map(str::to_string))).collect()
+}
+
+/// Asserts the plan changes `view` before it drops `table.column` (where it does): the view
+/// must stop reading a column before the column goes (Postgres refuses the drop, MySQL lets it
+/// through and fails every read of the view after). Where the engine replaces in place
+/// (Postgres, MySQL), the view is replaced, never dropped.
+fn view_changes_before_drop(plan: &Plan, view: &str, table: &str, column: &str, in_place: bool) {
+    let explain = plan.logical.explain();
+    let ops = view_ops(plan, view);
+    assert!(!ops.is_empty(), "{view} not changed:\n{explain}");
+    if in_place {
+        assert!(
+            replaced_view(plan, view).is_some() && !drops_view(plan, view),
+            "{view} not in place:\n{explain}"
+        );
+    }
+    let drop = plan.logical.ops().position(|op| match op {
+        LogicalOp::DropColumn { table: t, column: c } => t == table && c.name == column,
+        LogicalOp::DropTable { table: t } => t.name == table,
+        _ => false,
+    });
+    // Dropped and created (SQLite, in the plan's transaction): the drop goes first.
+    if let (Some(drop), Some(&first)) = (drop, ops.first()) {
+        assert!(first < drop, "{view} changed after {table}.{column} went:\n{explain}");
+    }
+}
+
+/// Views over a column that moves to another table read the other table's copy, by a correlated
+/// scalar subquery on the one-to-one key, where their own copy is absent (#68): an old-form view
+/// over a split's parent from contract (switched before the column is dropped), and a
+/// final-shape view over a merge's parent before expand (switched after the copy, and back before
+/// a rollback drops the column). Each shows the same rows throughout, and `feature finish`
+/// leaves nothing to change.
+pub fn views_derive_across_tables(db: &mut dyn Database) {
+    enforce_foreign_keys(db);
+    let in_place = db.dialect().name() != "sqlite";
+    let (split, both) = move_sync(db, TABLE_SPLIT);
+    let split = format!(
+        "{split}\nview \"bios\" {{\n  sql = \"SELECT u.id, u.bio FROM users u\"\n}}\n\
+         view \"with_bio\" {{\n  sql = \"SELECT id, 'x' AS bio FROM users WHERE bio IS NOT NULL\"\n}}\n"
+    );
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &split, "profile_split", s).unwrap().0;
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (1, 'a', 'x'), (2, 'b', NULL)").unwrap();
+    let want = rows(&[(1, Some("x")), (2, None)]);
+    for s in [Stage::Expand, Stage::Migrate] {
+        let plan = stage(db, s);
+        assert!(view_ops(&plan, "bios").is_empty(), "{s}:\n{}", plan.logical.explain());
+        assert_eq!(bios(db, "bios"), want, "{s}");
+    }
+    let contract = stage(db, Stage::Contract);
+    view_changes_before_drop(&contract, "bios", "users", "bio", in_place);
+    view_changes_before_drop(&contract, "with_bio", "users", "bio", in_place);
+    assert_eq!(bios(db, "bios"), want, "contract");
+    assert_eq!(bios(db, "with_bio"), rows(&[(1, Some("x"))]), "contract");
+    // The new version's rows show through.
+    db.execute_script("INSERT INTO users (id, email) VALUES (3, 'c'); INSERT INTO user_profiles (user_id, bio) VALUES (3, 'z')")
+        .unwrap();
+    assert_eq!(bios(db, "bios"), rows(&[(1, Some("x")), (2, None), (3, Some("z"))]));
+    let again = stage(db, Stage::Contract);
+    assert!(again.is_empty(), "{}", again.logical.explain());
+    let finished = finish_plans_nothing(db, &split, "profile_split");
+    assert!(finished.contains("user_profiles _m WHERE _m.user_id"), "{finished}");
+
+    // A merge, into a parent of its own.
+    apply_converged(db, &Schema::default(), &PlanOptions::default());
+    let (merge, _) = move_sync(db, TABLE_MERGE);
+    let merge = format!("{merge}\nview \"bios\" {{\n  sql = \"SELECT id, bio FROM users\"\n}}\n");
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &merge, "profile_merge", s).unwrap().0;
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id) VALUES (1), (2), (3)").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES (1, 'a'), (3, NULL)").unwrap();
+    let want = rows(&[(1, Some("a")), (2, None), (3, None)]);
+    assert_eq!(bios(db, "bios"), want, "off");
+    let expand = stage(db, Stage::Expand);
+    let explain = expand.logical.explain();
+    let copy = position(&expand, |op| matches!(op, LogicalOp::CopyAcross { .. }));
+    let ops = view_ops(&expand, "bios");
+    assert!(!ops.is_empty() && ops.iter().all(|&i| i > copy), "bios switched before the copy:\n{explain}");
+    if in_place {
+        assert!(replaced_view(&expand, "bios").is_some() && !drops_view(&expand, "bios"), "{explain}");
+    }
+    assert_eq!(bios(db, "bios"), want, "expand");
+    if both {
+        let back = stage(db, Stage::Off);
+        view_changes_before_drop(&back, "bios", "users", "bio", in_place);
+        assert_eq!(bios(db, "bios"), want, "rolled back");
+        stage(db, Stage::Expand);
+    }
+    for s in [Stage::Migrate, Stage::Contract] {
+        let plan = stage(db, s);
+        assert!(view_ops(&plan, "bios").is_empty(), "{s}:\n{}", plan.logical.explain());
+        assert_eq!(bios(db, "bios"), want, "{s}");
+    }
+    finish_plans_nothing(db, &merge, "profile_merge");
+}
+
+/// A split's view with `before`: the user's own SQL before the stage (the parent's column), the
+/// final shape (a join of the child) from it, changed before the parent's column goes; `feature
+/// finish` deletes the block (#68).
+pub const VIEW_BEFORE: &str = r#"
+view "user_bios" {
+  sql = "SELECT u.id, p.bio FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id"
+  before {
+    feature = profile_split
+    sql     = "SELECT id, bio FROM users"
+  }
+}
+"#;
+
+/// [`VIEW_BEFORE`] through a split's stages, at contract and with `profile_split.migrate`.
+pub fn view_before_switches_at_its_stage(db: &mut dyn Database) {
+    enforce_foreign_keys(db);
+    let in_place = db.dialect().name() != "sqlite";
+    let (split, _) = move_sync(db, TABLE_SPLIT);
+    for at in [Stage::Contract, Stage::Migrate] {
+        let schema = match at {
+            Stage::Contract => format!("{split}{VIEW_BEFORE}"),
+            _ => format!(
+                "{split}{}",
+                VIEW_BEFORE.replace("feature = profile_split\n", "feature = profile_split.migrate\n")
+            ),
+        };
+        apply_converged(db, &Schema::default(), &PlanOptions::default());
+        let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_split", s).unwrap().0;
+        stage(db, Stage::Off);
+        db.execute_script("INSERT INTO users (id, email, bio) VALUES (1, 'a', 'x'), (2, 'b', NULL)").unwrap();
+        let want = rows(&[(1, Some("x")), (2, None)]);
+        for s in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+            let plan = stage(db, s);
+            let explain = plan.logical.explain();
+            if s == at {
+                // Same output columns: in place where the engine can.
+                view_changes_before_drop(&plan, "user_bios", "users", "bio", in_place);
+                let sql = plan.physical.to_sql();
+                assert!(sql.contains("LEFT JOIN user_profiles"), "{at}: {sql}");
+            } else if in_place {
+                assert!(view_ops(&plan, "user_bios").is_empty(), "{at}, {s}:\n{explain}");
+            }
+            assert_eq!(bios(db, "user_bios"), want, "{at}, {s}");
+        }
+        let finished = finish_plans_nothing(db, &schema, "profile_split");
+        assert!(!finished.contains("before") && finished.contains("LEFT JOIN user_profiles"), "{finished}");
+    }
+}
+
+/// A database a ruin before #68 applied with the two-blocks-one-name pattern, at each stage: the
+/// same files now fail to load, with a message showing the `before` block that replaces them;
+/// with it, the database plans no changes (the same SQL at every stage).
+pub fn two_view_blocks_upgrade_to_before(db: &mut dyn Database) {
+    enforce_foreign_keys(db);
+    let (split, _) = move_sync(db, TABLE_SPLIT);
+    let old_sql = "SELECT id, bio FROM users";
+    let new_sql = "SELECT u.id, p.bio FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id";
+    let two_blocks = format!(
+        "{split}\nview \"user_bios\" {{\n  sql   = \"{old_sql}\"\n  until = profile_split\n}}\n\
+         view \"user_bios\" {{\n  sql = \"{new_sql}\"\n  from {{ feature = profile_split.contract }}\n}}\n"
+    );
+    for s in [Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        // What the earlier ruin applied: the block present at this stage.
+        let sql = if s == Stage::Contract { new_sql } else { old_sql };
+        let applied = format!("{split}\nview \"user_bios\" {{\n  sql = \"{sql}\"\n}}\n");
+        apply_stage(db, &applied, "profile_split", s).unwrap();
+        let overrides = [("profile_split".to_string(), s.to_string())].into();
+        let err = ruin_hcl::parse_str_with(&two_blocks, &overrides).unwrap_err().to_string();
+        let block = err
+            .split_once("plans no changes):\n")
+            .unwrap_or_else(|| panic!("{s}: no equivalent block in: {err}"))
+            .1;
+        let (plan, _) = plan_stage(db, &format!("{split}\n{block}\n"), "profile_split", s).unwrap();
+        assert!(plan.is_empty(), "{s}: the `before` block changes the database:\n{}", plan.logical.explain());
+    }
+}
+
 /// A database a ruin before #65 applied at off holds a final-shape `email_address AS email` view
 /// as `email AS email`; now it derives `email`. The same query, so planning changes nothing
 /// (an `OR REPLACE` would also reset MySQL's view attributes, #73).
@@ -5665,6 +5850,27 @@ macro_rules! fixture_tests {
         fn views_derive_using_and_reverse() {
             let mut db = $db;
             $crate::views_derive_using_and_reverse(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn views_derive_across_tables() {
+            let mut db = $db;
+            $crate::views_derive_across_tables(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn view_before_switches_at_its_stage() {
+            let mut db = $db;
+            $crate::view_before_switches_at_its_stage(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn two_view_blocks_upgrade_to_before() {
+            let mut db = $db;
+            $crate::two_view_blocks_upgrade_to_before(&mut *db);
         }
 
         #[test]

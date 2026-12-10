@@ -601,11 +601,26 @@ pub struct StarView {
     /// The table's columns once every feature has finished, in declaration order: the list to
     /// write instead.
     pub columns: Vec<String>,
+    /// The view's SQL could not be parsed, so ruin can't tell whether it selects `*` (it names
+    /// the table): it is treated as one that does, since it can't be derived either.
+    #[serde(default)]
+    pub unparsed: bool,
 }
 
 impl StarView {
     /// The problem, and its fix.
     pub fn problem(&self) -> String {
+        if self.unparsed {
+            return format!(
+                "view {}: ruin cannot parse its SQL, and it reads {}, whose columns lifecycle feature {} changes, \
+                 so ruin can neither tell which columns it reads nor derive it at the stages before. Write it in \
+                 SQL ruin parses, listing the columns as they are once every feature has finished:\n  {}",
+                self.view,
+                self.table,
+                self.features.join(", "),
+                self.columns.join(", ")
+            );
+        }
         format!(
             "view {}: selects * from {}, whose columns lifecycle feature {} changes, so the view's output \
              columns would change from stage to stage. List the columns instead, as they are once every feature \
@@ -1121,6 +1136,7 @@ mod tests {
             table: "users".into(),
             features: vec!["f".into()],
             columns: vec!["id".into(), "email_address".into()],
+            unparsed: false,
         };
         let at = |stage| -> Stages { [("f".to_string(), stage)].into() };
         let refused = |from, to| refuse_star_views(&at(from), &at(to), std::slice::from_ref(&star)).is_err();
@@ -1130,8 +1146,13 @@ mod tests {
         assert!(!refused(Stage::Expand, Stage::Migrate));
         assert!(!refused(Stage::Expand, Stage::Off));
         assert!(!refused(Stage::Contract, Stage::Off));
-        let err = refuse_star_views(&Stages::new(), &at(Stage::Expand), &[star]).unwrap_err().to_string();
+        let err =
+            refuse_star_views(&Stages::new(), &at(Stage::Expand), std::slice::from_ref(&star)).unwrap_err().to_string();
         assert!(err.contains("view v: selects * from users") && err.ends_with("id, email_address"), "{err}");
+        let unparsed = StarView { unparsed: true, ..star };
+        let err = refuse_star_views(&Stages::new(), &at(Stage::Expand), &[unparsed]).unwrap_err().to_string();
+        assert!(err.contains("view v: ruin cannot parse its SQL, and it reads users"), "{err}");
+        assert!(!err.contains("selects *"), "{err}");
     }
 
     /// A lookup keeping the table's name for a shadowed column (#62) hashes as the same

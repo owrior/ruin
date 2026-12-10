@@ -187,16 +187,14 @@ existing SQLite snapshot, nothing else).
 
 ## Views
 
-> A redesign is proposed in [view switching](view-switching.md) (#36): a correlated scalar
-> subquery on the one-to-one key derives the other stage's shape, and a one-block `before`
-> override replaces declaring the view twice. This section describes current behaviour.
-
-Views are not rewritten across tables: turning `SELECT id, bio FROM users` into a join changes
-the query's shape (join type, duplicate handling, other column references) in ways ruin cannot
-check. A view reading a moved column at a stage that lacks it fails to load with a message
-naming the move and the pattern to use: declare the view twice under the same name, one reading
-the old column with `until = <feature>`, one reading the new one through a join with `from {
-feature = <feature>.contract }`.
+Views follow [view switching](view-switching.md) (#68). A view reading a moved column at a
+stage where its own copy is absent reads the other table's copy by a correlated scalar subquery
+on the one-to-one key (`(SELECT _m.bio FROM user_profiles _m WHERE _m.user_id = u.id) AS bio`):
+the key is the child's whole primary key, so the subquery returns at most one row, and a
+missing child row reads as NULL, as during the move. Where the other table doesn't exist at that
+stage (a final-shape view joining a new child, before expand; an old-form view over a merged
+child, at contract), the view needs a `before { feature = <feature>, sql = "..." }` block with
+the SQL for the stages before. Declaring the view twice under one name is an error.
 
 ## Constraints
 

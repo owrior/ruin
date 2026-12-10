@@ -3516,7 +3516,8 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         None => ruin_hcl::finish_inputs(&at_contract, name, &|_| None),
     }
     .map_err(anyhow::Error::msg)?;
-    if one.is_none() && !inputs.cast_views.is_empty() {
+    let recast = one.is_none() && !inputs.cast_views.is_empty();
+    if recast {
         let mut named: Vec<&str> = engines.iter().flatten().map(|e| e.name()).collect();
         named.sort_unstable();
         named.dedup();
@@ -3537,6 +3538,7 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     let mut removed = 0;
     let mut permanent = 0;
     let mut switched = 0;
+    let mut befores = 0;
     let mut carried = 0;
     let mut retargeted = 0;
     let mut steps = 0;
@@ -3547,6 +3549,7 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         removed += report.removed.len();
         permanent += report.made_permanent.len();
         switched += report.switched_views.len();
+        befores += report.removed_befores.len();
         carried += report.carried.len();
         retargeted += report.retargeted.len();
         steps += report.removed_steps.len();
@@ -3582,9 +3585,20 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     }
     println!(
         "\nFinishing {name}: removes {removed} old element(s), makes {permanent} permanent, \
-         switches {switched} view(s) to the new columns, writes out {carried} carried constraint(s), \
-         moves {retargeted} foreign key(s) to the new columns, removes {steps} data step(s)."
+         switches {switched} view(s) to the new columns, removes {befores} view `before` block(s), writes out \
+         {carried} carried constraint(s), moves {retargeted} foreign key(s) to the new columns, removes {steps} data \
+         step(s)."
     );
+    if !inputs.cross_table_views.is_empty() {
+        println!(
+            "{} now read{} the moved columns from the other table by a subquery on the key: consider rewriting \
+             {} as a LEFT JOIN, which engines plan better (filtering on a moved column through the subquery scans \
+             every row).",
+            inputs.cross_table_views.iter().map(|v| format!("view {v}")).collect::<Vec<_>>().join(", "),
+            if inputs.cross_table_views.len() == 1 { "s" } else { "" },
+            if inputs.cross_table_views.len() == 1 { "it" } else { "them" }
+        );
+    }
     if !yes {
         use std::io::IsTerminal as _;
         if !std::io::stdin().is_terminal() {
@@ -3604,7 +3618,15 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     for (path, _, new) in &edits {
         std::fs::write(path, new)?;
     }
-    println!("Done. `ruin plan` in each environment should now show no changes.");
+    if recast {
+        println!(
+            "Done. `ruin plan` in each environment should now show no changes, except on postgres, where it drops \
+             and creates {} once (see the warning above).",
+            inputs.cast_views.iter().map(|v| format!("view {v}")).collect::<Vec<_>>().join(", ")
+        );
+    } else {
+        println!("Done. `ruin plan` in each environment should now show no changes.");
+    }
     Ok(())
 }
 

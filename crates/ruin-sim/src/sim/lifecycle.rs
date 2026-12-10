@@ -198,7 +198,11 @@ impl Sim<'_> {
     /// A change to start: a column replaced, a column made NOT NULL, or an enum value renamed.
     fn pick_change(&mut self) -> Option<Change> {
         let model = self.model.clone();
-        let viewed: BTreeSet<String> = model.views.values().map(|v| v.source.clone()).collect();
+        // Columns views read from the table a split moved them to: left alone, so a view reads a
+        // moved column through one subquery, not one per move.
+        let moved: BTreeSet<(String, String)> =
+            model.views.values().flat_map(|v| v.moved.values().cloned()).collect();
+        let read_moved = |t: &Table, c: &Column| moved.contains(&(t.name.clone(), c.name.clone()));
         for _ in 0..4 {
             let change = match self.prng.index(4) {
                 0 => {
@@ -209,6 +213,7 @@ impl Sim<'_> {
                     // old-version insert leaving it out), so two of them collide.
                     let (table, old) = self.pick_column(&model, |t, c| {
                         !pk_columns(t).contains(&c.name)
+                            && !read_moved(t, c)
                             && !c.identity
                             && !(c.default.is_some()
                                 && (t.uniques.values().any(|u| u.columns.contains(&c.name))
@@ -239,9 +244,10 @@ impl Sim<'_> {
                 }
                 3 => {
                     // A column nothing else uses (constraints don't follow it to the other table),
-                    // of a table keyed by `id` alone that no view reads.
+                    // of a table keyed by `id` alone. Views over the table that read it read the
+                    // child's copy from contract (#68).
                     let Some((parent, column)) = self.pick_column(&model, |t, c| {
-                        !viewed.contains(&t.name)
+                        !read_moved(t, c)
                             && pk_columns(t) == ["id"]
                             && !c.identity
                             && !constrained(t, &c.name)
@@ -251,16 +257,15 @@ impl Sim<'_> {
                     };
                     let forward = self.db.dialect().name() == "mysql";
                     // Into a table keyed by the parent's id already (an earlier split's), now and
-                    // then, to check that it is refused (#54): one no view reads, without the
-                    // column, whose other columns a row inserted with only the key and the moved
-                    // column can leave NULL or default (else loading refuses it for that).
+                    // then, to check that it is refused (#54): one without the column, whose
+                    // other columns a row inserted with only the key and the moved column can
+                    // leave NULL or default (else loading refuses it for that).
                     let existing: Vec<String> = model
                         .schema
                         .tables
                         .values()
                         .filter(|t| {
                             t.name != parent
-                                && !viewed.contains(&t.name)
                                 && pk_columns(t) == ["id"]
                                 && !t.columns.contains_key(&column)
                                 && t.foreign_keys.iter().any(|fk| {
@@ -648,6 +653,19 @@ impl Sim<'_> {
                 switch_view_reads(v, old, new, to_new);
             }
         }
+        // Views over a split's parent read the moved column from the child from contract on (a
+        // subquery on the key, #68), and from the parent before.
+        if let Change::Split { parent, child, column, .. } = &m.change {
+            for v in self.model.views.values_mut().filter(|v| v.source == *parent) {
+                let reads =
+                    v.columns.iter().any(|c| v.reads(c) == column) || v.filter.as_ref() == Some(column);
+                if target == Stage::Contract && reads {
+                    v.moved.insert(column.clone(), (child.clone(), column.clone()));
+                } else if target < Stage::Contract {
+                    v.moved.remove(column);
+                }
+            }
+        }
         self.check_stage(target, &description);
         let after = match crashed {
             Some(k) => format!("{description}\nrecovered after a crash after unit {k}"),
@@ -830,6 +848,7 @@ impl Sim<'_> {
     fn finish(&mut self, feature: &str) {
         let m = self.migration.as_ref().expect("a migration");
         let describe = m.change.describe();
+        let split = matches!(m.change, Change::Split { .. });
         let check = "a finished feature plans no changes";
         let at_contract = self.load_at(&m.src, &self.stages_at(Stage::Contract), &m.change);
         let dialect = self.db.dialect();
@@ -858,6 +877,25 @@ impl Sim<'_> {
         self.migration = None;
         self.model.schema = schema;
         self.model.sync();
+        // A view over a split's parent keeps reading the moved column by a subquery, written as
+        // a user would after `finish` wrote ruin's derived form (cast, on Postgres): applied as a
+        // view change.
+        let current = current_state(self.db).unwrap_or_else(|e| fail(self.round, check, e.to_string()));
+        let p = plan(&current, &self.model.schema, self.db.dialect(), &PlanOptions::default())
+            .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nplan: {e}")));
+        if !p.is_empty() {
+            let only_views = p.logical.ops().all(|op| {
+                use ruin_core::logical::LogicalOp as Op;
+                matches!(op, Op::ReplaceView { .. } | Op::DropView { .. } | Op::CreateView { .. })
+            });
+            if !split || !only_views {
+                fail(self.round, check, format!("{describe}\nafter finish:\n{}", p.logical.explain()));
+            }
+            if let Err(e) = apply(&mut *self.db, &p) {
+                fail(self.round, "apply", format!("{describe}\nviews rewritten after finish\n{e}"));
+            }
+            self.log(format!("r{:<5} lifecycle {describe}: views rewritten after finish", self.round));
+        }
         self.check_converged(&format!("{describe}\nfinished"));
     }
 

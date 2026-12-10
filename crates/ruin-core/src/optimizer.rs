@@ -658,10 +658,12 @@ impl OptimizerRule for RecreateDependentViews {
         loop {
             let mut changed = false;
             for view in ctx.current.views.values() {
+                // Of that table: a join's `p.bio` doesn't read `users.bio` (#68: a split's view
+                // joining the child isn't recreated when the parent's copy goes).
                 let reads_touched_column = view.depends_on.iter().any(|d| {
-                    touched_columns
-                        .get(d)
-                        .is_some_and(|cols| cols.iter().any(|c| crate::views::may_read_column(&view.sql, c)))
+                    touched_columns.get(d).is_some_and(|cols| {
+                        cols.iter().any(|c| crate::views::may_read_column_of(&view.sql, d, c))
+                    })
                 });
                 if dropped.contains(&view.name)
                     || !(reads_touched_column || view.depends_on.iter().any(|d| touched.contains(d)))

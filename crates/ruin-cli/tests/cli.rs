@@ -2671,12 +2671,11 @@ view "prices" {
   sql = "SELECT id, price FROM items"
 }
 view "a" {
-  sql   = "SELECT id, cents FROM items"
-  until = f
-}
-view "a" {
   sql = "SELECT id, price FROM items"
-  from { feature = f.contract }
+  before {
+    feature = f
+    sql     = "SELECT id, cents FROM items"
+  }
 }
 view "b" {
   sql = "SELECT id, cents FROM a"

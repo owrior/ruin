@@ -885,6 +885,28 @@ the casts; with mixed or unknown engines (set `dialect` on environments whose UR
 checks every stage of each feature (others held at the environment's stages), including views
 reading other views' columns.
 
+A column moving to another table (split or merge): a view reading it where its own copy is
+absent reads the other table's copy by a correlated subquery on the one-to-one key (`(SELECT
+_m.bio FROM user_profiles _m WHERE _m.user_id = u.id) AS bio`, read-only through the view; MySQL:
+the whole view). For SQL ruin can't derive, or a hand-written join, give the view a `before`
+block; `sql` stays the final shape:
+
+```hcl
+view "user_bios" {
+  sql = "SELECT u.id, p.bio FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id"
+  before {
+    feature = profile_split            # or profile_split.migrate; the stage defaults to contract
+    sql     = "SELECT id, bio FROM users"
+  }
+}
+```
+
+`before.sql` is used while the feature is below the stage, `sql` from it on; neither is derived.
+One `before` per view, and none on a view that also reads what another feature changes (declare
+a new view for that one). `feature finish` deletes the block. Two view blocks under one name
+(the old `until = f` / `from { feature = f.contract }` pattern) are an error whose message prints
+the equivalent `before` block: paste it in, and the database plans no changes.
+
 Rollbacks (`ruin feature set f off`, or `expand` from migrate) follow the sync mode, not the
 stage: allowed when every pair of the feature (`replaces`/`from { backfill }` column whose source
 the same feature removes, moved column) is `sync = "bidirectional"` (the default for plain-copy `replaces` and moves), refused
@@ -1010,12 +1032,13 @@ table "user_profiles" {
   columns (split) or the old table (merge, `until`) dropped: `--allow-destructive=<feature>`.
 - Not supported (refused with a message): `using`/`reverse`/`carry_constraints` across tables,
   moving key columns, moving both ways at once, one pair of tables under two features. Views
-  are not rewritten across tables: a view reading the moved column fails at the stage that
-  lacks it, saying so; declare the view twice under one name (`until = f` / `from { feature =
-  f.contract }`). Constraints on the old column don't follow it (plans warn). Moving rows to an
+  reading the moved column read the other table's copy (a subquery on the key) where theirs is
+  absent; one reading a table absent at a stage (a new child before expand, a merged child at
+  contract) needs a `before` block (see views above). Constraints on the old column don't follow it (plans warn). Moving rows to an
   archive table (a horizontal split) or merging two same-shaped tables is out of scope.
 - `feature finish` removes the `replaces` blocks, the old columns (declared ones too) with their
-  constraints, and an `until` table.
+  constraints, an `until` table and views' `before` blocks; an old-form view over the parent gets
+  the subquery written (rewrite it as a `LEFT JOIN`, which engines plan better).
 
 `ruin features` shows where each environment is. Plans label operations `[feature]`, say where
 each stage stands (`f: ruin.toml says expand; the database recorded off: applying moves it to
