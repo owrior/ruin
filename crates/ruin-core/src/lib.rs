@@ -36,6 +36,7 @@ pub mod planner;
 pub mod prechecks;
 pub mod renames;
 pub mod roles;
+pub mod row_scope;
 pub mod schema;
 pub mod sql;
 pub mod state;

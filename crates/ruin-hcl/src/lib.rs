@@ -247,6 +247,7 @@ fn resolve(
         pairs: Vec::new(),
         column_pairs: Vec::new(),
         retired: BTreeSet::new(),
+        pending_syncs: Vec::new(),
     };
     let mut data_sets = Vec::new();
     let mut grant_blocks = Vec::new();
@@ -282,6 +283,7 @@ fn resolve(
             }
         }
     }
+    parser.build_syncs()?;
     for (file, block) in grant_blocks {
         parser.grant(block, file)?;
     }
@@ -415,6 +417,10 @@ struct Parser<'a> {
     column_pairs: Vec<(Pair, String, BackfillSource)>,
     /// Columns a feature removes, as (feature, table, column), at any stage.
     retired: BTreeSet<(String, String, String)>,
+    /// Synced columns, as (table, context, column), built into triggers once every table is
+    /// known ([`Parser::build_syncs`]): a lookup in `using` or `reverse` resolves its names
+    /// against the tables it reads.
+    pending_syncs: Vec<(String, String, PendingSync)>,
 }
 
 /// `column "new" { replaces { column = table.<from>.column.<old>, feature = f } }` on table `to`:
@@ -931,14 +937,7 @@ impl Parser<'_> {
                 other => return Err(invalid(format!("{ctx}: unknown block `{other}`"))),
             }
         }
-        for pending in pending_syncs {
-            let unique = |c: &str| {
-                table.primary_key.as_ref().is_some_and(|pk| pk.columns.iter().any(|x| x == c))
-                    || self.declared_unique(&name, c)
-            };
-            let sync = build_sync(&table, pending, &unique, &ctx)?;
-            self.schema.syncs.insert(sync.name.clone(), sync);
-        }
+        self.pending_syncs.extend(pending_syncs.into_iter().map(|p| (name.clone(), ctx.clone(), p)));
         self.schema.tables.insert(name, table);
         Ok(())
     }
@@ -1730,6 +1729,25 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// The sync triggers of every table's synced columns, once all tables are known.
+    fn build_syncs(&mut self) -> Result<()> {
+        let mut built = Vec::new();
+        for (name, ctx, pending) in std::mem::take(&mut self.pending_syncs) {
+            let table = &self.schema.tables[&name];
+            let unique = |c: &str| self.declared_unique(&name, c);
+            // Declared, but not at this stage: the plan points that out.
+            let absent = |t: &str| {
+                self.lifecycle_absent.iter().any(|e| e.eq_ignore_ascii_case(t))
+                    || self.absent_table_columns.iter().any(|(table, _)| table.eq_ignore_ascii_case(t))
+            };
+            built.push(build_sync(table, &self.schema, pending, &unique, &absent, &ctx)?);
+        }
+        for sync in built {
+            self.schema.syncs.insert(sync.name.clone(), sync);
+        }
+        Ok(())
+    }
+
     fn check_backfills(&self) -> Result<()> {
         for b in self.backfills.iter().filter(|b| b.across.is_none()) {
             if let BackfillSource::Column(source) = &b.source {
@@ -2481,19 +2499,43 @@ struct PendingSync {
 /// `unique` says whether a unique key covers a column at any stage.
 fn build_sync(
     table: &Table,
+    schema: &Schema,
     pending: PendingSync,
     unique: &dyn Fn(&str) -> bool,
+    absent: &dyn Fn(&str) -> bool,
     ctx: &str,
 ) -> Result<ruin_core::SyncTrigger> {
+    use ruin_core::row_scope::{self, RowScope};
     let PendingSync { column, source, mode, reverse, default } = pending;
     let cctx = format!("{ctx}, column {column}");
-    // Trigger bodies see the row as NEW, not under the table's name: `p.price` -> `price`.
-    let own = |s: String| ruin_core::views::unqualify_table(&s, &table.name).unwrap_or(s);
+    let columns: Vec<String> = table.columns.keys().cloned().collect();
+    let tables = row_scope::schema_columns(schema);
+    let scope = RowScope { table: &table.name, columns: &columns, tables: Some(&tables) };
+    // A lookup must match at most one row: it runs inside the app's writes.
+    for expr in [source_sql(&source), reverse.as_deref()].into_iter().flatten() {
+        if let Some(problem) = row_scope::multi_row_lookups(expr, schema, absent).into_iter().next() {
+            return Err(invalid(format!(
+                "{cctx}: {problem}. A lookup in `using` or `reverse` runs inside the app's writes, where a second \
+                 match fails the write (Postgres, MySQL) or picks a row arbitrarily (SQLite)"
+            )));
+        }
+    }
+    // Trigger bodies see the row as NEW, not under the table's name: `p.price` -> `price`. In
+    // the stored form the dialects resolve without the schema, a lookup's own names that the row
+    // also has are qualified with the lookup's alias, and the row's keep the table's name only
+    // where the lookup table has a column of that name too (see `ruin_core::row_scope`).
+    let own = |s: String| -> Result<String> {
+        match row_scope::normalize_row(&s, &scope) {
+            Ok(normal) => Ok(normal),
+            Err(_) if ruin_core::views::canonical_expr(&s).is_none() => Ok(s),
+            Err(e) => Err(invalid(format!("{cctx}: {e}"))),
+        }
+    };
     let source = match source {
-        BackfillSource::Sql(s) => BackfillSource::Sql(own(s)),
+        BackfillSource::Sql(s) => BackfillSource::Sql(own(s)?),
         other => other,
     };
-    let reverse = reverse.map(own);
+    let reverse = reverse.map(own).transpose()?;
     let reverse = match (mode, &source, reverse) {
         (SyncMode::Forward, _, _) => None,
         (SyncMode::Bidirectional, BackfillSource::Column(old), None) => {
@@ -2509,16 +2551,18 @@ fn build_sync(
             )));
         }
         (SyncMode::Bidirectional, BackfillSource::Sql(expr), Some(rev)) => {
-            let reads: Vec<String> = ruin_core::views::referenced_columns_of(expr, &table.name)
-                .into_iter()
-                .filter(|c| table.columns.contains_key(c) && *c != column)
-                .collect();
+            // The row's own columns only: a lookup's (`s.code`) are another table's.
+            let reads: Vec<String> =
+                row_scope::row_columns_in(expr, &RowScope::stored(&table.name, &columns))
+                    .map_err(|e| invalid(format!("{cctx}: {e}")))?
+                    .into_iter()
+                    .filter(|c| *c != column)
+                    .collect();
             let [target] = reads.as_slice() else {
                 return Err(invalid(format!(
                     "{cctx}: `reverse` needs a backfill that reads exactly one column of this table (it writes that column); \
-                     qualify the table's columns with its name ({}.<column>) and others with their own table or alias, \
-                     so a lookup's columns are not taken for this table's",
-                    table.name
+                     it reads {}",
+                    if reads.is_empty() { "none".to_string() } else { reads.join(", ") }
                 )));
             };
             Some((target.clone(), BackfillSource::Sql(rev)))
@@ -2546,6 +2590,13 @@ fn build_sync(
         on_delete: false,
         incomplete: false,
     })
+}
+
+fn source_sql(source: &BackfillSource) -> Option<&str> {
+    match source {
+        BackfillSource::Sql(s) => Some(s),
+        BackfillSource::Column(_) => None,
+    }
 }
 
 /// The default an insert leaving both columns of a copy pair unset gets (rule 3 of #27); rows

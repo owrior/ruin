@@ -648,11 +648,11 @@ impl SqliteDialect {
         let on_new = |s: &BackfillSource| -> Result<String> {
             match s {
                 BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
-                BackfillSource::Sql(e) => {
-                    qualify_columns(e, "NEW", &sync.columns).map(|e| format!("({e})")).ok_or_else(|| {
+                BackfillSource::Sql(e) => qualify_columns(e, &sync.table, "NEW", &sync.columns)
+                    .map(|e| format!("({e})"))
+                    .ok_or_else(|| {
                         Error::Schema(format!("{}: cannot parse backfill expression `{e}`", sync.name))
-                    })
-                }
+                    }),
             }
         };
         let t = q(&sync.table);

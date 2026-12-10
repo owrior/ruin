@@ -334,7 +334,10 @@ pub fn plan(
             let synced = desired_n.syncs.values().any(|s| s.table == b.table && s.column == b.column);
             let have = current_n.tables.get(&b.table)?;
             let want = desired_n.tables.get(&b.table)?;
-            let reads_existing = crate::views::referenced_columns(expr)
+            // The row's columns only: a lookup's own columns (`s.code`) are not this table's.
+            let reads = crate::row_scope::row_columns(expr, &b.table, &desired_n)
+                .unwrap_or_else(|_| crate::views::referenced_columns(expr));
+            let reads_existing = reads
                 .iter()
                 .filter(|c| want.columns.keys().any(|w| w.eq_ignore_ascii_case(c)))
                 .all(|c| have.columns.keys().any(|h| h.eq_ignore_ascii_case(c)));

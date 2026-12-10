@@ -309,10 +309,13 @@ impl SyncTrigger {
     pub fn source_columns(&self) -> Vec<String> {
         match &self.source {
             Some(crate::lifecycle::BackfillSource::Column(c)) => vec![c.clone()],
-            Some(crate::lifecycle::BackfillSource::Sql(s)) => crate::views::referenced_columns(s)
-                .into_iter()
-                .filter(|c| self.columns.iter().any(|t| t.eq_ignore_ascii_case(c)))
-                .collect(),
+            // Stored form: inside a lookup subquery only `<table>.<col>` is the row's.
+            Some(crate::lifecycle::BackfillSource::Sql(s)) => crate::row_scope::row_columns_in(
+                s,
+                &crate::row_scope::RowScope::stored(&self.table, &self.columns),
+            )
+            .map(|cols| cols.into_iter().collect())
+            .unwrap_or_default(),
             None => Vec::new(),
         }
     }

@@ -2471,6 +2471,7 @@ table "codes" {{
   column "id" {{ type = int }}
   column "code" {{ type = varchar(20) }}
   primary_key {{ columns = [column.id] }}
+  unique "codes_code_key" {{ columns = [column.code] }}
 }}
 table "items" {{
   column "id" {{ type = int }}
@@ -2608,7 +2609,7 @@ table "c" {
     replaces {
       column  = column.v
       feature = f
-      using   = sql("(SELECT l.id FROM legacy_codes l WHERE l.code = c.v)")
+      using   = sql("(SELECT max(l.id) FROM legacy_codes l WHERE l.code = c.v)")
     }
   }
   primary_key { columns = [column.id] }
@@ -2626,6 +2627,105 @@ table "c" {
     assert_eq!(value(db, "SELECT x2 FROM a"), "2");
     assert_eq!(value(db, "SELECT y2 FROM b"), "1");
     assert_eq!(value(db, "SELECT v2 FROM c"), "7");
+}
+
+/// A single-column `replaces` whose `using` and `reverse` look values up in another table,
+/// written with unqualified names (#62). Both tables have `id` and `code`, so only the scope
+/// rules tell the row's columns from the lookup's: `using` reads exactly `status_id` and
+/// `reverse` exactly `status_code` (so it has a target and syncs both ways), and neither
+/// trigger takes the lookup's `code` or `id` for the row's (`NEW.code`, `NEW.id`). A lookup
+/// that may match several rows is refused when planned.
+pub fn lookups_in_replaces_sync_both_ways(db: &mut dyn Database) {
+    let schema = |reverse_lookup: &str| {
+        format!(
+            r#"
+feature "f" {{ lifecycle = true }}
+table "statuses" {{
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "label" {{ type = varchar(20) }}
+  primary_key {{ columns = [column.id] }}
+  unique "statuses_code_key" {{ columns = [column.code] }}
+}}
+table "orders" {{
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "status_id" {{ type = int }}
+  column "status_code" {{
+    type = varchar(20)
+    replaces {{
+      column  = column.status_id
+      feature = f
+      using   = sql("(SELECT code FROM statuses WHERE id = status_id)")
+      reverse = sql("{reverse_lookup}")
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+        )
+    };
+    let good = schema("(SELECT id FROM statuses WHERE code = status_code)");
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+
+    apply_stage(db, &good, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO statuses (id, code, label) VALUES (1, 'new', 'New'), (2, 'paid', 'Paid'), (3, 'sent', 'Sent')",
+    )
+    .unwrap();
+    // `orders.code` and `orders.id` differ from the statuses they would match by mistake.
+    db.execute_script("INSERT INTO orders (id, code, status_id) VALUES (2, 'sent', 1), (3, 'new', 2)")
+        .unwrap();
+
+    // A lookup matching on a column with no unique key may match several rows: refused.
+    let loose = schema("(SELECT s.id FROM statuses s WHERE s.label = orders.status_code)");
+    let overrides = [("f".to_string(), Stage::Expand.to_string())].into_iter().collect();
+    let err = ruin_hcl::parse_str_with(&loose, &overrides).map(|_| ()).unwrap_err().to_string();
+    assert!(err.contains("may match more than one row") && err.contains("(id) or (code)"), "{err}");
+
+    let (plan, _) = apply_stage(db, &good, "f", Stage::Expand).unwrap();
+    let sync = plan
+        .logical
+        .nodes
+        .iter()
+        .find_map(|n| match &n.op {
+            LogicalOp::CreateSync { sync } => Some(sync.clone()),
+            _ => None,
+        })
+        .expect("a sync trigger");
+    assert_eq!(sync.source_columns(), ["status_id"]);
+    assert_eq!(
+        sync.reverse.as_ref().map(|r| r.column.as_str()),
+        Some("status_id"),
+        "reverse writes status_id"
+    );
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 2"), "new");
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 3"), "paid");
+
+    // Old app: writes status_id; the lookup fills status_code.
+    db.execute_script("INSERT INTO orders (id, code, status_id) VALUES (4, 'paid', 3)").unwrap();
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 4"), "sent");
+    db.execute_script("UPDATE orders SET status_id = 3 WHERE id = 2").unwrap();
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 2"), "sent");
+    // New app: writes status_code; the reverse lookup fills status_id.
+    db.execute_script("INSERT INTO orders (id, code, status_code) VALUES (5, 'new', 'paid')").unwrap();
+    assert_eq!(value(db, "SELECT status_id FROM orders WHERE id = 5"), "2");
+    db.execute_script("UPDATE orders SET status_code = 'new' WHERE id = 3").unwrap();
+    assert_eq!(value(db, "SELECT status_id FROM orders WHERE id = 3"), "1");
+    // Writes to other columns, `code` included, leave the pair alone.
+    db.execute_script("UPDATE orders SET code = 'paid' WHERE id = 3").unwrap();
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 3"), "new");
+
+    apply_stage(db, &good, "f", Stage::Migrate).unwrap();
+    apply_stage(db, &good, "f", Stage::Contract).unwrap();
+    assert_eq!(
+        value(
+            db,
+            "SELECT count(*) FROM orders WHERE (id = 2 AND status_code = 'sent') OR (id = 3 AND status_code = 'new') \
+             OR (id = 4 AND status_code = 'sent') OR (id = 5 AND status_code = 'paid')"
+        ),
+        "4"
+    );
 }
 
 /// A foreign key pointing at a column that `replaces` another keeps pointing at the old column
@@ -4773,6 +4873,13 @@ macro_rules! fixture_tests {
         fn transform_lookups_across_tables() {
             let mut db = $db;
             $crate::transform_lookups_across_tables(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn lookups_in_replaces_sync_both_ways() {
+            let mut db = $db;
+            $crate::lookups_in_replaces_sync_both_ways(&mut *db);
         }
 
         #[test]
