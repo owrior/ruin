@@ -216,7 +216,9 @@ impl Sim<'_> {
                     let viewed: BTreeSet<String> = model
                         .views
                         .values()
-                        .flat_map(|v| std::iter::once(v.source.clone()).chain(v.moved.values().map(|(t, _)| t.clone())))
+                        .flat_map(|v| {
+                            std::iter::once(v.source.clone()).chain(v.moved.values().map(|(t, _)| t.clone()))
+                        })
                         .collect();
                     let names: Vec<String> = model
                         .schema

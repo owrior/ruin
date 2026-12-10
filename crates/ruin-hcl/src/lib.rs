@@ -1323,9 +1323,9 @@ impl Parser<'_> {
             }
             for view in self.schema.views.values_mut() {
                 let hint = format!(
-                    "before {}'s expand ruin reads it under its old name, {old}; declare the view twice under one \
-                     name, reading {old} with until = {} and {new} with from {{ feature = {} }}",
-                    r.feature, r.feature, r.feature
+                    "before {}'s expand ruin reads it under its old name, {old}; give the view a `before {{ feature \
+                     = {}.expand, sql = \"<the query reading {old}>\" }}` block",
+                    r.feature, r.feature
                 );
                 map_view(view, new, old, &r.feature, &hint)?;
             }

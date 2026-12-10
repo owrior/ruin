@@ -5959,6 +5959,13 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn table_rename_with_before_views() {
+            let mut db = $db;
+            $crate::table_rename_with_before_views(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn table_rename_is_checked() {
             let mut db = $db;
             $crate::table_rename_is_checked(&mut *db);

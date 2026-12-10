@@ -851,3 +851,19 @@ pub fn table_rename_leaves_other_schemas_alone(db: &mut dyn Database) {
     apply_stage(db, TABLE_RENAME, FEATURE, Stage::Off).unwrap();
     db.execute_script(&drop).unwrap();
 }
+
+/// A view with a `before` block over the renamed table: its own SQL for the stages before its
+/// feature's stage, the final shape from then on, both mapped to the name the table has.
+pub fn table_rename_with_before_views(db: &mut dyn Database) {
+    let schema = format!(
+        "{TABLE_RENAME}\nview \"ids\" {{\n  sql = \"SELECT a.id, a.email FROM accounts a\"\n  before {{\n    feature = rename_users\n    sql     = \"SELECT u.id, u.email FROM users u\"\n  }}\n}}\n"
+    );
+    apply_stage(db, &schema, FEATURE, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    for stage in [Stage::Expand, Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &schema, FEATURE, stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        assert_eq!(count(db, "SELECT count(*) FROM ids"), 1, "{stage}");
+    }
+    apply_stage_forced(db, &schema, FEATURE, Stage::Migrate, true).unwrap();
+    assert_eq!(count(db, "SELECT count(*) FROM ids"), 1, "forced back to migrate");
+}
