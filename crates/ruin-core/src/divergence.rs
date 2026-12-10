@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn objects_only_in_the_database_are_named() {
-        let view = |sql: &str| View { name: "v".into(), sql: sql.into(), depends_on: Vec::new() };
+        let view = |sql: &str| View::new("v", sql, Vec::new());
         let plan = plan_of(vec![
             (LogicalOp::DropTable { table: Table::new("experiments") }, None),
             (LogicalOp::DropColumn { table: "calls".into(), column: col("scratch") }, None),

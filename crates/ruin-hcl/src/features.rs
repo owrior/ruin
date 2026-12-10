@@ -145,6 +145,9 @@ pub(crate) struct Presence {
     /// The feature whose `until` (or a sibling's `replaces`) removes this element, whatever the
     /// stage.
     pub retired_by: Option<String>,
+    /// The feature that adds this element (`from`, `replaces`) or removes it (`until`, a
+    /// sibling's `replaces`), whatever the stage; not one that only tightens it.
+    pub reshaped_by: Option<String>,
 }
 
 /// What a `replaces` takes over from.
@@ -646,6 +649,7 @@ impl Features {
             relax_not_null: current >= Stage::Expand,
             bound_by: vec![feature.to_string()],
             retired_by: Some(feature.to_string()),
+            reshaped_by: Some(feature.to_string()),
             ..Presence::default()
         }
     }
@@ -692,6 +696,7 @@ impl Features {
             // Triggers only while both app versions may run.
             p.sync = sync.filter(|_| current < Stage::Contract);
             p.reverse = reverse;
+            p.reshaped_by = Some(feature.clone());
             p.bound_by.push(feature);
         }
 
@@ -707,6 +712,7 @@ impl Features {
             }
             p.relax_not_null |= current >= Stage::Expand;
             p.retired_by = Some(feature.clone());
+            p.reshaped_by.get_or_insert_with(|| feature.clone());
             p.bound_by.push(feature);
         }
 

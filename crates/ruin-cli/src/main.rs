@@ -1212,6 +1212,71 @@ fn contract_reach(cli: &Cli, feature: &str, desired: &Loaded) -> Result<Contract
     })
 }
 
+/// `ruin validate` at every stage of each lifecycle feature other than the one the environment
+/// sets, the other features held at theirs (not the cross product of all stages: those can't
+/// occur in one environment): the schema files load, and the schema is valid, there too (views
+/// derived for the stage, views over them reading columns they still have). Contract is taken
+/// with the features it needs at contract too, as [`contract_reach`] does, and any stage past
+/// off with what the feature `requires`. Combinations `requires` still rules out are skipped.
+/// Returns the read-only warnings of derived views at those stages (see
+/// docs/design/view-switching.md), which the environment's own stage doesn't show.
+fn validate_stages(
+    cli: &Cli,
+    desired: &Loaded,
+    dialect: Option<&dyn ruin_core::Dialect>,
+) -> Result<Vec<String>> {
+    let mut warnings = std::collections::BTreeSet::new();
+    for (feature, value) in &desired.features {
+        let FeatureValue::Stage(now) = value else { continue };
+        for stage in [Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+            if stage == *now {
+                continue;
+            }
+            let mut stages = desired.stages.clone();
+            stages.insert(feature.clone(), stage);
+            if stage == Stage::Contract {
+                match contract_reach(cli, feature, desired)? {
+                    ContractReach::Alone => {}
+                    // Reported by the caller.
+                    ContractReach::Never(_) => continue,
+                    ContractReach::WithOthers(others) => {
+                        stages.extend(others.into_iter().map(|o| (o, Stage::Contract)));
+                    }
+                }
+            }
+            // What the feature requires to leave off, at the stage it requires at least.
+            if stage > Stage::Off {
+                let mut todo = vec![feature.clone()];
+                while let Some(f) = todo.pop() {
+                    for (other, need) in desired.requires.get(&f).into_iter().flatten() {
+                        let s = stages.entry(other.clone()).or_insert(Stage::Off);
+                        if *s < *need {
+                            *s = *need;
+                            todo.push(other.clone());
+                        }
+                    }
+                }
+            }
+            if !lifecycle::unmet_requirements(&stages, &desired.requires).is_empty() {
+                continue;
+            }
+            let at = || format!("feature {feature} at {stage}");
+            let loaded = cli.desired_at(&stages).with_context(at)?;
+            match dialect {
+                Some(d) => ruin_core::validate::validate_for(&loaded.schema, d).with_context(at)?,
+                None => loaded.schema.validate().map_err(anyhow::Error::msg).with_context(at)?,
+            }
+            warnings.extend(
+                loaded
+                    .warnings
+                    .into_iter()
+                    .filter(|w| w.contains("read-only through the view") && !desired.warnings.contains(w)),
+            );
+        }
+    }
+    Ok(warnings.into_iter().collect())
+}
+
 /// `--allow-skip` and `--allow-backward` as given.
 #[derive(Clone, Copy, Default)]
 struct StageMoves {
@@ -1262,6 +1327,7 @@ fn plan_options(
         empty,
         overrides,
     )?;
+    lifecycle::refuse_star_views(&recorded, &desired.stages, &desired.star_views)?;
     let backfills = lifecycle::due_backfills(&transitions, &desired.backfills).into_iter().cloned().collect();
     let verifications = lifecycle::due_verifications(&transitions, &desired.schema, &desired.bindings);
     for warning in lifecycle::stale_copy_defaults(current, &desired.schema, &desired.backfills) {
@@ -1996,6 +2062,11 @@ fn main() -> Result<()> {
                         ContractReach::Never(e) => bail!("feature {feature} cannot reach contract: {e}"),
                     }
                 }
+            }
+            // Every other stage of each lifecycle feature, the others held at theirs: views are
+            // derived per stage, and a view other views read must keep the columns they read.
+            for warning in validate_stages(&cli, &desired, dialect.as_deref())? {
+                println!("Warning: {warning}\n");
             }
             match &dialect {
                 Some(d) => {
@@ -3354,6 +3425,39 @@ fn set_features(cli: &Cli, moves: &[(&str, Option<&str>)], local: bool, flags: &
     }
 }
 
+/// The engines the project's environments use (each one's `dialect`, else its URL's scheme;
+/// `None` for one whose URL is all `${VAR}`), for SQL written into the schema files that
+/// depends on the engine. With `--url`, its engine, which every environment that says one must
+/// match.
+fn project_engines(cli: &Cli, config: &Config) -> Result<Vec<Option<Box<dyn ruin_core::Dialect>>>> {
+    let mut engines = Vec::new();
+    for (name, env) in &config.env {
+        let engine = match (&env.dialect, env.url.starts_with("${")) {
+            (Some(spec), _) => Some(registry::dialect(spec)?),
+            (None, false) => Some(registry::dialect_for_url(&env.url)?),
+            (None, true) => None,
+        };
+        if let (Some(url), Some(engine)) = (&cli.url, &engine) {
+            let given = registry::dialect_for_url(url)?;
+            if given.name() != engine.name() {
+                bail!(
+                    "--url is a {} url, but environment {name} is {}: the schema files serve both, so finish \
+                     without --url",
+                    given.name(),
+                    engine.name()
+                );
+            }
+        }
+        engines.push(engine);
+    }
+    if engines.is_empty()
+        && let Some(url) = &cli.url
+    {
+        engines.push(Some(registry::dialect_for_url(url)?));
+    }
+    Ok(engines)
+}
+
 fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool) -> Result<()> {
     let config = cli.config()?;
     let table = FeatureTable::load(&config, check_db, None)?;
@@ -3395,7 +3499,39 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     let mut overrides = cli.feature_overrides()?;
     overrides.insert(name.to_string(), Stage::Contract.to_string());
     let at_contract = ruin_hcl::load(&cli.schema_path()?, &overrides)?;
-    let inputs = ruin_hcl::finish_inputs(&at_contract, name);
+    // Derived views are written with the casts their engine has them with, where every
+    // environment says the same engine. Otherwise uncast, which every engine accepts: an engine
+    // that casts then replaces the view on its next apply.
+    let engines = project_engines(cli, &config)?;
+    let one = match engines.as_slice() {
+        [Some(first), rest @ ..]
+            if rest.iter().all(|e| e.as_ref().is_some_and(|e| e.name() == first.name())) =>
+        {
+            Some(first)
+        }
+        _ => None,
+    };
+    let inputs = match one {
+        Some(d) => ruin_hcl::finish_inputs(&at_contract, name, &|ty| d.view_cast_type(ty)),
+        None => ruin_hcl::finish_inputs(&at_contract, name, &|_| None),
+    }
+    .map_err(anyhow::Error::msg)?;
+    if one.is_none() && !inputs.cast_views.is_empty() {
+        let mut named: Vec<&str> = engines.iter().flatten().map(|e| e.name()).collect();
+        named.sort_unstable();
+        named.dedup();
+        let why = if engines.iter().any(Option::is_none) {
+            "not every environment says its engine (set `dialect` on it in ruin.toml)".to_string()
+        } else {
+            format!("the environments use different engines ({})", named.join(", "))
+        };
+        println!(
+            "Warning: {} written without casts, since {why}; on an engine that casts derived views \
+             (postgres), the next apply drops and creates {}.\n",
+            inputs.cast_views.iter().map(|v| format!("view {v}")).collect::<Vec<_>>().join(", "),
+            if inputs.cast_views.len() == 1 { "it" } else { "them" }
+        );
+    }
 
     let mut edits: Vec<(PathBuf, String, String)> = Vec::new();
     let mut removed = 0;

@@ -589,6 +589,49 @@ impl Pair {
 /// has reached the named stage.
 pub type Requires = BTreeMap<String, Vec<(String, Stage)>>;
 
+/// A view reading with `*` (or `TABLE t`) a table whose columns lifecycle features add or
+/// remove: its output columns would change from stage to stage instead of being derived (see
+/// docs/design/view-switching.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarView {
+    pub view: String,
+    pub table: String,
+    /// The features changing the table's columns.
+    pub features: Vec<String>,
+    /// The table's columns once every feature has finished, in declaration order: the list to
+    /// write instead.
+    pub columns: Vec<String>,
+}
+
+impl StarView {
+    /// The problem, and its fix.
+    pub fn problem(&self) -> String {
+        format!(
+            "view {}: selects * from {}, whose columns lifecycle feature {} changes, so the view's output \
+             columns would change from stage to stage. List the columns instead, as they are once every feature \
+             has finished (ruin derives the view at the stages before):\n  {}",
+            self.view,
+            self.table,
+            self.features.join(", "),
+            self.columns.join(", ")
+        )
+    }
+}
+
+/// Refuses moving a feature out of off, as the database records it, while a `*` view reads a
+/// table the feature changes (#65). Features already past off (begun before this was refused)
+/// go on, and moving back is always allowed: both only warn (at loading).
+pub fn refuse_star_views(recorded: &Stages, target: &Stages, stars: &[StarView]) -> Result<()> {
+    let leaving = |f: &str| {
+        recorded.get(f).copied().unwrap_or(Stage::Off) == Stage::Off
+            && target.get(f).copied().unwrap_or(Stage::Off) > Stage::Off
+    };
+    match stars.iter().find(|s| s.features.iter().any(|f| leaving(f))) {
+        Some(star) => Err(Error::Schema(star.problem())),
+        None => Ok(()),
+    }
+}
+
 /// Requirements `stages` does not meet, as messages: a feature past off whose required feature
 /// is short of the required stage.
 pub fn unmet_requirements(stages: &Stages, requires: &Requires) -> Vec<String> {
@@ -1070,6 +1113,26 @@ fn constraint_defs(table: &crate::schema::Table) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn star_views_stop_features_leaving_off_only() {
+        let star = StarView {
+            view: "v".into(),
+            table: "users".into(),
+            features: vec!["f".into()],
+            columns: vec!["id".into(), "email_address".into()],
+        };
+        let at = |stage| -> Stages { [("f".to_string(), stage)].into() };
+        let refused = |from, to| refuse_star_views(&at(from), &at(to), std::slice::from_ref(&star)).is_err();
+        assert!(refused(Stage::Off, Stage::Expand));
+        assert!(refused(Stage::Off, Stage::Contract));
+        assert!(!refused(Stage::Off, Stage::Off));
+        assert!(!refused(Stage::Expand, Stage::Migrate));
+        assert!(!refused(Stage::Expand, Stage::Off));
+        assert!(!refused(Stage::Contract, Stage::Off));
+        let err = refuse_star_views(&Stages::new(), &at(Stage::Expand), &[star]).unwrap_err().to_string();
+        assert!(err.contains("view v: selects * from users") && err.ends_with("id, email_address"), "{err}");
+    }
 
     /// A lookup keeping the table's name for a shadowed column (#62) hashes as the same
     /// definition did without it, plus a flag. Postgres and MySQL keep a trigger under the name

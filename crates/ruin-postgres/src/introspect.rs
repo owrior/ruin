@@ -347,7 +347,7 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
         if row.get::<_, bool>(2) {
             materialized.push((name, sql));
         } else {
-            schema.views.insert(name.clone(), View { name, sql, depends_on: Vec::new() });
+            schema.views.insert(name.clone(), View::new(name, sql, Vec::new()));
         }
     }
     // Once every relation is read, so the tables and views each reads are known: an ignored

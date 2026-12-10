@@ -607,6 +607,7 @@ pub fn plan_stage_forced(
         current.tables.is_empty(),
         force,
     )?;
+    lifecycle::refuse_star_views(&recorded, &loaded.stages, &loaded.star_views)?;
     let options = PlanOptions {
         backfills: lifecycle::due_backfills(&transitions, &loaded.backfills).into_iter().cloned().collect(),
         verifications: lifecycle::due_verifications(&transitions, &loaded.schema, &loaded.bindings),
@@ -2690,6 +2691,242 @@ pub fn views_switch_back_before_rollback_drops(db: &mut dyn Database) {
         db.query_scalar("SELECT count(*) FROM v_new WHERE email_address IS NULL").unwrap().as_deref(),
         Some("0")
     );
+}
+
+/// Replaces with `using`, and views on both sides (docs/design/view-switching.md, slice 1b):
+/// `v_new` is written in final shape (reading `price` and `status`), so before expand it reads
+/// the `using` expressions, cast to the new columns' types (one a lookup in another table);
+/// `v_old` reads the old `cents`, so from contract it reads `reverse`; `v_dep` reads `v_new`.
+pub const VIEW_DERIVE: &str = r#"
+feature "f" { lifecycle = true }
+table "statuses" {
+  column "id" { type = int }
+  column "code" { type = varchar(20) }
+  primary_key { columns = [column.id] }
+}
+table "items" {
+  column "id" { type = int }
+  column "cents" { type = int }
+  column "price" {
+    type = decimal(10,2)
+    replaces {
+      column  = column.cents
+      feature = f
+      using   = sql("cents / 100.0")
+      reverse = sql("ROUND(price * 100)")
+    }
+  }
+  column "status_id" { type = int }
+  column "status" {
+    type = varchar(20)
+    replaces {
+      column  = column.status_id
+      feature = f
+      using   = sql("(SELECT s.code FROM statuses s WHERE s.id = status_id)")
+    }
+  }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+      reverse = sql("pct / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "v_new" {
+  sql = "SELECT i.id, i.price, i.status FROM items i"
+}
+view "v_old" {
+  sql = "SELECT id, cents, ratio FROM items"
+}
+view "v_dep" {
+  sql = "SELECT id, price FROM v_new WHERE price > 0"
+}
+"#;
+
+/// Views over columns a `replaces` with `using` changes are derived at the stages before and
+/// after (#65): a final-shape view reads the cast `using` expression until expand's backfill
+/// has filled the new columns, then switches in place (Postgres and MySQL; SQLite drops and
+/// creates it); an old-form view reads the cast `reverse` from contract, switched before the
+/// old column goes. Each reads the same values throughout, and the view over a view is left
+/// alone where the engine replaces in place.
+pub fn views_derive_using_and_reverse(db: &mut dyn Database) {
+    let in_place = db.dialect().name() != "sqlite";
+    let check = |db: &mut dyn Database, when: &str| {
+        let got = db
+            .query_rows(
+                "SELECT CASE WHEN price = 1.5 THEN 'ok' ELSE 'no' END, status FROM v_new WHERE id = 1",
+            )
+            .unwrap();
+        assert_eq!(got, [[Some("ok".to_string()), Some("open".to_string())]], "v_new {when}");
+        let dep = db.query_scalar("SELECT CASE WHEN price = 1.5 THEN 'ok' ELSE 'no' END FROM v_dep").unwrap();
+        assert_eq!(dep.as_deref(), Some("ok"), "v_dep {when}");
+        let old = db
+            .query_scalar("SELECT CASE WHEN cents = 150 AND ratio = 0.25 THEN 'ok' ELSE 'no' END FROM v_old")
+            .unwrap();
+        assert_eq!(old.as_deref(), Some("ok"), "v_old {when}");
+    };
+
+    let (plan, _) = apply_stage(db, VIEW_DERIVE, "f", Stage::Off).unwrap();
+    if db.dialect().name() == "postgres" {
+        let sql = plan.physical.to_sql();
+        assert!(sql.contains("AS NUMERIC(10,2))") && sql.contains("AS VARCHAR(20))"), "{sql}");
+    }
+    db.execute_script(
+        "INSERT INTO statuses (id, code) VALUES (1, 'open'); \
+         INSERT INTO items (id, cents, status_id, ratio) VALUES (1, 150, 1, 0.25)",
+    )
+    .unwrap();
+    check(db, "at off");
+    // Planning off again changes nothing: the derived view is stable.
+    let (again, _) = apply_stage(db, VIEW_DERIVE, "f", Stage::Off).unwrap();
+    assert!(again.is_empty(), "{}", again.logical.explain());
+
+    let (plan, _) = apply_stage(db, VIEW_DERIVE, "f", Stage::Expand).unwrap();
+    let explain = plan.logical.explain();
+    let backfills: Vec<usize> = plan
+        .logical
+        .ops()
+        .enumerate()
+        // The backfills of what v_new reads.
+        .filter(|(_, op)| {
+            matches!(op, LogicalOp::Backfill { column, .. } if column == "price" || column == "status")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let rebuilt = plan.logical.ops().any(|op| matches!(op, LogicalOp::RebuildTable { .. }));
+    match replaced_view(&plan, "v_new") {
+        Some(replace) => {
+            assert!(backfills.iter().all(|&b| replace > b), "v_new switched before a backfill:\n{explain}");
+            assert!(!drops_view(&plan, "v_new"), "v_new dropped:\n{explain}");
+        }
+        None => assert!(!in_place, "v_new not replaced in place:\n{explain}"),
+    }
+    if in_place {
+        assert!(view_ops(&plan, "v_dep").is_empty(), "v_dep touched:\n{explain}");
+    } else if !rebuilt {
+        assert!(view_ops(&plan, "v_new").iter().all(|&i| backfills.iter().all(|&b| i > b)), "{explain}");
+    }
+    check(db, "at expand");
+
+    apply_stage(db, VIEW_DERIVE, "f", Stage::Migrate).unwrap();
+    let (plan, _) = apply_stage(db, VIEW_DERIVE, "f", Stage::Contract).unwrap();
+    let explain = plan.logical.explain();
+    let drop = plan.logical.ops().position(|op| {
+        matches!(op, LogicalOp::DropColumn { table, column } if table == "items" && column.name == "cents")
+    });
+    match replaced_view(&plan, "v_old") {
+        Some(replace) => {
+            if let Some(drop) = drop {
+                assert!(replace < drop, "v_old switched after its column was dropped:\n{explain}");
+            }
+            assert!(!drops_view(&plan, "v_old"), "v_old dropped:\n{explain}");
+        }
+        None => assert!(!in_place, "v_old not replaced in place:\n{explain}"),
+    }
+    check(db, "at contract");
+    let (again, _) = apply_stage(db, VIEW_DERIVE, "f", Stage::Contract).unwrap();
+    assert!(again.is_empty(), "{}", again.logical.explain());
+
+    // `feature finish` writes v_old's derived SQL as the engine has it: nothing left to change.
+    let finished = finish_plans_nothing(db, VIEW_DERIVE, "f");
+    assert!(!finished.contains("ruin_cast"), "{finished}");
+    check(db, "after finish");
+}
+
+/// A database a ruin before #65 applied at off holds a final-shape `email_address AS email` view
+/// as `email AS email`; now it derives `email`. The same query, so planning changes nothing
+/// (an `OR REPLACE` would also reset MySQL's view attributes, #73).
+pub fn older_trivial_aliases_plan_nothing(db: &mut dyn Database) {
+    let with_view = |sql: &str| format!("{VIEW_SWITCH}\nview \"v_alias\" {{\n  sql = \"{sql}\"\n}}\n");
+    apply_stage(db, &with_view("SELECT id, email AS email FROM users"), "f", Stage::Off).unwrap();
+    let (plan, _) =
+        apply_stage(db, &with_view("SELECT id, email_address AS email FROM users"), "f", Stage::Off).unwrap();
+    assert!(plan.is_empty(), "{}", plan.logical.explain());
+}
+
+/// A plain copy into a column of another type (`int` -> `bigint`), with a final-shape and an
+/// old-form view: a database a ruin before #65 derived (the bare column, as `amount AS
+/// amount_big` / `amount_big AS amount`) plans no changes at off and at contract: plain copies
+/// are never cast, so a wider value can't break the view or be truncated.
+pub fn older_typed_copies_plan_nothing(db: &mut dyn Database) {
+    let tables = r#"
+feature "f" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "amount" {
+    type  = int
+    until = f
+  }
+  column "amount_big" {
+    type = bigint
+    replaces {
+      column  = column.amount
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let views = |final_v: &str, old_v: &str| {
+        format!(
+            "{tables}view \"final_v\" {{\n  sql = \"{final_v}\"\n}}\nview \"old_v\" {{\n  sql = \"{old_v}\"\n}}\n"
+        )
+    };
+    let schema = views("SELECT id, amount_big FROM t", "SELECT id, amount FROM t");
+    // At off, as derived before.
+    apply_stage(
+        db,
+        &views("SELECT id, amount AS amount_big FROM t", "SELECT id, amount FROM t"),
+        "f",
+        Stage::Off,
+    )
+    .unwrap();
+    let (plan, _) = apply_stage(db, &schema, "f", Stage::Off).unwrap();
+    assert!(plan.is_empty(), "at off:\n{}", plan.logical.explain());
+    db.execute_script("INSERT INTO t (id, amount) VALUES (1, 7)").unwrap();
+    apply_stage(db, &schema, "f", Stage::Expand).unwrap();
+    apply_stage(db, &schema, "f", Stage::Migrate).unwrap();
+    apply_stage(
+        db,
+        &views("SELECT id, amount_big FROM t", "SELECT id, amount_big AS amount FROM t"),
+        "f",
+        Stage::Contract,
+    )
+    .unwrap();
+    let (plan, _) = apply_stage(db, &schema, "f", Stage::Contract).unwrap();
+    assert!(plan.is_empty(), "at contract:\n{}", plan.logical.explain());
+    // A value only the new type holds reads through the old-form view.
+    db.execute_script("INSERT INTO t (id, amount_big) VALUES (2, 3000000000)").unwrap();
+    assert_eq!(
+        db.query_scalar("SELECT amount FROM old_v WHERE id = 2").unwrap().as_deref(),
+        Some("3000000000")
+    );
+}
+
+/// `ruin feature finish` on `schema` (at contract in `db`), as the engine in use spells derived
+/// casts; the finished files must plan no changes. Returns them.
+pub fn finish_plans_nothing(db: &mut dyn Database, schema: &str, feature: &str) -> String {
+    let overrides = [(feature.to_string(), "contract".to_string())].into();
+    let at_contract = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
+    let dialect = db.dialect();
+    let cast_type = |ty: &ruin_core::types::LogicalType| dialect.view_cast_type(ty);
+    let inputs = ruin_hcl::finish_inputs(&at_contract, feature, &cast_type).unwrap();
+    let (out, _) = ruin_hcl::finish_feature(schema, feature, &inputs).unwrap();
+    let desired = load_str(&out);
+    let plan = ruin_core::plan(
+        &current_state_for(db, &desired).unwrap(),
+        &desired,
+        db.dialect(),
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    assert!(plan.is_empty(), "finish left changes:\n{}\n{out}", plan.logical.explain());
+    out
 }
 
 /// Where the plan drops, creates or replaces `view`.
@@ -5421,6 +5658,27 @@ macro_rules! fixture_tests {
         fn views_dropped_and_created_wait_for_backfills() {
             let mut db = $db;
             $crate::views_dropped_and_created_wait_for_backfills(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn views_derive_using_and_reverse() {
+            let mut db = $db;
+            $crate::views_derive_using_and_reverse(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn older_trivial_aliases_plan_nothing() {
+            let mut db = $db;
+            $crate::older_trivial_aliases_plan_nothing(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn older_typed_copies_plan_nothing() {
+            let mut db = $db;
+            $crate::older_typed_copies_plan_nothing(&mut *db);
         }
 
         #[test]

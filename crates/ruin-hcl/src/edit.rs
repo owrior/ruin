@@ -28,10 +28,22 @@ pub struct FinishInputs {
     /// Columns the feature moves to another table, as `(table, column)`: finishing deletes their
     /// old declarations (and the constraints on them), as for a column a `replaces` replaced.
     pub moved_out: BTreeSet<(String, String)>,
+    /// Views whose derived SQL (in `view_sql`) has casts, spelled as the engine given spells them.
+    pub cast_views: BTreeSet<String>,
 }
 
-/// [`FinishInputs`] for `feature`, from the schema files loaded with it at contract.
-pub fn finish_inputs(at_contract: &Loaded, feature: &str) -> FinishInputs {
+/// How `feature finish` spells a derived view's casts: the engine's
+/// (`Dialect::view_cast_type`), so the SQL it writes is the SQL the database has.
+pub type CastType<'a> = &'a dyn Fn(&ruin_core::types::LogicalType) -> Option<String>;
+
+/// [`FinishInputs`] for `feature`, from the schema files loaded with it at contract. Derived
+/// views are written with their casts as `cast_type` spells them (`|_| None`: uncast, which
+/// every engine accepts); [`FinishInputs::cast_views`] lists the views that had casts.
+pub fn finish_inputs(
+    at_contract: &Loaded,
+    feature: &str,
+    cast_type: CastType,
+) -> std::result::Result<FinishInputs, String> {
     use ruin_core::lifecycle::Element;
     let schema = &at_contract.schema;
     let mut inputs = FinishInputs::default();
@@ -40,7 +52,10 @@ pub fn finish_inputs(at_contract: &Loaded, feature: &str) -> FinishInputs {
             // A view `until` the feature is absent at contract: finishing deletes it instead.
             Element::View { view } => {
                 if let Some(v) = schema.views.get(view) {
-                    inputs.view_sql.insert(view.clone(), v.sql.clone());
+                    if !v.casts.is_empty() {
+                        inputs.cast_views.insert(view.clone());
+                    }
+                    inputs.view_sql.insert(view.clone(), ruin_core::views::rendered_sql(v, cast_type)?);
                 }
             }
             Element::Column { table, column }
@@ -71,7 +86,7 @@ pub fn finish_inputs(at_contract: &Loaded, feature: &str) -> FinishInputs {
                 .insert((table.name.clone(), fk.display_name(&table.name)), crate::references_hcl(fk));
         }
     }
-    inputs
+    Ok(inputs)
 }
 
 /// What [`finish_feature`] changed in one file.
@@ -604,7 +619,7 @@ step "other" {
 }
 "#;
         let loaded = crate::parse_str_with(src, &[("owners".into(), "contract".into())].into()).unwrap();
-        let inputs = finish_inputs(&loaded, "owners");
+        let inputs = finish_inputs(&loaded, "owners", &|_| None).unwrap();
         assert_eq!(inputs.steps, BTreeSet::from(["fill".to_string()]));
         let (out, report) = finish_feature(src, "owners", &inputs).unwrap();
         assert_eq!(report.removed_steps, ["fill"]);

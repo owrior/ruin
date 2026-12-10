@@ -137,7 +137,7 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
     for (name, sql) in views {
         match parse_view_query(&name, &sql) {
             Ok(query) => {
-                schema.views.insert(name.clone(), View { name, sql: query, depends_on: Vec::new() });
+                schema.views.insert(name.clone(), View::new(name, query, Vec::new()));
             }
             Err(e) => refused.push(refuse(ObjectKind::View, None, &name, format!("cannot be read: {e}"))),
         }

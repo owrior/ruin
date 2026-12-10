@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Every dialect maps its native spellings (`int4`, `INTEGER`, `int`) into this space through its
 /// alias table, so the differ compares meaning rather than text.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LogicalType {
     Int {

@@ -56,7 +56,7 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         .map_err(my_err)?;
     for (name, sql) in views {
         let sql = strip_database_qualifier(&sql, &database);
-        schema.views.insert(name.clone(), View { name, sql, depends_on: Vec::new() });
+        schema.views.insert(name.clone(), View::new(name, sql, Vec::new()));
     }
 
     let triggers: Vec<(String, String)> = conn

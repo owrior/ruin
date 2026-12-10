@@ -866,6 +866,25 @@ What each stage does:
   output names.
   Needs `--allow-destructive=email_rename` (approves only this feature's drops).
 
+Views over a column a feature changes: write them in their final shape (reading the new
+column); ruin derives them at earlier stages, keeping their output names, types and order.
+Before expand they read the stand-in: the old column (`email AS email_address`) for a plain
+copy, or `CAST((<using>) AS <new type>)` for `replaces { using }` / `from { backfill = sql() }`
+(Postgres gets the cast, with the replaced column's `COLLATE` for strings; MySQL and SQLite read
+the bare expression; a plain copy reads the bare other column, never cast). They switch in place (`CREATE OR REPLACE VIEW`; SQLite drops and creates) after
+expand's backfill. Views written against the old column are derived from contract with the old
+column (plain copy) or `CAST((<reverse>) AS <old type>)`; without `reverse` that is an error
+(write the view in final shape, or add `reverse`). A derived cast column can't be written
+through the view: plans warn (Postgres and MySQL: that column; MySQL: the whole view when the
+expression has a subquery). `SELECT *` (or `t.*`, `TABLE t`) over a table whose columns a feature
+adds or removes warns, and stops the feature leaving off (moves of a feature already past off,
+and rollbacks, go on); the message lists the final-shape columns to write instead. A view reading a table or view a stage leaves out is an
+error at that stage. `feature finish` writes derived views as the environments' engine spells
+the casts; with mixed or unknown engines (set `dialect` on environments whose URL is all
+`${VAR}`) it writes them uncast and warns that Postgres will drop and create them once. `ruin validate` loads and
+checks every stage of each feature (others held at the environment's stages), including views
+reading other views' columns.
+
 Rollbacks (`ruin feature set f off`, or `expand` from migrate) follow the sync mode, not the
 stage: allowed when every pair of the feature (`replaces`/`from { backfill }` column whose source
 the same feature removes, moved column) is `sync = "bidirectional"` (the default for plain-copy `replaces` and moves), refused

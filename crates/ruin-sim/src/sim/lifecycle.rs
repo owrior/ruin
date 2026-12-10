@@ -58,6 +58,9 @@ pub(super) struct Migration {
     /// The schema files, as a user wrote them.
     src: String,
     stage: Stage,
+    /// A replace's views over the table are written in their final shape (`new AS old`), read as
+    /// the old column before expand; otherwise against the old column, switched at contract.
+    final_shape: bool,
     /// The schema each application version knows: the one deployed before the feature (`off`)
     /// and the one written for it (`contract`).
     old_app: Schema,
@@ -153,13 +156,21 @@ impl Sim<'_> {
     fn start_migration(&mut self) {
         let Some(change) = self.pick_change() else { return };
         let feature = self.fresh("f");
-        let src = self.lifecycle_src(&feature, &change);
+        let final_shape = matches!(change, Change::Replace { .. }) && self.prng.boolean();
+        let src = self.lifecycle_src(&feature, &change, final_shape);
         let at = |stage: Stage| -> Stages { [(feature.clone(), stage)].into() };
         let loaded = |sim: &Sim, stage| sim.load_at(&src, &at(stage), &change);
         let old_app = loaded(self, Stage::Off).schema;
         let new_app = loaded(self, Stage::Contract).schema;
-        self.migration =
-            Some(Migration { feature: feature.clone(), change, src, stage: Stage::Off, old_app, new_app });
+        self.migration = Some(Migration {
+            feature: feature.clone(),
+            change,
+            src,
+            stage: Stage::Off,
+            final_shape,
+            old_app,
+            new_app,
+        });
 
         // Declaring the feature, at off, changes nothing.
         let (_, p) = self.plan_stage(Stage::Off);
@@ -191,14 +202,13 @@ impl Sim<'_> {
         for _ in 0..4 {
             let change = match self.prng.index(4) {
                 0 => {
-                    // Not a primary key column, nor one a view reads (views would switch to the
-                    // new column, which the model's views don't express).
+                    // Not a primary key column. Views over the table are written against the
+                    // old column, and switched to the new one at contract (#65).
                     // Nor a unique one with a default: a new-version insert writing NULL into the
                     // new column gets the old one's default copied (indistinguishable from an
                     // old-version insert leaving it out), so two of them collide.
                     let (table, old) = self.pick_column(&model, |t, c| {
-                        !viewed.contains(&t.name)
-                            && !pk_columns(t).contains(&c.name)
+                        !pk_columns(t).contains(&c.name)
                             && !c.identity
                             && !(c.default.is_some()
                                 && (t.uniques.values().any(|u| u.columns.contains(&c.name))
@@ -298,8 +308,18 @@ impl Sim<'_> {
     }
 
     /// The model's schema as HCL, with the feature written in as a user would.
-    fn lifecycle_src(&mut self, feature: &str, change: &Change) -> String {
+    fn lifecycle_src(&mut self, feature: &str, change: &Change, final_shape: bool) -> String {
         let mut schema = self.model.schema.clone();
+        if let (true, Change::Replace { table, old, new, .. }) = (final_shape, change) {
+            // The views over the table as a user writes them for the new version.
+            let mut views = self.model.views.clone();
+            for v in views.values_mut().filter(|v| v.source == *table) {
+                switch_view_reads(v, old, new, true);
+            }
+            for (name, v) in &views {
+                schema.views.insert(name.clone(), ruin_core::View::new(name.clone(), v.sql(), Vec::new()));
+            }
+        }
         let batch = match self.prng.index(3) {
             0 => format!("\n{{indent}}batch_size = {}", self.prng.range_inclusive(1, 3)),
             _ => String::new(),
@@ -618,6 +638,16 @@ impl Sim<'_> {
             self.load_at(&m.src, &self.stages_at(target), &m.change)
         };
         self.model.schema = loaded.schema;
+        // Views over a replaced column read the new one under the old name from contract on
+        // (derived, and written so by `feature finish`), or from expand when written in their
+        // final shape; the old one before.
+        let m = self.migration.as_ref().expect("a migration");
+        if let Change::Replace { table, old, new, .. } = &m.change {
+            let to_new = target == Stage::Contract || (m.final_shape && target >= Stage::Expand);
+            for v in self.model.views.values_mut().filter(|v| v.source == *table) {
+                switch_view_reads(v, old, new, to_new);
+            }
+        }
         self.check_stage(target, &description);
         let after = match crashed {
             Some(k) => format!("{description}\nrecovered after a crash after unit {k}"),
@@ -802,7 +832,10 @@ impl Sim<'_> {
         let describe = m.change.describe();
         let check = "a finished feature plans no changes";
         let at_contract = self.load_at(&m.src, &self.stages_at(Stage::Contract), &m.change);
-        let inputs = ruin_hcl::finish_inputs(&at_contract, feature);
+        let dialect = self.db.dialect();
+        let cast_type = |ty: &LogicalType| dialect.view_cast_type(ty);
+        let inputs = ruin_hcl::finish_inputs(&at_contract, feature, &cast_type)
+            .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nfinish: {e}\n{}", m.src)));
         let (out, _) = ruin_hcl::finish_feature(&m.src, feature, &inputs)
             .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nfinish: {e}\n{}", m.src)));
         if mentions(&out, feature) {
@@ -1030,5 +1063,22 @@ fn pk_not_null(schema: &mut Schema) {
                 col.nullable = false;
             }
         }
+    }
+}
+
+/// Points a view's references to a replaced column at `new` (still showing it as `old`), or back
+/// at `old`.
+fn switch_view_reads(v: &mut ViewSpec, old: &str, new: &str, to_new: bool) {
+    let (from, to) = if to_new { (old, new) } else { (new, old) };
+    let switched: Vec<String> = v.columns.iter().filter(|c| v.reads(c) == from).cloned().collect();
+    for c in switched {
+        if c == to {
+            v.read.remove(&c);
+        } else {
+            v.read.insert(c, to.to_string());
+        }
+    }
+    if v.filter.as_deref() == Some(from) {
+        v.filter = Some(to.to_string());
     }
 }

@@ -221,6 +221,9 @@ pub fn plan(
     crate::ignore::isolate_or_err(&mut current_n, &desired.ignore)?;
     current_n.normalize();
     let mut desired_n = desired.clone();
+    // Derived view stand-ins are cast as this engine spells it (see docs/design/view-switching.md).
+    crate::views::render_casts(&mut desired_n, current, &|ty| dialect.view_cast_type(ty))
+        .map_err(Error::Schema)?;
     desired_n.normalize();
     dialect.normalize_schema(&mut current_n);
     dialect.normalize_schema(&mut desired_n);

@@ -2646,3 +2646,177 @@ fn enum_to_lookup_example_walks_every_stage() {
         .unwrap();
     assert_eq!(ids, [2, 1]);
 }
+
+/// `validate` checks every stage of a lifecycle feature, not only the environment's (#65): a view
+/// reading a column of another view that the feature takes away at contract is an error, and a
+/// view derived at another stage warns that its derived column is read-only there.
+#[test]
+fn validate_checks_views_at_every_stage() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "cents" { type = int }
+  column "price" {
+    type = decimal(10,2)
+    replaces {
+      column  = column.cents
+      feature = f
+      using   = sql("cents / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "prices" {
+  sql = "SELECT id, price FROM items"
+}
+view "a" {
+  sql   = "SELECT id, cents FROM items"
+  until = f
+}
+view "a" {
+  sql = "SELECT id, price FROM items"
+  from { feature = f.contract }
+}
+view "b" {
+  sql = "SELECT id, cents FROM a"
+  until = f
+}
+"#;
+    let dir = project("validate-stages", &sqlite_toml("expand"), schema);
+    let out = ok(&dir, &["validate"]);
+    assert!(
+        out.contains(
+            "Warning: view prices: price is read-only through the view on postgres and mysql until f reaches expand"
+        ),
+        "{out}"
+    );
+    let broken = schema.replace(
+        "  sql = \"SELECT id, cents FROM a\"\n  until = f\n",
+        "  sql = \"SELECT id, cents FROM a\"\n",
+    );
+    let dir = project("validate-stages-broken", &sqlite_toml("expand"), &broken);
+    let out = ruin(&dir, &["validate"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        err.contains("feature f at contract") && err.contains("view b: reads a.cents, which does not exist"),
+        "{err}"
+    );
+}
+
+/// `feature finish` writes an old-form view's derived SQL as the environments' engine has it
+/// (#65 review): the finished files plan no changes.
+#[test]
+fn finish_writes_derived_views_as_the_engine_has_them() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+      reverse = sql("pct / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "old_v" {
+  sql = "SELECT id, ratio FROM items"
+}
+"#;
+    let dir = project("finish-derived", &sqlite_toml("off"), schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    for _ in 0..3 {
+        ok(&dir, &["feature", "advance", "f", "--auto-approve", "--allow-destructive=f"]);
+    }
+    ok(&dir, &["feature", "finish", "f", "--yes"]);
+    let finished = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    assert!(
+        finished.contains("(items.pct / 100.0) AS ratio") && !finished.contains("ruin_cast"),
+        "{finished}"
+    );
+    let out = ok(&dir, &["plan"]);
+    assert!(out.contains("No changes"), "{out}\n{finished}");
+}
+
+/// A `*` view over a table a feature changes warns at every command, and stops the feature
+/// leaving off as the database records it; a feature already past off goes on, and back (#65).
+#[test]
+fn star_views_stop_features_leaving_off() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "email_address" {
+    type = text
+    replaces {
+      column  = column.email
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let star = format!("{schema}view \"v\" {{\n  sql = \"SELECT * FROM users\"\n}}\n");
+    let dir = project("star-gate", &sqlite_toml("off"), &star);
+    let out = ok(&dir, &["apply", "--auto-approve"]);
+    assert!(out.contains("Warning: view v: selects * from users"), "{out}");
+    let out = ok(&dir, &["validate"]);
+    assert!(out.contains("Warning: view v: selects * from users"), "{out}");
+    let refused = ruin(&dir, &["-F", "f=expand", "plan"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("view v: selects * from users"));
+
+    // Begun without the view: it only warns, forward and back.
+    let dir = project("star-begun", &sqlite_toml("off"), schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    std::fs::write(dir.join("schema/s.hcl"), &star).unwrap();
+    ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
+    ok(&dir, &["feature", "set", "f", "off", "--auto-approve", "--allow-destructive=f"]);
+}
+
+/// Environments on different engines: `feature finish` writes derived views uncast (which every
+/// engine accepts) and says where the next apply replaces them; `--url` naming another engine
+/// than the environments is refused (#65 review).
+#[test]
+fn finish_with_mixed_engines_writes_uncast_views() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+      reverse = sql("pct / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "old_v" {
+  sql = "SELECT id, ratio FROM items"
+}
+"#;
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n[env.dev.features]\nf = \"contract\"\n\
+                [env.prod]\nurl = \"postgres://u:p@127.0.0.1:1/x\"\nschema = \"schema\"\n[env.prod.features]\nf = \"contract\"\n";
+    let dir = project("finish-mixed", toml, schema);
+    let refused = ruin(&dir, &["--url", "postgres://u:p@127.0.0.1:1/x", "feature", "finish", "f", "--yes"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("but environment dev is sqlite"));
+    let out = ok(&dir, &["feature", "finish", "f", "--yes"]);
+    assert!(
+        out.contains("view old_v written without casts, since the environments use different engines (postgres, sqlite)"),
+        "{out}"
+    );
+    let finished = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    assert!(finished.contains("SELECT id, (items.pct / 100.0) AS ratio FROM items"), "{finished}");
+}

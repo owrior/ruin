@@ -72,14 +72,31 @@ pub fn diff(current: &Schema, desired: &Schema, dialect: &dyn Dialect) -> Logica
     for view in desired.views.values() {
         match current.views.get(&view.name) {
             None => ops.push(LogicalOp::CreateView { view: view.clone() }),
-            Some(old) if dialect.normalize_view(&old.sql) != dialect.normalize_view(&view.sql) => {
+            Some(old)
+                if dialect.normalize_view(&old.sql) != dialect.normalize_view(&view.sql)
+                    && !crate::views::same_ignoring_trivial_aliases(&old.sql, &view.sql) =>
+            {
                 // In place where the engine takes the change (see docs/design/view-switching.md),
                 // keeping the view's grants and the views reading it; otherwise dropped and
                 // created, and `RecreateDependentViews` restores what reads it.
                 let in_place = dialect.replaces_any_view()
-                    || crate::views::keeps_output_columns(&old.sql, current, &view.sql, desired, |a, b| {
-                        dialect.types_equivalent(&a.ty, &b.ty)
-                    });
+                    || crate::views::keeps_output_columns(
+                        &old.sql,
+                        current,
+                        &view.sql,
+                        desired,
+                        |a, b| dialect.types_equivalent(a, b),
+                        |ty| match dialect.parse_native_type(ty) {
+                            // A cast to an enum type names the type.
+                            LogicalType::Native(name)
+                                if desired.enums.contains_key(name.trim_matches('"'))
+                                    || current.enums.contains_key(name.trim_matches('"')) =>
+                            {
+                                LogicalType::Enum { name: name.trim_matches('"').to_string() }
+                            }
+                            other => other,
+                        },
+                    );
                 if in_place {
                     ops.push(LogicalOp::ReplaceView { from: old.clone(), to: view.clone() });
                 } else {

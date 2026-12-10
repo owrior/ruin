@@ -1505,3 +1505,151 @@ view "v_dep" {{
     }
     assert_eq!(db.query_scalar("SELECT st::text FROM v_dep").unwrap().as_deref(), Some("a"));
 }
+
+/// A view derived from a `using` expression over a column with a non-default collation (`"C"`)
+/// gets an explicit `COLLATE` matching the column it stands in for (#65): a cast keeps its
+/// input's collation, and `CREATE OR REPLACE VIEW` refuses to change a view column's collation,
+/// so without it the switch at expand would fail.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn derived_views_keep_the_collation_of_what_they_stand_in_for() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::apply_stage;
+    let tables = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "name" { type = text }
+  column "handle" {
+    type = text
+    replaces {
+      column  = column.name
+      feature = f
+      using   = sql("lower(name)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let with_view = format!("{tables}view \"v\" {{\n  sql = \"SELECT id, handle FROM users\"\n}}\n");
+    let mut db = fresh_db();
+    apply_stage(&mut *db, tables, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "ALTER TABLE users ALTER COLUMN name TYPE text COLLATE \"C\"; INSERT INTO users VALUES (1, 'Ann')",
+    )
+    .unwrap();
+    let (plan, _) = apply_stage(&mut *db, &with_view, "f", Stage::Off).unwrap();
+    let sql = plan.physical.to_sql();
+    assert!(sql.contains("CAST((lower(users.name)) AS TEXT) COLLATE \"default\" AS handle"), "{sql}");
+    assert_eq!(db.query_scalar("SELECT handle FROM v").unwrap().as_deref(), Some("ann"));
+
+    let (plan, _) = apply_stage(&mut *db, &with_view, "f", Stage::Expand).unwrap();
+    assert!(
+        plan.logical.ops().any(|op| matches!(op, LogicalOp::ReplaceView { to, .. } if to.name == "v")),
+        "{}",
+        plan.logical.explain()
+    );
+    assert_eq!(db.query_scalar("SELECT handle FROM v").unwrap().as_deref(), Some("ann"));
+}
+
+/// Derived views over lookups and enums switch in place on Postgres (#65 review): a lookup
+/// reading a `COLLATE "C"` column is cast with the collation of the column it stands in for; a
+/// lookup's alias that the view also uses (`s`) doesn't capture the view's references; a cast to
+/// an enum type keeps the view (and the view over it) in place, forward and on rollback; and
+/// `feature finish` writes SQL that plans no changes.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn derived_lookups_and_enums_switch_in_place() {
+    use ruin_core::LogicalOp;
+    use ruin_core::lifecycle::Stage;
+    use ruin_testkit::apply_stage;
+    let schema = r#"
+feature "f" { lifecycle = true }
+enum "kind" { values = ["a", "b"] }
+table "statuses" {
+  column "id" { type = int }
+  column "code" { type = text }
+  primary_key { columns = [column.id] }
+  unique "statuses_code_key" { columns = [column.code] }
+}
+table "items" {
+  column "id" { type = int }
+  column "status" { type = text }
+  column "status_id" {
+    type = int
+    replaces {
+      column  = column.status
+      feature = f
+      using   = sql("(SELECT s.id FROM statuses s WHERE s.code = status)")
+      reverse = sql("(SELECT s.code FROM statuses s WHERE s.id = status_id)")
+    }
+  }
+  column "code" { type = text }
+  column "kind" {
+    type = enum.kind
+    replaces {
+      column  = column.code
+      feature = f
+      using   = sql("CAST(code AS kind)")
+      reverse = sql("CAST(kind AS text)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "final_v" {
+  sql = "SELECT s.id, s.status_id, s.kind FROM items s"
+}
+view "dep" {
+  sql = "SELECT id, kind FROM final_v"
+}
+view "old_v" {
+  sql = "SELECT id, status, code FROM items"
+}
+"#;
+    let tables_only = schema.split("view \"final_v\"").next().unwrap();
+    let ops = |plan: &ruin_core::Plan, view: &str| -> Vec<String> {
+        plan.logical
+            .ops()
+            .filter_map(|op| match op {
+                LogicalOp::ReplaceView { to, .. } if to.name == view => Some("replace".to_string()),
+                LogicalOp::DropView { view: v } if v.name == view => Some("drop".to_string()),
+                LogicalOp::CreateView { view: v } if v.name == view => Some("create".to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut db = fresh_db();
+    apply_stage(&mut *db, tables_only, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "ALTER TABLE statuses ALTER COLUMN code TYPE text COLLATE \"C\"; \
+         INSERT INTO statuses VALUES (1, 'open'); INSERT INTO items VALUES (1, 'open', 'a')",
+    )
+    .unwrap();
+    apply_stage(&mut *db, schema, "f", Stage::Off).unwrap();
+    let read = |db: &mut Box<dyn ruin_core::Database>| {
+        db.query_rows(
+            "SELECT f.status_id::text, f.kind::text, d.kind::text, o.status, o.code FROM final_v f \
+                       JOIN dep d ON d.id = f.id JOIN old_v o ON o.id = f.id",
+        )
+        .unwrap()
+    };
+    let want = vec![["1", "a", "a", "open", "a"].map(|v| Some(v.to_string())).to_vec()];
+    assert_eq!(read(&mut db), want);
+
+    let (plan, _) = apply_stage(&mut *db, schema, "f", Stage::Expand).unwrap();
+    assert_eq!(ops(&plan, "final_v"), ["replace"], "{}", plan.logical.explain());
+    assert!(ops(&plan, "dep").is_empty(), "{}", plan.logical.explain());
+    assert_eq!(read(&mut db), want);
+    let (plan, _) = apply_stage(&mut *db, schema, "f", Stage::Off).unwrap();
+    assert_eq!(ops(&plan, "final_v"), ["replace"], "{}", plan.logical.explain());
+    assert!(ops(&plan, "dep").is_empty(), "{}", plan.logical.explain());
+    assert_eq!(read(&mut db), want);
+
+    apply_stage(&mut *db, schema, "f", Stage::Expand).unwrap();
+    apply_stage(&mut *db, schema, "f", Stage::Migrate).unwrap();
+    let (plan, _) = apply_stage(&mut *db, schema, "f", Stage::Contract).unwrap();
+    assert_eq!(ops(&plan, "old_v"), ["replace"], "{}", plan.logical.explain());
+    assert_eq!(read(&mut db), want);
+    ruin_testkit::finish_plans_nothing(&mut *db, schema, "f");
+}
