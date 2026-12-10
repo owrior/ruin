@@ -236,7 +236,7 @@ pub fn plan(
     // Enum values renamed in place, likewise (see `enum_renames`).
     let value_renames = crate::enum_renames::rename_in_place(&mut current_n, &desired_n, dialect)?;
     // Sync triggers are matched by table, column and hash, not by the table their name shows.
-    crate::lifecycle::adopt_sync_names(&mut current_n, &desired_n);
+    crate::lifecycle::adopt_sync_names(&mut current_n, &mut desired_n);
     for ExistingColumn { feature, table, column, new_table, new_column } in &options.existing_columns {
         // Past contract the old column was dropped, so a forced move back (`--allow-backward`,
         // which `lifecycle::transitions` has already checked) recreates it empty. Only where the

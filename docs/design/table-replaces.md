@@ -278,7 +278,11 @@ This is a prerequisite of slice 1, and landed in #64 (`lifecycle::adopt_sync_nam
 the name a new sync trigger gets, but replaces none: a trigger made under the old naming, whose
 hash covered the table, is recognised by that name (computed for the table and for each name in
 its `renamed_from`) and kept until its definition next changes, so upgrading leaves no window
-where writes go unsynced.
+where writes go unsynced. Adoption matches on the table and the 8-hex hash alone (the hash
+covers the column). With the table out of the hash, a stem cut at 40 bytes could name the same
+sync on two tables alike, so a stem that would be cut is `<table>_<column>` cut to 31 bytes plus a
+hash of the table and column; that form also names a sync whose plain name a trigger on another
+table already holds (made there before that table was renamed).
 
 Cross-table move triggers name the other table in their body. Moves are refused alongside a
 rename anyway (see [Table splits and merges](#table-splits-and-merges)).

@@ -314,7 +314,9 @@ pub fn label_dropped_sync(op: &LogicalOp, desired: &Schema) -> Option<String> {
     table.columns.values().find_map(|col| {
         let LogicalType::Enum { name } = &col.ty else { return None };
         let feature = desired.enums.get(name)?.renamed_values.iter().find_map(|r| r.feature.clone())?;
-        crate::lifecycle::sync_name_for_column(&sync.name, &col.name).then_some(feature)
+        let names = std::iter::once(table.name.as_str()).chain(table.renamed_from.iter().map(String::as_str));
+        (sync.column == col.name || crate::lifecycle::sync_name_for_column(&sync.name, names, &col.name))
+            .then_some(feature)
     })
 }
 

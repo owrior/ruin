@@ -1202,6 +1202,102 @@ pub fn legacy_sync_names_are_kept(db: &mut dyn Database) {
     assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 1").as_deref(), Some("a2"));
 }
 
+/// A table of [`RECIPE_RENAME`]'s shape named `name` (renamed from `from`), without the view.
+fn recipe_table(name: &str, from: Option<&str>) -> String {
+    let renamed = from.map(|f| format!("  renamed_from = \"{f}\"\n")).unwrap_or_default();
+    format!(
+        "table \"{name}\" {{\n{renamed}  column \"id\" {{ type = int }}\n  column \"email_address\" {{\n    type = text\n    null = false\n    replaces {{\n      column  = column.email\n      feature = email_rename\n    }}\n  }}\n\n  primary_key {{ columns = [column.id] }}\n}}\n"
+    )
+}
+
+/// `feature "email_rename"` and these tables.
+fn recipe_tables(tables: &[(&str, Option<&str>)]) -> String {
+    let mut src = "feature \"email_rename\" { lifecycle = true }\n\n".to_string();
+    for (name, from) in tables {
+        src.push_str(&recipe_table(name, *from));
+    }
+    src
+}
+
+/// Writes to `table`'s old column reach the new one, and back.
+fn assert_syncs(db: &mut dyn Database, table: &str, id: i64) {
+    db.execute_script(&format!("INSERT INTO {table} (id, email) VALUES ({id}, 'x{id}')")).unwrap();
+    db.execute_script(&format!("INSERT INTO {table} (id, email_address) VALUES ({}, 'y{id}')", id + 1))
+        .unwrap();
+    let get = |db: &mut dyn Database, col: &str, id: i64| {
+        db.query_scalar(&format!("SELECT {col} FROM {table} WHERE id = {id}")).unwrap()
+    };
+    assert_eq!(get(db, "email_address", id).as_deref(), Some(format!("x{id}").as_str()), "{table}");
+    assert_eq!(get(db, "email", id + 1).as_deref(), Some(format!("y{id}").as_str()), "{table}");
+}
+
+/// The same sync on two tables whose names share more than the stem keeps: each gets its own
+/// trigger. With the table out of the hash, a cut stem alone named both the same, and one
+/// replaced the other in the desired schema, leaving its table's writes unsynced.
+pub fn long_table_names_keep_their_syncs_apart(db: &mut dyn Database) {
+    let eu = "customer_subscription_billing_events_archive_eu";
+    let us = "customer_subscription_billing_events_archive_us";
+    let src = recipe_tables(&[(eu, None), (us, None)]);
+    apply_stage(db, &src, "email_rename", Stage::Off).unwrap();
+    let (expand, _) = apply_stage(db, &src, "email_rename", Stage::Expand).unwrap();
+    assert_eq!(sync_ops(&expand).len(), 2, "{}", expand.logical.explain());
+    assert_eq!(current_state(db).unwrap().syncs.len(), 2);
+    assert_syncs(db, eu, 1);
+    assert_syncs(db, us, 1);
+}
+
+/// A table whose name leaves none of the column in the trigger's stem, renamed mid-sync, keeps
+/// its trigger (matched by table and hash alone).
+pub fn long_table_rename_keeps_sync_triggers(db: &mut dyn Database) {
+    let old = "customer_subscription_billing_events_archive_eu";
+    let new = "customer_subscription_billing_events_archive_emea";
+    apply_stage(db, &recipe_tables(&[(old, None)]), "email_rename", Stage::Off).unwrap();
+    apply_stage(db, &recipe_tables(&[(old, None)]), "email_rename", Stage::Expand).unwrap();
+    assert_syncs(db, old, 1);
+    let before: Vec<String> = current_state(db).unwrap().syncs.values().map(|s| s.name.clone()).collect();
+
+    let renamed = recipe_tables(&[(new, Some(old))]);
+    let (plan, _) = apply_stage(db, &renamed, "email_rename", Stage::Expand).unwrap();
+    assert_eq!(sync_ops(&plan), Vec::<String>::new(), "{}", plan.logical.explain());
+    assert_eq!(current_state(db).unwrap().syncs.values().map(|s| s.name.clone()).collect::<Vec<_>>(), before);
+    assert_syncs(db, new, 3);
+    let (contract, _) = {
+        apply_stage(db, &renamed, "email_rename", Stage::Migrate).unwrap();
+        apply_stage(db, &renamed, "email_rename", Stage::Contract).unwrap()
+    };
+    assert_eq!(sync_ops(&contract), before.iter().map(|n| format!("drop {n}")).collect::<Vec<_>>());
+}
+
+/// `users` renamed to `accounts` mid-sync keeps its trigger, named after `users`. A new `users`
+/// with the same sync then gets a trigger of its own, named apart, rather than taking that one
+/// for its own (which left its writes unsynced).
+pub fn renamed_table_name_reused_mid_sync(db: &mut dyn Database) {
+    apply_stage(db, &recipe_tables(&[("users", None)]), "email_rename", Stage::Off).unwrap();
+    apply_stage(db, &recipe_tables(&[("users", None)]), "email_rename", Stage::Expand).unwrap();
+    let held: Vec<String> = current_state(db).unwrap().syncs.into_keys().collect();
+    apply_stage(db, &recipe_tables(&[("accounts", Some("users"))]), "email_rename", Stage::Expand).unwrap();
+
+    // The rename done, `renamed_from` goes (it would refuse a `users` table alongside).
+    let both = recipe_tables(&[("accounts", None), ("users", None)]);
+    let (plan, _) = apply_stage(db, &both, "email_rename", Stage::Expand).unwrap();
+    let ops = sync_ops(&plan);
+    assert!(
+        ops.len() == 1 && ops[0].starts_with("create ") && !held.contains(&ops[0][7..].to_string()),
+        "{ops:?}"
+    );
+    let syncs = current_state(db).unwrap().syncs;
+    assert_eq!(syncs.len(), 2, "{syncs:?}");
+    assert!(syncs.values().any(|s| s.table == "accounts" && held.contains(&s.name)), "{syncs:?}");
+    assert_syncs(db, "accounts", 1);
+    assert_syncs(db, "users", 1);
+
+    let (migrate, _) = apply_stage(db, &both, "email_rename", Stage::Migrate).unwrap();
+    assert_eq!(sync_ops(&migrate), Vec::<String>::new(), "{}", migrate.logical.explain());
+    let (contract, _) = apply_stage(db, &both, "email_rename", Stage::Contract).unwrap();
+    assert_eq!(sync_ops(&contract).len(), 2, "{}", contract.logical.explain());
+    assert!(current_state(db).unwrap().syncs.is_empty());
+}
+
 /// The `tighten` shorthand: fill NULLs, then add NOT NULL at contract.
 pub const RECIPE_TIGHTEN: &str = r#"
 feature "status_required" { lifecycle = true }
@@ -4819,6 +4915,27 @@ macro_rules! fixture_tests {
         fn table_rename_keeps_sync_triggers() {
             let mut db = $db;
             $crate::table_rename_keeps_sync_triggers(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn long_table_names_keep_their_syncs_apart() {
+            let mut db = $db;
+            $crate::long_table_names_keep_their_syncs_apart(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn long_table_rename_keeps_sync_triggers() {
+            let mut db = $db;
+            $crate::long_table_rename_keeps_sync_triggers(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn renamed_table_name_reused_mid_sync() {
+            let mut db = $db;
+            $crate::renamed_table_name_reused_mid_sync(&mut *db);
         }
 
         #[test]

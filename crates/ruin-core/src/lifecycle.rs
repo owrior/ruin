@@ -220,16 +220,35 @@ pub fn rewrite_sync_name(table: &str, column: &str, values: &[(String, String)])
     format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
 }
 
-/// `<table>_<column>`, cut to at most 40 bytes on a character boundary, so sync trigger names
-/// stay within identifier limits (63 bytes on Postgres, 64 on MySQL) even for non-ASCII names.
-pub fn sync_stem(table: &str, column: &str) -> String {
-    let mut stem = format!("{table}_{column}");
-    let mut end = stem.len().min(40);
-    while !stem.is_char_boundary(end) {
+/// `s` cut to at most `max` bytes on a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
         end -= 1;
     }
-    stem.truncate(end);
-    stem
+    &s[..end]
+}
+
+/// `<table>_<column>`, within 40 bytes so sync trigger names stay within identifier limits (63
+/// bytes on Postgres, 64 on MySQL) even for non-ASCII names. Longer, it is
+/// [`qualified_sync_stem`]: the table is no longer in the hash, so a cut stem alone would give
+/// the same name to the same sync on two tables sharing a long prefix.
+pub fn sync_stem(table: &str, column: &str) -> String {
+    let stem = format!("{table}_{column}");
+    if stem.len() <= 40 { stem } else { qualified_sync_stem(table, column) }
+}
+
+/// `<table>_<column>` cut to 31 bytes, then a hash of the table and column: 40 bytes at most,
+/// distinct for every table, and naming the column even where the cut leaves none of it. Also names a sync whose plain name a trigger on another table already has
+/// (one made before that table was renamed, see [`adopt_sync_names`]).
+fn qualified_sync_stem(table: &str, column: &str) -> String {
+    let stem = format!("{table}_{column}");
+    format!("{}_{}", cut(&stem, 31), short_hash(&serde_json::json!([table, column])))
+}
+
+/// The stem names had before #64: `<table>_<column>` cut to 40 bytes.
+fn legacy_sync_stem(table: &str, column: &str) -> String {
+    cut(&format!("{table}_{column}"), 40).to_string()
 }
 
 /// Name for a cross-table sync trigger on `table` (a table split or merge, see
@@ -252,8 +271,10 @@ pub fn legacy_sync_name(sync: &crate::schema::SyncTrigger, table: &str) -> Optio
         let reverse = sync.reverse.as_ref().map(|r| (r.column.clone(), r.value.clone()));
         copy_definition(&sync.column, sync.source.as_ref()?, reverse.as_ref(), sync.default.as_deref())
     };
+    // serde_json sorts object keys (its `preserve_order` feature is off), so where `table` is
+    // added makes no difference to the text hashed; `legacy_names_hash_as_before` pins it.
     let hash = short_hash(&with_table(definition, table));
-    Some(format!("_ruin_sync_{}_{hash}", sync_stem(table, &sync.column)))
+    Some(format!("_ruin_sync_{}_{hash}", legacy_sync_stem(table, &sync.column)))
 }
 
 /// A sync trigger's name split into its stem and hash.
@@ -263,34 +284,69 @@ fn split_sync_name(name: &str) -> Option<(&str, &str)> {
     (hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some((stem, hash))
 }
 
-/// `name` is a sync trigger's for `column`, named after whichever table it was made on (a
-/// trigger keeps its name when its table is renamed).
-pub fn sync_name_for_column(name: &str, column: &str) -> bool {
+/// `name` is a sync trigger's for `column`, made while its table was named one of `tables`:
+/// its stem is one ruin gives (or gave before #64) that table and column.
+pub fn sync_name_for_column<'a>(name: &str, tables: impl IntoIterator<Item = &'a str>, column: &str) -> bool {
     let Some((stem, _)) = split_sync_name(name) else { return false };
-    stem.match_indices('_').any(|(i, _)| sync_stem(&stem[..i], column) == stem)
+    tables.into_iter().any(|t| {
+        stem == sync_stem(t, column)
+            || stem == qualified_sync_stem(t, column)
+            || stem == legacy_sync_stem(t, column)
+    })
 }
 
-/// Files each sync trigger of `current` that one of `desired` describes under that one's name,
-/// keeping the name it has in the database (`SyncTrigger::name`, which drops use). A trigger
-/// matches when it is on the same table (after renames) and either its column and hash agree,
-/// whatever table its name shows (it was made before a rename), or it has the name the same
-/// definition got before #64. The differ then keeps it rather than replacing it.
-pub fn adopt_sync_names(current: &mut crate::schema::Schema, desired: &crate::schema::Schema) {
+/// Lines up the sync triggers of `current` with those of `desired`, so the differ keeps every
+/// trigger that already does what a desired one would (#64):
+///
+/// - A trigger is filed under the desired sync it matches, keeping the name it has in the
+///   database (`SyncTrigger::name`, which drops use). It matches when it is on the same table
+///   (after renames) and either has the same hash, whatever its stem shows (it was made before
+///   its table was renamed, or under the other stem form), or has the name the same definition
+///   got before #64, when the hash covered the table.
+/// - A desired sync whose name a trigger on another table has (made there before that table was
+///   renamed) takes its [`qualified_sync_stem`] instead, which no other table's trigger has.
+/// - A trigger read back knows only its name and table: its column is filled in where its name
+///   shows one of the table's columns, under the table's name or one it was renamed from, for
+///   plan labels.
+pub fn adopt_sync_names(current: &mut crate::schema::Schema, desired: &mut crate::schema::Schema) {
+    let names_of = |desired: &crate::schema::Schema, table: &str| -> Vec<String> {
+        let mut names = vec![table.to_string()];
+        if let Some(t) = desired.tables.get(table) {
+            names.extend(t.renamed_from.iter().cloned());
+        }
+        names
+    };
+
+    // Names a trigger on another table holds: the desired sync is named apart, and the trigger
+    // filed under a key no desired sync has, to be matched (or dropped) like any other.
+    let held: Vec<String> = current
+        .syncs
+        .iter()
+        .filter(|(key, have)| desired.syncs.get(*key).is_some_and(|want| want.table != have.table))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in held {
+        let (Some(have), Some(mut want)) = (current.syncs.remove(&key), desired.syncs.remove(&key)) else {
+            continue;
+        };
+        if let Some((_, hash)) = split_sync_name(&want.name) {
+            want.name = format!("_ruin_sync_{}_{hash}", qualified_sync_stem(&want.table, &want.column));
+        }
+        current.syncs.insert(format!("{key} on {}", have.table), have);
+        desired.syncs.insert(want.name.clone(), want);
+    }
+
     for want in desired.syncs.values() {
         if current.syncs.contains_key(&want.name) {
             continue;
         }
         let Some((_, hash)) = split_sync_name(&want.name) else { continue };
-        let mut tables = vec![want.table.as_str()];
-        if let Some(t) = desired.tables.get(&want.table) {
-            tables.extend(t.renamed_from.iter().map(String::as_str));
-        }
-        let legacy: Vec<String> = tables.iter().filter_map(|t| legacy_sync_name(want, t)).collect();
+        let legacy: Vec<String> =
+            names_of(desired, &want.table).iter().filter_map(|t| legacy_sync_name(want, t)).collect();
         let found = current.syncs.iter().find_map(|(key, have)| {
             let ours = !desired.syncs.contains_key(key)
                 && have.table == want.table
                 && (split_sync_name(&have.name).is_some_and(|(_, h)| h == hash)
-                    && sync_name_for_column(&have.name, &want.column)
                     || legacy.contains(&have.name));
             ours.then(|| key.clone())
         });
@@ -298,6 +354,25 @@ pub fn adopt_sync_names(current: &mut crate::schema::Schema, desired: &crate::sc
             && let Some(have) = current.syncs.remove(&key)
         {
             current.syncs.insert(want.name.clone(), have);
+        }
+    }
+
+    for (key, have) in current.syncs.iter_mut() {
+        if !have.column.is_empty() {
+            continue;
+        }
+        if let Some(want) = desired.syncs.get(key) {
+            have.column = want.column.clone();
+            continue;
+        }
+        let names = names_of(desired, &have.table);
+        let Some(table) = current.tables.get(&have.table) else { continue };
+        if let Some(column) = table
+            .columns
+            .keys()
+            .find(|c| sync_name_for_column(&have.name, names.iter().map(String::as_str), c))
+        {
+            have.column = column.clone();
         }
     }
 }
@@ -868,12 +943,12 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
     (!features.is_empty()).then(|| features.into_iter().collect::<Vec<_>>().join(", "))
 }
 
-/// A sync trigger read back from the database knows only its name and table; its name is
-/// `_ruin_sync_<table>_<column>_<hash>`, `<table>` being the name it was made under.
+/// A sync trigger read back from the database knows only its name and table, unless planning
+/// worked out its column (see [`adopt_sync_names`]); otherwise its name may show it.
 fn introspected_sync_for(op: &LogicalOp, table: &str, column: &str) -> bool {
     match op {
         LogicalOp::DropSync { sync } if sync.column.is_empty() => {
-            sync.table == table && sync_name_for_column(&sync.name, column)
+            sync.table == table && sync_name_for_column(&sync.name, [table], column)
         }
         _ => false,
     }
@@ -1172,6 +1247,8 @@ mod tests {
         assert!(taken.starts_with("t_slug_key_") && taken.len() == "t_slug_key_".len() + 8, "{taken}");
     }
 
+    use crate::schema::{Schema, SyncTrigger, Table};
+
     /// The names sync triggers got before #64, which hashed the table too.
     fn old_sync_name(definition: serde_json::Value, table: &str, column: &str) -> String {
         use sha2::{Digest, Sha256};
@@ -1184,8 +1261,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_names_leave_the_table_out_and_old_names_are_known() {
-        use crate::schema::{SyncReverse, SyncTrigger, ValueRewrite};
+    fn legacy_names_hash_as_before() {
+        use crate::schema::{SyncReverse, ValueRewrite};
         let source = BackfillSource::Column("email".into());
         let reverse = ("email".to_string(), BackfillSource::Column("email_address".into()));
         let name = sync_name("users", "email_address", &source, Some(&reverse), Some("'x'"));
@@ -1223,64 +1300,142 @@ mod tests {
     }
 
     #[test]
-    fn sync_names_match_their_column_whatever_table_they_show() {
+    fn sync_names_match_their_column_under_any_table_name() {
         let name = sync_name("users", "email", &BackfillSource::Column("mail".into()), None, None);
-        assert!(sync_name_for_column(&name, "email"));
-        assert!(!sync_name_for_column(&name, "mail"));
-        assert!(!sync_name_for_column(&name, "users_email"));
-        // Cut to 40 bytes: the column is only partly there.
-        let long =
-            sync_name(&"t".repeat(30), "a_long_column_name", &BackfillSource::Column("x".into()), None, None);
-        assert!(sync_name_for_column(&long, "a_long_column_name"));
-        assert!(!sync_name_for_column(&long, "other"));
-        assert!(!sync_name_for_column("_ruin_sync_users_email_nothex!", "email"));
+        assert!(sync_name_for_column(&name, ["users"], "email"));
+        assert!(sync_name_for_column(&name, ["accounts", "users"], "email"));
+        assert!(!sync_name_for_column(&name, ["accounts"], "email"));
+        assert!(!sync_name_for_column(&name, ["users"], "mail"));
+        assert!(!sync_name_for_column(&name, ["users_email"], "email"));
+        // `name_email` is not `email`'s, as a guess at where the column starts would have it.
+        let other = sync_name("users", "name_email", &BackfillSource::Column("x".into()), None, None);
+        assert!(!sync_name_for_column(&other, ["users"], "email"));
+        // A cut stem shows only part of the column, and a hash of the table.
+        let table = "t".repeat(45);
+        let long = sync_name(&table, "a_long_column_name", &BackfillSource::Column("x".into()), None, None);
+        assert!(long.len() <= 63, "{long}");
+        assert!(sync_name_for_column(&long, [table.as_str()], "a_long_column_name"));
+        assert!(!sync_name_for_column(&long, [table.as_str()], "other"));
+        assert!(!sync_name_for_column("_ruin_sync_users_email_nothex!", ["users"], "email"));
+    }
+
+    /// Two tables sharing a long prefix, with the same sync: the names differ (the table is not
+    /// in the hash, so a cut stem alone would make them the same, and one would replace the other).
+    #[test]
+    fn cut_stems_keep_tables_apart() {
+        let source = BackfillSource::Column("email".into());
+        let eu = sync_name(
+            "customer_subscription_billing_events_archive_eu",
+            "email_address",
+            &source,
+            None,
+            None,
+        );
+        let us = sync_name(
+            "customer_subscription_billing_events_archive_us",
+            "email_address",
+            &source,
+            None,
+            None,
+        );
+        assert_ne!(eu, us);
+        assert!(eu.len() <= 63 && us.len() <= 63, "{eu} {us}");
+    }
+
+    fn desired_with(table: &str, renamed_from: &[&str], column: &str) -> (Schema, SyncTrigger) {
+        let source = BackfillSource::Column("email".into());
+        let sync = SyncTrigger {
+            column: column.into(),
+            source: Some(source.clone()),
+            ..SyncTrigger::named(sync_name(table, column, &source, None, None), table)
+        };
+        let mut desired = Schema::default();
+        let mut t = Table::new(table);
+        t.renamed_from = renamed_from.iter().map(|s| s.to_string()).collect();
+        desired.tables.insert(table.into(), t);
+        desired.syncs.insert(sync.name.clone(), sync.clone());
+        (desired, sync)
+    }
+
+    fn introspected(name: &str, table: &str) -> Schema {
+        let mut current = Schema::default();
+        current.syncs.insert(name.into(), SyncTrigger::named(name, table));
+        current
     }
 
     #[test]
     fn renamed_tables_keep_their_sync_triggers() {
-        use crate::schema::{Schema, SyncTrigger, Table};
-        let source = BackfillSource::Column("email".into());
-        let want = |table: &str| SyncTrigger {
-            column: "email_address".into(),
-            source: Some(source.clone()),
-            ..SyncTrigger::named(sync_name(table, "email_address", &source, None, None), table)
-        };
-        let mut desired = Schema::default();
-        let mut accounts = Table::new("accounts");
-        accounts.renamed_from = vec!["users".into()];
-        desired.tables.insert("accounts".into(), accounts);
-        let sync = want("accounts");
-        desired.syncs.insert(sync.name.clone(), sync.clone());
-
-        // Made before the rename (and the rename applied to `current`): kept under its name.
-        let old = want("users").name;
-        let mut current = Schema::default();
-        current.syncs.insert(old.clone(), SyncTrigger::named(old.clone(), "accounts"));
-        adopt_sync_names(&mut current, &desired);
-        assert_eq!(current.syncs.get(&sync.name).map(|s| s.name.as_str()), Some(old.as_str()));
-
-        // Made by an older ruin, before or after the rename.
-        for table in ["users", "accounts"] {
-            let legacy = legacy_sync_name(&want(table), table).unwrap();
-            let mut current = Schema::default();
-            current.syncs.insert(legacy.clone(), SyncTrigger::named(legacy.clone(), "accounts"));
-            adopt_sync_names(&mut current, &desired);
-            assert_eq!(
-                current.syncs.get(&sync.name).map(|s| s.name.as_str()),
-                Some(legacy.as_str()),
-                "{table}"
-            );
-        }
-
-        // On another table, or for another definition: not ours.
-        for (name, table) in
-            [(old.clone(), "other"), (want("accounts").name.replace("email_address", "email"), "accounts")]
+        for (old_table, new_table) in
+            [("users", "accounts"), (&*"u".repeat(45), &*"a".repeat(45)), ("users", &*"a".repeat(45))]
         {
-            let mut current = Schema::default();
-            current.syncs.insert(name.clone(), SyncTrigger::named(name.clone(), table));
-            adopt_sync_names(&mut current, &desired);
-            assert!(current.syncs.contains_key(&name), "{name} on {table}");
+            let (mut desired, sync) = desired_with(new_table, &[old_table], "email_address");
+            let source = sync.source.clone().unwrap();
+            let make = |t: &str| SyncTrigger {
+                column: "email_address".into(),
+                source: Some(source.clone()),
+                ..SyncTrigger::named(sync_name(t, "email_address", &source, None, None), t)
+            };
+
+            // Made before the rename (and the rename applied to `current`): kept under its name,
+            // with its column worked out.
+            let old = make(old_table).name;
+            let mut current = introspected(&old, new_table);
+            adopt_sync_names(&mut current, &mut desired);
+            let kept = current.syncs.get(&sync.name).unwrap();
+            assert_eq!((kept.name.as_str(), kept.column.as_str()), (old.as_str(), "email_address"));
+
+            // Made by an older ruin, before or after the rename.
+            for table in [old_table, new_table] {
+                let legacy = legacy_sync_name(&make(table), table).unwrap();
+                let mut current = introspected(&legacy, new_table);
+                adopt_sync_names(&mut current, &mut desired);
+                assert_eq!(
+                    current.syncs.get(&sync.name).map(|s| s.name.as_str()),
+                    Some(legacy.as_str()),
+                    "{table}"
+                );
+            }
+
+            // On another table, or for another definition: not ours.
+            let other_column = sync_name(new_table, "email", &source, None, None);
+            for (name, table) in [(old.clone(), "other"), (other_column, new_table)] {
+                let mut current = introspected(&name, table);
+                adopt_sync_names(&mut current, &mut desired);
+                assert!(current.syncs.contains_key(&name), "{name} on {table}");
+            }
         }
+    }
+
+    /// `users` renamed to `accounts` mid-sync keeps `_ruin_sync_users_..._H`; a new `users` with
+    /// the same sync is named apart rather than taking that trigger for its own.
+    #[test]
+    fn a_name_another_table_holds_is_not_taken() {
+        let (mut desired, users) = desired_with("users", &[], "email_address");
+        let (accounts_schema, accounts) = desired_with("accounts", &["users"], "email_address");
+        desired.tables.extend(accounts_schema.tables);
+        desired.syncs.extend(accounts_schema.syncs);
+        let mut current = introspected(&users.name, "accounts");
+
+        adopt_sync_names(&mut current, &mut desired);
+        let kept = current.syncs.get(&accounts.name).unwrap();
+        assert_eq!(kept.name, users.name, "the accounts trigger is kept");
+        assert!(!desired.syncs.contains_key(&users.name));
+        let renamed = desired.syncs.values().find(|s| s.table == "users").unwrap();
+        assert_ne!(renamed.name, users.name);
+        assert!(!current.syncs.contains_key(&renamed.name), "the users trigger is made");
+
+        // Once made, it is found again; and once the accounts one is gone, still kept.
+        let (mut desired2, _) = desired_with("users", &[], "email_address");
+        desired2.tables.extend(desired.tables.clone().into_iter().filter(|(t, _)| t == "accounts"));
+        desired2.syncs.insert(accounts.name.clone(), accounts.clone());
+        let mut current = introspected(&users.name, "accounts");
+        current.syncs.insert(renamed.name.clone(), SyncTrigger::named(renamed.name.clone(), "users"));
+        adopt_sync_names(&mut current, &mut desired2);
+        assert!(desired2.syncs.keys().all(|k| current.syncs.contains_key(k)), "{:?}", current.syncs.keys());
+        let (mut desired3, users3) = desired_with("users", &[], "email_address");
+        let mut current = introspected(&renamed.name, "users");
+        adopt_sync_names(&mut current, &mut desired3);
+        assert_eq!(current.syncs.get(&users3.name).map(|s| s.name.as_str()), Some(renamed.name.as_str()));
     }
 
     #[test]
@@ -1288,7 +1443,7 @@ mod tests {
         let table = format!("{}é", "a".repeat(39));
         let name = sync_name(&table, "mail", &BackfillSource::Column("email".into()), None, None);
         assert!(name.len() <= 63, "{name}");
-        assert!(name.starts_with(&format!("_ruin_sync_{}_", "a".repeat(39))), "{name}");
+        assert!(name.starts_with(&format!("_ruin_sync_{}_", "a".repeat(31))), "{name}");
     }
 
     #[test]
