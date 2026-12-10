@@ -1202,6 +1202,106 @@ pub fn legacy_sync_names_are_kept(db: &mut dyn Database) {
     assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 1").as_deref(), Some("a2"));
 }
 
+/// A lookup whose correlated column the looked-up table has too, on `table` (renamed from
+/// `from`): its stored transform keeps `<table>.code` (#62).
+fn shadowed_lookup_schema(table: &str, from: Option<&str>) -> String {
+    let renamed = from.map(|f| format!("  renamed_from = \"{f}\"\n")).unwrap_or_default();
+    format!(
+        r#"
+feature "f" {{ lifecycle = true }}
+table "statuses" {{
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "label" {{ type = varchar(20) }}
+  primary_key {{ columns = [column.id] }}
+  unique "statuses_code_key" {{ columns = [column.code] }}
+  unique "statuses_label_key" {{ columns = [column.label] }}
+}}
+table "{table}" {{
+{renamed}  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "label" {{
+    type = varchar(20)
+    replaces {{
+      column  = column.code
+      feature = f
+      using   = sql("(SELECT s.label FROM statuses s WHERE s.code = {table}.code)")
+      reverse = sql("(SELECT s.code FROM statuses s WHERE s.label = {table}.label)")
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+    )
+}
+
+/// A shadowed lookup's trigger made before #62 (named without the `qualified` flag: as #64
+/// named it, or before #64 with the table) is kept on Postgres and MySQL, whose triggers of that
+/// time read the row's column, and replaced on SQLite, whose read the lookup table's. Either way
+/// a later rename of the table keeps it.
+pub fn shadowed_lookup_names_survive_upgrade_and_rename(db: &mut dyn Database) {
+    let sqlite = db.dialect().name() == "sqlite";
+    let orders = shadowed_lookup_schema("orders", None);
+    let accounts = shadowed_lookup_schema("accounts", Some("orders"));
+    for pre_64 in [false, true] {
+        let tables = current_state(db).unwrap().tables.into_keys().collect::<Vec<_>>();
+        for t in tables {
+            db.execute_script(&format!("DROP TABLE {t}")).unwrap();
+        }
+        let _ = db.execute_script("DELETE FROM _ruin_features");
+        apply_stage(db, &orders, "f", Stage::Off).unwrap();
+        db.execute_script(
+            "INSERT INTO statuses (id, code, label) VALUES (1, 'new', 'New'), (2, 'paid', 'Paid')",
+        )
+        .unwrap();
+        db.execute_script("INSERT INTO orders (id, code) VALUES (1, 'paid')").unwrap();
+
+        // Expand as an older ruin named it.
+        let (mut expand, desired) = plan_stage(db, &orders, "f", Stage::Expand).unwrap();
+        let sync = desired.syncs.values().next().expect("one sync").clone();
+        let bare = |v: &lifecycle::BackfillSource| lifecycle::hashed_transform(v, &sync.table).0;
+        let reverse = sync.reverse.as_ref().map(|r| (r.column.clone(), bare(&r.value)));
+        let source = bare(sync.source.as_ref().unwrap());
+        let old = if pre_64 {
+            lifecycle::legacy_sync_name(&sync, &sync.table).unwrap()
+        } else {
+            lifecycle::sync_name(
+                &sync.table,
+                &sync.column,
+                &source,
+                reverse.as_ref(),
+                sync.default.as_deref(),
+            )
+        };
+        assert_ne!(old, sync.name, "the qualified flag changes the name");
+        for step in &mut expand.physical.steps {
+            step.sql = step.sql.replace(&sync.name, &old);
+        }
+        apply(db, &expand).unwrap();
+
+        let (upgrade, _) = apply_stage(db, &orders, "f", Stage::Expand).unwrap();
+        let expected =
+            if sqlite { vec![format!("drop {old}"), format!("create {}", sync.name)] } else { Vec::new() };
+        let mut ops = sync_ops(&upgrade);
+        ops.sort();
+        let mut want = expected.clone();
+        want.sort();
+        assert_eq!(ops, want, "pre_64 = {pre_64}: {}", upgrade.logical.explain());
+        let held = current_state(db).unwrap().syncs.into_keys().collect::<Vec<_>>();
+        assert_eq!(held, [if sqlite { sync.name.clone() } else { old.clone() }]);
+
+        // A later rename keeps it, whatever it is named.
+        let (rename, _) = apply_stage(db, &accounts, "f", Stage::Expand).unwrap();
+        assert_eq!(sync_ops(&rename), Vec::<String>::new(), "{}", rename.logical.explain());
+        assert_eq!(current_state(db).unwrap().syncs.into_keys().collect::<Vec<_>>(), held);
+        let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+        db.execute_script("UPDATE accounts SET code = 'new' WHERE id = 1").unwrap();
+        assert_eq!(value(db, "SELECT label FROM accounts WHERE id = 1"), "New");
+        db.execute_script("INSERT INTO accounts (id, label) VALUES (2, 'Paid')").unwrap();
+        assert_eq!(value(db, "SELECT code FROM accounts WHERE id = 2"), "paid");
+    }
+}
+
 /// A table of [`RECIPE_RENAME`]'s shape named `name` (renamed from `from`), without the view.
 fn recipe_table(name: &str, from: Option<&str>) -> String {
     let renamed = from.map(|f| format!("  renamed_from = \"{f}\"\n")).unwrap_or_default();
@@ -2830,6 +2930,7 @@ table "codes" {{
   column "id" {{ type = int }}
   column "code" {{ type = varchar(20) }}
   primary_key {{ columns = [column.id] }}
+  unique "codes_code_key" {{ columns = [column.code] }}
 }}
 table "items" {{
   column "id" {{ type = int }}
@@ -2967,7 +3068,7 @@ table "c" {
     replaces {
       column  = column.v
       feature = f
-      using   = sql("(SELECT l.id FROM legacy_codes l WHERE l.code = c.v)")
+      using   = sql("(SELECT max(l.id) FROM legacy_codes l WHERE l.code = c.v)")
     }
   }
   primary_key { columns = [column.id] }
@@ -2980,11 +3081,178 @@ table "c" {
     db.execute_script("INSERT INTO b (id, y) VALUES (2, 5)").unwrap();
     db.execute_script("INSERT INTO c (id, v) VALUES (3, 'q')").unwrap();
     let (plan, _) = apply_stage(db, schema, "f", Stage::Expand).unwrap();
-    assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    // No table is missing; each lookup is noted as not following its looked-up table.
+    assert!(!plan.notes.iter().any(|n| n.contains("does not exist")), "{:?}", plan.notes);
+    for column in ["a.x2", "b.y2", "c.v2"] {
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.starts_with(column) && n.contains("not when the looked-up table does")),
+            "{column}: {:?}",
+            plan.notes
+        );
+    }
     let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
     assert_eq!(value(db, "SELECT x2 FROM a"), "2");
     assert_eq!(value(db, "SELECT y2 FROM b"), "1");
     assert_eq!(value(db, "SELECT v2 FROM c"), "7");
+}
+
+/// A single-column `replaces` whose `using` and `reverse` look values up in another table,
+/// written with unqualified names (#62). Both tables have `id` and `code`, so only the scope
+/// rules tell the row's columns from the lookup's: `using` reads exactly `status_id` and
+/// `reverse` exactly `status_code` (so it has a target and syncs both ways), and neither
+/// trigger takes the lookup's `code` or `id` for the row's (`NEW.code`, `NEW.id`). A lookup
+/// that may match several rows is refused when planned.
+pub fn lookups_in_replaces_sync_both_ways(db: &mut dyn Database) {
+    let schema = |reverse_lookup: &str| {
+        format!(
+            r#"
+feature "f" {{ lifecycle = true }}
+table "statuses" {{
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "label" {{ type = varchar(20) }}
+  primary_key {{ columns = [column.id] }}
+  unique "statuses_code_key" {{ columns = [column.code] }}
+}}
+table "orders" {{
+  column "id" {{ type = int }}
+  column "code" {{ type = varchar(20) }}
+  column "status_id" {{ type = int }}
+  column "status_code" {{
+    type = varchar(20)
+    replaces {{
+      column  = column.status_id
+      feature = f
+      using   = sql("(SELECT code FROM statuses WHERE id = status_id)")
+      reverse = sql("{reverse_lookup}")
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+"#
+        )
+    };
+    let good = schema("(SELECT id FROM statuses WHERE code = status_code)");
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+
+    apply_stage(db, &good, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO statuses (id, code, label) VALUES (1, 'new', 'New'), (2, 'paid', 'Paid'), (3, 'sent', 'Sent')",
+    )
+    .unwrap();
+    // `orders.code` and `orders.id` differ from the statuses they would match by mistake.
+    db.execute_script("INSERT INTO orders (id, code, status_id) VALUES (2, 'sent', 1), (3, 'new', 2)")
+        .unwrap();
+
+    // A lookup matching on a column with no unique key may match several rows: the feature may
+    // not leave off, with no override.
+    let loose = schema("(SELECT s.id FROM statuses s WHERE s.label = orders.status_code)");
+    for force in [false, true] {
+        let err = plan_stage_forced(db, &loose, "f", Stage::Expand, false, force)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("may match more than one row") && err.contains("(id) or (code)"), "{err}");
+    }
+
+    let (plan, _) = apply_stage(db, &good, "f", Stage::Expand).unwrap();
+    let sync = plan
+        .logical
+        .nodes
+        .iter()
+        .find_map(|n| match &n.op {
+            LogicalOp::CreateSync { sync } => Some(sync.clone()),
+            _ => None,
+        })
+        .expect("a sync trigger");
+    assert_eq!(sync.source_columns(), ["status_id"]);
+    assert_eq!(
+        sync.reverse.as_ref().map(|r| r.column.as_str()),
+        Some("status_id"),
+        "reverse writes status_id"
+    );
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 2"), "new");
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 3"), "paid");
+
+    // Old app: writes status_id; the lookup fills status_code.
+    db.execute_script("INSERT INTO orders (id, code, status_id) VALUES (4, 'paid', 3)").unwrap();
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 4"), "sent");
+    db.execute_script("UPDATE orders SET status_id = 3 WHERE id = 2").unwrap();
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 2"), "sent");
+    // New app: writes status_code; the reverse lookup fills status_id.
+    db.execute_script("INSERT INTO orders (id, code, status_code) VALUES (5, 'new', 'paid')").unwrap();
+    assert_eq!(value(db, "SELECT status_id FROM orders WHERE id = 5"), "2");
+    db.execute_script("UPDATE orders SET status_code = 'new' WHERE id = 3").unwrap();
+    assert_eq!(value(db, "SELECT status_id FROM orders WHERE id = 3"), "1");
+    // Writes to other columns, `code` included, leave the pair alone.
+    db.execute_script("UPDATE orders SET code = 'paid' WHERE id = 3").unwrap();
+    assert_eq!(value(db, "SELECT status_code FROM orders WHERE id = 3"), "new");
+
+    // A feature already past off (planned before the rule) keeps loading and moving, warned.
+    let overrides = [("f".to_string(), Stage::Migrate.to_string())].into_iter().collect();
+    let loaded = ruin_hcl::parse_str_with(&loose, &overrides).unwrap();
+    assert!(
+        loaded.warnings.iter().any(|w| w.contains("may match more than one row")),
+        "{:?}",
+        loaded.warnings
+    );
+    plan_stage(db, &loose, "f", Stage::Migrate).unwrap();
+
+    apply_stage(db, &good, "f", Stage::Migrate).unwrap();
+    apply_stage(db, &good, "f", Stage::Contract).unwrap();
+    assert_eq!(
+        value(
+            db,
+            "SELECT count(*) FROM orders WHERE (id = 2 AND status_code = 'sent') OR (id = 3 AND status_code = 'new') \
+             OR (id = 4 AND status_code = 'sent') OR (id = 5 AND status_code = 'paid')"
+        ),
+        "4"
+    );
+}
+
+/// A lookup whose correlated column the looked-up table has too (`s.code = orders.code`):
+/// the trigger reads the row's `code`, on every engine. (Before #62 SQLite's update trigger read
+/// `s.code = code`, which compares the lookup table's column with itself.)
+pub fn shadowed_lookup_reads_the_row(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "statuses" {
+  column "id" { type = int }
+  column "code" { type = varchar(20) }
+  column "label" { type = varchar(20) }
+  primary_key { columns = [column.id] }
+  unique "statuses_code_key" { columns = [column.code] }
+}
+table "orders" {
+  column "id" { type = int }
+  column "code" { type = varchar(20) }
+  column "label" {
+    type = varchar(20)
+    replaces {
+      column  = column.code
+      feature = f
+      using   = sql("(SELECT s.label FROM statuses s WHERE s.code = orders.code)")
+      sync    = "forward"
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let value = |db: &mut dyn Database, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO statuses (id, code, label) VALUES (1, 'new', 'New'), (2, 'paid', 'Paid')")
+        .unwrap();
+    db.execute_script("INSERT INTO orders (id, code) VALUES (1, 'paid')").unwrap();
+    apply_stage(db, schema, "f", Stage::Expand).unwrap();
+    assert_eq!(value(db, "SELECT label FROM orders WHERE id = 1"), "Paid");
+    db.execute_script("INSERT INTO orders (id, code) VALUES (2, 'new')").unwrap();
+    assert_eq!(value(db, "SELECT label FROM orders WHERE id = 2"), "New");
+    db.execute_script("UPDATE orders SET code = 'new' WHERE id = 1").unwrap();
+    assert_eq!(value(db, "SELECT label FROM orders WHERE id = 1"), "New");
+    db.execute_script("UPDATE orders SET code = 'paid' WHERE id = 2").unwrap();
+    assert_eq!(value(db, "SELECT label FROM orders WHERE id = 2"), "Paid");
 }
 
 /// A foreign key pointing at a column that `replaces` another keeps pointing at the old column
@@ -4961,6 +5229,13 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn shadowed_lookup_names_survive_upgrade_and_rename() {
+            let mut db = $db;
+            $crate::shadowed_lookup_names_survive_upgrade_and_rename(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn legacy_sync_names_are_kept() {
             let mut db = $db;
             $crate::legacy_sync_names_are_kept(&mut *db);
@@ -5195,6 +5470,20 @@ macro_rules! fixture_tests {
         fn transform_lookups_across_tables() {
             let mut db = $db;
             $crate::transform_lookups_across_tables(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn shadowed_lookup_reads_the_row() {
+            let mut db = $db;
+            $crate::shadowed_lookup_reads_the_row(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn lookups_in_replaces_sync_both_ways() {
+            let mut db = $db;
+            $crate::lookups_in_replaces_sync_both_ways(&mut *db);
         }
 
         #[test]

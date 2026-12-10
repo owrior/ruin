@@ -1246,11 +1246,11 @@ impl MysqlDialect {
         let on_new = |source: &BackfillSource| -> Result<String> {
             match source {
                 BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
-                BackfillSource::Sql(s) => {
-                    qualify_columns(s, "NEW", &sync.columns).map(|e| format!("({e})")).ok_or_else(|| {
+                BackfillSource::Sql(s) => qualify_columns(s, &sync.table, "NEW", &sync.columns)
+                    .map(|e| format!("({e})"))
+                    .ok_or_else(|| {
                         Error::Schema(format!("{}: cannot parse backfill expression `{s}`", sync.name))
-                    })
-                }
+                    }),
             }
         };
         let Some(source) = &sync.source else {

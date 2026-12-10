@@ -432,8 +432,15 @@ data "capabilities" {
   does) is refused, naming the feature and stage: leave the column out of the rows until then.
 - Rows a lifecycle transform reads (`using = sql("(SELECT s.id FROM statuses s WHERE s.code =
   orders.status)")`) are written before the transform is checked and backfilled, which wait for
-  the tables they read. Qualify the replaced table's columns with its name, others with their
-  alias. Full enum → lookup table migration: `examples/enum-to-lookup` (SQLite/MySQL as written;
+  the tables they read. Names resolve as in SQL: inside the subquery an unqualified name is the
+  lookup table's if it has that column, else the row's; `orders.status` is always the row's.
+  Qualify where a lookup reads a table ruin doesn't manage (else refused as ambiguous). A lookup
+  must match at most one row: one table in its `FROM`, and `WHERE` equalities (ANDed) covering a
+  primary key, unique constraint or unique index of it (or an aggregate with no `GROUP BY` and
+  no `OVER`), checked against the table's declaration even when it comes at a later stage; else
+  the feature may not leave off, on every engine, with no override (one already past off keeps
+  moving, with a warning). `reverse` writes the one row column it reads (lookup columns don't
+  count). Changes to the lookup table itself are not synced (the plan notes it). Full enum → lookup table migration: `examples/enum-to-lookup` (SQLite/MySQL as written;
   Postgres needs `CAST(orders.status AS TEXT)` / `CAST(s.code AS order_status)`). The expand check
   only proves the lookup evaluates: seed every enum value, or a missing one shows as NULL only
   at contract. A table a transform reads that doesn't exist at its stage is noted in the plan.

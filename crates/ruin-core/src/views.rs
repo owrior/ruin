@@ -79,35 +79,6 @@ pub fn expression_tables(expr: &str) -> BTreeSet<String> {
     BTreeSet::new()
 }
 
-/// Columns of `table` an expression mentions: unqualified, or qualified with the table's name
-/// (`orders.status`), not with another table or alias (`s.code` in a lookup subquery).
-/// Unparseable expressions yield none.
-pub fn referenced_columns_of(expr: &str, table: &str) -> BTreeSet<String> {
-    let dialects: [&dyn ParserDialect; 3] = [&GenericDialect {}, &PostgreSqlDialect {}, &SQLiteDialect {}];
-    for dialect in dialects {
-        let Ok(parsed) = Parser::new(dialect).try_with_sql(expr).and_then(|mut p| p.parse_expr()) else {
-            continue;
-        };
-        let mut names = BTreeSet::new();
-        let _ = visit_expressions(&parsed, |e: &Expr| {
-            match e {
-                Expr::Identifier(ident) => {
-                    names.insert(ident.value.clone());
-                }
-                Expr::CompoundIdentifier(parts)
-                    if parts.len() >= 2 && parts[parts.len() - 2].value.eq_ignore_ascii_case(table) =>
-                {
-                    names.insert(parts[parts.len() - 1].value.clone());
-                }
-                _ => {}
-            }
-            ControlFlow::<()>::Continue(())
-        });
-        return names;
-    }
-    BTreeSet::new()
-}
-
 /// Column names an expression mentions (unqualified), e.g. for a check constraint. Unparseable
 /// expressions yield none.
 pub fn referenced_columns(expr: &str) -> BTreeSet<String> {
@@ -136,48 +107,24 @@ pub fn referenced_columns(expr: &str) -> BTreeSet<String> {
     BTreeSet::new()
 }
 
-/// Prefixes references to `columns` in an expression with `qualifier` (`email` → `NEW.email`),
-/// for use inside trigger bodies. `None` if the expression cannot be parsed.
-pub fn qualify_columns(expr: &str, qualifier: &str, columns: &[String]) -> Option<String> {
-    let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
-    for dialect in dialects {
-        let Ok(mut parsed) = Parser::new(dialect).try_with_sql(expr).and_then(|mut p| p.parse_expr()) else {
-            continue;
-        };
-        let _ = visit_expressions_mut(&mut parsed, |e: &mut Expr| {
-            if let Expr::Identifier(ident) = e
-                && columns.iter().any(|c| c.eq_ignore_ascii_case(&ident.value))
-            {
-                let column = ident.clone();
-                *e = Expr::CompoundIdentifier(vec![Ident::new(qualifier), column]);
-            }
-            ControlFlow::<()>::Continue(())
-        });
-        return Some(parsed.to_string());
-    }
-    None
+/// Prefixes the row's references in an expression over a row of `table` with `qualifier`
+/// (`email` -> `NEW.email`), for use inside trigger bodies. The expression is in stored form
+/// (see [`crate::row_scope`]): inside a subquery a name qualified with `table` is the row's
+/// (`orders.code` -> `NEW.code`), and one qualified with the subquery's own alias is left alone.
+/// `None` if the expression cannot be parsed.
+pub fn qualify_columns(expr: &str, table: &str, qualifier: &str, columns: &[String]) -> Option<String> {
+    crate::row_scope::qualify_row(expr, &crate::row_scope::RowScope::stored(table, columns), qualifier).ok()
 }
 
-/// Strips `table.` from column references qualified with `table` (`p.price` → `price`), so an
+/// Strips `table.` from column references qualified with `table` (`p.price` -> `price`), so an
 /// expression over one row can be used where the table name is not in scope (trigger bodies).
-/// Expressions without such references come back unchanged. `None` if unparseable.
+/// A name qualified with a subquery's alias or table is left alone. Without the schema this
+/// cannot tell whether a subquery's table shadows a name; [`crate::row_scope::normalize_row`]
+/// can. Expressions without such references come back unchanged. `None` if unparseable.
 pub fn unqualify_table(expr: &str, table: &str) -> Option<String> {
-    let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &SQLiteDialect {}];
-    let mut parsed = dialects
-        .iter()
-        .find_map(|d| Parser::new(*d).try_with_sql(expr).and_then(|mut p| p.parse_expr()).ok())?;
-    let mut changed = false;
-    let _ = visit_expressions_mut(&mut parsed, |e: &mut Expr| {
-        if let Expr::CompoundIdentifier(parts) = e
-            && parts.len() == 2
-            && parts[0].value.eq_ignore_ascii_case(table)
-        {
-            *e = Expr::Identifier(parts[1].clone());
-            changed = true;
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    Some(if changed { parsed.to_string() } else { expr.to_string() })
+    // Any name may be a column here: unqualified ones are left as they are either way.
+    let columns: Vec<String> = referenced_columns(expr).into_iter().collect();
+    crate::row_scope::normalize_row(expr, &crate::row_scope::RowScope::stored(table, &columns)).ok()
 }
 
 /// What a view's query reads, for checking it against a schema.
@@ -730,13 +677,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn columns_of_a_table_skip_other_qualifiers() {
-        let cols = |e: &str| referenced_columns_of(e, "orders").into_iter().collect::<Vec<_>>();
-        assert_eq!(cols("(SELECT s.id FROM statuses s WHERE s.code = orders.status)"), ["status"]);
-        assert_eq!(cols("price * 100"), ["price"]);
-    }
-
-    #[test]
     fn expressions_name_the_tables_they_read() {
         let tables = |e: &str| expression_tables(e).into_iter().collect::<Vec<_>>();
         assert_eq!(tables("(SELECT s.id FROM statuses s WHERE s.code = orders.status)"), ["statuses"]);
@@ -765,10 +705,16 @@ mod tests {
     #[test]
     fn qualifies_column_references() {
         let cols = vec!["email".to_string(), "id".to_string()];
-        assert_eq!(qualify_columns("lower(email)", "NEW", &cols).unwrap(), "lower(NEW.email)");
+        assert_eq!(qualify_columns("lower(email)", "t", "NEW", &cols).unwrap(), "lower(NEW.email)");
         assert_eq!(
-            qualify_columns("email || '-' || other", "NEW", &cols).unwrap(),
+            qualify_columns("email || '-' || other", "t", "NEW", &cols).unwrap(),
             "NEW.email || '-' || other"
+        );
+        // Inside a lookup, names qualified with the subquery's alias are left alone.
+        assert_eq!(
+            qualify_columns("(SELECT s.id FROM s WHERE s.email = t.email AND s.id = 1)", "t", "NEW", &cols)
+                .unwrap(),
+            "(SELECT s.id FROM s WHERE s.email = NEW.email AND s.id = 1)"
         );
     }
 
@@ -866,7 +812,8 @@ mod tests {
     fn strips_own_table_qualifiers() {
         let cols = vec!["price".to_string(), "cents".to_string()];
         assert_eq!(
-            qualify_columns(&unqualify_table("ROUND(p.price * 100)", "p").unwrap(), "NEW", &cols).unwrap(),
+            qualify_columns(&unqualify_table("ROUND(p.price * 100)", "p").unwrap(), "p", "NEW", &cols)
+                .unwrap(),
             "ROUND(NEW.price * 100)"
         );
         assert_eq!(unqualify_table("lower(email)", "p").unwrap(), "lower(email)");

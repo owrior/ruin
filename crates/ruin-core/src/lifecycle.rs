@@ -202,6 +202,12 @@ fn link_definition(column: &str, link: &crate::schema::TableLink) -> serde_json:
 /// table, and their bodies name no table, so a trigger stays valid across a rename and is matched
 /// by the table it is on, its column and its hash ([`adopt_sync_names`]), whatever table its name
 /// still shows.
+///
+/// So does a `sql()` transform's text ([`hashed_transform`]): the stored form keeps
+/// `<table>.<column>` only inside a lookup whose own table has that column too (see
+/// `row_scope`, #62), which it never did before. Such a transform adds a `qualified` flag to the
+/// hash instead, so SQLite, whose triggers before #62 read the lookup table's column there,
+/// replaces them, while the other engines keep theirs ([`adopt_sync_names`]).
 pub fn sync_name(
     table: &str,
     column: &str,
@@ -209,8 +215,62 @@ pub fn sync_name(
     reverse: Option<&(String, BackfillSource)>,
     default: Option<&str>,
 ) -> String {
-    let hash = short_hash(&copy_definition(column, source, reverse, default));
+    let (definition, qualified) = hashed_copy(table, column, source, reverse, default);
+    let hash = short_hash(&flag_qualified(definition, qualified));
     format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
+}
+
+/// A copy sync's definition as names hash it, transforms through [`hashed_transform`], without
+/// the `qualified` flag; and whether a transform kept the table's name for a shadowed column.
+fn hashed_copy(
+    table: &str,
+    column: &str,
+    source: &BackfillSource,
+    reverse: Option<&(String, BackfillSource)>,
+    default: Option<&str>,
+) -> (serde_json::Value, bool) {
+    let (source, mut qualified) = hashed_transform(source, table);
+    let reverse = reverse.map(|(c, v)| {
+        let (v, q) = hashed_transform(v, table);
+        qualified |= q;
+        (c.clone(), v)
+    });
+    (copy_definition(column, &source, reverse.as_ref(), default), qualified)
+}
+
+fn flag_qualified(mut definition: serde_json::Value, qualified: bool) -> serde_json::Value {
+    if qualified {
+        definition["qualified"] = serde_json::Value::Bool(true);
+    }
+    definition
+}
+
+/// A copy sync's [`hashed_copy`] (on the table it is on now).
+fn copy_parts(sync: &crate::schema::SyncTrigger) -> Option<(serde_json::Value, bool)> {
+    if sync.link.is_some() || sync.rewrite.is_some() {
+        return None;
+    }
+    let reverse = sync.reverse.as_ref().map(|r| (r.column.clone(), r.value.clone()));
+    Some(hashed_copy(
+        &sync.table,
+        &sync.column,
+        sync.source.as_ref()?,
+        reverse.as_ref(),
+        sync.default.as_deref(),
+    ))
+}
+
+/// A transform as sync trigger names hash it: references to the row qualified with `table`
+/// unqualified, and whether there were any.
+pub fn hashed_transform(source: &BackfillSource, table: &str) -> (BackfillSource, bool) {
+    match source {
+        BackfillSource::Sql(s) => {
+            let bare = crate::views::unqualify_table(s, table).unwrap_or_else(|| s.clone());
+            let qualified = bare != *s;
+            (BackfillSource::Sql(bare), qualified)
+        }
+        other => (other.clone(), false),
+    }
 }
 
 /// Name for an enum value rename's trigger on `table.column` (see `enum_renames`): like
@@ -276,8 +336,8 @@ pub fn legacy_sync_name(sync: &crate::schema::SyncTrigger, table: &str) -> Optio
     } else if let Some(rewrite) = &sync.rewrite {
         rewrite_definition(&sync.column, &rewrite.values)
     } else {
-        let reverse = sync.reverse.as_ref().map(|r| (r.column.clone(), r.value.clone()));
-        copy_definition(&sync.column, sync.source.as_ref()?, reverse.as_ref(), sync.default.as_deref())
+        // Without the `qualified` flag (#62), which names before #64 never had.
+        copy_parts(sync)?.0
     };
     // serde_json sorts object keys (its `preserve_order` feature is off), so where `table` is
     // added makes no difference to the text hashed; `legacy_names_hash_as_before` pins it.
@@ -315,10 +375,19 @@ pub fn sync_name_for_column<'a>(name: &str, tables: impl IntoIterator<Item = &'a
 /// - A desired sync whose name a trigger on another table has (made there before that table was
 ///   renamed) takes its [`qualified_sync_stem`] instead, or [`held_sync_stem`] where the held
 ///   name is the qualified one already (a long table name), which no other table's trigger has.
+/// - A desired sync whose transform keeps the table's name for a column a lookup's table
+///   shadows (the `qualified` flag of [`sync_name`], #62) also matches the names its definition
+///   got without the flag: from #64 on (same hash, flag left out) and before it (with the
+///   table). Not on SQLite (`dialect`), whose triggers of that time read the lookup table's
+///   column there: they are replaced.
 /// - A trigger read back knows only its name and table: its column is filled in where its name
 ///   shows one of the table's columns, under the table's name or one it was renamed from, for
 ///   plan labels.
-pub fn adopt_sync_names(current: &mut crate::schema::Schema, desired: &mut crate::schema::Schema) {
+pub fn adopt_sync_names(
+    current: &mut crate::schema::Schema,
+    desired: &mut crate::schema::Schema,
+    dialect: &str,
+) {
     let names_of = |desired: &crate::schema::Schema, table: &str| -> Vec<String> {
         let mut names = vec![table.to_string()];
         if let Some(t) = desired.tables.get(table) {
@@ -355,12 +424,21 @@ pub fn adopt_sync_names(current: &mut crate::schema::Schema, desired: &mut crate
             continue;
         }
         let Some((_, hash)) = split_sync_name(&want.name) else { continue };
-        let legacy: Vec<String> =
-            names_of(desired, &want.table).iter().filter_map(|t| legacy_sync_name(want, t)).collect();
+        let parts = copy_parts(want);
+        // Triggers made before #62 for a transform it qualifies read the lookup table's column
+        // on SQLite: not kept there.
+        let stale = dialect == "sqlite" && parts.as_ref().is_some_and(|(_, q)| *q);
+        let unflagged = parts.filter(|(_, q)| *q && !stale).map(|(d, _)| short_hash(&d));
+        let legacy: Vec<String> = if stale {
+            Vec::new()
+        } else {
+            names_of(desired, &want.table).iter().filter_map(|t| legacy_sync_name(want, t)).collect()
+        };
         let found = current.syncs.iter().find_map(|(key, have)| {
             let ours = !desired.syncs.contains_key(key)
                 && have.table == want.table
-                && (split_sync_name(&have.name).is_some_and(|(_, h)| h == hash)
+                && (split_sync_name(&have.name)
+                    .is_some_and(|(_, h)| h == hash || unflagged.as_deref() == Some(h))
                     || legacy.contains(&have.name));
             ours.then(|| key.clone())
         });
@@ -993,6 +1071,54 @@ fn constraint_defs(table: &crate::schema::Table) -> BTreeMap<String, String> {
 mod tests {
     use super::*;
 
+    /// A lookup keeping the table's name for a shadowed column (#62) hashes as the same
+    /// definition did without it, plus a flag. Postgres and MySQL keep a trigger under the name
+    /// that definition got from #64 on or before it (with the table); SQLite replaces it.
+    #[test]
+    fn shadowed_lookups_keep_their_old_names_except_on_sqlite() {
+        use crate::schema::{Schema, SyncTrigger, Table};
+        let before = BackfillSource::Sql("(SELECT s.label FROM statuses s WHERE s.code = code)".into());
+        let now = BackfillSource::Sql("(SELECT s.label FROM statuses s WHERE s.code = orders.code)".into());
+        // Nothing qualified: the name #64 gives.
+        let unflagged =
+            format!("_ruin_sync_orders_label_{}", short_hash(&copy_definition("label", &before, None, None)));
+        assert_eq!(sync_name("orders", "label", &before, None, None), unflagged);
+        let name = sync_name("orders", "label", &now, None, None);
+        assert_ne!(name, unflagged);
+        // Renamed, the transform names the new table: same hash.
+        let renamed =
+            BackfillSource::Sql("(SELECT s.label FROM statuses s WHERE s.code = accounts.code)".into());
+        assert_eq!(name, sync_name("accounts", "label", &renamed, None, None).replace("accounts", "orders"));
+        let want = SyncTrigger {
+            column: "label".into(),
+            source: Some(now.clone()),
+            ..SyncTrigger::named(name.clone(), "orders")
+        };
+        // Before #64: the same definition with the table, no flag.
+        let pre64 = format!(
+            "_ruin_sync_orders_label_{}",
+            short_hash(&with_table(copy_definition("label", &before, None, None), "orders"))
+        );
+        assert_eq!(legacy_sync_name(&want, "orders").as_deref(), Some(pre64.as_str()));
+
+        for (held, dialect, kept) in [
+            (&unflagged, "mysql", true),
+            (&pre64, "postgres", true),
+            (&unflagged, "sqlite", false),
+            (&pre64, "sqlite", false),
+        ] {
+            let mut current = Schema::default();
+            current.tables.insert("orders".into(), Table::new("orders"));
+            current.syncs.insert(held.clone(), SyncTrigger::named(held.clone(), "orders"));
+            let mut desired = Schema::default();
+            desired.tables.insert("orders".into(), Table::new("orders"));
+            desired.syncs.insert(name.clone(), want.clone());
+            adopt_sync_names(&mut current, &mut desired, dialect);
+            let filed = current.syncs.get(&name).map(|s| s.name.clone());
+            assert_eq!(filed.as_ref() == Some(held), kept, "{dialect}, {held}: {:?}", current.syncs.keys());
+        }
+    }
+
     fn stages(pairs: &[(&str, Stage)]) -> Stages {
         pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
     }
@@ -1397,7 +1523,7 @@ mod tests {
             // with its column worked out.
             let old = make(old_table).name;
             let mut current = introspected(&old, new_table);
-            adopt_sync_names(&mut current, &mut desired);
+            adopt_sync_names(&mut current, &mut desired, "postgres");
             let kept = current.syncs.get(&sync.name).unwrap();
             assert_eq!((kept.name.as_str(), kept.column.as_str()), (old.as_str(), "email_address"));
 
@@ -1405,7 +1531,7 @@ mod tests {
             for table in [old_table, new_table] {
                 let legacy = legacy_sync_name(&make(table), table).unwrap();
                 let mut current = introspected(&legacy, new_table);
-                adopt_sync_names(&mut current, &mut desired);
+                adopt_sync_names(&mut current, &mut desired, "postgres");
                 assert_eq!(
                     current.syncs.get(&sync.name).map(|s| s.name.as_str()),
                     Some(legacy.as_str()),
@@ -1417,7 +1543,7 @@ mod tests {
             let other_column = sync_name(new_table, "email", &source, None, None);
             for (name, table) in [(old.clone(), "other"), (other_column, new_table)] {
                 let mut current = introspected(&name, table);
-                adopt_sync_names(&mut current, &mut desired);
+                adopt_sync_names(&mut current, &mut desired, "postgres");
                 assert!(current.syncs.contains_key(&name), "{name} on {table}");
             }
         }
@@ -1433,7 +1559,7 @@ mod tests {
         desired.syncs.extend(accounts_schema.syncs);
         let mut current = introspected(&users.name, "accounts");
 
-        adopt_sync_names(&mut current, &mut desired);
+        adopt_sync_names(&mut current, &mut desired, "postgres");
         let kept = current.syncs.get(&accounts.name).unwrap();
         assert_eq!(kept.name, users.name, "the accounts trigger is kept");
         assert!(!desired.syncs.contains_key(&users.name));
@@ -1447,11 +1573,11 @@ mod tests {
         desired2.syncs.insert(accounts.name.clone(), accounts.clone());
         let mut current = introspected(&users.name, "accounts");
         current.syncs.insert(renamed.name.clone(), SyncTrigger::named(renamed.name.clone(), "users"));
-        adopt_sync_names(&mut current, &mut desired2);
+        adopt_sync_names(&mut current, &mut desired2, "postgres");
         assert!(desired2.syncs.keys().all(|k| current.syncs.contains_key(k)), "{:?}", current.syncs.keys());
         let (mut desired3, users3) = desired_with("users", &[], "email_address");
         let mut current = introspected(&renamed.name, "users");
-        adopt_sync_names(&mut current, &mut desired3);
+        adopt_sync_names(&mut current, &mut desired3, "postgres");
         assert_eq!(current.syncs.get(&users3.name).map(|s| s.name.as_str()), Some(renamed.name.as_str()));
     }
 
@@ -1467,7 +1593,7 @@ mod tests {
         desired.syncs.extend(renamed_schema.syncs);
         let mut current = introspected(&reused.name, new);
 
-        adopt_sync_names(&mut current, &mut desired);
+        adopt_sync_names(&mut current, &mut desired, "postgres");
         assert_eq!(current.syncs.get(&renamed.name).map(|s| s.name.as_str()), Some(reused.name.as_str()));
         let salted = desired.syncs.values().find(|s| s.table == old).unwrap().name.clone();
         assert_ne!(salted, reused.name);
@@ -1489,7 +1615,7 @@ mod tests {
             introspected(&format!("_ruin_sync_{}_0123abcd", legacy_sync_stem(table, "email")), table);
         current.tables.insert(table.into(), t);
         assert!(legacy_sync_stem(table, "email") == legacy_sync_stem(table, "email_address"));
-        adopt_sync_names(&mut current, &mut desired);
+        adopt_sync_names(&mut current, &mut desired, "postgres");
         assert!(current.syncs.values().all(|s| s.column.is_empty()), "{:?}", current.syncs);
     }
 

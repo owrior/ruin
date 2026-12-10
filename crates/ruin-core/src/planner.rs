@@ -236,7 +236,7 @@ pub fn plan(
     // Enum values renamed in place, likewise (see `enum_renames`).
     let value_renames = crate::enum_renames::rename_in_place(&mut current_n, &desired_n, dialect)?;
     // Sync triggers are matched by table, column and hash, not by the table their name shows.
-    crate::lifecycle::adopt_sync_names(&mut current_n, &mut desired_n);
+    crate::lifecycle::adopt_sync_names(&mut current_n, &mut desired_n, dialect.name());
     for ExistingColumn { feature, table, column, new_table, new_column } in &options.existing_columns {
         // Past contract the old column was dropped, so a forced move back (`--allow-backward`,
         // which `lifecycle::transitions` has already checked) recreates it empty. Only where the
@@ -336,7 +336,10 @@ pub fn plan(
             let synced = desired_n.syncs.values().any(|s| s.table == b.table && s.column == b.column);
             let have = current_n.tables.get(&b.table)?;
             let want = desired_n.tables.get(&b.table)?;
-            let reads_existing = crate::views::referenced_columns(expr)
+            // The row's columns only: a lookup's own columns (`s.code`) are not this table's.
+            let reads = crate::row_scope::row_columns(expr, &b.table, &desired_n)
+                .unwrap_or_else(|_| crate::views::referenced_columns(expr));
+            let reads_existing = reads
                 .iter()
                 .filter(|c| want.columns.keys().any(|w| w.eq_ignore_ascii_case(c)))
                 .all(|c| have.columns.keys().any(|h| h.eq_ignore_ascii_case(c)));
@@ -360,6 +363,24 @@ pub fn plan(
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
     crate::ignore::check_plan(&logical, &current_n.unmanaged)?;
+    // A sync trigger runs a lookup on writes to its own table only.
+    for node in &logical.nodes {
+        let LogicalOp::CreateSync { sync } = &node.op else { continue };
+        let sql = |s: &crate::lifecycle::BackfillSource| match s {
+            crate::lifecycle::BackfillSource::Sql(e) => crate::row_scope::has_subquery(e),
+            crate::lifecycle::BackfillSource::Column(_) => false,
+        };
+        let looked_up =
+            sync.source.as_ref().is_some_and(sql) || sync.reverse.as_ref().is_some_and(|r| sql(&r.value));
+        if looked_up {
+            notes.push(format!(
+                "{}.{}: its transform looks values up in another table; the triggers rerun it when this row \
+                 changes, not when the looked-up table does, so keep that table's matched values stable while the \
+                 feature runs",
+                sync.table, sync.column
+            ));
+        }
+    }
     // Roles and privileges once the tables and views are in place.
     if dialect.capabilities().roles {
         let roles = crate::roles::plan(
