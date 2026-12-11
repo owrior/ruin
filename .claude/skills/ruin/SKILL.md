@@ -1185,8 +1185,12 @@ table "users" {
 - Refused: no primary key; another lifecycle feature changing the table while the rebuild is in
   flight (until `feature finish`; order them with `requires`); a column group (multi-column
   `replaces`) in the rebuild's own feature; a table whose rename (table-level `replaces`) isn't
-  finished yet, or created by a feature; Postgres row-level security, triggers ruin doesn't manage, publication membership,
-  views in other schemas; MySQL and SQLite triggers ruin doesn't manage. `feature finish` removes
+  finished yet, or created by a feature; a nullable column joining the new primary key (declare it
+  `null = false`); objects depending on the table that ruin doesn't manage or can't read (ignored
+  tables' foreign keys, ignored views, Postgres views whose SQL ruin can't parse), named by the
+  gate before expand and again before the swap; Postgres row-level security, triggers ruin doesn't manage, publication membership,
+  views in other schemas; MySQL and SQLite triggers ruin doesn't manage. `before` can't declare
+  an index the table doesn't have yet (add new indexes in a change of their own). `feature finish` removes
   the block; the next plan drops `_ruin_old_users` (DATA LOSS, `--allow-destructive`).
 
 `ruin features` shows where each environment is. Plans label operations `[feature]`, say where

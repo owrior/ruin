@@ -8,7 +8,7 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
       id bigint not null
       email varchar(100)
       name varchar(100) not null default 'anon'
-#3 + create sync trigger _ruin_sync_users_copy_49b8a750 on users  [widen_user_id]
+#3 + create sync trigger _ruin_sync_users_copy_d2736bcc on users  [widen_user_id]
       writes to users are written to _ruin_copy_users (matched by id), in the writer's transaction
       lock: metadata lock on users: reads and writes wait, briefly
 #4 ~ copy users -> _ruin_copy_users (batches of 2)  [widen_user_id]
@@ -22,6 +22,8 @@ Plan: 2 to add, 3 to change, 0 to destroy.
 -- #0
 -- (check: must return 0)
 SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 'users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+-- (check: must return none)
+SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('foreign key ', CONSTRAINT_NAME, ' on ', TABLE_SCHEMA, '.', TABLE_NAME) ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME SEPARATOR ', '), 'none') FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME = 'users' AND NOT (TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('users', 'orders'));
 
 -- #1
 -- (check: must return ok)
@@ -39,11 +41,11 @@ CREATE TABLE `_ruin_copy_users` (
 
 -- #3
 -- lock: metadata lock on users: reads and writes wait, briefly
-CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); ELSE UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); END IF; END;
+CREATE TRIGGER `_ruin_sync_users_copy_d2736bcc_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; END IF; END; ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
 -- lock: metadata lock on users: reads and writes wait, briefly
-CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_del` AFTER DELETE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_copy_d2736bcc_del` AFTER DELETE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
 -- lock: metadata lock on users: reads and writes wait, briefly
-CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); END;
+CREATE TRIGGER `_ruin_sync_users_copy_d2736bcc_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; END IF; END; END;
 
 -- #4
 -- (runs outside transaction)

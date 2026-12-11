@@ -1090,11 +1090,11 @@ impl LogicalOp {
                 (format!("verify {} holds exactly the rows of {}", copy.shadow, copy.table), Vec::new())
             }
             LogicalOp::CheckRebuild { table, check, .. } => match check {
-                crate::table_copy::RebuildCheck::Unique { name, columns } => (
+                crate::table_copy::RebuildCheck::Unique { name, columns, .. } => (
                     format!("verify {table} has no duplicate ({}) for {name}", columns.join(", ")),
                     Vec::new(),
                 ),
-                crate::table_copy::RebuildCheck::Carried => {
+                crate::table_copy::RebuildCheck::Carried { .. } => {
                     (format!("verify the swap can carry everything {table} has"), Vec::new())
                 }
                 crate::table_copy::RebuildCheck::Fits { table: child, column, to } => {

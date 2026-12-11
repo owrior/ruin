@@ -463,20 +463,37 @@ impl PostgresDialect {
             "IF TG_OP = 'DELETE' OR ({moved}) THEN\n    DELETE FROM {to} WHERE {};\n  END IF;\n  {write}",
             at("OLD")
         );
+        // A write the old table can't take is recorded as a divergence (rollback then refuses),
+        // not failed: the app's write goes on. A transient failure (deadlock, serialization,
+        // lock timeout, cancel) is raised: the writer retries and the reverse write with it, so
+        // it doesn't disable rollback. The record itself never fails the app's write either.
         if link.reverse {
             body = format!(
-                "BEGIN\n  {body}\n  EXCEPTION WHEN OTHERS THEN\n    INSERT INTO _ruin_meta (key, value) VALUES ({}, \
-                 now()::text) ON CONFLICT (key) DO NOTHING;\n  END;",
-                self.quote_literal(&ruin_core::table_copy::diverged_key(&link.table))
+                "BEGIN\n  {body}\n  EXCEPTION WHEN deadlock_detected OR serialization_failure OR lock_not_available \
+                 OR query_canceled THEN\n    RAISE;\n  WHEN OTHERS THEN\n    BEGIN\n      INSERT INTO _ruin_meta (key, \
+                 value) VALUES ({}, now()::text) ON CONFLICT (key) DO NOTHING;\n    EXCEPTION WHEN OTHERS THEN\n      \
+                 RAISE WARNING 'ruin: could not record that {} diverged: %', SQLERRM;\n    END;\n  END;",
+                self.quote_literal(&ruin_core::table_copy::diverged_key(&link.table)),
+                link.table.replace('\'', "''").replace('%', "%%")
             );
         }
         let body = format!("BEGIN\n  {body}\n  RETURN NULL;\nEND");
         let f = q(&sync.name);
         let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
         let tag = dollar_tag(&body);
+        // SECURITY DEFINER (owned by ruin's role, which owns the shadow and `_ruin_meta`): the app's
+        // role needs privileges on its own table only. The search path is pinned to the schema
+        // the function is created in (system catalogs first, temporary schema last).
         vec![
             format!(
-                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS {tag}\n{body}\n{tag}"
+                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS \
+                 {tag}\n{body}\n{tag}"
+            ),
+            format!(
+                "DO $ruin$ BEGIN EXECUTE format('ALTER FUNCTION %I() SET search_path = pg_catalog, %I, pg_temp', \
+                 {}, current_schema()); EXECUTE format('REVOKE ALL ON FUNCTION %I() FROM PUBLIC', {}); END $ruin$",
+                self.quote_literal(&sync.name),
+                self.quote_literal(&sync.name)
             ),
             format!(
                 "CREATE TRIGGER {f} AFTER INSERT OR UPDATE OR DELETE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
@@ -558,11 +575,12 @@ impl PostgresDialect {
         out.push(
             Statement::from(format!(
                 "DO $ruin$ DECLARE o name := {}; n name := {}; BEGIN IF o IS NOT NULL THEN EXECUTE format('ALTER \
-                 INDEX %I RENAME TO %I', o, left({} || o, 63)); IF n IS NOT NULL THEN EXECUTE format('ALTER INDEX %I \
+                 INDEX %I RENAME TO %I', o, CASE WHEN octet_length({p} || o) <= 63 THEN {p} || o ELSE \
+                 left({p} || o, 54) || '_' || left(encode(sha256(convert_to(o, 'UTF8')), 'hex'), 8) END); IF n IS NOT NULL THEN EXECUTE format('ALTER INDEX %I \
                  RENAME TO %I', n, o); END IF; END IF; END $ruin$",
                 pkey(&out_to),
                 pkey(&table),
-                lit(prefix)
+                p = lit(prefix)
             )),
         );
         // Renaming an index locks the index only (SHARE UPDATE EXCLUSIVE), not its table.
@@ -627,9 +645,9 @@ impl PostgresDialect {
         for sync in &swap.create_syncs {
             let mut sync = sync.clone();
             sync.table = table.clone();
-            let [function, trigger] =
-                <[String; 2]>::try_from(self.create_sync(&sync)?).expect("two statements");
-            out.push(Statement::from(function));
+            let mut parts = self.create_sync(&sync)?;
+            let trigger = parts.pop().expect("a trigger");
+            out.extend(parts.into_iter().map(Statement::from));
             out.push(Statement::from(trigger).lock(Lock::table(
                 &table,
                 SHARE_ROW_EXCLUSIVE,
@@ -749,7 +767,13 @@ impl PostgresDialect {
     /// What a rebuild's swap would not carry over, refused before it starts (and again before
     /// the swap): row-level security, triggers ruin doesn't manage, publication membership, and
     /// views in other schemas (which bind to the table, so would keep reading the old one).
-    fn rebuild_checks(&self, table: &str, feature: &str) -> Vec<Statement> {
+    fn rebuild_checks(
+        &self,
+        table: &str,
+        feature: &str,
+        views: &[String],
+        children: &[String],
+    ) -> Vec<Statement> {
         let reg = format!("to_regclass({})", self.quote_literal(&self.quote_ident(table)));
         let check = |sql: String, what: &str| Statement {
             sql,
@@ -790,7 +814,40 @@ impl PostgresDialect {
                 ),
                 "views in other schemas, or materialized views, reading it",
             ),
+            // Views (from `pg_depend`, whatever their SQL) and foreign keys on the table that the
+            // swap wouldn't move: ones ruin ignores, or views whose SQL it can't read.
+            Statement {
+                sql: format!(
+                    "SELECT coalesce(string_agg(DISTINCT n, ', ' ORDER BY n), 'none') FROM (SELECT 'view ' || \
+                     v.oid::regclass::text AS n FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v \
+                     ON v.oid = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = {reg} AND v.oid \
+                     <> {reg} AND NOT (v.relnamespace = current_schema()::regnamespace AND v.relname = ANY({})) UNION \
+                     SELECT 'foreign key ' || c.conname || ' on ' || c.conrelid::regclass::text FROM pg_constraint c \
+                     JOIN pg_class r ON r.oid = c.conrelid WHERE c.contype = 'f' AND c.confrelid = {reg} AND \
+                     c.conrelid <> {reg} AND NOT (r.relnamespace = current_schema()::regnamespace AND r.relname = \
+                     ANY({}))) x",
+                    self.text_array(views),
+                    self.text_array(children)
+                ),
+                transactional: false,
+                kind: StepKind::Check {
+                    expect: "none".into(),
+                    message: format!(
+                        "objects ruin doesn't manage, or views whose SQL it can't read, depend on table {table}: the \
+                         rebuild's swap (feature {feature}) would leave them on the old table, out of date. Drop \
+                         them for the rebuild (and create them again after it), or for a view ruin manages, write \
+                         its SQL so ruin can read which tables it uses"
+                    ),
+                },
+                locks: Vec::new(),
+            },
         ]
+    }
+
+    /// `ARRAY['a', 'b']::text[]`.
+    fn text_array(&self, items: &[String]) -> String {
+        let items: Vec<String> = items.iter().map(|i| self.quote_literal(i)).collect();
+        format!("ARRAY[{}]::text[]", items.join(", "))
     }
 
     /// The function with `body` and the row trigger calling it, both named after the sync.
@@ -1361,8 +1418,8 @@ impl Dialect for PostgresDialect {
             LogicalOp::CheckRebuild {
                 table,
                 feature,
-                check: ruin_core::table_copy::RebuildCheck::Carried,
-            } => Ok(self.rebuild_checks(table, feature)),
+                check: ruin_core::table_copy::RebuildCheck::Carried { views, children },
+            } => Ok(self.rebuild_checks(table, feature, views, children)),
             // After the swap commits: each key re-pointed `NOT VALID` checked, letting writes
             // through. Every row of the new table was a row of the old one, so it holds; should it
             // not, the key stays `NOT VALID` (still checking new writes) and the apply fails.
@@ -1573,9 +1630,11 @@ impl Dialect for PostgresDialect {
             }
             // The function locks no table; the trigger does.
             LogicalOp::CreateSync { sync } => {
-                let [function, trigger] =
-                    <[String; 2]>::try_from(self.create_sync(sync)?).expect("two statements");
-                Ok(vec![Statement::from(function), Statement::from(trigger).locks(self.locks(op))])
+                let mut parts = self.create_sync(sync)?;
+                let trigger = parts.pop().expect("a trigger");
+                let mut out: Vec<Statement> = parts.into_iter().map(Statement::from).collect();
+                out.push(Statement::from(trigger).locks(self.locks(op)));
+                Ok(out)
             }
             LogicalOp::DropSync { sync } => {
                 let f = self.quote_ident(&sync.name);

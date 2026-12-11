@@ -7,6 +7,7 @@ expression: "$crate :: table_rebuild_lifecycle(& mut * db)"
       id int not null
       email varchar(100)
       name varchar(100) not null default 'anon'
+      status enum.user_status not null default 'active'
 #1 + create table orders  (after #0)
       id int not null
       user_id bigint
@@ -21,7 +22,9 @@ CREATE TABLE "users" (
   "id" INTEGER NOT NULL,
   "email" VARCHAR(100),
   "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
-  PRIMARY KEY ("id")
+  "status" TEXT NOT NULL DEFAULT 'active',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_status_enum_d4de476e" CHECK ("status" IN ('active', 'closed'))
 );
 
 -- #1
@@ -80,9 +83,11 @@ CREATE TABLE "_ruin_new_users" (
   "id" BIGINT NOT NULL,
   "email" VARCHAR(100),
   "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
-  PRIMARY KEY ("id")
+  "status" TEXT NOT NULL DEFAULT 'active',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_status_enum_d4de476e" CHECK ("status" IN ('active', 'closed'))
 );
-INSERT INTO "_ruin_new_users" (rowid, "id", "email", "name") SELECT rowid, "id", "email", "name" FROM "users";
+INSERT INTO "_ruin_new_users" (rowid, "id", "email", "name", "status") SELECT rowid, "id", "email", "name", "status" FROM "users";
 DROP INDEX "users_email_idx";
 PRAGMA legacy_alter_table = ON;
 ALTER TABLE "users" RENAME TO "_ruin_old_users";
@@ -130,9 +135,11 @@ CREATE TABLE "_ruin_new_users" (
   "id" BIGINT NOT NULL,
   "email" VARCHAR(100),
   "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
-  PRIMARY KEY ("id")
+  "status" TEXT NOT NULL DEFAULT 'active',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_status_enum_d4de476e" CHECK ("status" IN ('active', 'closed'))
 );
-INSERT INTO "_ruin_new_users" (rowid, "id", "email", "name") SELECT rowid, "id", "email", "name" FROM "users";
+INSERT INTO "_ruin_new_users" (rowid, "id", "email", "name", "status") SELECT rowid, "id", "email", "name", "status" FROM "users";
 DROP INDEX "users_email_idx";
 PRAGMA legacy_alter_table = ON;
 ALTER TABLE "users" RENAME TO "_ruin_old_users";
@@ -141,10 +148,18 @@ PRAGMA legacy_alter_table = OFF;
 CREATE INDEX "users_email_idx" ON "users" ("email");
 
 === finished
-#0 - drop table _ruin_old_users
+#0 - drop table _ruin_old_users  [widen_user_id]
       ! DATA LOSS: drops table _ruin_old_users and all its rows
+#1 ~ forget the rebuild records of users  [widen_user_id]
 
-Plan: 0 to add, 0 to change, 1 to destroy.
+Linked steps:
+  lifecycle widen_user_id (#0, #1)
+      the structures lifecycle features control, as their stages have them
+
+Plan: 0 to add, 1 to change, 1 to destroy.
 
 -- #0
 DROP TABLE "_ruin_old_users";
+
+-- #1
+DELETE FROM _ruin_meta WHERE "key" IN ('table_copy:users', 'table_copy_swap:users', 'table_copy_diverged:users');

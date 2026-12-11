@@ -636,7 +636,7 @@ impl Dialect for SqliteDialect {
         if let LogicalOp::CheckRebuild {
             table,
             feature,
-            check: ruin_core::table_copy::RebuildCheck::Carried,
+            check: ruin_core::table_copy::RebuildCheck::Carried { .. },
         } = op
         {
             // The rebuild drops the user's own triggers with the table's name: refused.

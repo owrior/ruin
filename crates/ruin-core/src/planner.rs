@@ -614,6 +614,19 @@ pub fn plan(
         }
         logical.nodes.splice(0..0, LogicalPlan::from_ops(steps.checks).nodes);
     }
+    // Finished rebuilds (no longer declared): the old table and its triggers go with the feature
+    // that made them.
+    let finished_rebuilds: std::collections::BTreeMap<String, String> = logical
+        .ops()
+        .filter_map(|op| match op {
+            LogicalOp::ForgetCopy { table, feature: Some(f) }
+                if !desired_n.table_rebuilds.iter().any(|r| r.table == *table) =>
+            {
+                Some((crate::table_copy::old_name(table), f.clone()))
+            }
+            _ => None,
+        })
+        .collect();
     for node in &mut logical.nodes {
         node.hazards = dialect.hazards(&node.op);
         if let LogicalOp::RunStep { rerun: true, .. } = &node.op {
@@ -651,6 +664,11 @@ pub fn plan(
             .or_else(|| crate::enum_renames::label_dropped_sync(&node.op, &desired_n))
             .or_else(|| {
                 // A rebuild's shadow, old table and copy triggers belong to its feature.
+                if let LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } = &node.op
+                    && let Some(link) = &sync.copy
+                {
+                    return Some(link.feature.clone());
+                }
                 let table = match &node.op {
                     LogicalOp::CreateTable { table } | LogicalOp::DropTable { table } => table.name.as_str(),
                     LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => sync.table.as_str(),
@@ -664,6 +682,7 @@ pub fn plan(
                     .iter()
                     .find(|r| r.shadow() == table || r.retired() == table)
                     .map(|r| r.feature.clone())
+                    .or_else(|| finished_rebuilds.get(table).cloned())
             });
     }
     // Privileges on the names a table-level `replaces` moves this plan go with its feature (the
@@ -747,7 +766,15 @@ pub fn plan(
         feature_changes,
         recorded_stages: options.recorded_stages.clone(),
         held_back,
-        bindings: options.bindings.clone(),
+        bindings: options
+            .bindings
+            .iter()
+            .cloned()
+            .chain(finished_rebuilds.iter().map(|(t, f)| crate::lifecycle::Binding {
+                feature: f.clone(),
+                element: crate::lifecycle::Element::Table { table: t.clone() },
+            }))
+            .collect(),
         identity: None,
         data_reads,
         steps: steps.states,

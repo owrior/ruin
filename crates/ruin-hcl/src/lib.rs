@@ -1520,6 +1520,20 @@ impl Parser<'_> {
                 "{rctx}: the table has no primary key before the rebuild; the copy walks rows and the triggers match them by it. Declare one first"
             )));
         }
+        // A column joining the primary key holds no NULLs in the new shape: the old table must
+        // refuse them too, or a row the old app writes there fails the copy and its own write.
+        if let Some(pk) = &table.primary_key {
+            let old_pk = old.primary_key.as_ref().map(|p| p.columns.clone()).unwrap_or_default();
+            if let Some(c) = pk
+                .columns
+                .iter()
+                .find(|c| !old_pk.contains(c) && old.columns.get(*c).is_some_and(|col| col.nullable))
+            {
+                return Err(invalid(format!(
+                    "{rctx}: column {c} joins the primary key but is nullable in the table as it is: a NULL there can't be copied, and the old app could keep writing them. Declare it `null = false` (the table as it is gets NOT NULL from expand on, checked against its rows) or make it NOT NULL in an earlier change"
+                )));
+            }
+        }
         let name = table.name.clone();
         self.table_rebuilds.push((
             ruin_core::table_copy::TableRebuild {
@@ -6939,6 +6953,7 @@ table "users" {
   }
   column "org" {
     type    = int
+    null    = false
     default = 0
   }
   column "id" { type = bigint }
@@ -7011,6 +7026,13 @@ table "users" {
             .into_iter()
             .collect();
         parse_str_with(&both, &overrides).unwrap();
+        // A nullable column joining the primary key.
+        let nullable = REBUILD.replace("    null    = false\n    default = 0\n", "    default = 0\n");
+        assert!(
+            err(&nullable).contains("column org joins the primary key but is nullable"),
+            "{}",
+            err(&nullable)
+        );
         // A table rename (table-level `replaces`) in the same block, whatever its feature.
         for feature in ["widen", "ren"] {
             let renamed = REBUILD

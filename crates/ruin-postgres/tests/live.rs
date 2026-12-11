@@ -119,6 +119,15 @@ fn fresh_db_and_url() -> (Box<dyn Database>, String) {
 
 ruin_testkit::fixture_tests!(fresh_db(), #[ignore = "needs a Postgres server: set RUIN_PG_URL"]);
 
+/// Concurrent writers through a rebuild's stages: the triggers' writes never deadlock.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn table_rebuild_concurrent_writers() {
+    let (mut db, url) = fresh_db_and_url();
+    let connect = || -> Box<dyn Database> { Box::new(PostgresDatabase::connect(&url).unwrap()) };
+    ruin_testkit::table_rebuild_concurrent_writers(&mut *db, &connect);
+}
+
 #[test]
 fn swaps_database_in_url() {
     assert_eq!(with_database("postgres://u:p@h:5432/postgres", "t1"), "postgres://u:p@h:5432/t1");

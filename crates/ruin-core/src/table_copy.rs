@@ -174,31 +174,51 @@ pub fn read_states(db: &mut dyn crate::dialect::Database) -> Result<BTreeMap<Str
     Ok(out)
 }
 
+/// The longest name a rebuild makes: Postgres's identifier limit (63 bytes; it truncates past
+/// it), the tightest of the engines (MySQL's is 64).
+pub const MAX_NAME: usize = 63;
+
+/// `prefix` and `name`, cut to [`MAX_NAME`] bytes with a hash of `name` where longer (so two
+/// long names sharing a beginning get different names).
+pub fn reserved(prefix: &str, name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let full = format!("{prefix}{name}");
+    if full.len() <= MAX_NAME {
+        return full;
+    }
+    let hash: String = Sha256::digest(name.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
+    let mut cut = MAX_NAME - hash.len() - 1;
+    while !full.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}_{hash}", &full[..cut])
+}
+
 /// The shadow table a rebuild of `table` fills.
 pub fn shadow_name(table: &str) -> String {
-    crate::table_replaces::reserved("_ruin_copy_", table)
+    reserved("_ruin_copy_", table)
 }
 
 /// The name the old table keeps after the swap, until `feature finish`.
 pub fn old_name(table: &str) -> String {
-    crate::table_replaces::reserved("_ruin_old_", table)
+    reserved("_ruin_old_", table)
 }
 
 /// The temporary name of an index or constraint of the shadow table, where names are shared
 /// across a schema (Postgres indexes, MySQL foreign keys).
 pub fn copy_name(name: &str) -> String {
-    crate::table_replaces::reserved("_ruin_copy_", name)
+    reserved("_ruin_copy_", name)
 }
 
 /// The name an index or constraint of the old table takes at the swap, freeing its own.
 pub fn retired_name(name: &str) -> String {
-    crate::table_replaces::reserved("_ruin_old_", name)
+    reserved("_ruin_old_", name)
 }
 
 /// The shadow's unique index on the old key, where the new shape has none: triggers find rows
 /// by it, and the copy skips rows the triggers wrote by it.
 pub fn key_index_name(table: &str) -> String {
-    crate::table_replaces::reserved("_ruin_key_", table)
+    reserved("_ruin_key_", table)
 }
 
 /// Whether `name` is one a rebuild reserves for a table (its shadow or its old copy).
@@ -226,7 +246,7 @@ pub struct CopyLink {
 }
 
 /// Version of what copy triggers do, hashed into their names.
-const COPY_RULES: u32 = 1;
+const COPY_RULES: u32 = 2;
 
 /// The sync trigger named for `link`, on table `on`. The name does not depend on the table it
 /// is on: on MySQL the swap creates a trigger on one table and renames that table into place.
@@ -262,16 +282,39 @@ pub struct TableCopy {
     pub batch_size: u32,
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(b: &bool) -> bool {
+    *b
+}
+
 /// A check run before a rebuild starts or swaps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RebuildCheck {
-    /// The new shape's key or unique constraint holds on existing rows.
-    Unique { name: String, columns: Vec<String> },
+    /// The new shape's key or unique constraint holds on existing rows. `nulls_distinct` false
+    /// (`NULLS NOT DISTINCT`): rows sharing NULLs are duplicates too.
+    Unique {
+        name: String,
+        columns: Vec<String>,
+        #[serde(default = "yes", skip_serializing_if = "is_yes")]
+        nulls_distinct: bool,
+    },
     /// Nothing is on the table that the swap would not carry over (Postgres: row-level security,
     /// triggers ruin doesn't manage, publication membership, views in other schemas; MySQL:
-    /// triggers ruin doesn't manage).
-    Carried,
+    /// triggers ruin doesn't manage), and nothing depends on it but `views` and `children`, the
+    /// views the swap rebinds and the tables whose foreign keys it re-points: the catalog's
+    /// dependents are checked (Postgres: views, read from `pg_depend`, and foreign keys; MySQL:
+    /// foreign keys, its views naming tables by name), so one ruin ignores or can't read isn't
+    /// left on the old table.
+    Carried {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        views: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        children: Vec<String>,
+    },
     /// Every value of a child's column fits the old type (MySQL, swapping back where the swap
     /// widened it).
     Fits { table: String, column: crate::schema::Column, to: crate::types::LogicalType },
@@ -440,6 +483,31 @@ pub fn add_shadows(desired: &mut Schema, dialect: &dyn Dialect) -> Result<()> {
                 names.join(", ")
             )));
         }
+        // A foreign key of the table to itself keeps its columns' types in step with the key's
+        // (MySQL refuses a key between differing types, error 3780).
+        if engine == "mysql" {
+            let widened: BTreeSet<String> = r.type_changes().into_iter().map(|(c, _, _)| c).collect();
+            for fk in r.new.foreign_keys.iter().filter(|fk| fk.ref_table == r.table) {
+                for (c, rc) in fk.columns.iter().zip(&fk.ref_columns) {
+                    let (Some(col), Some(key)) = (r.new.columns.get(c), r.new.columns.get(rc)) else {
+                        continue;
+                    };
+                    if widened.contains(rc) && col.ty != key.ty {
+                        return Err(Error::Schema(format!(
+                            "table {}: rebuild (feature {}): foreign key {} has {c} as {} referencing {rc} as {}; \
+                             MySQL refuses a foreign key between differing types. Widen {c} with {rc}: declare it {} \
+                             and give its earlier type in `before`",
+                            r.table,
+                            r.feature,
+                            fk.display_name(&r.table),
+                            col.ty,
+                            key.ty,
+                            key.ty
+                        )));
+                    }
+                }
+            }
+        }
         if engine == "mysql" && r.stage < Stage::Contract {
             let widened: BTreeMap<String, crate::types::LogicalType> =
                 r.type_changes().into_iter().map(|(c, old, _)| (c, old)).collect();
@@ -540,7 +608,7 @@ pub fn shadow_table(r: &TableRebuild, engine: &str) -> Table {
         }
     }
     let key = r.old_key();
-    if !has_unique_on(&s, &key) {
+    if !has_unique_on(&s, &key, true) {
         s.indexes.insert(
             key_index_name(&r.table),
             Index {
@@ -557,14 +625,49 @@ pub fn shadow_table(r: &TableRebuild, engine: &str) -> Table {
     s
 }
 
+/// The views and child tables of `table` that the model knows (see [`RebuildCheck::Carried`]):
+/// views reading it, directly or through other views, as their SQL reads, and tables with a
+/// foreign key to it.
+fn carried(current: &Schema, table: &str) -> RebuildCheck {
+    let mut reads: BTreeSet<String> = BTreeSet::from([table.to_ascii_lowercase()]);
+    loop {
+        let more: Vec<String> = current
+            .views
+            .values()
+            .filter(|v| !reads.contains(&v.name.to_ascii_lowercase()))
+            .filter(|v| v.depends_on.iter().any(|d| reads.contains(&d.to_ascii_lowercase())))
+            .map(|v| v.name.to_ascii_lowercase())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        reads.extend(more);
+    }
+    let views: Vec<String> = current
+        .views
+        .values()
+        .filter(|v| reads.contains(&v.name.to_ascii_lowercase()))
+        .map(|v| v.name.clone())
+        .collect();
+    let children: Vec<String> = current
+        .tables
+        .values()
+        .filter(|c| c.name != table && c.foreign_keys.iter().any(|fk| fk.ref_table == table))
+        .map(|c| c.name.clone())
+        .collect();
+    RebuildCheck::Carried { views, children }
+}
+
 /// Whether `table` has a primary key, unique constraint or plain unique index on exactly
-/// `columns` (in any order).
-fn has_unique_on(table: &Table, columns: &[String]) -> bool {
+/// `columns` (in any order), at least as strict as one whose NULLs are distinct or not
+/// (`nulls_distinct`).
+fn has_unique_on(table: &Table, columns: &[String], nulls_distinct: bool) -> bool {
     let same = |cols: &[String]| cols.len() == columns.len() && cols.iter().all(|c| columns.contains(c));
     table.primary_key.as_ref().is_some_and(|pk| same(&pk.columns))
-        || table.uniques.values().any(|u| same(&u.columns))
+        || (nulls_distinct && table.uniques.values().any(|u| same(&u.columns)))
         || table.indexes.values().any(|i| {
             i.unique
+                && (nulls_distinct || !i.nulls_distinct)
                 && i.predicate.is_none()
                 && i.keys.iter().all(|k| k.is_plain_column())
                 && same(&i.columns())
@@ -572,23 +675,26 @@ fn has_unique_on(table: &Table, columns: &[String]) -> bool {
 }
 
 /// The unique keys the new shape adds (its primary key, where it changes, and unique
-/// constraints and indexes the old one hasn't), which existing rows must satisfy.
-fn new_unique_keys(r: &TableRebuild) -> Vec<(String, Vec<String>)> {
+/// constraints and indexes the old one hasn't), which existing rows must satisfy, each with
+/// whether its NULLs are distinct.
+fn new_unique_keys(r: &TableRebuild) -> Vec<(String, Vec<String>, bool)> {
     let mut out = Vec::new();
     if let Some(pk) = &r.new.primary_key
         && r.old.primary_key.as_ref() != Some(pk)
-        && !has_unique_on(&r.old, &pk.columns)
+        && !has_unique_on(&r.old, &pk.columns, true)
     {
-        out.push((format!("{}'s primary key", r.table), pk.columns.clone()));
+        out.push((format!("{}'s primary key", r.table), pk.columns.clone(), true));
     }
     for u in r.new.uniques.values() {
-        if !has_unique_on(&r.old, &u.columns) {
-            out.push((u.name.clone(), u.columns.clone()));
+        if !has_unique_on(&r.old, &u.columns, true) {
+            out.push((u.name.clone(), u.columns.clone(), true));
         }
     }
     for i in r.new.indexes.values().filter(|i| i.unique && i.predicate.is_none()) {
-        if i.keys.iter().all(|k| k.is_plain_column()) && !has_unique_on(&r.old, &i.columns()) {
-            out.push((i.name.clone(), i.columns()));
+        if i.keys.iter().all(|k| k.is_plain_column())
+            && !has_unique_on(&r.old, &i.columns(), i.nulls_distinct)
+        {
+            out.push((i.name.clone(), i.columns(), i.nulls_distinct));
         }
     }
     out
@@ -657,11 +763,37 @@ pub fn resolve(
     let mut out = Resolved::default();
     let engine = dialect.name();
     let rebuilt: BTreeSet<String> = desired.table_rebuilds.iter().map(|r| r.table.clone()).collect();
-    // Records of rebuilds no longer declared (finished): cleared with the old table.
-    for (table, state) in &current.table_copies {
-        if !rebuilt.contains(table) && !state.is_empty() {
-            out.tail.push(LogicalOp::ForgetCopy { table: table.clone(), feature: None });
-        }
+    // Rebuilds no longer declared (finished): their records cleared with the old table. The
+    // feature, gone from the schema files, from the copy triggers still there, or else (SQLite
+    // has none) the one lifecycle feature this plan finishes.
+    let finishing: Vec<&String> = options
+        .recorded_stages
+        .iter()
+        .filter(|(f, s)| **s == Stage::Contract && !options.feature_stages.contains_key(*f))
+        .map(|(f, _)| f)
+        .collect();
+    let feature_of = |table: &str| {
+        current
+            .syncs
+            .values()
+            .find_map(|sy| sy.copy.as_ref().filter(|l| l.table == table).map(|l| l.feature.clone()))
+            .or_else(|| (finishing.len() == 1).then(|| finishing[0].clone()))
+    };
+    let mut finished: BTreeSet<String> = current
+        .table_copies
+        .iter()
+        .filter(|(t, state)| !rebuilt.contains(*t) && !state.is_empty())
+        .map(|(t, _)| t.clone())
+        .collect();
+    finished.extend(
+        current
+            .tables
+            .keys()
+            .filter(|t| !rebuilt.contains(*t) && current.tables.contains_key(&old_name(t)))
+            .cloned(),
+    );
+    for table in finished {
+        out.tail.push(LogicalOp::ForgetCopy { feature: feature_of(&table), table });
     }
     for r in desired.table_rebuilds.clone() {
         let (t, s, o) = (r.table.clone(), r.shadow(), r.retired());
@@ -788,13 +920,13 @@ pub fn resolve(
                     out.checks.push(LogicalOp::CheckRebuild {
                         table: t.clone(),
                         feature: r.feature.clone(),
-                        check: RebuildCheck::Carried,
+                        check: carried(current, &t),
                     });
-                    for (name, columns) in new_unique_keys(&r) {
+                    for (name, columns, nulls_distinct) in new_unique_keys(&r) {
                         out.checks.push(LogicalOp::CheckRebuild {
                             table: t.clone(),
                             feature: r.feature.clone(),
-                            check: RebuildCheck::Unique { name, columns },
+                            check: RebuildCheck::Unique { name, columns, nulls_distinct },
                         });
                     }
                     out.tail.push(LogicalOp::CopyRows { copy: copy.clone(), resume: None });
@@ -867,7 +999,7 @@ pub fn resolve(
                 out.checks.push(LogicalOp::CheckRebuild {
                     table: t.clone(),
                     feature: r.feature.clone(),
-                    check: RebuildCheck::Carried,
+                    check: carried(current, &t),
                 });
                 if moving_into_contract {
                     out.checks.push(LogicalOp::VerifyCopied { copy: copy.clone() });
@@ -1465,10 +1597,16 @@ fn align_enum_checks(have: &Table, want: Option<&mut Table>) {
             if !crate::planner::is_enum_check(&want.name, w, &col) {
                 return None;
             }
+            // The shadow's check, by the name it was made under: after a swap stopped past its
+            // `RENAME` the table has the shadow's check under its own name, the source recorded
+            // for it under the shadow's (so it reads as the server renders it).
+            let made = crate::planner::enum_check_name(&shadow_name(&want.name), &col);
             let h = have.checks.values().find(|h| {
-                h.name != w.name && h.expr == w.expr && crate::planner::is_enum_check(&have.name, h, &col)
+                h.name != w.name
+                    && ((h.expr == w.expr && crate::planner::is_enum_check(&have.name, h, &col))
+                        || h.name == made)
             })?;
-            Some((w.name.clone(), h.clone()))
+            Some((w.name.clone(), crate::schema::Check { expr: w.expr.clone(), ..h.clone() }))
         })
         .collect();
     for (old, check) in renames {
@@ -1562,13 +1700,13 @@ fn sqlite_stage(
     out.checks.push(LogicalOp::CheckRebuild {
         table: t.clone(),
         feature: r.feature.clone(),
-        check: RebuildCheck::Carried,
+        check: carried(current, &t),
     });
-    for (name, columns) in new_unique_keys(r) {
+    for (name, columns, nulls_distinct) in new_unique_keys(r) {
         out.checks.push(LogicalOp::CheckRebuild {
             table: t.clone(),
             feature: r.feature.clone(),
-            check: RebuildCheck::Unique { name, columns },
+            check: RebuildCheck::Unique { name, columns, nulls_distinct },
         });
     }
     current.tables.insert(t.clone(), want);
@@ -1682,7 +1820,9 @@ mod tests {
         assert_eq!(shadow_name("users"), "_ruin_copy_users");
         assert_eq!(old_name("users"), "_ruin_old_users");
         assert!(is_reserved_table("_ruin_old_users"));
-        assert!(old_name(&"x".repeat(80)).len() <= 64);
+        assert_eq!(old_name(&"x".repeat(80)).len(), 63);
+        assert_eq!(reserved("_ruin_old_", &"x".repeat(53)), format!("_ruin_old_{}", "x".repeat(53)));
+        assert_ne!(copy_name(&format!("{}a", "x".repeat(60))), copy_name(&format!("{}b", "x".repeat(60))));
     }
 
     #[test]

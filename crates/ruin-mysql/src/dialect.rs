@@ -1113,24 +1113,54 @@ impl Dialect for MysqlDialect {
             LogicalOp::CheckRebuild {
                 table,
                 feature,
-                check: ruin_core::table_copy::RebuildCheck::Carried,
-            } => Ok(vec![Statement {
-                sql: format!(
-                    "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND \
+                check: ruin_core::table_copy::RebuildCheck::Carried { children, .. },
+            } => Ok(vec![
+                Statement {
+                    sql: format!(
+                        "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND \
                          EVENT_OBJECT_TABLE = {} AND TRIGGER_NAME NOT LIKE '\\_ruin\\_%'",
-                    self.quote_literal(table)
-                ),
-                transactional: true,
-                kind: ruin_core::StepKind::Check {
-                    expect: "0".into(),
-                    message: format!(
-                        "table {table} has triggers ruin doesn't manage, which would stay with the old table at \
+                        self.quote_literal(table)
+                    ),
+                    transactional: true,
+                    kind: ruin_core::StepKind::Check {
+                        expect: "0".into(),
+                        message: format!(
+                            "table {table} has triggers ruin doesn't manage, which would stay with the old table at \
                              the rebuild's swap (feature {feature}); drop them first, and create them again after \
                              the swap"
-                    ),
+                        ),
+                    },
+                    locks: Vec::new(),
                 },
-                locks: Vec::new(),
-            }]),
+                // Foreign keys the swap wouldn't re-point (MySQL moves them with the table it renames):
+                // ones on tables ruin ignores, or in other databases. Views name tables by name.
+                Statement {
+                    sql: {
+                        let known: Vec<String> = std::iter::once(table)
+                            .chain(children.iter())
+                            .map(|t| self.quote_literal(t))
+                            .collect();
+                        format!(
+                            "SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('foreign key ', CONSTRAINT_NAME, ' on ', \
+                         TABLE_SCHEMA, '.', TABLE_NAME) ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME SEPARATOR \
+                         ', '), 'none') FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA = DATABASE() \
+                         AND REFERENCED_TABLE_NAME = {} AND NOT (TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ({}))",
+                            self.quote_literal(table),
+                            known.join(", ")
+                        )
+                    },
+                    transactional: true,
+                    kind: ruin_core::StepKind::Check {
+                        expect: "none".into(),
+                        message: format!(
+                            "foreign keys ruin doesn't manage reference table {table}: the rebuild's swap (feature \
+                         {feature}) would leave them on the old table. Drop them for the rebuild (and create them \
+                         again after it)"
+                        ),
+                    },
+                    locks: Vec::new(),
+                },
+            ]),
             LogicalOp::DropSync { sync } => Ok(["_ins", "_upd", "_del"]
                 .iter()
                 .filter(|suffix| {
@@ -1725,20 +1755,32 @@ impl MysqlDialect {
         let sets: Vec<String> = link.columns.iter().map(|c| format!("{} = NEW.{}", q(c), q(c))).collect();
         let values: Vec<String> = link.columns.iter().map(|c| format!("NEW.{}", q(c))).collect();
         let mut handlers = "DECLARE CONTINUE HANDLER FOR 1146 BEGIN END;".to_string();
+        // In reverse, a write the old table can't take is recorded as a divergence, not failed;
+        // a deadlock or lock wait timeout is raised (the writer retries, the reverse write with
+        // it), not taken for one.
         if link.reverse {
+            handlers.push_str(" DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL;");
             handlers.push_str(&format!(
                 " DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ({}, \
                  NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`;",
                 self.quote_literal(&ruin_core::table_copy::diverged_key(&link.table))
             ));
         }
+        // Insert first, falling back to an update by the old key on a duplicate: an insert takes
+        // only an insert intention lock where the row is missing (an update or `NOT EXISTS` probe
+        // of a missing row takes a gap lock, and concurrent inserts deadlock on those). A
+        // duplicate of another key (a key new to the shape) is no row of this old key: raised as
+        // the duplicate it is, never merged into the other row.
         let upsert = format!(
-            "UPDATE {to} SET {} WHERE {}; INSERT INTO {to} ({}) SELECT {} FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM \
-             {to} WHERE {});",
-            sets.join(", "),
-            at("NEW"),
+            "BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR \
+             1062 SET ruin_dup = 1; INSERT INTO {to} ({}) VALUES ({}); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO \
+             ruin_n FROM {to} WHERE {} FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MESSAGE_TEXT = \
+             {}; END IF; UPDATE {to} SET {} WHERE {}; END IF; END;",
             self.quote_list(&link.columns),
             values.join(", "),
+            at("NEW"),
+            self.quote_literal(&format!("Duplicate entry for a key of {}", link.to)),
+            sets.join(", "),
             at("NEW")
         );
         // In reverse, a row new to the new table is inserted: one whose old key the old table has

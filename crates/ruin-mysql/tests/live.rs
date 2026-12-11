@@ -130,6 +130,15 @@ fn table_rebuild_swap_resumes_after_each_statement() {
     ruin_testkit::table_rebuild_swap_resumes_after_each_statement(&mut fresh_db);
 }
 
+/// Concurrent writers through a rebuild's stages: the triggers' writes never deadlock.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn table_rebuild_concurrent_writers() {
+    let (mut db, url) = fresh_db_and_url();
+    let connect = || -> Box<dyn Database> { Box::new(MysqlDatabase::connect(&url).unwrap()) };
+    ruin_testkit::table_rebuild_concurrent_writers(&mut *db, &connect);
+}
+
 #[test]
 #[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
 fn table_rename_progress_record_is_checked() {

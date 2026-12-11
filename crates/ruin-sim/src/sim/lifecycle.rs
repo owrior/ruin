@@ -255,9 +255,10 @@ impl Sim<'_> {
         for _ in 0..4 {
             let change = match self.prng.index(7) {
                 6 => {
-                    // An integer column below 64 bits that no foreign key uses, of a table with a
-                    // primary key (on MySQL, without checks: their names can't move to the new
-                    // table).
+                    // An integer column below 64 bits (an identity column, or a key other tables
+                    // reference, too) that isn't itself a foreign key, of a table with a primary
+                    // key. On MySQL, without checks (their names can't move to the new table) and
+                    // not referenced (the swap would rewrite the children, destructively).
                     let mysql = self.db.dialect().name() == "mysql";
                     let referenced: BTreeSet<(String, String)> = model
                         .schema
@@ -278,9 +279,9 @@ impl Sim<'_> {
                             t.columns
                                 .values()
                                 .filter(|c| matches!(c.ty, LogicalType::Int { bits } if bits < 64))
-                                .filter(|c| !c.is_generated() && !c.identity)
+                                .filter(|c| !c.is_generated())
                                 .filter(|c| !t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name)))
-                                .filter(|c| !referenced.contains(&(t.name.clone(), c.name.clone())))
+                                .filter(|c| !mysql || !referenced.contains(&(t.name.clone(), c.name.clone())))
                                 .map(|c| (t.name.clone(), c.name.clone()))
                                 .collect::<Vec<_>>()
                         })

@@ -1190,9 +1190,15 @@ fn check_rebuild<D: Dialect + ?Sized>(
     let q = |c: &str| d.quote_ident(c);
     let mut out = Vec::new();
     match check {
-        RebuildCheck::Unique { name, columns } => {
+        RebuildCheck::Unique { name, columns, nulls_distinct } => {
             let cols = d.quote_list(columns);
-            let present: Vec<String> = columns.iter().map(|c| format!("{} IS NOT NULL", q(c))).collect();
+            // Rows with a NULL in the key never collide where NULLs are distinct; where they
+            // aren't, `GROUP BY` puts equal NULLs together as the index will.
+            let present: Vec<String> = if *nulls_distinct {
+                columns.iter().map(|c| format!("{} IS NOT NULL", q(c))).collect()
+            } else {
+                vec!["1 = 1".to_string()]
+            };
             out.push(Statement {
                 sql: format!(
                     "SELECT CASE WHEN EXISTS (SELECT 1 FROM {} WHERE {} GROUP BY {cols} HAVING count(*) > 1) THEN \
@@ -1244,7 +1250,7 @@ fn check_rebuild<D: Dialect + ?Sized>(
                 });
             }
         }
-        RebuildCheck::Carried => {}
+        RebuildCheck::Carried { .. } => {}
     }
     out
 }

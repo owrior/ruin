@@ -14,7 +14,7 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (table_rebuild))"
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait while it rewrites orders (time grows with the table)
       lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans orders (time grows with the table); the foreign key is checked again
 #4 + create unique index _ruin_copy_users_email_idx on _ruin_copy_users (email)  (after #2)  [widen_user_id]
-#5 + create sync trigger _ruin_sync_users_copy_49b8a750 on users  [widen_user_id]
+#5 + create sync trigger _ruin_sync_users_copy_d2736bcc on users  [widen_user_id]
       writes to users are written to _ruin_copy_users (matched by id), in the writer's transaction
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
 #6 ~ copy users -> _ruin_copy_users (batches of 2)  [widen_user_id]
@@ -39,6 +39,9 @@ SELECT count(*) FROM pg_publication_rel WHERE prrelid = to_regclass('"users"');
 -- (check: must return 0)
 -- (runs outside transaction)
 SELECT count(*) FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = to_regclass('"users"') AND v.oid <> d.refobjid AND (v.relnamespace <> current_schema()::regnamespace OR v.relkind = 'm');
+-- (check: must return none)
+-- (runs outside transaction)
+SELECT coalesce(string_agg(DISTINCT n, ', ' ORDER BY n), 'none') FROM (SELECT 'view ' || v.oid::regclass::text AS n FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = to_regclass('"users"') AND v.oid <> to_regclass('"users"') AND NOT (v.relnamespace = current_schema()::regnamespace AND v.relname = ANY(ARRAY['user_emails']::text[])) UNION SELECT 'foreign key ' || c.conname || ' on ' || c.conrelid::regclass::text FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid WHERE c.contype = 'f' AND c.confrelid = to_regclass('"users"') AND c.conrelid <> to_regclass('"users"') AND NOT (r.relnamespace = current_schema()::regnamespace AND r.relname = ANY(ARRAY['orders']::text[]))) x;
 
 -- #1
 -- (check: must return ok)
@@ -60,7 +63,7 @@ ALTER TABLE "orders" ALTER COLUMN "user_id" TYPE bigint USING "user_id"::bigint;
 CREATE UNIQUE INDEX "_ruin_copy_users_email_idx" ON "_ruin_copy_users" ("email");
 
 -- #5
-CREATE OR REPLACE FUNCTION "_ruin_sync_users_copy_49b8a750"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_users_copy_d2736bcc"() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $ruin$
 BEGIN
   IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND ROW(OLD."id") IS DISTINCT FROM ROW(NEW."id")) THEN
     DELETE FROM "_ruin_copy_users" WHERE "id" = OLD."id";
@@ -74,7 +77,8 @@ BEGIN
   RETURN NULL;
 END
 $ruin$;
-CREATE TRIGGER "_ruin_sync_users_copy_49b8a750" AFTER INSERT OR UPDATE OR DELETE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_copy_49b8a750"();
+DO $ruin$ BEGIN EXECUTE format('ALTER FUNCTION %I() SET search_path = pg_catalog, %I, pg_temp', '_ruin_sync_users_copy_d2736bcc', current_schema()); EXECUTE format('REVOKE ALL ON FUNCTION %I() FROM PUBLIC', '_ruin_sync_users_copy_d2736bcc'); END $ruin$;
+CREATE TRIGGER "_ruin_sync_users_copy_d2736bcc" AFTER INSERT OR UPDATE OR DELETE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_copy_d2736bcc"();
 
 -- #6
 -- (runs outside transaction)

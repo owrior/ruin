@@ -8,9 +8,14 @@ use ruin_core::{Database, Hazard, LogicalOp, Plan};
 use crate::{apply_stage, apply_stage_forced, explain, plan_stage, value};
 
 /// `users.id` widened from `int` to `bigint` by a rebuild, with a table referencing it, an index,
-/// and a view reading it.
+/// an enum column (on MySQL and SQLite a generated check, whose name MySQL can't move), and a
+/// view reading it.
 pub const TABLE_REBUILD: &str = r#"
 feature "widen_user_id" { lifecycle = true }
+
+enum "user_status" {
+  values = ["active", "closed"]
+}
 
 table "users" {
   rebuild {
@@ -27,6 +32,11 @@ table "users" {
     type    = varchar(100)
     null    = false
     default = "anon"
+  }
+  column "status" {
+    type    = enum.user_status
+    null    = false
+    default = "active"
   }
 
   primary_key { columns = [column.id] }
@@ -74,8 +84,8 @@ fn copies(db: &dyn Database) -> bool {
 
 /// Rows of `users` and the shadow (or the old table) agree.
 fn same_rows(db: &mut dyn Database, other: &str) {
-    let mine = db.query_rows("SELECT id, email, name FROM users ORDER BY id").unwrap();
-    let theirs = db.query_rows(&format!("SELECT id, email, name FROM {other} ORDER BY id")).unwrap();
+    let mine = db.query_rows("SELECT id, email, name, status FROM users ORDER BY id").unwrap();
+    let theirs = db.query_rows(&format!("SELECT id, email, name, status FROM {other} ORDER BY id")).unwrap();
     assert_eq!(mine, theirs, "users and {other} differ");
 }
 
@@ -217,9 +227,28 @@ pub fn table_rebuild_lifecycle(db: &mut dyn Database) -> String {
     let done = finished(TABLE_REBUILD);
     let loaded = ruin_hcl::parse_str(&done).unwrap();
     let current = ruin_core::state::current_state_for(db, &loaded).unwrap();
-    let plan = ruin_core::plan(&current, &loaded, db.dialect(), &ruin_core::PlanOptions::default()).unwrap();
+    let options = ruin_core::PlanOptions {
+        recorded_stages: crate::read_feature_stages(db).unwrap(),
+        ..Default::default()
+    };
+    let plan = ruin_core::plan(&current, &loaded, db.dialect(), &options).unwrap();
     assert!(
         plan.hazards().iter().any(|h| matches!(h, Hazard::DataLoss(d) if d.contains(old))),
+        "{}",
+        plan.logical.explain()
+    );
+    // It belongs to the feature (gone from the files): `--allow-destructive=<feature>` covers it.
+    assert!(
+        plan.unapproved_destructive(&[REBUILD_FEATURE.to_string()]).is_empty(),
+        "{:?}",
+        plan.destructive_changes()
+    );
+    assert!(
+        plan.logical
+            .nodes
+            .iter()
+            .any(|n| matches!(&n.op, LogicalOp::DropTable { table } if table.name == old)
+                && n.feature.as_deref() == Some(REBUILD_FEATURE)),
         "{}",
         plan.logical.explain()
     );
@@ -745,6 +774,14 @@ pub fn table_rebuild_refusals(db: &mut dyn Database) {
         );
         let err = plan_stage(db, &checked_off, REBUILD_FEATURE, Stage::Off).unwrap_err().to_string();
         assert!(err.contains("check constraint names are shared"), "{err}");
+        // A foreign key to itself left at the old type.
+        let self_key = TABLE_REBUILD.replace(
+            "  primary_key { columns = [column.id] }\n\n  index",
+            "  column \"referrer\" {\n    type = int\n    null = true\n  }\n\n  primary_key { columns = [column.id] }\n\n  \
+             foreign_key \"users_referrer_fk\" {\n    columns    = [column.referrer]\n    references = [table.users.column.id]\n  }\n\n  index",
+        );
+        let err = plan_stage(db, &self_key, REBUILD_FEATURE, Stage::Off).unwrap_err().to_string();
+        assert!(err.contains("Widen referrer with id"), "{err}");
     }
     apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Off).unwrap();
     db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a'), (2, 'b')").unwrap();
@@ -844,4 +881,317 @@ table "tickets" {
         let id: i64 = value(db, "SELECT id FROM tickets WHERE title = 'back'").unwrap().parse().unwrap();
         assert!(id >= 12, "back, the old table carries on past the new one's: {id}");
     }
+}
+
+/// The app writes as a role with privileges on its own tables only (not the shadow, the old
+/// table or `_ruin_meta`), at every stage: the copy triggers write the other table as ruin's role
+/// (Postgres: `SECURITY DEFINER`; MySQL triggers run as their definer already). At contract, a
+/// write the old shape can't take is recorded as a divergence, not failed.
+pub fn table_rebuild_as_app_role(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let app = format!(
+        "ruin_rb_app_{}_{}",
+        std::process::id(),
+        crate::NEXT_ROLE_SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    crate::drop_roles(db, &[&app]);
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Off).unwrap();
+    db.execute_script(&format!(
+        "CREATE ROLE \"{app}\"; GRANT SELECT, INSERT, UPDATE, DELETE ON users, orders TO \"{app}\"; \
+         GRANT SELECT ON user_emails TO \"{app}\""
+    ))
+    .unwrap();
+    let as_app = |db: &mut dyn Database, sql: &str| -> ruin_core::Result<()> {
+        let out = db.execute_script(&format!("SET ROLE \"{app}\"; {sql}"));
+        db.execute_script("RESET ROLE").unwrap();
+        out
+    };
+    let app_writes = |db: &mut dyn Database, base: i64, when: &str| {
+        for sql in [
+            format!("INSERT INTO users (id, email) VALUES ({base}, 'a{base}'), ({}, 'b{base}')", base + 1),
+            format!("INSERT INTO orders (id, user_id) VALUES ({base}, {base})"),
+            format!("UPDATE users SET email = 'upd{base}' WHERE id = {base}"),
+            format!("UPDATE users SET id = {} WHERE id = {}", base + 2, base + 1),
+            format!("DELETE FROM users WHERE id = {}", base + 2),
+            "SELECT count(*) FROM user_emails".to_string(),
+        ] {
+            as_app(db, &sql).unwrap_or_else(|e| panic!("{when}: {sql}: {e}"));
+        }
+    };
+    app_writes(db, 10, "off");
+    for (stage, base, other) in [
+        (Stage::Expand, 20, "_ruin_copy_users"),
+        (Stage::Migrate, 30, "_ruin_copy_users"),
+        (Stage::Contract, 40, "_ruin_old_users"),
+    ] {
+        apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, stage).unwrap();
+        app_writes(db, base, &format!("{stage:?}"));
+        if stage != Stage::Expand {
+            same_rows(db, other);
+        }
+    }
+    // A key the old `int` can't hold: the app's write goes in, the divergence is recorded.
+    let big = 3_000_000_000_i64;
+    as_app(db, &format!("INSERT INTO users (id, email) VALUES ({big}, 'big')"))
+        .unwrap_or_else(|e| panic!("contract, a write the old shape can't take: {e}"));
+    assert_eq!(count(db, &format!("SELECT count(*) FROM users WHERE id = {big}")), 1);
+    assert_eq!(
+        count(
+            db,
+            &format!(
+                "SELECT count(*) FROM _ruin_meta WHERE key = '{}'",
+                ruin_core::table_copy::diverged_key("users")
+            )
+        ),
+        1,
+        "the divergence is recorded"
+    );
+    // The functions run as ruin's role with a pinned search path.
+    assert_eq!(
+        count(db, "SELECT count(*) FROM pg_proc WHERE proname LIKE '\\_ruin\\_sync\\_%' AND NOT prosecdef"),
+        0,
+        "every copy trigger function is SECURITY DEFINER"
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM pg_proc WHERE proname LIKE '\\_ruin\\_sync\\_%' AND NOT \
+             coalesce(array_to_string(proconfig, ',') LIKE 'search_path=%', false)"
+        ),
+        0,
+        "every copy trigger function pins its search path"
+    );
+    db.execute_script("DELETE FROM _ruin_meta WHERE key LIKE 'table_copy_diverged:%'").unwrap();
+    db.execute_script(&format!("DELETE FROM users WHERE id = {big}")).unwrap();
+    crate::drop_roles(db, &[&app]);
+}
+
+/// Four writers on their own connections, 300 inserts and 300 updates each, while each stage
+/// applies (expand's triggers, migrate's copy, contract's swap and reverse triggers): no write
+/// fails (no deadlock between the triggers' writes), and both tables agree after each stage.
+pub fn table_rebuild_concurrent_writers(
+    db: &mut dyn Database,
+    connect: &(dyn Fn() -> Box<dyn Database> + Sync),
+) {
+    if !copies(db) {
+        return;
+    }
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Off).unwrap();
+    let seed: Vec<String> = (1..=2000).map(|i| format!("({i}, 's{i}')")).collect();
+    db.execute_script(&format!("INSERT INTO users (id, email) VALUES {}", seed.join(", "))).unwrap();
+    for (round, (stage, other)) in [
+        (Stage::Expand, "_ruin_copy_users"),
+        (Stage::Migrate, "_ruin_copy_users"),
+        (Stage::Contract, "_ruin_old_users"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let errors: Vec<String> = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..4i64)
+                .map(|t| {
+                    s.spawn(move || {
+                        let mut w = connect();
+                        let mut errors = Vec::new();
+                        for i in 0..300i64 {
+                            let id = 100_000 * (round as i64 + 1) + 1000 * t + i;
+                            let seeded = (t * 977 + i * 13) % 2000 + 1;
+                            for sql in [
+                                format!("INSERT INTO users (id, email) VALUES ({id}, 'w{id}')"),
+                                format!("UPDATE users SET email = 'u{round}_{t}_{i}' WHERE id = {seeded}"),
+                            ] {
+                                if let Err(e) = w.execute_script(&sql) {
+                                    errors.push(format!("{sql}: {e}"));
+                                }
+                            }
+                        }
+                        errors
+                    })
+                })
+                .collect();
+            apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, stage).unwrap();
+            writers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        assert!(
+            errors.is_empty(),
+            "{stage:?}: {} of 2400 writes failed: {:?}",
+            errors.len(),
+            &errors[..errors.len().min(5)]
+        );
+        same_rows(db, other);
+    }
+    assert_eq!(count(db, "SELECT count(*) FROM users"), 2000 + 3 * 1200);
+}
+
+/// Tables whose names are 53 bytes (the shadow's name exactly 64, one past Postgres's limit)
+/// and 60 bytes long: the shadow, the old table, their indexes, keys and triggers all get names
+/// within the engines' limits (Postgres truncates past 63 bytes, MySQL refuses past 64),
+/// distinct and stable, through every stage, a rollback from contract (where it keeps the
+/// writes), and `feature finish`.
+pub fn table_rebuild_long_names(db: &mut dyn Database) {
+    for len in [53, 60] {
+        let long = format!("users_{}", "x".repeat(len - 6));
+        rebuild_named(db, &long);
+        db.execute_script(&format!("DROP VIEW user_emails; DROP TABLE orders; DROP TABLE {long}")).unwrap();
+    }
+}
+
+fn rebuild_named(db: &mut dyn Database, long: &str) {
+    let schema = TABLE_REBUILD
+        .replace("table \"users\"", &format!("table \"{long}\""))
+        .replace("table.users.", &format!("table.{long}."))
+        .replace(
+            "SELECT users.id, users.email FROM users",
+            &format!("SELECT {long}.id, {long}.email FROM {long}"),
+        );
+    apply_stage(db, &schema, REBUILD_FEATURE, Stage::Off).unwrap();
+    let write = |db: &mut dyn Database, id: i64| {
+        db.execute_script(&format!("INSERT INTO {long} (id, email) VALUES ({id}, 'e{id}')")).unwrap();
+        db.execute_script(&format!("INSERT INTO orders (id, user_id) VALUES ({id}, {id})")).unwrap();
+        db.execute_script(&format!("UPDATE {long} SET email = 'u{id}' WHERE id = {id}")).unwrap();
+    };
+    write(db, 1);
+    for (i, stage) in [Stage::Expand, Stage::Migrate, Stage::Contract].into_iter().enumerate() {
+        apply_stage(db, &schema, REBUILD_FEATURE, stage).unwrap_or_else(|e| panic!("{long}: {stage:?}: {e}"));
+        write(db, 10 + i as i64);
+    }
+    if copies(db) {
+        apply_stage_forced(db, &schema, REBUILD_FEATURE, Stage::Migrate, true)
+            .unwrap_or_else(|e| panic!("{long}: rolling back from contract: {e}"));
+        write(db, 20);
+        apply_stage(db, &schema, REBUILD_FEATURE, Stage::Contract).unwrap();
+        write(db, 21);
+    }
+    let rows = if copies(db) { 6 } else { 4 };
+    assert_eq!(count(db, &format!("SELECT count(*) FROM {long}")), rows);
+    crate::apply_converged(
+        db,
+        &ruin_hcl::parse_str(&finished(&schema)).unwrap(),
+        &ruin_core::PlanOptions::default(),
+    );
+    assert_eq!(count(db, &format!("SELECT count(*) FROM {long}")), rows);
+    assert_eq!(count(db, "SELECT count(*) FROM orders"), rows);
+}
+
+/// A rebuild making an index unique checks the rows first: where NULLs are distinct, rows
+/// sharing a NULL don't collide; `nulls_distinct = false` (Postgres 15+), they do.
+pub fn table_rebuild_checks_nulls(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres"
+        || count(db, "SELECT current_setting('server_version_num')::int") < 150000
+    {
+        return;
+    }
+    let schema = |nulls_distinct: bool| {
+        format!(
+            r#"
+feature "uniq" {{ lifecycle = true }}
+
+table "t" {{
+  rebuild {{
+    feature = uniq
+    before {{
+      index "t_a_idx" {{
+        columns = [column.a]
+      }}
+    }}
+  }}
+  column "id" {{ type = int }}
+  column "a" {{
+    type = int
+    null = true
+  }}
+  primary_key {{ columns = [column.id] }}
+  index "t_a_idx" {{
+    columns        = [column.a]
+    unique         = true
+    nulls_distinct = {nulls_distinct}
+  }}
+}}
+"#
+        )
+    };
+    apply_stage(db, &schema(false), "uniq", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO t (id, a) VALUES (1, NULL), (2, NULL), (3, 7)").unwrap();
+    let err = apply_stage(db, &schema(false), "uniq", Stage::Expand).unwrap_err().to_string();
+    assert!(err.contains("has rows sharing (a)"), "{err}");
+    assert!(!db.has_table("_ruin_copy_t").unwrap(), "nothing installed");
+    apply_stage(db, &schema(true), "uniq", Stage::Expand).unwrap();
+    apply_stage(db, &schema(true), "uniq", Stage::Migrate).unwrap();
+    apply_stage(db, &schema(true), "uniq", Stage::Contract).unwrap();
+    assert_eq!(count(db, "SELECT count(*) FROM t WHERE a IS NULL"), 2);
+}
+
+/// Objects depending on the table that the swap wouldn't move are refused, named, before
+/// anything is installed and again at contract: a view ruin manages whose SQL it can't read
+/// (Postgres), and on tables and views ruin ignores, a foreign key or a view; left in place,
+/// they'd stay on the old table.
+pub fn table_rebuild_refuses_unmanaged_dependents(db: &mut dyn Database) {
+    let engine = db.dialect().name();
+    if !copies(db) {
+        return;
+    }
+    let ignore = "\nignore {\n  tables = [\"audit\"]\n  views = [\"v_hand\"]\n}\n";
+    let schema = format!("{TABLE_REBUILD}{ignore}");
+    if engine == "postgres" {
+        // ruin can't read which tables these views use.
+        for sql in [
+            "SELECT u.id, x.n FROM users u, LATERAL ROWS FROM (generate_series(1, 2)) AS x(n)",
+            "SELECT id, xmlelement(name foo, email) AS x FROM users",
+        ] {
+            let with_view = format!("{schema}\nview \"v_opaque\" {{\n  sql = \"{sql}\"\n}}\n");
+            apply_stage(db, &with_view, REBUILD_FEATURE, Stage::Off).unwrap();
+            match apply_stage(db, &with_view, REBUILD_FEATURE, Stage::Expand) {
+                Err(e) => {
+                    assert!(e.to_string().contains("view v_opaque"), "{sql}: {e}");
+                    assert!(!db.has_table("_ruin_copy_users").unwrap(), "{sql}: nothing installed");
+                }
+                // ruin reads it after all: then the swap rebinds it.
+                Ok(_) => {
+                    apply_stage(db, &with_view, REBUILD_FEATURE, Stage::Migrate).unwrap();
+                    apply_stage(db, &with_view, REBUILD_FEATURE, Stage::Contract).unwrap();
+                    assert_eq!(
+                        count(
+                            db,
+                            "SELECT count(*) FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid WHERE \
+                             w.ev_class = 'v_opaque'::regclass AND d.refobjid = '_ruin_old_users'::regclass"
+                        ),
+                        0,
+                        "{sql}: v_opaque still reads the old table"
+                    );
+                    apply_stage_forced(db, &with_view, REBUILD_FEATURE, Stage::Off, true).unwrap();
+                }
+            }
+        }
+    }
+    apply_stage(db, &schema, REBUILD_FEATURE, Stage::Off).unwrap();
+    let (audit, hand_view) = (
+        "CREATE TABLE audit (id int PRIMARY KEY, user_id int, CONSTRAINT audit_user_fk FOREIGN KEY (user_id) \
+         REFERENCES users (id))",
+        "CREATE VIEW v_hand AS SELECT id FROM users",
+    );
+    db.execute_script(audit).unwrap();
+    if engine == "postgres" {
+        db.execute_script(hand_view).unwrap();
+    }
+    let err = apply_stage(db, &schema, REBUILD_FEATURE, Stage::Expand).unwrap_err().to_string();
+    assert!(err.contains("foreign key audit_user_fk on"), "{err}");
+    if engine == "postgres" {
+        assert!(err.contains("view v_hand"), "{err}");
+    }
+    assert!(!db.has_table("_ruin_copy_users").unwrap(), "nothing installed");
+    db.execute_script("DROP TABLE audit").unwrap();
+    if engine == "postgres" {
+        db.execute_script("DROP VIEW v_hand").unwrap();
+    }
+    apply_stage(db, &schema, REBUILD_FEATURE, Stage::Expand).unwrap();
+    apply_stage(db, &schema, REBUILD_FEATURE, Stage::Migrate).unwrap();
+    // Made while the rebuild runs: refused at contract.
+    db.execute_script(audit).unwrap();
+    let err = apply_stage(db, &schema, REBUILD_FEATURE, Stage::Contract).unwrap_err().to_string();
+    assert!(err.contains("foreign key audit_user_fk on"), "{err}");
+    assert!(!db.has_table("_ruin_old_users").unwrap(), "not swapped");
+    db.execute_script("DROP TABLE audit").unwrap();
+    apply_stage(db, &schema, REBUILD_FEATURE, Stage::Contract).unwrap();
 }

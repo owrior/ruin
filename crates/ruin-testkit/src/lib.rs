@@ -5965,6 +5965,34 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn table_rebuild_as_app_role() {
+            let mut db = $db;
+            $crate::table_rebuild_as_app_role(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_long_names() {
+            let mut db = $db;
+            $crate::table_rebuild_long_names(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_checks_nulls() {
+            let mut db = $db;
+            $crate::table_rebuild_checks_nulls(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_refuses_unmanaged_dependents() {
+            let mut db = $db;
+            $crate::table_rebuild_refuses_unmanaged_dependents(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn table_rebuild_changes_the_key() {
             let mut db = $db;
             $crate::table_rebuild_changes_the_key(&mut *db);
