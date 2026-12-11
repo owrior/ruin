@@ -357,6 +357,12 @@ pub trait Database {
     /// its SQL changed. A failing check, or any error, rolls the unit back.
     fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64>;
 
+    /// The size on disk of each of `tables` that exists (data and indexes), in bytes, where the
+    /// engine reports it: what a table rebuild copies (see `table_copy`).
+    fn table_sizes(&mut self, _tables: &[String]) -> Result<std::collections::BTreeMap<String, u64>> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
     /// The server's roles and the privileges on this database's tables and views (see
     /// [`crate::roles`]), with what depends on each role in `managed` outside them. Engines
     /// without roles have none.

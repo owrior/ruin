@@ -26,7 +26,9 @@ use ruin_core::lifecycle::{self, Stage};
 use ruin_core::state::{apply, current_state, current_state_for, read_feature_stages};
 use ruin_core::{Database, ExecReport, LogicalOp, Plan, PlanOptions, Schema, plan};
 
+mod table_copy;
 mod table_replaces;
+pub use table_copy::*;
 pub use table_replaces::*;
 
 /// Every fixture directory, sorted. [`fixture_tests!`] generates one test per entry and checks
@@ -73,6 +75,8 @@ pub const FIXTURES: &[&str] = &[
     "rich_indexes",
     "self_foreign_key_swap",
     "table_merge",
+    "table_rebuild",
+    "table_rebuild_swap",
     "table_replaces",
     "table_split",
     "tables_named_like_internals",
@@ -133,9 +137,32 @@ fn snapshot(plan: &Plan, db: &dyn Database) -> String {
     format!("{}\n\n{}", explain(plan, db), plan.physical.to_sql())
 }
 
-/// The operations of a plan as `ruin plan` shows them.
+/// The operations of a plan as `ruin plan` shows them, with table sizes (which vary with the
+/// server's storage) left out.
 fn explain(plan: &Plan, db: &dyn Database) -> String {
-    plan.explain(db.dialect().capabilities())
+    redact_sizes(&plan.explain(db.dialect().capabilities()))
+}
+
+/// `~ 16 kB` -> `~ <size>`.
+fn redact_sizes(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("~ ") {
+        out.push_str(&rest[..at + 2]);
+        rest = &rest[at + 2..];
+        let digits = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+        let unit =
+            ["bytes", "kB", "MB", "GB", "TB"].iter().find(|u| rest[digits..].starts_with(&format!(" {u}")));
+        match unit {
+            Some(u) if digits > 0 => {
+                out.push_str("<size>");
+                rest = &rest[digits + 1 + u.len()..];
+            }
+            _ => {}
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Runs one fixture and returns its plan as snapshot text.
@@ -5565,6 +5592,8 @@ macro_rules! fixture_tests {
             rich_indexes,
             self_foreign_key_swap,
             table_merge,
+            table_rebuild,
+            table_rebuild_swap,
             table_replaces,
             table_split,
             tables_named_like_internals,
@@ -5911,6 +5940,55 @@ macro_rules! fixture_tests {
         fn table_split_lifecycle() {
             let mut db = $db;
             ::insta::assert_snapshot!("table_split_lifecycle", $crate::table_split_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_lifecycle() {
+            let mut db = $db;
+            ::insta::assert_snapshot!("table_rebuild_lifecycle", $crate::table_rebuild_lifecycle(&mut *db));
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_copy_resumes() {
+            let mut db = $db;
+            $crate::table_rebuild_copy_resumes(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_keeps_privileges() {
+            let mut db = $db;
+            $crate::table_rebuild_keeps_privileges(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_changes_the_key() {
+            let mut db = $db;
+            $crate::table_rebuild_changes_the_key(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_refusals() {
+            let mut db = $db;
+            $crate::table_rebuild_refusals(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_keeps_sequences() {
+            let mut db = $db;
+            $crate::table_rebuild_keeps_sequences(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_is_checked() {
+            let mut db = $db;
+            $crate::table_rebuild_is_checked(&mut *db);
         }
 
         #[test]

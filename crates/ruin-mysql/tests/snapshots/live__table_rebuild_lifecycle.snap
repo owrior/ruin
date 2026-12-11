@@ -1,0 +1,351 @@
+---
+source: crates/ruin-mysql/tests/live.rs
+expression: "$crate :: table_rebuild_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      email varchar(100)
+      name varchar(100) not null default 'anon'
+#1 + create table orders  (after #0)
+      id int not null
+      user_id int
+#2 + create index users_email_idx on users (email)  (after #0)
+#3 + create view user_emails  (after #0)
+      SELECT users.id, users.email FROM users
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE `users` (
+  `id` INT NOT NULL,
+  `email` VARCHAR(100),
+  `name` VARCHAR(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY (`id`)
+);
+
+-- #1
+CREATE TABLE `orders` (
+  `id` INT NOT NULL,
+  `user_id` INT,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+);
+
+-- #2
+CREATE INDEX `users_email_idx` ON `users` (`email`);
+
+-- #3
+CREATE VIEW `user_emails` AS SELECT users.id, users.email FROM users;
+
+=== expand
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 + create table _ruin_copy_users  [widen_user_id]
+      id bigint not null
+      email varchar(100)
+      name varchar(100) not null default 'anon'
+#2 + create index users_email_idx on _ruin_copy_users (email)  (after #1)  [widen_user_id]
+#3 + create sync trigger _ruin_sync_users_copy_49b8a750 on users  [widen_user_id]
+      writes to users are written to _ruin_copy_users (matched by id), in the writer's transaction
+      lock: metadata lock on users: reads and writes wait, briefly
+#4 ~ copy users -> _ruin_copy_users (batches of 2)  [widen_user_id]
+      ! ~ <size> to copy: the shadow takes as much disk again, plus WAL or binlog for every row
+
+Linked steps:
+  lifecycle widen_user_id: off -> expand (#0, #1, #2, #3, #4)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+
+Plan: 3 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 'users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+
+-- #1
+CREATE TABLE `_ruin_copy_users` (
+  `id` BIGINT NOT NULL,
+  `email` VARCHAR(100),
+  `name` VARCHAR(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY (`id`)
+);
+
+-- #2
+CREATE INDEX `users_email_idx` ON `_ruin_copy_users` (`email`);
+
+-- #3
+CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); ELSE UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); END IF; END;
+CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_del` AFTER DELETE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); END;
+
+-- #4
+-- (runs outside transaction)
+CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
+-- (runs outside transaction)
+-- (keeps its place in _ruin_meta as :cursor)
+SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 2;
+INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT _s.`id`, _s.`email`, _s.`name` FROM `users` AS _s WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _c WHERE _c.`id` = _s.`id`) AND _s.`id` > :after AND _s.`id` <= :last FOR SHARE;
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy:users', :cursor) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+
+=== off
+#0 - drop sync trigger _ruin_sync_users_copy_49b8a750 on users
+      lock: metadata lock on users: reads and writes wait, briefly
+#1 - drop table _ruin_copy_users  (after #0)  [widen_user_id]
+      ! the rebuild's shadow copy: derived from the table, so nothing is lost
+      lock: metadata lock on _ruin_copy_users: reads and writes wait, briefly
+#2 ~ forget the rebuild records of users  [widen_user_id]
+
+Linked steps:
+  lifecycle widen_user_id: expand -> off (#1, #2)
+      rolls back to off: what expand added is undone, and what it relaxed or retired is restored
+
+Plan: 0 to add, 1 to change, 2 to destroy.
+
+-- #0
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_del`;
+
+-- #1
+DROP TABLE `_ruin_copy_users`;
+
+-- #2
+DELETE FROM _ruin_meta WHERE `key` IN ('table_copy:users', 'table_copy_swap:users', 'table_copy_diverged:users');
+
+=== expand
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 + create table _ruin_copy_users  [widen_user_id]
+      id bigint not null
+      email varchar(100)
+      name varchar(100) not null default 'anon'
+#2 + create index users_email_idx on _ruin_copy_users (email)  (after #1)  [widen_user_id]
+#3 + create sync trigger _ruin_sync_users_copy_49b8a750 on users  [widen_user_id]
+      writes to users are written to _ruin_copy_users (matched by id), in the writer's transaction
+      lock: metadata lock on users: reads and writes wait, briefly
+#4 ~ copy users -> _ruin_copy_users (batches of 2)  [widen_user_id]
+      ! ~ <size> to copy: the shadow takes as much disk again, plus WAL or binlog for every row
+
+Linked steps:
+  lifecycle widen_user_id: off -> expand (#0, #1, #2, #3, #4)
+      the new structures are added beside the old ones and kept in step with them, so old and new app versions can run side by side
+
+Plan: 3 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 'users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+
+-- #1
+CREATE TABLE `_ruin_copy_users` (
+  `id` BIGINT NOT NULL,
+  `email` VARCHAR(100),
+  `name` VARCHAR(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY (`id`)
+);
+
+-- #2
+CREATE INDEX `users_email_idx` ON `_ruin_copy_users` (`email`);
+
+-- #3
+CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); ELSE UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); END IF; END;
+CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_del` AFTER DELETE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); END;
+
+-- #4
+-- (runs outside transaction)
+CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
+-- (runs outside transaction)
+-- (keeps its place in _ruin_meta as :cursor)
+SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 2;
+INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT _s.`id`, _s.`email`, _s.`name` FROM `users` AS _s WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _c WHERE _c.`id` = _s.`id`) AND _s.`id` > :after AND _s.`id` <= :last FOR SHARE;
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy:users', :cursor) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+
+=== migrate
+#0 ~ copy rows of users missing from _ruin_copy_users  [widen_user_id]
+#1 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
+
+Linked steps:
+  lifecycle widen_user_id: expand -> migrate (#0, #1)
+      existing rows are copied into the new structures, in batches; old and new stay in step
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
+-- (runs outside transaction)
+SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 2;
+INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT _s.`id`, _s.`email`, _s.`name` FROM `users` AS _s WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _c WHERE _c.`id` = _s.`id`) AND _s.`id` > :after AND _s.`id` <= :last FOR SHARE;
+
+-- #1
+-- (check: must return same)
+-- (runs outside transaction)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name`)) OR EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE NOT EXISTS (SELECT 1 FROM `users` AS _a WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name`)) THEN 'differ' ELSE 'same' END;
+
+=== contract
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
+#2 ~ swap _ruin_copy_users in as users  [widen_user_id]
+      users -> _ruin_old_users, _ruin_copy_users -> users
+      re-point orders.orders_user_fk (orders.user_id int -> bigint)
+      ! REWRITES TABLES: widens the type of orders.user_id (~ <size>) with the key it references (MySQL refuses a foreign key between differing types): MySQL copies each of those tables, blocking writes to it meanwhile, and its foreign key is unchecked until added back
+      ! users as it was is kept as _ruin_old_users (~ <size>), kept current by reverse triggers, until `feature finish` (the rollback path)
+      lock: metadata lock on _ruin_copy_users: reads and writes wait, briefly
+      lock: metadata lock on orders: reads and writes wait, briefly
+      lock: ALGORITHM=COPY on orders: writes wait while it rewrites orders (time grows with the table)
+      lock: metadata lock on users: reads and writes wait, briefly
+
+Linked steps:
+  lifecycle widen_user_id: migrate -> contract (#0, #1, #2)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 3 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 'users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+
+-- #1
+-- (check: must return same)
+-- (runs outside transaction)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name`)) OR EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE NOT EXISTS (SELECT 1 FROM `users` AS _a WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name`)) THEN 'differ' ELSE 'same' END;
+
+-- #2
+CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
+SET SESSION lock_wait_timeout = 10;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_ins`;
+CREATE TRIGGER `_ruin_sync_users_back_1daf6c66_upd` AFTER UPDATE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`); ELSE UPDATE `_ruin_old_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_old_users` WHERE `id` = NEW.`id`); END IF; END;
+CREATE TRIGGER `_ruin_sync_users_back_1daf6c66_del` AFTER DELETE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_back_1daf6c66_ins` AFTER INSERT ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`); END;
+SET SESSION foreign_key_checks = 0;
+ALTER TABLE `orders` DROP FOREIGN KEY `orders_user_fk`, ALGORITHM = INPLACE, LOCK = NONE;
+ALTER TABLE `orders` MODIFY `user_id` BIGINT, ALGORITHM = COPY;
+ALTER TABLE `orders` ADD CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES `_ruin_copy_users` (`id`) ON DELETE CASCADE, ALGORITHM = INPLACE, LOCK = NONE;
+SET SESSION foreign_key_checks = 1;
+RENAME TABLE `users` TO `_ruin_old_users`, `_ruin_copy_users` TO `users`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_ins`;
+SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
+DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
+
+=== migrate
+#0 ? verify every orders.user_id fits int  [widen_user_id]
+#1 ~ swap _ruin_old_users back in as users  [widen_user_id]
+      users -> _ruin_copy_users, _ruin_old_users -> users
+      re-point orders.orders_user_fk (orders.user_id bigint -> int)
+      ! REWRITES TABLES: narrows the type of orders.user_id (~ <size>) with the key it references (MySQL refuses a foreign key between differing types): MySQL copies each of those tables, blocking writes to it meanwhile, and its foreign key is unchecked until added back
+      lock: metadata lock on _ruin_old_users: reads and writes wait, briefly
+      lock: metadata lock on orders: reads and writes wait, briefly
+      lock: ALGORITHM=COPY on orders: writes wait while it rewrites orders (time grows with the table)
+      lock: metadata lock on users: reads and writes wait, briefly
+
+Linked steps:
+  lifecycle widen_user_id: contract -> migrate (#0, #1)
+      rolls back to migrate: what contract added is undone, and what it relaxed or retired is restored
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT count(*) FROM `orders` WHERE `user_id` IS NOT NULL AND (`user_id` < -2147483648 OR `user_id` > 2147483647);
+
+-- #1
+CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id","back":true}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
+SET SESSION lock_wait_timeout = 10;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_ins`;
+CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_upd` AFTER UPDATE ON `_ruin_old_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); ELSE UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); END IF; END;
+CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_del` AFTER DELETE ON `_ruin_old_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_copy_49b8a750_ins` AFTER INSERT ON `_ruin_old_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` WHERE `id` = NEW.`id`); END;
+SET SESSION foreign_key_checks = 0;
+ALTER TABLE `orders` DROP FOREIGN KEY `orders_user_fk`, ALGORITHM = INPLACE, LOCK = NONE;
+ALTER TABLE `orders` MODIFY `user_id` INT, ALGORITHM = COPY;
+ALTER TABLE `orders` ADD CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES `_ruin_old_users` (`id`) ON DELETE CASCADE, ALGORITHM = INPLACE, LOCK = NONE;
+SET SESSION foreign_key_checks = 1;
+RENAME TABLE `users` TO `_ruin_copy_users`, `_ruin_old_users` TO `users`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_ins`;
+SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
+DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
+
+=== contract
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
+#2 ~ swap _ruin_copy_users in as users  [widen_user_id]
+      users -> _ruin_old_users, _ruin_copy_users -> users
+      re-point orders.orders_user_fk (orders.user_id int -> bigint)
+      ! REWRITES TABLES: widens the type of orders.user_id (~ <size>) with the key it references (MySQL refuses a foreign key between differing types): MySQL copies each of those tables, blocking writes to it meanwhile, and its foreign key is unchecked until added back
+      ! users as it was is kept as _ruin_old_users (~ <size>), kept current by reverse triggers, until `feature finish` (the rollback path)
+      lock: metadata lock on _ruin_copy_users: reads and writes wait, briefly
+      lock: metadata lock on orders: reads and writes wait, briefly
+      lock: ALGORITHM=COPY on orders: writes wait while it rewrites orders (time grows with the table)
+      lock: metadata lock on users: reads and writes wait, briefly
+
+Linked steps:
+  lifecycle widen_user_id: migrate -> contract (#0, #1, #2)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 3 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 'users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+
+-- #1
+-- (check: must return same)
+-- (runs outside transaction)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name`)) OR EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE NOT EXISTS (SELECT 1 FROM `users` AS _a WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name`)) THEN 'differ' ELSE 'same' END;
+
+-- #2
+CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
+SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
+SET SESSION lock_wait_timeout = 10;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_ins`;
+CREATE TRIGGER `_ruin_sync_users_back_1daf6c66_upd` AFTER UPDATE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`); ELSE UPDATE `_ruin_old_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name` WHERE `id` = NEW.`id`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`) SELECT NEW.`id`, NEW.`email`, NEW.`name` FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `_ruin_old_users` WHERE `id` = NEW.`id`); END IF; END;
+CREATE TRIGGER `_ruin_sync_users_back_1daf6c66_del` AFTER DELETE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_back_1daf6c66_ins` AFTER INSERT ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`); END;
+SET SESSION foreign_key_checks = 0;
+ALTER TABLE `orders` DROP FOREIGN KEY `orders_user_fk`, ALGORITHM = INPLACE, LOCK = NONE;
+ALTER TABLE `orders` MODIFY `user_id` BIGINT, ALGORITHM = COPY;
+ALTER TABLE `orders` ADD CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES `_ruin_copy_users` (`id`) ON DELETE CASCADE, ALGORITHM = INPLACE, LOCK = NONE;
+SET SESSION foreign_key_checks = 1;
+RENAME TABLE `users` TO `_ruin_old_users`, `_ruin_copy_users` TO `users`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_49b8a750_ins`;
+SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
+DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
+
+=== finished
+#0 - drop sync trigger _ruin_sync_users_back_1daf6c66 on users
+      lock: metadata lock on users: reads and writes wait, briefly
+#1 - drop table _ruin_old_users  (after #0)
+      ! DATA LOSS: drops table _ruin_old_users and all its rows
+      lock: metadata lock on _ruin_old_users: reads and writes wait, briefly
+#2 ~ forget the rebuild records of users
+
+Plan: 0 to add, 1 to change, 2 to destroy.
+
+-- #0
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_1daf6c66_del`;
+
+-- #1
+DROP TABLE `_ruin_old_users`;
+
+-- #2
+DELETE FROM _ruin_meta WHERE `key` IN ('table_copy:users', 'table_copy_swap:users', 'table_copy_diverged:users');

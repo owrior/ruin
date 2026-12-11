@@ -1,0 +1,6 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (table_rebuild))"
+---
+
+Plan: 0 to add, 0 to change, 0 to destroy.

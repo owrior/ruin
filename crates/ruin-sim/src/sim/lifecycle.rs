@@ -31,6 +31,10 @@ pub(super) enum Change {
     /// `coalesce(a, b - 1)`), or a merge of `old` into `new[0]` (`m = coalesce(x, y)`, reverse
     /// `x = m`, `y = m`), its old columns declared in the replaces' `before`.
     Group { table: String, old: Vec<String>, new: Vec<String> },
+    /// A `rebuild`: `table` is copied into a shadow where `column` (an integer below 64 bits) is a
+    /// `bigint`, kept in step by triggers while the workload writes, swapped in at contract, and
+    /// its old copy kept current by reverse triggers until `feature finish` drops it.
+    Rebuild { table: String, column: String },
 }
 
 /// A column group's `using` for each new column, as the model computes it from a row.
@@ -75,6 +79,7 @@ impl Change {
             Change::Group { table, old, new } => {
                 format!("{table}: group {{{}}} -> {{{}}}", old.join(", "), new.join(", "))
             }
+            Change::Rebuild { table, column } => format!("rebuild {table}, {column} widened to bigint"),
         }
     }
 
@@ -85,7 +90,7 @@ impl Change {
                 Some(table)
             }
             Change::Split { parent, .. } => Some(parent),
-            Change::RenameValue { .. } | Change::RenameTable { .. } => None,
+            Change::RenameValue { .. } | Change::RenameTable { .. } | Change::Rebuild { .. } => None,
         }
     }
 }
@@ -132,7 +137,9 @@ impl Migration {
             Change::Replace { .. }
             | Change::Tighten { .. }
             | Change::RenameTable { .. }
-            | Change::Group { .. } => true,
+            | Change::Group { .. }
+            // A rebuild's shadow is derived: dropping it loses nothing.
+            | Change::Rebuild { .. } => true,
             Change::Split { forward, .. } => !forward,
             Change::RenameValue { .. } => to == Stage::Off || from == Stage::Expand,
         }
@@ -246,7 +253,41 @@ impl Sim<'_> {
             model.views.values().flat_map(|v| v.moved.values().cloned()).collect();
         let read_moved = |t: &Table, c: &Column| moved.contains(&(t.name.clone(), c.name.clone()));
         for _ in 0..4 {
-            let change = match self.prng.index(6) {
+            let change = match self.prng.index(7) {
+                6 => {
+                    // An integer column below 64 bits that no foreign key uses, of a table with a
+                    // primary key (on MySQL, without checks: their names can't move to the new
+                    // table).
+                    let mysql = self.db.dialect().name() == "mysql";
+                    let referenced: BTreeSet<(String, String)> = model
+                        .schema
+                        .tables
+                        .values()
+                        .flat_map(|t| {
+                            t.foreign_keys.iter().flat_map(|fk| {
+                                fk.ref_columns.iter().map(move |c| (fk.ref_table.clone(), c.clone()))
+                            })
+                        })
+                        .collect();
+                    let picks: Vec<(String, String)> = model
+                        .schema
+                        .tables
+                        .values()
+                        .filter(|t| !pk_columns(t).is_empty() && !(mysql && !t.checks.is_empty()))
+                        .flat_map(|t| {
+                            t.columns
+                                .values()
+                                .filter(|c| matches!(c.ty, LogicalType::Int { bits } if bits < 64))
+                                .filter(|c| !c.is_generated() && !c.identity)
+                                .filter(|c| !t.foreign_keys.iter().any(|fk| fk.columns.contains(&c.name)))
+                                .filter(|c| !referenced.contains(&(t.name.clone(), c.name.clone())))
+                                .map(|c| (t.name.clone(), c.name.clone()))
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    let Some((table, column)) = self.prng.pick_opt(&picks).cloned() else { continue };
+                    Change::Rebuild { table, column }
+                }
                 4 => {
                     // A table no view of the model reads (the model's views name their source, and
                     // the tables moved columns are read from).
@@ -513,6 +554,26 @@ impl Sim<'_> {
                     &hcl[at..]
                 )
             }
+            Change::Rebuild { table, column } => {
+                // The files show the new shape; `before` the column as it was.
+                let old = ruin_hcl::to_hcl(&schema);
+                let (ts, te) = block_range(&old, "", &format!("table \"{table}\"")).expect("table printed");
+                let tbl = &old[ts..te];
+                let (cs, ce) =
+                    block_range(tbl, "  ", &format!("column \"{column}\"")).expect("column printed");
+                let before: String = tbl[cs..ce].lines().map(|l| format!("    {l}\n")).collect();
+                schema.tables.get_mut(table).expect("picked").columns.get_mut(column).expect("picked").ty =
+                    LogicalType::Int { bits: 64 };
+                let hcl = ruin_hcl::to_hcl(&schema);
+                let header = format!("table \"{table}\" {{\n");
+                let at = hcl.find(&header).expect("table printed") + header.len();
+                format!(
+                    "{}  rebuild {{\n    feature = {feature}{}\n    before {{\n{before}    }}\n  }}\n{}",
+                    &hcl[..at],
+                    batch_at("    "),
+                    &hcl[at..]
+                )
+            }
             Change::Split { parent, child, column, forward, existing } => {
                 let hcl = ruin_hcl::to_hcl(&schema);
                 let (ts, te) = block_range(&hcl, "", &format!("table \"{parent}\"")).expect("table printed");
@@ -763,7 +824,9 @@ impl Sim<'_> {
         let change = &self.migration.as_ref().expect("a migration").change;
         let moves = matches!(change, Change::Replace { .. } | Change::Split { .. } | Change::Group { .. });
         let renames = matches!(change, Change::RenameTable { .. });
-        let checked = moves || renames || matches!(change, Change::Tighten { .. });
+        // A rebuild drops nothing until the feature is finished: the shadow is derived, and the
+        // swap keeps the old table.
+        let checked = moves || renames || matches!(change, Change::Tighten { .. } | Change::Rebuild { .. });
         // A rename's contract drops the compatibility view: no data lost, but destructive all
         // the same (it breaks readers of the old name).
         let drops = moves && (target == Stage::Contract || target == Stage::Off)
@@ -1014,6 +1077,8 @@ impl Sim<'_> {
                     }
                 }
             }
+            // The same rows in either shape: the copy and the triggers keep them.
+            Change::Rebuild { .. } => {}
             Change::RenameTable { old, new } => {
                 let (a, b) = if to == Stage::Off { (new, old) } else { (old, new) };
                 if let Some(rows) = self.model.rows.remove(&a) {
@@ -1074,8 +1139,34 @@ impl Sim<'_> {
             .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nparse: {e}\n{out}")));
         pk_not_null(&mut schema);
         let current = current_state(self.db).unwrap_or_else(|e| fail(self.round, check, e.to_string()));
-        let p = plan(&current, &schema, self.db.dialect(), &PlanOptions::default())
+        let mut p = plan(&current, &schema, self.db.dialect(), &PlanOptions::default())
             .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nplan: {e}\n{out}")));
+        if let Change::Rebuild { table, .. } = &m.change {
+            // A finished rebuild leaves its old table, which the next plan drops (DATA LOSS:
+            // gated), with its reverse triggers and records; nothing else.
+            use ruin_core::logical::LogicalOp as Op;
+            let old = ruin_core::table_copy::old_name(table);
+            let only_old = p.logical.ops().all(|op| match op {
+                Op::DropTable { table: t } => t.name == old,
+                Op::DropSync { sync } => sync.table == *table,
+                Op::ForgetCopy { table: t, .. } => t == table,
+                _ => false,
+            });
+            let drops = p.logical.ops().any(|op| matches!(op, Op::DropTable { table: t } if t.name == old));
+            if !only_old || !drops || !p.is_destructive() {
+                fail(
+                    self.round,
+                    "a finished rebuild drops its old table, as DATA LOSS",
+                    format!("{describe}\n{}", p.logical.explain()),
+                );
+            }
+            if let Err(e) = apply(&mut *self.db, &p) {
+                fail(self.round, "apply", format!("{describe}\ndropping the old table\n{e}"));
+            }
+            let current = current_state(self.db).unwrap_or_else(|e| fail(self.round, check, e.to_string()));
+            p = plan(&current, &schema, self.db.dialect(), &PlanOptions::default())
+                .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nplan: {e}\n{out}")));
+        }
         if !p.is_empty() {
             fail(
                 self.round,

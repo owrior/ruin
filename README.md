@@ -64,8 +64,9 @@ or --apply-non-destructive (skip those changes).
   checks constraints against existing rows before adding them.
 - **"No changes" is the proof.** A clean plan means the database matches the files exactly.
   `ruin plan --detailed-exitcode` turns that into a drift check for CI.
-- **Zero-downtime changes are built in.** Renames, type changes, new `NOT NULL` columns and table
-  splits run as expand / migrate / contract stages, with backfills, dual-write triggers and
+- **Zero-downtime changes are built in.** Renames, type changes, new `NOT NULL` columns, table
+  splits, table renames and table rebuilds (a new primary key, `int` to `bigint`) run as expand /
+  migrate / contract stages, with backfills, dual-write triggers, shadow-table copies and
   compatibility views, so old and new versions of an app can run side by side.
 - **Plans are artifacts.** Save a plan with `-o plan.json`, review it, and apply exactly that plan
   later. ruin refuses if the database changed in between.
@@ -130,8 +131,10 @@ clean against it.
 - **Feature flags** (`feature` blocks, `enabled = feature.x`) for schema that is still in
   development, switched on per environment.
 - **Lifecycle features** for zero-downtime changes:
-  `replaces` (rename or transform a column), `tighten` (add `NOT NULL`), `until` (retire a
-  column), and moving columns between tables. `ruin feature advance` moves an environment one
+  `replaces` (rename or transform a column, or rename a table), `tighten` (add `NOT NULL`),
+  `until` (retire a column), moving columns between tables, and `rebuild` (copy a table into a
+  new shape through a shadow table, swapped in at contract, with the old copy kept current for a
+  rollback until the feature is finished). `ruin feature advance` moves an environment one
   stage on; `ruin feature finish` rewrites the files once every environment is done.
 - **Reference data** (`data` blocks) kept in step like the schema.
 - **One-off data steps** (`step` blocks) that run once per database, with verification gates.

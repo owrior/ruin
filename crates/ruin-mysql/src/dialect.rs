@@ -195,6 +195,23 @@ fn strip_mysql_decoration(expr: &str) -> String {
 }
 
 impl SqlWriter for MysqlDialect {
+    fn null_safe_eq(&self, a: &str, b: &str) -> String {
+        format!("{a} <=> {b}")
+    }
+
+    /// `key` is reserved in MySQL.
+    fn meta_ddl(&self) -> String {
+        "CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL)"
+            .to_string()
+    }
+
+    fn meta_upsert(&self, key: &str, value: &str) -> String {
+        format!(
+            "INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ({key}, {value}) ON DUPLICATE KEY UPDATE `value` = \
+             VALUES(`value`)"
+        )
+    }
+
     /// `MERGE` keeps it updatable; `SQL SECURITY DEFINER` runs it with the privileges of the user
     /// ruin connects as, so a role granted only on the old name reads and writes through it.
     fn create_compat_view(&self, view: &ruin_core::View) -> Vec<String> {
@@ -1092,10 +1109,35 @@ impl Dialect for MysqlDialect {
                 .into_iter()
                 .map(|sql| Statement::from(sql).locks(self.locks(op)))
                 .collect()),
+            LogicalOp::SwapTables { swap } => Ok(self.swap_tables(swap)),
+            LogicalOp::CheckRebuild {
+                table,
+                feature,
+                check: ruin_core::table_copy::RebuildCheck::Carried,
+            } => Ok(vec![Statement {
+                sql: format!(
+                    "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND \
+                         EVENT_OBJECT_TABLE = {} AND TRIGGER_NAME NOT LIKE '\\_ruin\\_%'",
+                    self.quote_literal(table)
+                ),
+                transactional: true,
+                kind: ruin_core::StepKind::Check {
+                    expect: "0".into(),
+                    message: format!(
+                        "table {table} has triggers ruin doesn't manage, which would stay with the old table at \
+                             the rebuild's swap (feature {feature}); drop them first, and create them again after \
+                             the swap"
+                    ),
+                },
+                locks: Vec::new(),
+            }]),
             LogicalOp::DropSync { sync } => Ok(["_ins", "_upd", "_del"]
                 .iter()
                 .filter(|suffix| {
-                    **suffix != "_del" || sync.on_delete || sync.link.as_ref().is_some_and(|l| !l.to_child)
+                    **suffix != "_del"
+                        || sync.on_delete
+                        || sync.copy.is_some()
+                        || sync.link.as_ref().is_some_and(|l| !l.to_child)
                 })
                 .map(|suffix| {
                     Statement::from(format!(
@@ -1443,6 +1485,9 @@ impl MysqlDialect {
         if let Some(group) = &sync.group {
             return self.create_group_sync(sync, group);
         }
+        if let Some(link) = &sync.copy {
+            return Ok(self.create_copy_sync(sync, link));
+        }
         let on_new = |source: &BackfillSource| -> Result<String> {
             match source {
                 BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
@@ -1658,6 +1703,291 @@ impl MysqlDialect {
     /// `validate_moves`): `AFTER` triggers writing the moved columns to the same row of the other
     /// table where they differ; into a child table a missing row is inserted when there is a
     /// value; deleting a child row clears the parent's copies (`_del`).
+    /// A table rebuild's copy trigger (see `ruin_core::table_copy`): `AFTER` row triggers writing
+    /// each change to the same row of the other table, matched by the old key (a delete, or an
+    /// update moving the key, deletes the old key's row; then the row is updated, or inserted
+    /// where missing). Not `REPLACE` or `ON DUPLICATE KEY UPDATE`, which would hide a conflict on
+    /// a key new to the shape (that must fail the writer's statement) or, once foreign keys point
+    /// at the table written, cascade a delete. A write to a table that doesn't exist (error 1146)
+    /// is skipped: the swap creates the next direction's triggers before its `RENAME`, and drops
+    /// the last direction's after it, so for a moment each writes a name that isn't there. In
+    /// reverse (after the swap) any other error is skipped too and recorded in `_ruin_meta`.
+    fn create_copy_sync(&self, sync: &SyncTrigger, link: &ruin_core::table_copy::CopyLink) -> Vec<String> {
+        let q = |c: &str| self.quote_ident(c);
+        let to = q(&link.to);
+        let at = |rec: &str| {
+            link.key.iter().map(|k| format!("{} = {rec}.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ")
+        };
+        let row = |rec: &str| {
+            let cols: Vec<String> = link.key.iter().map(|k| format!("{rec}.{}", q(k))).collect();
+            if cols.len() == 1 { cols[0].clone() } else { format!("({})", cols.join(", ")) }
+        };
+        let sets: Vec<String> = link.columns.iter().map(|c| format!("{} = NEW.{}", q(c), q(c))).collect();
+        let values: Vec<String> = link.columns.iter().map(|c| format!("NEW.{}", q(c))).collect();
+        let mut handlers = "DECLARE CONTINUE HANDLER FOR 1146 BEGIN END;".to_string();
+        if link.reverse {
+            handlers.push_str(&format!(
+                " DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ({}, \
+                 NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`;",
+                self.quote_literal(&ruin_core::table_copy::diverged_key(&link.table))
+            ));
+        }
+        let upsert = format!(
+            "UPDATE {to} SET {} WHERE {}; INSERT INTO {to} ({}) SELECT {} FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM \
+             {to} WHERE {});",
+            sets.join(", "),
+            at("NEW"),
+            self.quote_list(&link.columns),
+            values.join(", "),
+            at("NEW")
+        );
+        // In reverse, a row new to the new table is inserted: one whose old key the old table has
+        // already (another row's, the old key no longer unique) fails, and is skipped as one the
+        // old table can't take, rather than overwriting that row.
+        let insert =
+            format!("INSERT INTO {to} ({}) VALUES ({});", self.quote_list(&link.columns), values.join(", "));
+        let fresh = if link.reverse { insert } else { upsert.clone() };
+        let name = |suffix: &str| q(&format!("{}{suffix}", sync.name));
+        let t = q(&sync.table);
+        // The insert trigger last: introspection reads a sync without it as half made.
+        vec![
+            format!(
+                "CREATE TRIGGER {} AFTER UPDATE ON {t} FOR EACH ROW BEGIN {handlers} IF NOT ({} <=> {}) THEN DELETE \
+                 FROM {to} WHERE {}; {fresh} ELSE {upsert} END IF; END",
+                name("_upd"),
+                row("OLD"),
+                row("NEW"),
+                at("OLD")
+            ),
+            format!(
+                "CREATE TRIGGER {} AFTER DELETE ON {t} FOR EACH ROW BEGIN {handlers} DELETE FROM {to} WHERE {}; END",
+                name("_del"),
+                at("OLD")
+            ),
+            format!(
+                "CREATE TRIGGER {} AFTER INSERT ON {t} FOR EACH ROW BEGIN {handlers} {fresh} END",
+                name("_ins")
+            ),
+        ]
+    }
+
+    /// A rebuild's swap (see `ruin_core::table_copy::Swap`), statement by statement, each
+    /// committing on its own, with a progress record in `_ruin_meta` from the first to the last
+    /// (the next plan finishes an interrupted swap from what introspection finds):
+    ///
+    /// 1. the next direction's triggers, created on the table moving in (writing a name that
+    ///    doesn't exist yet, skipped until the `RENAME`);
+    /// 2. foreign keys from other tables re-pointed at the table moving in, with
+    ///    `foreign_key_checks` off (MySQL 8 points them at a renamed table, so they move first;
+    ///    the table moving in holds every row they can name); a child column changing type with
+    ///    the key is changed in between (MySQL refuses a key between differing types), copying
+    ///    that table;
+    /// 3. `AUTO_INCREMENT` carried on past the table moving out's;
+    /// 4. one `RENAME TABLE` swapping both (atomic);
+    /// 5. the last direction's triggers dropped, then the foreign keys of both tables renamed
+    ///    (foreign key names are database-wide and can't be renamed: dropped and added back,
+    ///    checks off), with their indexes.
+    fn swap_tables(&self, swap: &ruin_core::table_copy::Swap) -> Vec<Statement> {
+        use ruin_core::table_copy::{ChildState, SwapRecord, swap_key};
+        let q = |c: &str| self.quote_ident(c);
+        let lit = |c: &str| self.quote_literal(c);
+        let (out_of, out_to) = swap.moving_out();
+        let (out_of, out_to) = (out_of.to_string(), out_to.to_string());
+        let incoming = swap.moving_in().to_string();
+        let table = swap.table.clone();
+        let mut out = vec![
+            Statement::from(self.meta_ddl()),
+            Statement::from(self.meta_upsert(
+                &lit(&swap_key(&table)),
+                &lit(&SwapRecord { feature: swap.feature.clone(), back: swap.back }.to_json()),
+            )),
+            Statement::from("SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout".to_string()),
+            Statement::from(format!("SET SESSION lock_wait_timeout = {SWAP_LOCK_WAIT_SECONDS}")),
+        ];
+        let checks_off = || Statement::from("SET SESSION foreign_key_checks = 0".to_string());
+        let checks_on = || Statement::from("SET SESSION foreign_key_checks = 1".to_string());
+        if !swap.renamed {
+            for sync in &swap.create_syncs {
+                let mut sync = sync.clone();
+                sync.table = incoming.clone();
+                for suffix in ["_upd", "_del", "_ins"] {
+                    out.push(Statement::from(format!(
+                        "DROP TRIGGER IF EXISTS {}",
+                        q(&format!("{}{suffix}", sync.name))
+                    )));
+                }
+                for sql in self.create_copy_sync(&sync, sync.copy.as_ref().expect("a copy trigger")) {
+                    out.push(Statement::from(sql).lock(metadata(&incoming, "metadata lock")));
+                }
+            }
+            if !swap.children.is_empty() {
+                out.push(checks_off());
+            }
+            for child in &swap.children {
+                let c = q(&child.table);
+                if child.state == ChildState::Out {
+                    out.push(
+                        Statement::from(format!(
+                            "{}, ALGORITHM = INPLACE, LOCK = NONE",
+                            self.drop_foreign_key(&child.table, &child.fk)
+                        ))
+                        .lock(metadata(&child.table, "metadata lock")),
+                    );
+                }
+                for (_, to) in &child.retype {
+                    out.push(
+                        Statement::from(format!(
+                            "ALTER TABLE {c} MODIFY {}, ALGORITHM = COPY",
+                            self.column_def(to)
+                        ))
+                        .lock(Lock::table(
+                            &child.table,
+                            "ALGORITHM=COPY",
+                            Blocks::Writes,
+                            Duration::Rewrite,
+                        )),
+                    );
+                }
+                if child.state != ChildState::In {
+                    let mut fk = child.fk.clone();
+                    fk.ref_table = incoming.clone();
+                    out.push(
+                        Statement::from(format!(
+                            "{}, ALGORITHM = INPLACE, LOCK = NONE",
+                            self.add_foreign_key(&child.table, &fk)
+                        ))
+                        .lock(metadata(&child.table, "metadata lock")),
+                    );
+                }
+            }
+            if !swap.children.is_empty() {
+                out.push(checks_on());
+            }
+            if !swap.identities.is_empty() {
+                let ai = |t: &str| {
+                    format!(
+                        "COALESCE((SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = \
+                         DATABASE() AND TABLE_NAME = {}), 1)",
+                        lit(t)
+                    )
+                };
+                out.push(Statement::from("SET SESSION information_schema_stats_expiry = 0".to_string()));
+                out.push(Statement::from(format!(
+                    "SET @ruin_ddl = CONCAT('ALTER TABLE {} AUTO_INCREMENT = ', GREATEST({}, {}))",
+                    q(&incoming).replace('\'', "''"),
+                    ai(&incoming),
+                    ai(&out_of)
+                )));
+                out.push(Statement::from("PREPARE ruin_ddl FROM @ruin_ddl".to_string()));
+                out.push(
+                    Statement::from("EXECUTE ruin_ddl".to_string())
+                        .lock(metadata(&incoming, "metadata lock")),
+                );
+                out.push(Statement::from("DEALLOCATE PREPARE ruin_ddl".to_string()));
+                out.push(Statement::from(
+                    "SET SESSION information_schema_stats_expiry = DEFAULT".to_string(),
+                ));
+            }
+            out.push(
+                Statement::from(format!(
+                    "RENAME TABLE {} TO {}, {} TO {}",
+                    q(&out_of),
+                    q(&out_to),
+                    q(&incoming),
+                    q(&table)
+                ))
+                .locks([metadata(&out_of, "metadata lock"), metadata(&incoming, "metadata lock")]),
+            );
+        }
+        for sync in &swap.drop_syncs {
+            for suffix in ["_upd", "_del", "_ins"] {
+                out.push(Statement::from(format!(
+                    "DROP TRIGGER IF EXISTS {}",
+                    q(&format!("{}{suffix}", sync.name))
+                )));
+            }
+        }
+        let renames = !swap.out_names.is_empty()
+            || !swap.in_names.is_empty()
+            || !swap.self_keys.is_empty()
+            || !swap.drop_self_keys.is_empty();
+        if renames {
+            out.push(checks_off());
+        }
+        for key in &swap.drop_self_keys {
+            out.push(Statement::from(format!(
+                "ALTER TABLE {} DROP FOREIGN KEY {}, ALGORITHM = INPLACE, LOCK = NONE",
+                q(&out_to),
+                q(&key.display_name(&table))
+            )));
+        }
+        // The index MySQL made for such a key outlives it.
+        for index in &swap.drop_indexes {
+            out.push(Statement::from(format!(
+                "SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = \
+                 DATABASE() AND TABLE_NAME = {} AND INDEX_NAME = {}) > 0, {}, 'DO 0')",
+                lit(&out_to),
+                lit(index),
+                lit(&format!(
+                    "ALTER TABLE {} DROP INDEX {}, ALGORITHM = INPLACE, LOCK = NONE",
+                    q(&out_to),
+                    q(index)
+                ))
+            )));
+            out.push(Statement::from("PREPARE ruin_ddl FROM @ruin_ddl".to_string()));
+            out.push(Statement::from("EXECUTE ruin_ddl".to_string()));
+            out.push(Statement::from("DEALLOCATE PREPARE ruin_ddl".to_string()));
+        }
+        // Names the table moving out gives up first, then the ones the table moving in takes.
+        for change in swap.out_names.iter().chain(&swap.in_names) {
+            let Some(fk) = &change.fk else { continue };
+            let t = q(&change.table);
+            let mut fk = fk.clone();
+            // A key to itself references the table under its name now.
+            if fk.ref_table == table || fk.ref_table == incoming || fk.ref_table == out_of {
+                fk.ref_table = if change.table == table { table.clone() } else { change.table.clone() };
+            }
+            out.push(Statement::from(format!(
+                "ALTER TABLE {t} DROP FOREIGN KEY {}, ALGORITHM = INPLACE, LOCK = NONE",
+                q(&change.from)
+            )));
+            out.push(Statement::from(format!(
+                "{}, ALGORITHM = INPLACE, LOCK = NONE",
+                self.add_foreign_key(&change.table, &fk)
+            )));
+            // The index MySQL made for the key is named after it.
+            out.push(Statement::from(format!(
+                "SET @ruin_ddl = IF((SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = \
+                 DATABASE() AND TABLE_NAME = {} AND INDEX_NAME = {}) > 0, {}, 'DO 0')",
+                lit(&change.table),
+                lit(&change.from),
+                lit(&format!(
+                    "ALTER TABLE {t} RENAME INDEX {} TO {}, ALGORITHM = INPLACE, LOCK = NONE",
+                    q(&change.from),
+                    q(&change.to)
+                ))
+            )));
+            out.push(Statement::from("PREPARE ruin_ddl FROM @ruin_ddl".to_string()));
+            out.push(Statement::from("EXECUTE ruin_ddl".to_string()));
+            out.push(Statement::from("DEALLOCATE PREPARE ruin_ddl".to_string()));
+        }
+        for key in &swap.self_keys {
+            out.push(Statement::from(format!(
+                "{}, ALGORITHM = INPLACE, LOCK = NONE",
+                self.add_foreign_key(&table, key)
+            )));
+        }
+        if renames {
+            out.push(checks_on());
+        }
+        out.push(Statement::from(
+            "SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout)"
+                .to_string(),
+        ));
+        out.push(Statement::from(self.meta_delete(&[swap_key(&table)])));
+        out
+    }
+
     fn create_link_sync(&self, sync: &SyncTrigger, link: &ruin_core::TableLink) -> Vec<String> {
         let q = |c: &str| self.quote_ident(c);
         let (t, to) = (q(&sync.table), q(&link.to));

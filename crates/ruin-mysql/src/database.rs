@@ -117,6 +117,24 @@ impl Database for MysqlDatabase {
         introspect(&mut self.conn, &self.dialect)
     }
 
+    fn table_sizes(&mut self, tables: &[String]) -> Result<std::collections::BTreeMap<String, u64>> {
+        let mut out = std::collections::BTreeMap::new();
+        for table in tables {
+            let size: Option<Option<u64>> = self
+                .conn
+                .exec_first(
+                    "SELECT DATA_LENGTH + INDEX_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() \
+                     AND TABLE_NAME = ?",
+                    (table,),
+                )
+                .map_err(my_err)?;
+            if let Some(Some(size)) = size {
+                out.insert(table.clone(), size);
+            }
+        }
+        Ok(out)
+    }
+
     fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
         crate::introspect::read_roles(&mut self.conn, managed)
     }

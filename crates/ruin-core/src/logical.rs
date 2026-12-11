@@ -398,6 +398,54 @@ pub enum LogicalOp {
         object: String,
         privileges: Vec<String>,
     },
+    /// A table rebuild's copy (see `table_copy`): the table's rows inserted into its shadow in
+    /// batches walking the old key, each locking the rows it reads in share mode, rows the
+    /// triggers wrote kept as they are; the cursor is kept in `_ruin_meta` (`resume`: where an
+    /// earlier apply stopped).
+    CopyRows {
+        copy: crate::table_copy::TableCopy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<Vec<String>>,
+    },
+    /// Rows the copy missed (none, unless something went wrong), copied again with an anti-join,
+    /// batched the same way (migrate).
+    CopyGaps {
+        copy: crate::table_copy::TableCopy,
+    },
+    /// Abort unless the shadow holds exactly the table's rows, compared both ways (migrate, and
+    /// before the swap).
+    VerifyCopied {
+        copy: crate::table_copy::TableCopy,
+    },
+    /// Abort unless a rebuild may start or swap (see `table_copy::RebuildCheck`).
+    CheckRebuild {
+        table: String,
+        feature: String,
+        check: crate::table_copy::RebuildCheck,
+    },
+    /// Swap a rebuild's shadow in under the table's name, keeping the old table, or back.
+    SwapTables {
+        swap: Box<crate::table_copy::Swap>,
+    },
+    /// Validate foreign keys the swap added `NOT VALID` (Postgres), after it commits:
+    /// `(table, key)`.
+    ValidateForeignKeys {
+        feature: String,
+        keys: Vec<(String, String)>,
+    },
+    /// Delete what `_ruin_meta` records about a rebuild of `table` (rolled back to off, or
+    /// finished).
+    ForgetCopy {
+        table: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<String>,
+    },
+    /// Delete an interrupted swap's progress record, the swap having stopped before its
+    /// `RENAME` (MySQL).
+    ForgetSwap {
+        table: String,
+        feature: String,
+    },
 }
 
 /// A column converted by `RecreateEnum`, with the default to restore afterwards.
@@ -428,13 +476,16 @@ pub enum Hazard {
     /// Whatever reads a name stops working, though no data is lost (a compatibility view dropped
     /// at contract). Destructive: gated like data loss.
     BreaksReaders(String),
+    /// Tables the change doesn't declare are rewritten, blocking writes to them meanwhile (a
+    /// rebuild's swap widening child columns on MySQL). Destructive: gated like data loss.
+    RewritesTables(String),
     /// Something worth knowing about how the change behaves (not a risk to the plan).
     Note(String),
 }
 
 impl Hazard {
     pub fn is_destructive(&self) -> bool {
-        matches!(self, Hazard::DataLoss(_) | Hazard::BreaksReaders(_))
+        matches!(self, Hazard::DataLoss(_) | Hazard::BreaksReaders(_) | Hazard::RewritesTables(_))
     }
 }
 
@@ -448,6 +499,7 @@ impl fmt::Display for Hazard {
             Hazard::WritesData(d) => write!(f, "writes data: {d}"),
             Hazard::RevokesAccess(d) => write!(f, "revokes access: {d}"),
             Hazard::BreaksReaders(d) => write!(f, "breaks readers of {d}"),
+            Hazard::RewritesTables(d) => write!(f, "REWRITES TABLES: {d}"),
             Hazard::Note(d) => write!(f, "{d}"),
         }
     }
@@ -610,6 +662,16 @@ impl LogicalOp {
             | LogicalOp::RenameToView { to, .. }
             | LogicalOp::RenameFromView { to, .. } => to,
             LogicalOp::FinishSwap { started, .. } => &started.old,
+            LogicalOp::CopyRows { copy, .. }
+            | LogicalOp::CopyGaps { copy }
+            | LogicalOp::VerifyCopied { copy } => &copy.table,
+            LogicalOp::CheckRebuild { table, .. }
+            | LogicalOp::ForgetCopy { table, .. }
+            | LogicalOp::ForgetSwap { table, .. } => table,
+            LogicalOp::SwapTables { swap } => &swap.table,
+            LogicalOp::ValidateForeignKeys { keys, feature } => {
+                keys.first().map(|(t, _)| t.as_str()).unwrap_or(feature.as_str())
+            }
             LogicalOp::CreateView { view } | LogicalOp::DropView { view } => &view.name,
             LogicalOp::ReplaceView { to, .. } => &to.name,
             LogicalOp::CreateVirtualTable { vt } | LogicalOp::DropVirtualTable { vt } => &vt.name,
@@ -987,10 +1049,18 @@ impl LogicalOp {
             | LogicalOp::AdoptRole { .. }
             | LogicalOp::AlterRole { .. }
             | LogicalOp::ReleaseRole { .. }
-            | LogicalOp::ReplaceCheck { widening: true, .. } => '~',
+            | LogicalOp::ReplaceCheck { widening: true, .. }
+            | LogicalOp::CopyRows { .. }
+            | LogicalOp::CopyGaps { .. }
+            | LogicalOp::SwapTables { .. }
+            | LogicalOp::ValidateForeignKeys { .. }
+            | LogicalOp::ForgetCopy { .. }
+            | LogicalOp::ForgetSwap { .. } => '~',
             LogicalOp::VerifyFilled { .. }
             | LogicalOp::VerifyEvaluates { .. }
-            | LogicalOp::VerifyStep { .. } => '?',
+            | LogicalOp::VerifyStep { .. }
+            | LogicalOp::VerifyCopied { .. }
+            | LogicalOp::CheckRebuild { .. } => '?',
             LogicalOp::RunStep { .. } => '>',
             LogicalOp::RebuildTable { .. }
             | LogicalOp::RecreateEnum { .. }
@@ -1006,6 +1076,96 @@ impl LogicalOp {
     /// One-line description, plus indented detail lines.
     fn describe(&self) -> (String, Vec<String>) {
         match self {
+            LogicalOp::CopyRows { copy, resume } => (
+                format!("copy {} -> {} (batches of {})", copy.table, copy.shadow, copy.batch_size),
+                match resume {
+                    Some(after) => vec![format!("resumes after key ({})", after.join(", "))],
+                    None => Vec::new(),
+                },
+            ),
+            LogicalOp::CopyGaps { copy } => {
+                (format!("copy rows of {} missing from {}", copy.table, copy.shadow), Vec::new())
+            }
+            LogicalOp::VerifyCopied { copy } => {
+                (format!("verify {} holds exactly the rows of {}", copy.shadow, copy.table), Vec::new())
+            }
+            LogicalOp::CheckRebuild { table, check, .. } => match check {
+                crate::table_copy::RebuildCheck::Unique { name, columns } => (
+                    format!("verify {table} has no duplicate ({}) for {name}", columns.join(", ")),
+                    Vec::new(),
+                ),
+                crate::table_copy::RebuildCheck::Carried => {
+                    (format!("verify the swap can carry everything {table} has"), Vec::new())
+                }
+                crate::table_copy::RebuildCheck::Fits { table: child, column, to } => {
+                    (format!("verify every {child}.{} fits {to}", column.name), Vec::new())
+                }
+            },
+            LogicalOp::SwapTables { swap } => {
+                let (out_of, out_to) = swap.moving_out();
+                let mut lines = match (&swap.incoming, swap.back) {
+                    // SQLite: the table rebuilt, the old one kept beside it (or restored).
+                    (Some(_), false) => vec![format!(
+                        "{} rebuilt in the new shape, the old one kept as {}",
+                        swap.table, swap.old
+                    )],
+                    (Some(_), true) => {
+                        vec![format!("{} dropped, {} renamed back to {}", swap.table, swap.old, swap.table)]
+                    }
+                    (None, _) => {
+                        vec![format!("{out_of} -> {out_to}, {} -> {}", swap.moving_in(), swap.table)]
+                    }
+                };
+                for c in &swap.children {
+                    let retype: Vec<String> = c
+                        .retype
+                        .iter()
+                        .map(|(from, to)| format!("{}.{} {} -> {}", c.table, from.name, from.ty, to.ty))
+                        .collect();
+                    lines.push(match retype.is_empty() {
+                        true => format!("re-point {}.{}", c.table, c.fk.display_name(&c.table)),
+                        false => format!(
+                            "re-point {}.{} ({})",
+                            c.table,
+                            c.fk.display_name(&c.table),
+                            retype.join(", ")
+                        ),
+                    });
+                }
+                for v in &swap.views {
+                    lines.push(format!(
+                        "{} view {}",
+                        if v.recreate { "recreate" } else { "replace" },
+                        v.name
+                    ));
+                }
+                let head = match (swap.back, swap.renamed) {
+                    (false, false) if swap.incoming.is_some() => {
+                        format!("rebuild {} in the new shape", swap.table)
+                    }
+                    (true, false) if swap.incoming.is_some() => {
+                        format!("restore {} from {}", swap.table, swap.old)
+                    }
+                    (false, false) => format!("swap {} in as {}", swap.shadow, swap.table),
+                    (true, false) => format!("swap {} back in as {}", swap.old, swap.table),
+                    (false, true) => format!("finish the swap of {}", swap.table),
+                    (true, true) => format!("finish the swap back of {}", swap.table),
+                };
+                (head, lines)
+            }
+            LogicalOp::ValidateForeignKeys { keys, .. } => (
+                format!(
+                    "validate {}",
+                    keys.iter().map(|(t, k)| format!("{t}.{k}")).collect::<Vec<_>>().join(", ")
+                ),
+                Vec::new(),
+            ),
+            LogicalOp::ForgetCopy { table, .. } => {
+                (format!("forget the rebuild records of {table}"), Vec::new())
+            }
+            LogicalOp::ForgetSwap { table, .. } => {
+                (format!("forget the interrupted swap of {table}"), Vec::new())
+            }
             LogicalOp::CreateTable { table } => {
                 (format!("create table {}", table.name), table.columns.values().map(column_line).collect())
             }
@@ -1223,7 +1383,22 @@ impl LogicalOp {
                                 rw.values.iter().map(|(a, b)| format!("{a:?} as {b:?}")).collect();
                             format!("writes of {} store {}", sync.column, pairs.join(", "))
                         }
-                        None => String::new(),
+                        None => match &sync.copy {
+                            Some(c) if c.reverse => format!(
+                                "writes to {} are written to {} (matched by {}); a write it can't take is skipped and \
+                                 recorded",
+                                sync.table,
+                                c.to,
+                                c.key.join(", ")
+                            ),
+                            Some(c) => format!(
+                                "writes to {} are written to {} (matched by {}), in the writer's transaction",
+                                sync.table,
+                                c.to,
+                                c.key.join(", ")
+                            ),
+                            None => String::new(),
+                        },
                     },
                 }];
                 if let Some(rev) = &sync.reverse {

@@ -1,8 +1,9 @@
 # Table rebuild: copying a table with both app versions live
 
-Issue #28, second part. Reviewed design, **not for the first slice**: it comes last in the
-[build order](table-replaces.md#build-order), after rename mode. The owner's decisions are
-recorded under [Decisions](#decisions). This was split out of `table-replaces.md` after review. It
+Issue #28, second part. Reviewed design; built in #69 (`ruin_core::table_copy`), last in the
+[build order](table-replaces.md#build-order), after rename mode: see [Implementation
+notes](#implementation-notes) for where the build settles or differs in detail. The owner's
+decisions are recorded under [Decisions](#decisions). This was split out of `table-replaces.md` after review. It
 covers what a shadow-table copy needs that a rename doesn't: resumable batches, constraints on
 live writes, sequences, and a swap that carries everything the old table had. The SQL was
 checked on Postgres 17 and MySQL 8.4 (see [Verification](#verification)).
@@ -412,6 +413,86 @@ After `feature finish`:
 | A column-level grant | Stored in `pg_attribute.attacl`; `relacl` stays NULL | (n/a) |
 | Sequence vs `max(id)` after deleting the top rows | `last_value` 10, `max(id)` 5 | (n/a) |
 | `AUTO_INCREMENT` after the swap | (n/a) | Continues past the copied maximum |
+
+## Implementation notes
+
+Built in #69. Where the build settles details this doc left open, or differs:
+
+- **Derived, like the compatibility view.** The schema files' `rebuild` reaches planning at every
+  stage (`Schema::table_rebuilds`; the table itself is `before`'s shape until contract). The
+  planner adds the shadow (expand, migrate) or the old table (contract, as introspection reads it)
+  and the copy triggers to the desired schema, so normal diffing creates and drops them;
+  `_ruin_copy_*` and `_ruin_old_*` tables are read back by introspection (other `_ruin_*` names
+  stay hidden). The swap is one operation, `SwapTables`, which `table_copy::resolve` also applies
+  to the current schema, so the differ sees the tables as it leaves them.
+- **Trigger names.** The copy triggers are named like every sync trigger,
+  `_ruin_sync_<table>_copy_<hash>` (and `_back_` for the reverse ones), so introspection reads
+  them back and adoption matches them as it does the others. The name doesn't depend on the table
+  a trigger is on: MySQL creates a trigger on one table and renames that table into place.
+- **No upsert that hides a conflict.** The triggers update the row by the old key, then insert it
+  where missing (not `ON CONFLICT DO UPDATE` or `ON DUPLICATE KEY UPDATE`, which act on *any*
+  unique key and would merge a row colliding on a key new to the shape into another row). The
+  copy inserts what the shadow hasn't by the old key: `ON CONFLICT (<old key>) DO NOTHING` on
+  Postgres, an anti-join on MySQL (its `ON DUPLICATE KEY UPDATE` no-op has the same problem). Any
+  other conflict is an error. In reverse, a row new to the new table is a plain insert: a
+  duplicate of the old key fails, so it is skipped and marks the old table diverged, rather than
+  overwriting another row.
+- **The cursor.** On Postgres each batch's statement upserts its cursor in a CTE (one
+  transaction); on MySQL it is written right after. A finished copy records `done`; later plans
+  copy only while it isn't (so "No changes" holds at expand and migrate once it is). A shadow
+  created again (after a rollback to off) clears an earlier record first. The anti-join pass and
+  `VerifyCopied` run as the feature moves into migrate; `VerifyCopied` again as it moves into
+  contract, outside the swap's transaction. A contract planned while the copy is unfinished is
+  refused (set the feature to migrate, which resumes it).
+- **The shadow's old-key index** (`_ruin_key_<table>`, unique) goes after the swap. Swapping back
+  builds it again concurrently after the swap's transaction; meanwhile the forward triggers find
+  rows without it (slower, not wrong: they don't rely on it for conflicts).
+- **MySQL: no gap at the `RENAME`.** The swap creates the reverse triggers on the shadow *before*
+  the `RENAME`, writing the old table's name, which doesn't exist yet; the forward triggers, on
+  the old table after it, write the shadow's, which no longer does. Both skip a write to a missing
+  table (a `CONTINUE HANDLER FOR 1146`), so writes are synced in both directions across the
+  `RENAME` (MySQL prelocks a trigger's tables only as far as they exist; verified on 8.4). The
+  forward triggers are dropped right after. The reverse triggers' handler for any other error
+  records the divergence (`table_copy_diverged:<table>` in `_ruin_meta`), in the writer's
+  transaction.
+- **MySQL names.** Foreign key names are database-wide: the shadow's carry `_ruin_copy_<name>`;
+  the swap renames the old table's to `_ruin_old_<name>` and then the new table's to theirs (drop
+  and add with checks off, and the index MySQL made for each). A table with check constraints is
+  refused: their names are database-wide too, can't be renamed, and adding one copies the table.
+  Generated enum checks keep the shadow's generated name after the swap (found by shape, as after a
+  rename). A self-referencing key is added at the swap with checks off.
+- **MySQL crash recovery** keys on the progress record plus which of the three names exist: before
+  the `RENAME` the swap is run again from the start (idempotent: triggers dropped if they exist
+  and created, each child key re-pointed only where it isn't, a dropped one added back, a widened
+  column left as it is); after it, only the trigger drops and renames still to do. A swap
+  interrupted after its `RENAME` must finish in its own direction: planning the other stage is
+  refused until it has. Before the `RENAME`, moving the other way just clears the record (either
+  target of the child keys is right while the shadow is in step). Covered by a test stopping the
+  apply after each statement, both ways.
+- **Postgres's swap** takes every lock in its first statement (tables with `LOCK TABLE`, views
+  with a no-op `ALTER VIEW ... OWNER TO`), drops the forward triggers, renames tables and indexes
+  (the primary keys' found by lookup), sets each identity column's sequence to `greatest(max, the
+  other sequence's position)`, re-points child keys and adds self-references `NOT VALID`
+  (validated in a step after the commit), rebinds views (replaced in place where their output keeps
+  its types, else dropped and created innermost first with their privileges, column privileges,
+  owners and comments put back), copies privileges (the incoming table's own revoked first),
+  owner, comments, storage options, replica identity and statistics targets, and creates the
+  reverse triggers. The same statements, roles swapped, swap back. Refused before the rebuild
+  starts and again before the swap: row-level security or policies, triggers ruin doesn't manage,
+  publication membership, and views in other schemas or materialized views reading the table
+  (they bind to it, so would keep reading the old one).
+- **SQLite** renames with `legacy_alter_table` on, so foreign keys, views and triggers naming the
+  table keep naming it; the old table keeps no indexes (their names go to the new table; swapping
+  back builds them again). Triggers ruin doesn't manage are refused, as on MySQL.
+- **The stranded-view safety net** (see [table-replaces.md](table-replaces.md#implementation-notes))
+  covers the names a rebuild takes away: the shadow at the swap, the old table at a swap back, and
+  either when dropped.
+- **Sizes.** Plans show the table's size with the copy, the old table's with the swap, and each
+  MySQL child's with its rewrite, read when planning (`Schema::table_sizes`, left out of the
+  fingerprint). `ruin features` doesn't show the old table's size yet.
+- **`--apply-non-destructive`** holds back a MySQL swap that rewrites child tables (the feature
+  stays at migrate, the shadow in step); every other swap is not destructive.
+- **Not built:** partitioning (#13).
 
 ## Decisions
 

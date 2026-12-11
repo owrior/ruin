@@ -355,6 +355,11 @@ fn clean(
         body.remove_blocks("replaces");
         report.made_permanent.push(path.to_string());
     }
+    // A rebuild: the table is in its declared shape everywhere by now.
+    if shorthand_binds(body, "rebuild", feature) {
+        body.remove_blocks("rebuild");
+        report.made_permanent.push(path.to_string());
+    }
     if shorthand_binds(body, "tighten", feature) {
         body.remove_blocks("tighten");
         report.made_permanent.push(path.to_string());
@@ -819,6 +824,33 @@ view "old_form" {
         assert!(report.made_permanent.contains(&"table accounts".to_string()), "{report:?}");
         let after = crate::parse_str(&out).unwrap();
         assert!(after.table_replaces.is_empty() && after.tables.contains_key("accounts"));
+    }
+
+    #[test]
+    fn finishing_a_rebuild_removes_its_block() {
+        let src = r#"feature "widen" { lifecycle = true }
+
+table "users" {
+  # Widened to 64 bits.
+  rebuild {
+    feature = widen
+    before {
+      column "id" { type = int }
+    }
+  }
+  column "id" { type = bigint }
+  primary_key { columns = [column.id] }
+}
+"#;
+        let overrides = [("widen".to_string(), "contract".to_string())].into_iter().collect();
+        let loaded = crate::parse_str_with(src, &overrides).unwrap();
+        let inputs = finish_inputs(&loaded, "widen", &|_| None).unwrap();
+        let (out, report) = finish_feature(src, "widen", &inputs).unwrap();
+        assert!(!out.contains("rebuild") && !out.contains("feature \"widen\""), "{out}");
+        assert!(report.made_permanent.contains(&"table users".to_string()), "{report:?}");
+        let after = crate::parse_str(&out).unwrap();
+        assert!(after.table_rebuilds.is_empty());
+        assert_eq!(after.tables["users"].columns["id"].ty.to_string(), "bigint");
     }
 
     #[test]

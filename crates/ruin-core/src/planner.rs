@@ -175,6 +175,12 @@ pub enum Deferred {
     DropView {
         view: String,
     },
+    /// A rebuild's swap held back because it rewrites child tables (MySQL, see `table_copy`).
+    Swap {
+        table: String,
+        feature: String,
+        children: Vec<String>,
+    },
 }
 
 impl fmt::Display for Deferred {
@@ -196,6 +202,9 @@ impl fmt::Display for Deferred {
             Deferred::Step { name, reason } => write!(f, "run step {name} ({reason})"),
             Deferred::DropRole { role } => write!(f, "drop role {role}"),
             Deferred::DropView { view } => write!(f, "drop compatibility view {view}"),
+            Deferred::Swap { table, children, .. } => {
+                write!(f, "swap the rebuilt {table} in (it rewrites {})", children.join(", "))
+            }
         }
     }
 }
@@ -226,6 +235,8 @@ pub fn plan(
     crate::ignore::isolate_or_err(&mut current_n, &desired.ignore)?;
     current_n.normalize();
     let mut desired_n = desired.clone();
+    // Rebuilds' shadow tables, normalised as any table (see `table_copy`).
+    crate::table_copy::add_shadows(&mut desired_n, dialect)?;
     // Derived view stand-ins are cast as this engine spells it (see docs/design/view-switching.md).
     crate::views::render_casts(&mut desired_n, current, &|ty| dialect.view_cast_type(ty))
         .map_err(Error::Schema)?;
@@ -243,8 +254,11 @@ pub fn plan(
     // `table_replaces`), then `renamed_from`. From here on, "current" means current with renames
     // applied.
     let replaced = crate::table_replaces::resolve(&mut current_n, &mut desired_n, dialect)?;
+    // Tables a `rebuild` copies: their shadows' triggers and copies, and the swaps (see
+    // `table_copy`).
+    let rebuilt = crate::table_copy::resolve(&mut current_n, &mut desired_n, dialect, options)?;
     let (mut current_n, renames) = resolve_renames(&current_n, &desired_n)?;
-    let renames: Vec<LogicalOp> = replaced.ops.into_iter().chain(renames).collect();
+    let renames: Vec<LogicalOp> = replaced.ops.into_iter().chain(rebuilt.first).chain(renames).collect();
     // Enum values renamed in place, likewise (see `enum_renames`).
     let value_renames = crate::enum_renames::rename_in_place(&mut current_n, &desired_n, dialect)?;
     // Sync triggers are matched by table, column and hash, not by the table their name shows.
@@ -275,6 +289,7 @@ pub fn plan(
     } else {
         Vec::new()
     };
+    deferred.extend(rebuilt.deferred);
 
     let held_back = held_back_features(&deferred, options);
     let mut logical = diff(&current_n, &desired_n, dialect);
@@ -416,6 +431,16 @@ pub fn plan(
     );
     let ctx = OptContext { current: &current_n, desired: &desired_n, dialect };
     let mut logical = optimize(logical, &ctx)?;
+    // A rebuild's checks go first (before anything is installed), its copies and clean-ups
+    // after the schema changes (the shadow and its triggers in place).
+    if !rebuilt.checks.is_empty() {
+        let shift = rebuilt.checks.len();
+        for node in &mut logical.nodes {
+            node.deps.iter_mut().for_each(|d| *d += shift);
+        }
+        logical.nodes.splice(0..0, LogicalPlan::from_ops(rebuilt.checks).nodes);
+    }
+    logical.nodes.extend(LogicalPlan::from_ops(rebuilt.tail).nodes);
     let namespace = match current.namespace.as_deref() {
         Some(ns) => crate::views::InSchema::Named(ns, crate::views::Fold::of(dialect.name())),
         None => crate::views::InSchema::Unknown,
@@ -602,8 +627,44 @@ pub fn plan(
             node.hazards
                 .extend(crate::table_replaces::limits(dialect.name(), view).into_iter().map(Hazard::Note));
         }
+        if let LogicalOp::SwapTables { swap } = &node.op {
+            node.hazards.extend(crate::table_copy::swap_hazards(swap, dialect.name(), &current.table_sizes));
+        }
+        if let LogicalOp::CopyRows { copy, resume: None } = &node.op
+            && let Some(size) = current.table_sizes.get(&copy.table)
+        {
+            node.hazards.push(Hazard::Note(format!(
+                "~ {} to copy: the shadow takes as much disk again, plus WAL or binlog for every row",
+                crate::table_copy::human_size(*size)
+            )));
+        }
+        // A rebuild's shadow is derived: dropping it (a rollback to off) loses nothing.
+        if let LogicalOp::DropTable { table } = &node.op
+            && table.name.starts_with("_ruin_copy_")
+        {
+            node.hazards.retain(|h| !matches!(h, Hazard::DataLoss(_)));
+            node.hazards.push(Hazard::Note(
+                "the rebuild's shadow copy: derived from the table, so nothing is lost".into(),
+            ));
+        }
         node.feature = label(&node.op, &options.bindings)
-            .or_else(|| crate::enum_renames::label_dropped_sync(&node.op, &desired_n));
+            .or_else(|| crate::enum_renames::label_dropped_sync(&node.op, &desired_n))
+            .or_else(|| {
+                // A rebuild's shadow, old table and copy triggers belong to its feature.
+                let table = match &node.op {
+                    LogicalOp::CreateTable { table } | LogicalOp::DropTable { table } => table.name.as_str(),
+                    LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } => sync.table.as_str(),
+                    LogicalOp::CreateIndex { table, .. } | LogicalOp::DropIndex { table, .. } => {
+                        table.as_str()
+                    }
+                    _ => return None,
+                };
+                desired_n
+                    .table_rebuilds
+                    .iter()
+                    .find(|r| r.shadow() == table || r.retired() == table)
+                    .map(|r| r.feature.clone())
+            });
     }
     // Privileges on the names a table-level `replaces` moves this plan go with its feature (the
     // leftovers a MySQL rollback revokes, say): part of the stage move, not drift.
@@ -993,6 +1054,7 @@ fn held_back_features(deferred: &[Deferred], options: &PlanOptions) -> Vec<Strin
             deferred.iter().any(|d| match (d, &b.element) {
                 (Deferred::DropTable { table }, Element::Table { table: t }) => t == table,
                 (Deferred::DropView { view }, Element::View { view: v }) => v == view,
+                (Deferred::Swap { feature, .. }, _) => *feature == b.feature,
                 (Deferred::DropColumn { table, column, .. }, Element::Column { table: t, column: c }) => {
                     t == table && c == column
                 }
@@ -1001,6 +1063,11 @@ fn held_back_features(deferred: &[Deferred], options: &PlanOptions) -> Vec<Strin
         })
         .map(|b| b.feature.clone())
         .collect();
+    // A rebuild's swap held back (MySQL, rewriting child tables).
+    held.extend(deferred.iter().filter_map(|d| match d {
+        Deferred::Swap { feature, .. } => Some(feature.clone()),
+        _ => None,
+    }));
     held.sort();
     held.dedup();
     held
@@ -1239,6 +1306,9 @@ fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dial
     }
     for (name, have) in &current.tables {
         match desired.tables.get_mut(name) {
+            // A rebuild's shadow is derived from its table: dropping it loses nothing (and kept,
+            // it would hold rows the triggers no longer keep in step).
+            None if name.starts_with("_ruin_copy_") => {}
             None => {
                 desired.tables.insert(name.clone(), have.clone());
                 deferred.push(Deferred::DropTable { table: name.clone() });
@@ -1321,9 +1391,13 @@ fn retain_destructive(current: &Schema, desired: &mut Schema, dialect: &dyn Dial
 /// that adopts or creates one fails at apply if it changed, without harm.
 pub fn fingerprint(schema: &Schema) -> String {
     let mut schema = std::borrow::Cow::Borrowed(schema);
-    // Where the database is, not what is in it (and unknown for one not created yet).
+    // Where the database is, not what is in it (and unknown for one not created yet); and how
+    // big its tables are, which changes with every write.
     if schema.namespace.is_some() {
         schema.to_mut().namespace = None;
+    }
+    if !schema.table_sizes.is_empty() {
+        schema.to_mut().table_sizes.clear();
     }
     if schema.roles.values().any(|r| !r.managed) {
         let s = schema.to_mut();
@@ -1393,7 +1467,7 @@ impl Plan {
     /// names it drops` (only compatibility views dropped), or both.
     pub fn destructive_verb(&self) -> &'static str {
         let hazards = self.hazards();
-        let loses = hazards.iter().any(|h| matches!(h, Hazard::DataLoss(_)));
+        let loses = hazards.iter().any(|h| matches!(h, Hazard::DataLoss(_) | Hazard::RewritesTables(_)));
         let breaks = hazards.iter().any(|h| matches!(h, Hazard::BreaksReaders(_)));
         match (loses, breaks) {
             (false, true) => "breaks readers of names it drops",
@@ -1437,6 +1511,17 @@ impl Plan {
                     hazards
                         .into_iter()
                         .map(|h| DestructiveChange { hazard: h.clone(), features: features.clone() }),
+                );
+                continue;
+            }
+            // A rebuild's swap belongs to its feature (rewriting child tables, or on SQLite
+            // losing the writes since contract).
+            if let LogicalOp::SwapTables { swap } = &node.op {
+                out.extend(
+                    hazards.into_iter().map(|h| DestructiveChange {
+                        hazard: h.clone(),
+                        features: vec![swap.feature.clone()],
+                    }),
                 );
                 continue;
             }

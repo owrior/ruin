@@ -287,6 +287,18 @@ impl Database for PostgresDatabase {
         introspect(&mut self.client, &self.dialect)
     }
 
+    fn table_sizes(&mut self, tables: &[String]) -> Result<std::collections::BTreeMap<String, u64>> {
+        let rows = self
+            .client
+            .query(
+                "SELECT c.relname::text, pg_total_relation_size(c.oid) FROM pg_class c WHERE c.relname = ANY($1) \
+                 AND c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'p')",
+                &[&tables],
+            )
+            .map_err(pg_err)?;
+        Ok(rows.iter().map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1).max(0) as u64)).collect())
+    }
+
     fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
         crate::introspect::read_roles(&mut self.client, managed)
     }

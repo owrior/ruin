@@ -1,0 +1,150 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: table_rebuild_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      email varchar(100)
+      name varchar(100) not null default 'anon'
+#1 + create table orders  (after #0)
+      id int not null
+      user_id bigint
+#2 + create index users_email_idx on users (email)  (after #0)
+#3 + create view user_emails  (after #0)
+      SELECT users.id, users.email FROM users
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "users" (
+  "id" INTEGER NOT NULL,
+  "email" VARCHAR(100),
+  "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY ("id")
+);
+
+-- #1
+CREATE TABLE "orders" (
+  "id" INTEGER NOT NULL,
+  "user_id" BIGINT,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "orders_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE CASCADE
+);
+
+-- #2
+CREATE INDEX "users_email_idx" ON "users" ("email");
+
+-- #3
+CREATE VIEW "user_emails" AS SELECT users.id, users.email FROM users;
+
+=== expand
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== off
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== expand
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 ~ rebuild users in the new shape  [widen_user_id]
+      users rebuilt in the new shape, the old one kept as _ruin_old_users
+      ! users as it was is kept as _ruin_old_users until `feature finish`, without triggers: rolling back restores it as it is now, losing the writes since
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
+
+Linked steps:
+  lifecycle widen_user_id: migrate -> contract (#0, #1)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'users' AND name NOT GLOB '_ruin_*';
+
+-- #1
+CREATE TABLE "_ruin_new_users" (
+  "id" BIGINT NOT NULL,
+  "email" VARCHAR(100),
+  "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_users" (rowid, "id", "email", "name") SELECT rowid, "id", "email", "name" FROM "users";
+DROP INDEX "users_email_idx";
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE "users" RENAME TO "_ruin_old_users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+PRAGMA legacy_alter_table = OFF;
+CREATE INDEX "users_email_idx" ON "users" ("email");
+
+=== migrate
+#0 ~ restore users from _ruin_old_users  [widen_user_id]
+      users dropped, _ruin_old_users renamed back to users
+      ! DATA LOSS: the writes to users since contract are lost: SQLite keeps _ruin_old_users without triggers, so it is restored as it was at contract
+#1 + create index users_email_idx on users (email)
+      lock: write lock on the database: writes wait while it builds an index on users (time grows with the table)
+
+Plan: 1 to add, 1 to change, 0 to destroy.
+
+-- #0
+DROP TABLE "users";
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE "_ruin_old_users" RENAME TO "users";
+PRAGMA legacy_alter_table = OFF;
+
+-- #1
+CREATE INDEX "users_email_idx" ON "users" ("email");
+
+=== contract
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 ~ rebuild users in the new shape  [widen_user_id]
+      users rebuilt in the new shape, the old one kept as _ruin_old_users
+      ! users as it was is kept as _ruin_old_users until `feature finish`, without triggers: rolling back restores it as it is now, losing the writes since
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
+
+Linked steps:
+  lifecycle widen_user_id: migrate -> contract (#0, #1)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'users' AND name NOT GLOB '_ruin_*';
+
+-- #1
+CREATE TABLE "_ruin_new_users" (
+  "id" BIGINT NOT NULL,
+  "email" VARCHAR(100),
+  "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_users" (rowid, "id", "email", "name") SELECT rowid, "id", "email", "name" FROM "users";
+DROP INDEX "users_email_idx";
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE "users" RENAME TO "_ruin_old_users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+PRAGMA legacy_alter_table = OFF;
+CREATE INDEX "users_email_idx" ON "users" ("email");
+
+=== finished
+#0 - drop table _ruin_old_users
+      ! DATA LOSS: drops table _ruin_old_users and all its rows
+
+Plan: 0 to add, 0 to change, 1 to destroy.
+
+-- #0
+DROP TABLE "_ruin_old_users";

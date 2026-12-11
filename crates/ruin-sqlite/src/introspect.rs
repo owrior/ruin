@@ -37,7 +37,7 @@ pub fn introspect(conn: &Connection, dialect: &SqliteDialect) -> Result<Schema> 
     let mut stmt = conn
         .prepare(
             "SELECT name, sql FROM sqlite_master
-             WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT GLOB '_ruin_*'
+             WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND (name NOT GLOB '_ruin_*' OR name GLOB '_ruin_old_*')
              ORDER BY name",
         )
         .map_err(db_err)?;

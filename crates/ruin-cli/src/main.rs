@@ -2167,6 +2167,7 @@ fn main() -> Result<()> {
             // that ran, and its flags for the values apps read.
             let mut current = from.schema.clone();
             ruin_core::data::assume_applied(&mut current, &to.schema)?;
+            ruin_core::table_copy::assume_applied(&mut current, &*dialect);
             for step in from.schema.steps.values() {
                 current.step_records.insert(step.name.clone(), ruin_core::steps::assume_ran(step));
             }

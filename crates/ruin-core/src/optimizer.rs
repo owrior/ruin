@@ -1098,13 +1098,22 @@ fn phase(op: &LogicalOp, put_back: &[(&'static str, &str, String)]) -> u8 {
 
 fn change_phase(op: &LogicalOp) -> u8 {
     match op {
-        LogicalOp::VerifyFilled { .. } | LogicalOp::VerifyEvaluates { .. } | LogicalOp::VerifyStep { .. } => {
-            0
-        }
+        LogicalOp::VerifyFilled { .. }
+        | LogicalOp::VerifyEvaluates { .. }
+        | LogicalOp::VerifyStep { .. }
+        | LogicalOp::VerifyCopied { .. }
+        | LogicalOp::CheckRebuild { .. } => 0,
+        // Placed by the planner, around the optimized plan (see `table_copy`).
+        LogicalOp::CopyRows { .. }
+        | LogicalOp::CopyGaps { .. }
+        | LogicalOp::ValidateForeignKeys { .. }
+        | LogicalOp::ForgetCopy { .. }
+        | LogicalOp::ForgetSwap { .. } => 8,
         LogicalOp::RenameTable { .. }
         | LogicalOp::RenameToView { .. }
         | LogicalOp::RenameFromView { .. }
         | LogicalOp::FinishSwap { .. }
+        | LogicalOp::SwapTables { .. }
         | LogicalOp::RenameColumn { .. }
         | LogicalOp::RenameForeignKey { .. }
         | LogicalOp::DropView { .. }

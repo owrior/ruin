@@ -77,6 +77,10 @@ impl Database for TempDb {
     fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
         self.db.read_roles(managed)
     }
+
+    fn table_sizes(&mut self, tables: &[String]) -> Result<std::collections::BTreeMap<String, u64>> {
+        self.db.table_sizes(tables)
+    }
 }
 
 impl Drop for TempDb {
@@ -804,7 +808,7 @@ fn declared_locks_match_pg_locks() {
             match step.kind {
                 StepKind::Data { .. } => continue,
                 // Batches, and what can't run in a transaction block: run as the plan would.
-                StepKind::Batched { .. } => {
+                StepKind::Batched { .. } | StepKind::Keyset { .. } => {
                     db.execute(&alone).unwrap();
                     continue;
                 }

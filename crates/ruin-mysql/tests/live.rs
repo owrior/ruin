@@ -73,6 +73,10 @@ impl Database for TempDb {
     fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
         self.db.read_roles(managed)
     }
+
+    fn table_sizes(&mut self, tables: &[String]) -> Result<std::collections::BTreeMap<String, u64>> {
+        self.db.table_sizes(tables)
+    }
 }
 
 impl Drop for TempDb {
@@ -116,6 +120,14 @@ ruin_testkit::fixture_tests!(fresh_db(), #[ignore = "needs a MySQL server: set R
 #[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
 fn table_rename_resumes_after_each_statement() {
     ruin_testkit::table_rename_resumes_after_each_statement(&mut fresh_db);
+}
+
+/// DDL commits statement by statement: a rebuild's swap stopped anywhere, either way, resumes
+/// (or, stopped before its `RENAME`, rolls back).
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn table_rebuild_swap_resumes_after_each_statement() {
+    ruin_testkit::table_rebuild_swap_resumes_after_each_statement(&mut fresh_db);
 }
 
 #[test]

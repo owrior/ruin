@@ -82,6 +82,11 @@ pub enum StepKind {
         pending: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         catch_up: Option<String>,
+        /// A walk that keeps its place in `_ruin_meta` (a table rebuild's copy, see
+        /// `table_copy`): it starts after the key recorded when the plan was made, and records
+        /// each batch's last key as it goes, so an interrupted apply resumes where it stopped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<Box<Cursor>>,
     },
     /// A query that must return `expect` (as text); anything else aborts the apply with
     /// `message`. Checks run before the changes they guard.
@@ -90,6 +95,27 @@ pub enum StepKind {
     /// rest of the plan, never by `Database::execute`. `note` says how it runs.
     Data { note: String },
 }
+
+/// Where a [`StepKind::Keyset`] walk keeps its place (see `batching`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    /// The raw key values (as read back) the walk starts after: where an earlier apply stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Vec<String>>,
+    /// Records a batch's last key: [`CURSOR_MARK`] stands for the record (a SQL string literal of
+    /// its JSON). Run after each batch; `None` where the batch's own SQL holds the mark and so
+    /// records it in the same statement (Postgres).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+    /// Run once the walk is done: records that the whole table was walked.
+    pub done: String,
+}
+
+/// In a keyset step's SQL (or its cursor's record), stands for the key range of the batch
+/// (each condition preceded by ` AND `) instead of it being appended at the end.
+pub const RANGE_MARK: &str = "/*ruin:range*/";
+/// In a cursor's SQL, stands for the batch's record: a string literal of its JSON.
+pub const CURSOR_MARK: &str = "/*ruin:cursor*/";
 
 /// Guards a [`StepKind::Batched`] loop against running forever: every batch should take rows out
 /// of the pending set, so once more rows have changed than were pending (twice over, plus slack
@@ -236,9 +262,19 @@ impl PhysicalPlan {
                 }
             }
             match &step.kind {
-                StepKind::Keyset { catch_up, .. } => {
+                StepKind::Keyset { catch_up, cursor, .. } => {
                     let (select, change) = crate::batching::templates(step).expect("a keyset step");
+                    if let Some(c) = cursor {
+                        let start = match &c.start {
+                            Some(after) => format!(", starting after ({})", after.join(", ")),
+                            None => String::new(),
+                        };
+                        writeln!(out, "-- (keeps its place in _ruin_meta as :cursor{start})").unwrap();
+                    }
                     writeln!(out, "{select};\n{change};").unwrap();
+                    if let Some(rec) = cursor.as_ref().and_then(|c| c.record.as_deref()) {
+                        writeln!(out, "{};", rec.replace(CURSOR_MARK, ":cursor")).unwrap();
+                    }
                     if let Some(sql) = catch_up {
                         writeln!(
                             out,

@@ -110,7 +110,7 @@ pub const META_PREFIX: &str = "table_replace:";
 
 /// `<prefix><name>`, cut and given a hash where it would pass 64 bytes (MySQL's identifier
 /// limit), so every name gets its own.
-fn reserved(prefix: &str, name: &str) -> String {
+pub(crate) fn reserved(prefix: &str, name: &str) -> String {
     let full = format!("{prefix}{name}");
     if full.len() <= 64 {
         return full;
@@ -482,6 +482,12 @@ pub fn refuse_stranded_views(
             _ => None,
         })
         .collect();
+    // A rebuild's swap takes the shadow's name away (a swap back the old table's), and the old
+    // table goes after `feature finish`.
+    let taken: Vec<(String, String)> =
+        logical.ops().filter_map(crate::table_copy::names_taken_away).collect();
+    let gone: Vec<(&str, &str)> =
+        gone.into_iter().chain(taken.iter().map(|(n, f)| (n.as_str(), f.as_str()))).collect();
     for (name, feature) in gone {
         for view in desired.views.values().filter(|v| v.compat.is_none()) {
             let reads = match crate::views::reads_table(&view.sql, name, namespace) {

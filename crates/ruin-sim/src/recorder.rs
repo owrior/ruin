@@ -124,6 +124,10 @@ impl Database for Recorder<'_> {
     fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
         self.inner.read_roles(managed)
     }
+
+    fn table_sizes(&mut self, tables: &[String]) -> Result<std::collections::BTreeMap<String, u64>> {
+        self.inner.table_sizes(tables)
+    }
 }
 
 #[cfg(test)]
