@@ -492,6 +492,11 @@ Built in #69. Where the build settles details this doc left open, or differs:
   fingerprint). `ruin features` doesn't show the old table's size yet.
 - **`--apply-non-destructive`** holds back a MySQL swap that rewrites child tables (the feature
   stays at migrate, the shadow in step); every other swap is not destructive.
+- **Other changes to the table** are refused at load rather than layered on the rebuild: another
+  lifecycle feature changing the table (a column, a constraint, a column group from #67, a table
+  rename) while both are in flight, a column group in the rebuild's own feature at any stage (the
+  swap would have to follow the group's stages), and a table-level `replaces` in the same block
+  until its feature is finished. One after the other works: order them with `requires`.
 - **Not built:** partitioning (#13).
 
 ## Decisions

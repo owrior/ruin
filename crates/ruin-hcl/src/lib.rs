@@ -1424,7 +1424,15 @@ impl Parser<'_> {
         }
         if block.body.blocks().any(|b| b.identifier.as_str() == "replaces") {
             return Err(invalid(format!(
-                "{rctx}: a table renamed (table-level `replaces`) and rebuilt in one feature isn't supported: rename in one feature and rebuild in another, ordered with `requires`"
+                "{rctx}: a table renamed (table-level `replaces`) can't be rebuilt until the rename is finished: rename it first, run `feature finish` on that feature (which removes the `replaces`), then rebuild it in a feature of its own"
+            )));
+        }
+        if let Some(group) = self.groups.iter().find(|g| g.table == table.name && g.feature == feature) {
+            return Err(invalid(format!(
+                "{rctx}: feature {feature} also splits or merges columns of {} ({} -> {}); a column group and a rebuild in one feature isn't supported (the swap would have to follow the group's stages): put the group in a feature of its own, run one after the other (requires = [feature.<first>.contract] on the later one, and finish the rebuild before the next change)",
+                table.name,
+                group.old.join(", "),
+                group.new.join(", ")
             )));
         }
         let mut old = table.clone();
@@ -7003,6 +7011,44 @@ table "users" {
             .into_iter()
             .collect();
         parse_str_with(&both, &overrides).unwrap();
+        // A table rename (table-level `replaces`) in the same block, whatever its feature.
+        for feature in ["widen", "ren"] {
+            let renamed = REBUILD
+                .replace("feature \"widen\" { lifecycle = true }", "feature \"widen\" { lifecycle = true }\nfeature \"ren\" { lifecycle = true }")
+                .replace("table \"users\" {", &format!("table \"users\" {{\n  replaces {{\n    table   = table.people\n    feature = {feature}\n  }}"));
+            assert!(
+                err(&renamed).contains("can't be rebuilt until the rename is finished"),
+                "{}",
+                err(&renamed)
+            );
+        }
+        // A column group (#67) on the table: in the rebuild's feature, refused at any stage; in
+        // another feature, refused while both are in flight.
+        let grouped = |feature: &str| {
+            REBUILD
+                .replace("feature \"widen\" { lifecycle = true }", "feature \"widen\" { lifecycle = true }\nfeature \"grp\" { lifecycle = true }")
+                .replace(
+                    "  column \"id\" { type = bigint }",
+                    &format!(
+                        "  column \"id\" {{ type = bigint }}\n  column \"b\" {{\n    type = int\n    replaces {{\n      columns = [column.x, column.y]\n      feature = {feature}\n      using   = sql(\"coalesce(x, 0) + coalesce(y, 0)\")\n      reverse = {{\n        x = sql(\"b\")\n        y = sql(\"b - b\")\n      }}\n      before {{\n        column \"x\" {{ type = int }}\n        column \"y\" {{ type = int }}\n      }}\n    }}\n  }}"
+                    ),
+                )
+        };
+        for stage in ["off", "expand", "contract"] {
+            let overrides = [("widen".to_string(), stage.to_string())].into_iter().collect();
+            let e = parse_str_with(&grouped("widen"), &overrides).unwrap_err().to_string();
+            assert!(e.contains("feature widen also splits or merges columns of users (x, y -> b)"), "{e}");
+        }
+        let overrides =
+            [("widen".to_string(), "expand".to_string()), ("grp".to_string(), "expand".to_string())]
+                .into_iter()
+                .collect();
+        let e = parse_str_with(&grouped("grp"), &overrides).unwrap_err().to_string();
+        assert!(e.contains("feature grp changes table users while feature widen rebuilds it"), "{e}");
+        let overrides = [("widen".to_string(), "off".to_string()), ("grp".to_string(), "expand".to_string())]
+            .into_iter()
+            .collect();
+        parse_str_with(&grouped("grp"), &overrides).unwrap();
     }
 
     #[test]
