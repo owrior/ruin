@@ -203,6 +203,7 @@ pub trait SqlWriter {
                 pending: None,
                 catch_up: None,
                 cursor: None,
+                catalog_operators: false,
             },
             locks: Vec::new(),
         }
@@ -398,6 +399,21 @@ pub trait SqlWriter {
         format!("{a} IS NOT DISTINCT FROM {b}")
     }
 
+    /// The schema a table rebuild's statements take their comparison operators from, where an
+    /// operator another role defines for a column's type must not be picked up (Postgres:
+    /// `pg_catalog`, so `=` reads `OPERATOR(pg_catalog.=)`); `None` for plain operators.
+    fn catalog_operators(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Operator `op` as [`SqlWriter::catalog_operators`] spells it.
+    fn catalog_op(&self, op: &str) -> String {
+        match self.catalog_operators() {
+            Some(schema) => format!("OPERATOR({schema}.{op})"),
+            None => op.to_string(),
+        }
+    }
+
     /// Creates `_ruin_meta` where it doesn't exist (see `state::META_DDL`).
     fn meta_ddl(&self) -> String {
         crate::state::META_DDL.to_string()
@@ -464,7 +480,8 @@ pub trait SqlWriter {
             sql,
             copy.batch_size,
         );
-        if let StepKind::Keyset { cursor, .. } = &mut walk.kind {
+        if let StepKind::Keyset { cursor, catalog_operators, .. } = &mut walk.kind {
+            *catalog_operators = self.catalog_operators().is_some();
             *cursor = Some(Box::new(crate::physical::Cursor {
                 start: resume.map(<[String]>::to_vec),
                 record: (!in_batch).then(|| record.clone()),
@@ -476,14 +493,18 @@ pub trait SqlWriter {
 
     /// Rows the copy missed, copied again (see `LogicalOp::CopyGaps`).
     fn copy_gaps(&self, copy: &crate::table_copy::TableCopy) -> Vec<Statement> {
-        vec![self.keyset(
+        let mut walk = self.keyset(
             format!("copy rows of {} missing from {}", copy.table, copy.shadow),
             &copy.table,
             copy.key.clone(),
             Some("_s"),
             self.copy_insert(copy, true),
             copy.batch_size,
-        )]
+        );
+        if let StepKind::Keyset { catalog_operators, .. } = &mut walk.kind {
+            *catalog_operators = self.catalog_operators().is_some();
+        }
+        vec![walk]
     }
 
     /// Whether the shadow holds exactly the table's rows (see `LogicalOp::VerifyCopied`): run
@@ -491,12 +512,20 @@ pub trait SqlWriter {
     /// triggers (writing both tables in the writer's transaction) keep them consistent.
     fn verify_copied(&self, copy: &crate::table_copy::TableCopy) -> Statement {
         let q = |c: &str| self.quote_ident(c);
+        let eq = self.catalog_op("=");
         let same: Vec<String> = copy
             .compared
             .iter()
-            .map(|c| self.null_safe_eq(&format!("_a.{}", q(c)), &format!("_b.{}", q(c))))
+            .map(|c| {
+                let (a, b) = (format!("_a.{}", q(c)), format!("_b.{}", q(c)));
+                if self.catalog_operators().is_some() && !copy.foreign_types.contains(c) {
+                    format!("({a} {eq} {b} OR ({a} IS NULL AND {b} IS NULL))")
+                } else {
+                    self.null_safe_eq(&a, &b)
+                }
+            })
             .collect();
-        let keyed: Vec<String> = copy.key.iter().map(|k| format!("_a.{0} = _b.{0}", q(&k.name))).collect();
+        let keyed: Vec<String> = copy.key.iter().map(|k| format!("_a.{0} {eq} _b.{0}", q(&k.name))).collect();
         let cond = keyed.into_iter().chain(same).collect::<Vec<_>>().join(" AND ");
         let (t, s) = (q(&copy.table), q(&copy.shadow));
         Statement {
@@ -508,12 +537,24 @@ pub trait SqlWriter {
             transactional: false,
             kind: StepKind::Check {
                 expect: "same".into(),
-                message: format!(
-                    "{} does not hold exactly the rows of {} (feature {}): the copy triggers should keep them \
-                     identical, so something wrote one of them directly, or the triggers were dropped. Nothing was \
-                     changed; set the feature back to off (which drops the shadow) and forward again to copy anew",
-                    copy.shadow, copy.table, copy.feature
-                ),
+                message: if crate::table_copy::is_reserved_table(&copy.shadow)
+                    && copy.shadow.starts_with("_ruin_old_")
+                {
+                    format!(
+                        "{} does not hold exactly the rows of {} (feature {}): the reverse triggers missed writes \
+                         the old table couldn't take, so swapping back would lose them. Nothing was changed; keep \
+                         the feature at contract (or fix the rows of {} by hand)",
+                        copy.shadow, copy.table, copy.feature, copy.shadow
+                    )
+                } else {
+                    format!(
+                        "{} does not hold exactly the rows of {} (feature {}): the copy triggers should keep them \
+                         identical, so something wrote one of them directly, or the triggers were dropped. Nothing \
+                         was changed; set the feature back to off (which drops the shadow) and forward again to copy \
+                         anew",
+                        copy.shadow, copy.table, copy.feature
+                    )
+                },
             },
             locks: Vec::new(),
         }
@@ -970,11 +1011,12 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
             return Ok(check_rebuild(d, table, feature, check).into_iter().map(locked).collect());
         }
         LogicalOp::ForgetCopy { table, .. } => {
-            use crate::table_copy::{cursor_key, diverged_key, swap_key};
+            use crate::table_copy::{cursor_key, diverged_key, feature_key, swap_key};
             return Ok(vec![Statement::from(d.meta_delete(&[
                 cursor_key(table),
                 swap_key(table),
                 diverged_key(table),
+                feature_key(table),
             ]))]);
         }
         LogicalOp::ForgetSwap { table, .. } => {

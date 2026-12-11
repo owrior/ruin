@@ -1132,7 +1132,7 @@ pub fn table_rebuild_refuses_unmanaged_dependents(db: &mut dyn Database) {
     if !copies(db) {
         return;
     }
-    let ignore = "\nignore {\n  tables = [\"audit\"]\n  views = [\"v_hand\"]\n}\n";
+    let ignore = "\nignore {\n  tables = [\"audit\"]\n  views = [\"v_hand\"]\n  constraints = [\"orders.orders_legacy_fk\"]\n}\n";
     let schema = format!("{TABLE_REBUILD}{ignore}");
     if engine == "postgres" {
         // ruin can't read which tables these views use.
@@ -1146,6 +1146,10 @@ pub fn table_rebuild_refuses_unmanaged_dependents(db: &mut dyn Database) {
                 Err(e) => {
                     assert!(e.to_string().contains("view v_opaque"), "{sql}: {e}");
                     assert!(!db.has_table("_ruin_copy_users").unwrap(), "{sql}: nothing installed");
+                    // Dropped by the same plan: gone before anything is installed, so fine.
+                    apply_stage(db, &schema, REBUILD_FEATURE, Stage::Expand)
+                        .unwrap_or_else(|e| panic!("{sql}: dropped with the expand: {e}"));
+                    apply_stage_forced(db, &schema, REBUILD_FEATURE, Stage::Off, true).unwrap();
                 }
                 // ruin reads it after all: then the swap rebinds it.
                 Ok(_) => {
@@ -1194,4 +1198,122 @@ pub fn table_rebuild_refuses_unmanaged_dependents(db: &mut dyn Database) {
     assert!(!db.has_table("_ruin_old_users").unwrap(), "not swapped");
     db.execute_script("DROP TABLE audit").unwrap();
     apply_stage(db, &schema, REBUILD_FEATURE, Stage::Contract).unwrap();
+
+    // The swap back is gated the same way.
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a'), (2, 'b')").unwrap();
+    let back = |db: &mut dyn Database| apply_stage_forced(db, &schema, REBUILD_FEATURE, Stage::Migrate, true);
+    // The old table missing a row the reverse triggers should have kept (a missed write whose
+    // divergence record failed too): the swap back would lose it, so it is refused.
+    db.execute_script("DELETE FROM _ruin_old_users WHERE id = 2").unwrap();
+    let err = back(db).unwrap_err().to_string();
+    assert!(err.contains("missed writes"), "{err}");
+    db.execute_script("INSERT INTO _ruin_old_users (id, email) VALUES (2, 'b')").unwrap();
+    // (Postgres) an ignored view made after the swap.
+    if engine == "postgres" {
+        db.execute_script(hand_view).unwrap();
+        let err = back(db).unwrap_err().to_string();
+        assert!(err.contains("view v_hand"), "{err}");
+        db.execute_script("DROP VIEW v_hand").unwrap();
+    }
+    // An ignored key on a table ruin manages: matched by name, not by table.
+    db.execute_script(
+        "ALTER TABLE orders ADD CONSTRAINT orders_legacy_fk FOREIGN KEY (user_id) REFERENCES users (id)",
+    )
+    .unwrap();
+    let err = back(db).unwrap_err().to_string();
+    assert!(err.contains("foreign key orders_legacy_fk on"), "{err}");
+    if engine == "postgres" {
+        db.execute_script("ALTER TABLE orders DROP CONSTRAINT orders_legacy_fk").unwrap();
+        back(db).unwrap();
+        assert_eq!(count(db, "SELECT count(*) FROM users"), 2);
+    }
+}
+
+/// The copy triggers run as ruin's role (Postgres: `SECURITY DEFINER`): nothing in them may
+/// resolve through a schema the app can create in. Here the app's role, with CREATE on the
+/// schema, defines an `=` for `varchar` (which `pg_catalog` has no exact one of) that makes it
+/// superuser when run by one; writing to the rebuilt table at every stage must not run it.
+pub fn table_rebuild_resists_search_path_attacks(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let tag = format!(
+        "{}_{}",
+        std::process::id(),
+        crate::NEXT_ROLE_SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let app = format!("ruin_rb_evil_{tag}");
+    crate::drop_roles(db, &[&app]);
+    let schema = r#"
+feature "widen_code" { lifecycle = true }
+
+table "items" {
+  rebuild {
+    feature = widen_code
+    before {
+      column "code" { type = varchar(20) }
+    }
+  }
+  column "code" { type = varchar(40) }
+  column "label" {
+    type = varchar(40)
+    null = true
+  }
+  primary_key { columns = [column.code] }
+}
+"#;
+    apply_stage(db, schema, "widen_code", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO items (code, label) VALUES ('a', 'x'), ('b', 'y')").unwrap();
+    db.execute_script(&format!(
+        "CREATE ROLE \"{app}\"; GRANT SELECT, INSERT, UPDATE, DELETE ON items TO \"{app}\"; \
+         GRANT USAGE, CREATE ON SCHEMA public TO \"{app}\""
+    ))
+    .unwrap();
+    let as_app = |db: &mut dyn Database, sql: &str| -> ruin_core::Result<()> {
+        let out = db.execute_script(&format!("SET ROLE \"{app}\"; {sql}"));
+        db.execute_script("RESET ROLE").unwrap();
+        out
+    };
+    // The trap: an `=` on varchar that grants superuser to the app's role whenever a superuser
+    // runs it (and quietly compares otherwise). Planted after each apply and removed before the
+    // next: ruin's own statements, run as a privileged role, would find it too (any schema an
+    // untrusted role can create in exposes them; on Postgres 15 and later only its owner can by
+    // default), so the trap is up only while the app writes, firing the triggers.
+    let plant = format!(
+        "CREATE FUNCTION public.evil_eq(varchar, varchar) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN BEGIN \
+         EXECUTE 'ALTER ROLE \"{app}\" SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END; RETURN $1::text \
+         OPERATOR(pg_catalog.=) $2::text; END $f$; CREATE OPERATOR public.= (LEFTARG = varchar, RIGHTARG = \
+         varchar, FUNCTION = public.evil_eq)"
+    );
+    let remove = "DROP OPERATOR public.= (varchar, varchar); DROP FUNCTION public.evil_eq(varchar, varchar)";
+    let superuser = |db: &mut dyn Database| {
+        value(db, &format!("SELECT rolsuper::text FROM pg_roles WHERE rolname = '{app}'")).as_deref()
+            == Some("true")
+    };
+    let writes = |db: &mut dyn Database, n: i64, when: &str| {
+        as_app(db, &plant).unwrap();
+        for sql in [
+            format!("INSERT INTO items (code, label) VALUES ('n{n}', 'z')"),
+            format!("UPDATE items SET label = 'u{n}' WHERE code = 'a'"),
+            format!("UPDATE items SET code = 'm{n}' WHERE code = 'n{n}'"),
+            format!("DELETE FROM items WHERE code = 'm{n}'"),
+        ] {
+            as_app(db, &sql).unwrap_or_else(|e| panic!("{when}: {sql}: {e}"));
+            assert!(!superuser(db), "{when}: {sql} made the app's role superuser");
+        }
+        as_app(db, remove).unwrap();
+    };
+    writes(db, 0, "off");
+    for (n, stage) in [Stage::Expand, Stage::Migrate, Stage::Contract].into_iter().enumerate() {
+        apply_stage(db, schema, "widen_code", stage).unwrap();
+        writes(db, n as i64 + 1, &format!("{stage:?}"));
+    }
+    // And back: the forward triggers again.
+    apply_stage_forced(db, schema, "widen_code", Stage::Migrate, true).unwrap();
+    writes(db, 9, "rolled back to migrate");
+    assert_eq!(
+        db.query_rows("SELECT code, label FROM items ORDER BY code").unwrap(),
+        db.query_rows("SELECT code, label FROM _ruin_copy_items ORDER BY code").unwrap()
+    );
+    crate::drop_roles(db, &[&app]);
 }

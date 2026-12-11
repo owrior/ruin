@@ -426,18 +426,26 @@ impl PostgresDialect {
     /// statement, by design. In reverse (new table to old, after the swap) a write the old table
     /// can't take is skipped and recorded in `_ruin_meta`, never failed.
     fn create_copy_sync(&self, sync: &SyncTrigger, link: &ruin_core::table_copy::CopyLink) -> Vec<String> {
+        // The function runs as ruin's role (`SECURITY DEFINER`), so nothing in it may resolve
+        // through a schema the app's role can create in: the search path is `pg_catalog, pg_temp`
+        // (functions and operators are never looked up in `pg_temp`), every relation is qualified
+        // with the schema (substituted when the function is created), every operator and cast is
+        // `pg_catalog`'s, and there are no other function calls.
+        const SCHEMA: &str = "\"__ruin_schema__\"";
         let q = |c: &str| self.quote_ident(c);
-        let to = q(&link.to);
+        let eq = "OPERATOR(pg_catalog.=)";
+        let to = format!("{SCHEMA}.{}", q(&link.to));
+        let meta = format!("{SCHEMA}._ruin_meta");
         let at = |rec: &str| {
-            link.key.iter().map(|k| format!("{} = {rec}.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ")
+            link.key.iter().map(|k| format!("{} {eq} {rec}.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ")
         };
-        let rec_key = |rec: &str| {
-            let cols: Vec<String> = link.key.iter().map(|k| format!("{rec}.{}", q(k))).collect();
-            format!("ROW({})", cols.join(", "))
-        };
+        // The old key's columns are NOT NULL on both sides (the old table's primary key, and
+        // `before` changes types only): equality is enough.
+        let same_key: Vec<String> = link.key.iter().map(|k| format!("OLD.{0} {eq} NEW.{0}", q(k))).collect();
         let sets: Vec<String> = link.columns.iter().map(|c| format!("{} = NEW.{}", q(c), q(c))).collect();
         let values: Vec<String> = link.columns.iter().map(|c| format!("NEW.{}", q(c))).collect();
-        let moved = format!("TG_OP = 'UPDATE' AND {} IS DISTINCT FROM {}", rec_key("OLD"), rec_key("NEW"));
+        let op = |name: &str| format!("TG_OP {eq} '{name}'");
+        let moved = format!("{} AND NOT ({})", op("UPDATE"), same_key.join(" AND "));
         let insert = format!(
             "INSERT INTO {to} ({}) OVERRIDING SYSTEM VALUE VALUES ({});",
             self.quote_list(&link.columns),
@@ -454,13 +462,16 @@ impl PostgresDialect {
         // as one the old table can't take, rather than overwriting that row.
         let write = if link.reverse {
             format!(
-                "IF TG_OP = 'INSERT' OR ({moved}) THEN\n    {insert}\n  ELSIF TG_OP = 'UPDATE' THEN\n    {update}\n  END IF;"
+                "IF {} OR ({moved}) THEN\n    {insert}\n  ELSIF {} THEN\n    {update}\n  END IF;",
+                op("INSERT"),
+                op("UPDATE")
             )
         } else {
-            format!("IF TG_OP <> 'DELETE' THEN\n    {update}\n  END IF;")
+            format!("IF NOT ({}) THEN\n    {update}\n  END IF;", op("DELETE"))
         };
         let mut body = format!(
-            "IF TG_OP = 'DELETE' OR ({moved}) THEN\n    DELETE FROM {to} WHERE {};\n  END IF;\n  {write}",
+            "IF {} OR ({moved}) THEN\n    DELETE FROM {to} WHERE {};\n  END IF;\n  {write}",
+            op("DELETE"),
             at("OLD")
         );
         // A write the old table can't take is recorded as a divergence (rollback then refuses),
@@ -470,9 +481,10 @@ impl PostgresDialect {
         if link.reverse {
             body = format!(
                 "BEGIN\n  {body}\n  EXCEPTION WHEN deadlock_detected OR serialization_failure OR lock_not_available \
-                 OR query_canceled THEN\n    RAISE;\n  WHEN OTHERS THEN\n    BEGIN\n      INSERT INTO _ruin_meta (key, \
-                 value) VALUES ({}, now()::text) ON CONFLICT (key) DO NOTHING;\n    EXCEPTION WHEN OTHERS THEN\n      \
-                 RAISE WARNING 'ruin: could not record that {} diverged: %', SQLERRM;\n    END;\n  END;",
+                 OR query_canceled THEN\n    RAISE;\n  WHEN OTHERS THEN\n    BEGIN\n      INSERT INTO {meta} (key, \
+                 value) VALUES ({}, CURRENT_TIMESTAMP::pg_catalog.text) ON CONFLICT (key) DO NOTHING;\n    EXCEPTION \
+                 WHEN OTHERS THEN\n      RAISE WARNING 'ruin: could not record that {} diverged: %', SQLERRM;\n    \
+                 END;\n  END;",
                 self.quote_literal(&ruin_core::table_copy::diverged_key(&link.table)),
                 link.table.replace('\'', "''").replace('%', "%%")
             );
@@ -481,20 +493,19 @@ impl PostgresDialect {
         let f = q(&sync.name);
         let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
         let tag = dollar_tag(&body);
-        // SECURITY DEFINER (owned by ruin's role, which owns the shadow and `_ruin_meta`): the app's
-        // role needs privileges on its own table only. The search path is pinned to the schema
-        // the function is created in (system catalogs first, temporary schema last).
+        let create = format!(
+            "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = \
+             pg_catalog, pg_temp AS {tag}\n{body}\n{tag}"
+        );
+        let text = dollar_tag_after(&create, 1000);
+        let outer = dollar_tag_after(&format!("{create}{text}"), 2000);
         vec![
             format!(
-                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS \
-                 {tag}\n{body}\n{tag}"
+                "DO {outer} BEGIN EXECUTE pg_catalog.replace({text}{create}{text}, {}, \
+                 pg_catalog.quote_ident(pg_catalog.current_schema())); END {outer}",
+                self.quote_literal(SCHEMA)
             ),
-            format!(
-                "DO $ruin$ BEGIN EXECUTE format('ALTER FUNCTION %I() SET search_path = pg_catalog, %I, pg_temp', \
-                 {}, current_schema()); EXECUTE format('REVOKE ALL ON FUNCTION %I() FROM PUBLIC', {}); END $ruin$",
-                self.quote_literal(&sync.name),
-                self.quote_literal(&sync.name)
-            ),
+            format!("REVOKE ALL ON FUNCTION {f}() FROM PUBLIC"),
             format!(
                 "CREATE TRIGGER {f} AFTER INSERT OR UPDATE OR DELETE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
                 q(&sync.table)
@@ -772,7 +783,7 @@ impl PostgresDialect {
         table: &str,
         feature: &str,
         views: &[String],
-        children: &[String],
+        children: &[(String, String)],
     ) -> Vec<Statement> {
         let reg = format!("to_regclass({})", self.quote_literal(&self.quote_ident(table)));
         let check = |sql: String, what: &str| Statement {
@@ -824,10 +835,10 @@ impl PostgresDialect {
                      <> {reg} AND NOT (v.relnamespace = current_schema()::regnamespace AND v.relname = ANY({})) UNION \
                      SELECT 'foreign key ' || c.conname || ' on ' || c.conrelid::regclass::text FROM pg_constraint c \
                      JOIN pg_class r ON r.oid = c.conrelid WHERE c.contype = 'f' AND c.confrelid = {reg} AND \
-                     c.conrelid <> {reg} AND NOT (r.relnamespace = current_schema()::regnamespace AND r.relname = \
-                     ANY({}))) x",
+                     c.conrelid <> {reg} AND NOT (r.relnamespace = current_schema()::regnamespace AND r.relname || '.' || \
+                     c.conname = ANY({}))) x",
                     self.text_array(views),
-                    self.text_array(children)
+                    self.text_array(&children.iter().map(|(t, k)| format!("{t}.{k}")).collect::<Vec<_>>())
                 ),
                 transactional: false,
                 kind: StepKind::Check {
@@ -1171,6 +1182,10 @@ impl SqlWriter for PostgresDialect {
 
     /// The planner's estimate (-1, or 0, before the table is first vacuumed or analyzed).
     /// The batch and its cursor in one statement, so one transaction.
+    fn catalog_operators(&self) -> Option<&'static str> {
+        Some("pg_catalog")
+    }
+
     fn copy_cursor_in_batch(&self) -> bool {
         true
     }
@@ -1183,8 +1198,11 @@ impl SqlWriter for PostgresDialect {
         let src: Vec<String> = copy.columns.iter().map(|c| format!("_s.{}", q(c))).collect();
         let keys: Vec<String> = copy.key.iter().map(|k| k.name.clone()).collect();
         let missing = if gaps {
-            let matched: Vec<String> =
-                copy.key.iter().map(|k| format!("_c.{0} = _s.{0}", q(&k.name))).collect();
+            let matched: Vec<String> = copy
+                .key
+                .iter()
+                .map(|k| format!("_c.{0} OPERATOR(pg_catalog.=) _s.{0}", q(&k.name)))
+                .collect();
             format!("NOT EXISTS (SELECT 1 FROM {} AS _c WHERE {})", q(&copy.shadow), matched.join(" AND "))
         } else {
             "TRUE".to_string()
@@ -2175,6 +2193,11 @@ impl PostgresDialect {
             format!("DO {tag} {body} {tag}"),
         ]
     }
+}
+
+/// A dollar-quote tag from `$ruin<from>$` on that `body` doesn't contain.
+fn dollar_tag_after(body: &str, from: usize) -> String {
+    (from..).map(|i| format!("$ruin{i}$")).find(|tag| !body.contains(tag.as_str())).expect("some tag is free")
 }
 
 fn dollar_tag(body: &str) -> String {

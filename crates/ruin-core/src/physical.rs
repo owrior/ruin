@@ -87,6 +87,11 @@ pub enum StepKind {
         /// each batch's last key as it goes, so an interrupted apply resumes where it stopped.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<Box<Cursor>>,
+        /// Take the key comparisons' operators from `pg_catalog` (`OPERATOR(pg_catalog.>)`),
+        /// where an operator another role defines for the key's type mustn't be picked up (a
+        /// table rebuild on Postgres); else plain operators.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        catalog_operators: bool,
     },
     /// A query that must return `expect` (as text); anything else aborts the apply with
     /// `message`. Checks run before the changes they guard.

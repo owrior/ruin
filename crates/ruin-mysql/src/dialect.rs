@@ -1136,15 +1136,16 @@ impl Dialect for MysqlDialect {
                 // ones on tables ruin ignores, or in other databases. Views name tables by name.
                 Statement {
                     sql: {
-                        let known: Vec<String> = std::iter::once(table)
-                            .chain(children.iter())
-                            .map(|t| self.quote_literal(t))
+                        let known: Vec<String> = std::iter::once(String::new())
+                            .chain(children.iter().map(|(t, k)| format!("{t}.{k}")))
+                            .map(|k| self.quote_literal(&k))
                             .collect();
                         format!(
                             "SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('foreign key ', CONSTRAINT_NAME, ' on ', \
                          TABLE_SCHEMA, '.', TABLE_NAME) ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME SEPARATOR \
                          ', '), 'none') FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA = DATABASE() \
-                         AND REFERENCED_TABLE_NAME = {} AND NOT (TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ({}))",
+                         AND REFERENCED_TABLE_NAME = {0} AND NOT (TABLE_SCHEMA = DATABASE() AND (TABLE_NAME = {0} OR \
+                         CONCAT(TABLE_NAME, '.', CONSTRAINT_NAME) IN ({1})))",
                             self.quote_literal(table),
                             known.join(", ")
                         )
@@ -1774,8 +1775,8 @@ impl MysqlDialect {
         let upsert = format!(
             "BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR \
              1062 SET ruin_dup = 1; INSERT INTO {to} ({}) VALUES ({}); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO \
-             ruin_n FROM {to} WHERE {} FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MESSAGE_TEXT = \
-             {}; END IF; UPDATE {to} SET {} WHERE {}; END IF; END;",
+             ruin_n FROM {to} WHERE {} FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, \
+             MESSAGE_TEXT = {}; END IF; UPDATE {to} SET {} WHERE {}; END IF; END;",
             self.quote_list(&link.columns),
             values.join(", "),
             at("NEW"),

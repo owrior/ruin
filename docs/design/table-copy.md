@@ -433,7 +433,8 @@ Built in #69. Where the build settles details this doc left open, or differs:
   then insert it where missing (not `ON CONFLICT DO UPDATE` or `ON DUPLICATE KEY UPDATE`, which
   act on *any* unique key and would merge a row colliding on a key new to the shape into another
   row). On MySQL they insert first and, on a duplicate, update by the old key, raising the
-  duplicate where no row has that old key (a collision on another key): an update or `NOT EXISTS`
+  duplicate (SQLSTATE 23000, error 1062, as the app expects) where no row has that old key (a
+  collision on another key): an update or `NOT EXISTS`
   probe of a missing row takes a gap lock, and concurrent inserts deadlocked on those (795 of 1200
   in a 4×300 insert load; none now, as on a plain table, covered by a test writing from four
   connections through every stage). The
@@ -451,8 +452,19 @@ Built in #69. Where the build settles details this doc left open, or differs:
   refused (set the feature to migrate, which resumes it).
 - **Privileges.** The app's role needs privileges on its own table only. Postgres's copy trigger
   functions are `SECURITY DEFINER`, owned by ruin's role (which owns the shadow, the old table and
-  `_ruin_meta`), with `search_path` pinned to `pg_catalog`, the schema and `pg_temp`, and
-  `EXECUTE` revoked from `PUBLIC`; MySQL triggers run as their definer already. The reverse
+  `_ruin_meta`), with `EXECUTE` revoked from `PUBLIC`; MySQL triggers run as their definer
+  already. So nothing in them may resolve through a schema the app's role can create in (an
+  `=` for `varchar`, which `pg_catalog` has no exact one of, defined in `public` would run with
+  ruin's privileges): `search_path` is `pg_catalog, pg_temp` only (functions and operators are
+  never looked up in `pg_temp`), every relation is qualified with the schema (substituted when
+  the function is created, from `current_schema()`), every comparison is
+  `OPERATOR(pg_catalog.=)`, and there are no other function calls or casts but
+  `pg_catalog.text`'s. A key of a type `pg_catalog` has no equality for (an extension's) isn't
+  supported by the triggers. The rebuild's own statements (the copy's key ranges and matches,
+  the verify) take `pg_catalog`'s operators too; ruin's other statements, run as a privileged
+  role, don't, so a schema an untrusted role can create in (`public` before Postgres 15) exposes
+  them however rebuilds are written. Covered by a test planting such an operator as the app's
+  role and writing at every stage. The reverse
   trigger's divergence record never fails the app's write (a failure to write it is a warning),
   and a deadlock, serialization failure, lock timeout or cancel is raised rather than taken for a
   divergence (the writer retries, and the reverse write with it). Covered by a test writing as a
@@ -498,17 +510,23 @@ Built in #69. Where the build settles details this doc left open, or differs:
 - **SQLite** renames with `legacy_alter_table` on, so foreign keys, views and triggers naming the
   table keep naming it; the old table keeps no indexes (their names go to the new table; swapping
   back builds them again). Triggers ruin doesn't manage are refused, as on MySQL.
-- **Dependents ruin doesn't move** are refused, named, before the rebuild starts and again before
-  the swap: the gate compares the catalog's dependents with the views and child tables the model
+- **Dependents ruin doesn't move** are refused, named, before the rebuild starts, before the swap
+  and before a swap back: the gate compares the catalog's dependents with the views and child tables the model
   knows (`RebuildCheck::Carried`). On Postgres, views from `pg_depend` (so a view whose SQL ruin
   can't read, `LATERAL ROWS FROM (...)` or `xmlelement(name ...)` say, which it wouldn't rebind)
-  and foreign keys; on MySQL, foreign keys (its views name tables by name). Objects on ignored
-  tables, ignored views and keys in other schemas are caught this way.
+  and foreign keys, matched by table and name (so an ignored key on a table ruin manages is
+  caught); on MySQL, foreign keys (its views name tables by name). Views the same plan drops
+  don't count. Before a swap back, the old table is also compared with the new one
+  (`VerifyCopied`), a backstop for a missed write whose divergence record failed too.
+- **Tables referencing each other** can't be rebuilt at once (in one feature or two): each swap
+  moves the keys of the tables it knows to the table moving in, not those of the other's shadow.
+  Refused at load; rebuild one, finish it, then the other.
 - **Names.** Every name a rebuild makes (shadow, old table, temporary index, key and constraint
   names, `_ruin_key_`) fits 63 bytes, Postgres's limit and the tightest; past it the name is cut
   and a hash of the full name appended (the primary key index's too, renamed at the swap).
 - **NULLs.** A column joining the primary key must be NOT NULL in the table as it is (declared
-  `null = false`, which the table gets from expand on, checked against its rows): refused at load
+  `null = false`, which the table as it is gets in the next plan, whatever the stage, checked against
+  its rows): refused at load
   otherwise. A unique index with `nulls_distinct = false` counts rows sharing NULLs as
   duplicates in its pre-check.
 - **`before`** gives the earlier shape of what changes. It can't express an index or unique
@@ -523,8 +541,8 @@ Built in #69. Where the build settles details this doc left open, or differs:
 - **`--apply-non-destructive`** holds back a MySQL swap that rewrites child tables (the feature
   stays at migrate, the shadow in step); every other swap is not destructive.
 - **`feature finish`** drops `_ruin_old_<table>` labelled with the feature (from the copy
-  triggers, or on SQLite the one feature the plan finishes), so `--allow-destructive=<feature>`
-  covers it.
+  triggers, or on SQLite a `table_copy_feature:<table>` record the swap writes), so
+  `--allow-destructive=<feature>` covers it, for a feature the plan finishes too.
 - **MySQL self-references.** A foreign key from the table to its own widened key column must widen
   with it (MySQL refuses a key between differing types): refused when planning, naming the column.
 - **Other changes to the table** are refused at load rather than layered on the rebuild: another

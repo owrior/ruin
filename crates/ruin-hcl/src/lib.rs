@@ -1530,7 +1530,7 @@ impl Parser<'_> {
                 .find(|c| !old_pk.contains(c) && old.columns.get(*c).is_some_and(|col| col.nullable))
             {
                 return Err(invalid(format!(
-                    "{rctx}: column {c} joins the primary key but is nullable in the table as it is: a NULL there can't be copied, and the old app could keep writing them. Declare it `null = false` (the table as it is gets NOT NULL from expand on, checked against its rows) or make it NOT NULL in an earlier change"
+                    "{rctx}: column {c} joins the primary key but is nullable in the table as it is: a NULL there can't be copied, and the old app could keep writing them. Declare it `null = false` (the table as it is gets NOT NULL in the next plan, whatever the stage, checked against its rows) or make it NOT NULL in an earlier change"
                 )));
             }
         }
@@ -1647,6 +1647,25 @@ impl Parser<'_> {
                     "{rctx}: feature {other} changes table {} while feature {} rebuilds it (in flight until `feature finish`: the shadow and the triggers would have to follow its stages); run one after the other (requires = [feature.<first>.contract] on the later one, and finish the rebuild before the next change)",
                     r.table, r.feature
                 )));
+            }
+        }
+        // Two rebuilds in flight where one table references the other: each swap moves the keys
+        // of the tables it knows to the table moving in, not those of the other's shadow.
+        for (a, actx) in &self.table_rebuilds {
+            for (b, _) in &self.table_rebuilds {
+                if a.table == b.table || a.stage == Off || b.stage == Off {
+                    continue;
+                }
+                let references =
+                    a.new.foreign_keys.iter().chain(&a.old.foreign_keys).any(|fk| fk.ref_table == b.table);
+                if references {
+                    return Err(invalid(format!(
+                        "{actx}: table {} references table {}, which is rebuilt too (feature {}); rebuilding both at \
+                         once isn't supported. Rebuild {} first, in a feature of its own, and `feature finish` it \
+                         before the rebuild of {} starts (or the other way round)",
+                        a.table, b.table, b.feature, b.table, a.table
+                    )));
+                }
             }
         }
         self.schema.table_rebuilds = self.table_rebuilds.iter().map(|(r, _)| r.clone()).collect();
@@ -7026,6 +7045,26 @@ table "users" {
             .into_iter()
             .collect();
         parse_str_with(&both, &overrides).unwrap();
+        // Parent and child rebuilt together, in one feature or two.
+        for feature in ["widen", "widen2"] {
+            let both = format!(
+                "{}\nfeature \"widen2\" {{ lifecycle = true }}\ntable \"orders\" {{\n  rebuild {{\n    feature = {feature}\n    \
+                 before {{\n      column \"user_id\" {{ type = int }}\n    }}\n  }}\n  column \"id\" {{ type = int }}\n  \
+                 column \"org\" {{\n    type = int\n    null = false\n  }}\n  column \"user_id\" {{ type = bigint }}\n  primary_key {{ columns = [column.id] }}\n  \
+                 foreign_key \"orders_user_fk\" {{\n    columns    = [column.org, column.user_id]\n    references = \
+                 [table.users.column.org, table.users.column.id]\n  }}\n}}\n",
+                REBUILD
+            );
+            let overrides =
+                [("widen".to_string(), "expand".to_string()), ("widen2".to_string(), "expand".to_string())]
+                    .into_iter()
+                    .collect();
+            let e = parse_str_with(&both, &overrides).unwrap_err().to_string();
+            assert!(
+                e.contains("table orders references table users, which is rebuilt too"),
+                "{feature}: {e}"
+            );
+        }
         // A nullable column joining the primary key.
         let nullable = REBUILD.replace("    null    = false\n    default = 0\n", "    default = 0\n");
         assert!(

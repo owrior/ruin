@@ -1188,7 +1188,8 @@ table "users" {
   finished yet, or created by a feature; a nullable column joining the new primary key (declare it
   `null = false`); objects depending on the table that ruin doesn't manage or can't read (ignored
   tables' foreign keys, ignored views, Postgres views whose SQL ruin can't parse), named by the
-  gate before expand and again before the swap; Postgres row-level security, triggers ruin doesn't manage, publication membership,
+  gate before expand, before the swap and before a swap back; two tables referencing each other
+  rebuilt at once (rebuild one, finish it, then the other); Postgres row-level security, triggers ruin doesn't manage, publication membership,
   views in other schemas; MySQL and SQLite triggers ruin doesn't manage. `before` can't declare
   an index the table doesn't have yet (add new indexes in a change of their own). `feature finish` removes
   the block; the next plan drops `_ruin_old_users` (DATA LOSS, `--allow-destructive`).

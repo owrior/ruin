@@ -5993,6 +5993,13 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn table_rebuild_resists_search_path_attacks() {
+            let mut db = $db;
+            $crate::table_rebuild_resists_search_path_attacks(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn table_rebuild_changes_the_key() {
             let mut db = $db;
             $crate::table_rebuild_changes_the_key(&mut *db);

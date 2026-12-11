@@ -781,6 +781,12 @@ impl SqliteDialect {
                     .lock(write_lock(&to.name, Duration::Build)),
             );
         }
+        // No copy triggers name the feature here: `feature finish` reads it from this record.
+        sql.push(Statement::from(self.meta_ddl()));
+        sql.push(Statement::from(self.meta_upsert(
+            &self.quote_literal(&ruin_core::table_copy::feature_key(&swap.table)),
+            &self.quote_literal(&swap.feature),
+        )));
         Ok(sql)
     }
 }

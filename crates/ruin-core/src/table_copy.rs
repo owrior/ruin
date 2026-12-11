@@ -81,6 +81,13 @@ pub const META_PREFIX: &str = "table_copy:";
 pub const SWAP_PREFIX: &str = "table_copy_swap:";
 /// Prefix of the records reverse triggers write when the old table could not take a write.
 pub const DIVERGED_PREFIX: &str = "table_copy_diverged:";
+/// The feature a rebuild with no copy triggers to name it belongs to (SQLite, from the swap on),
+/// for `feature finish` to label the old table's drop.
+pub const FEATURE_PREFIX: &str = "table_copy_feature:";
+
+pub fn feature_key(table: &str) -> String {
+    format!("{FEATURE_PREFIX}{table}")
+}
 
 pub fn cursor_key(table: &str) -> String {
     format!("{META_PREFIX}{table}")
@@ -109,6 +116,9 @@ pub struct CopyState {
     /// When the old table first missed a write it could not take (after contract).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diverged: Option<String>,
+    /// The rebuild's feature, where recorded ([`feature_key`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
 }
 
 impl CopyState {
@@ -163,6 +173,12 @@ pub fn read_states(db: &mut dyn crate::dialect::Database) -> Result<BTreeMap<Str
         }
         let record: SwapRecord = serde_json::from_str(&json).map_err(|e| corrupt(&key, e))?;
         out.entry(table.to_string()).or_default().swapping = Some(record);
+    }
+    for (key, value) in db.read_meta_prefix(FEATURE_PREFIX)? {
+        let Some(table) = key.strip_prefix(FEATURE_PREFIX) else { continue };
+        if !value.trim().is_empty() {
+            out.entry(table.to_string()).or_default().feature = Some(value.trim().to_string());
+        }
     }
     for (key, value) in db.read_meta_prefix(DIVERGED_PREFIX)? {
         let Some(table) = key.strip_prefix(DIVERGED_PREFIX) else { continue };
@@ -246,7 +262,7 @@ pub struct CopyLink {
 }
 
 /// Version of what copy triggers do, hashed into their names.
-const COPY_RULES: u32 = 2;
+const COPY_RULES: u32 = 3;
 
 /// The sync trigger named for `link`, on table `on`. The name does not depend on the table it
 /// is on: on MySQL the swap creates a trigger on one table and renames that table into place.
@@ -279,6 +295,10 @@ pub struct TableCopy {
     pub columns: Vec<String>,
     /// Every column both tables have (for comparing them).
     pub compared: Vec<String>,
+    /// Those of a type the engine doesn't define (an extension's): compared with the operators
+    /// the search path finds, where the others take the system catalog's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_types: Vec<String>,
     pub batch_size: u32,
 }
 
@@ -305,7 +325,8 @@ pub enum RebuildCheck {
     /// Nothing is on the table that the swap would not carry over (Postgres: row-level security,
     /// triggers ruin doesn't manage, publication membership, views in other schemas; MySQL:
     /// triggers ruin doesn't manage), and nothing depends on it but `views` and `children`, the
-    /// views the swap rebinds and the tables whose foreign keys it re-points: the catalog's
+    /// views the swap rebinds (or the plan drops) and the foreign keys (table, name) it
+    /// re-points: the catalog's
     /// dependents are checked (Postgres: views, read from `pg_depend`, and foreign keys; MySQL:
     /// foreign keys, its views naming tables by name), so one ruin ignores or can't read isn't
     /// left on the old table.
@@ -313,7 +334,7 @@ pub enum RebuildCheck {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         views: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        children: Vec<String>,
+        children: Vec<(String, String)>,
     },
     /// Every value of a child's column fits the old type (MySQL, swapping back where the swap
     /// widened it).
@@ -625,10 +646,11 @@ pub fn shadow_table(r: &TableRebuild, engine: &str) -> Table {
     s
 }
 
-/// The views and child tables of `table` that the model knows (see [`RebuildCheck::Carried`]):
-/// views reading it, directly or through other views, as their SQL reads, and tables with a
-/// foreign key to it.
-fn carried(current: &Schema, table: &str) -> RebuildCheck {
+/// The views and foreign keys on `table` that the model knows (see [`RebuildCheck::Carried`]):
+/// views reading it, directly or through other views, as their SQL reads, and views this plan
+/// drops (gone before the swap, whatever they read); foreign keys of other tables to it, by
+/// table and name.
+fn carried(current: &Schema, desired: &Schema, table: &str) -> RebuildCheck {
     let mut reads: BTreeSet<String> = BTreeSet::from([table.to_ascii_lowercase()]);
     loop {
         let more: Vec<String> = current
@@ -646,14 +668,20 @@ fn carried(current: &Schema, table: &str) -> RebuildCheck {
     let views: Vec<String> = current
         .views
         .values()
-        .filter(|v| reads.contains(&v.name.to_ascii_lowercase()))
+        .filter(|v| reads.contains(&v.name.to_ascii_lowercase()) || !desired.views.contains_key(&v.name))
         .map(|v| v.name.clone())
         .collect();
-    let children: Vec<String> = current
+    let children: Vec<(String, String)> = current
         .tables
         .values()
-        .filter(|c| c.name != table && c.foreign_keys.iter().any(|fk| fk.ref_table == table))
-        .map(|c| c.name.clone())
+        .filter(|c| c.name != table)
+        .flat_map(|c| {
+            c.foreign_keys
+                .iter()
+                .filter(|fk| fk.ref_table == table)
+                .map(|fk| (c.name.clone(), fk.display_name(&c.name)))
+                .collect::<Vec<_>>()
+        })
         .collect();
     RebuildCheck::Carried { views, children }
 }
@@ -774,9 +802,15 @@ pub fn resolve(
         .collect();
     let feature_of = |table: &str| {
         current
-            .syncs
-            .values()
-            .find_map(|sy| sy.copy.as_ref().filter(|l| l.table == table).map(|l| l.feature.clone()))
+            .table_copies
+            .get(table)
+            .and_then(|st| st.feature.clone())
+            .or_else(|| {
+                current
+                    .syncs
+                    .values()
+                    .find_map(|sy| sy.copy.as_ref().filter(|l| l.table == table).map(|l| l.feature.clone()))
+            })
             .or_else(|| (finishing.len() == 1).then(|| finishing[0].clone()))
     };
     let mut finished: BTreeSet<String> = current
@@ -865,6 +899,19 @@ pub fn resolve(
                     }
                     let swap = swap_back(current, desired, &r, dialect, interrupted.is_some())?;
                     out.checks.extend(swap_back_checks(&swap));
+                    // Nothing the swap back wouldn't move, and (where triggers kept it) the old
+                    // table holds exactly the rows: a backstop for a missed write whose
+                    // divergence record failed too.
+                    out.checks.push(LogicalOp::CheckRebuild {
+                        table: t.clone(),
+                        feature: r.feature.clone(),
+                        check: carried(current, desired, &t),
+                    });
+                    if engine != "sqlite" {
+                        let mut back = table_copy(&r, dialect, current);
+                        back.shadow = o.clone();
+                        out.checks.push(LogicalOp::VerifyCopied { copy: back });
+                    }
                     if engine == "postgres" {
                         let keys: Vec<(String, String)> = swap
                             .children
@@ -920,7 +967,7 @@ pub fn resolve(
                     out.checks.push(LogicalOp::CheckRebuild {
                         table: t.clone(),
                         feature: r.feature.clone(),
-                        check: carried(current, &t),
+                        check: carried(current, desired, &t),
                     });
                     for (name, columns, nulls_distinct) in new_unique_keys(&r) {
                         out.checks.push(LogicalOp::CheckRebuild {
@@ -999,7 +1046,7 @@ pub fn resolve(
                 out.checks.push(LogicalOp::CheckRebuild {
                     table: t.clone(),
                     feature: r.feature.clone(),
-                    check: carried(current, &t),
+                    check: carried(current, desired, &t),
                 });
                 if moving_into_contract {
                     out.checks.push(LogicalOp::VerifyCopied { copy: copy.clone() });
@@ -1043,6 +1090,19 @@ fn table_copy(r: &TableRebuild, dialect: &dyn Dialect, current: &Schema) -> Tabl
         key: if key.is_empty() { crate::steps::key_columns(&r.old, &r.old_key()) } else { key },
         columns: r.copied_columns(),
         compared: r.new.columns.keys().cloned().collect(),
+        foreign_types: r
+            .new
+            .columns
+            .values()
+            .filter(|c| {
+                matches!(c.ty, crate::types::LogicalType::Native(_))
+                    || r.old
+                        .columns
+                        .get(&c.name)
+                        .is_some_and(|o| matches!(o.ty, crate::types::LogicalType::Native(_)))
+            })
+            .map(|c| c.name.clone())
+            .collect(),
         batch_size: r.batch_size.unwrap_or(crate::lifecycle::DEFAULT_BATCH_SIZE),
     }
 }
@@ -1700,7 +1760,7 @@ fn sqlite_stage(
     out.checks.push(LogicalOp::CheckRebuild {
         table: t.clone(),
         feature: r.feature.clone(),
-        check: carried(current, &t),
+        check: carried(current, desired, &t),
     });
     for (name, columns, nulls_distinct) in new_unique_keys(r) {
         out.checks.push(LogicalOp::CheckRebuild {
