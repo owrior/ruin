@@ -29,7 +29,7 @@ SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('foreign key ', CONSTRAINT_NAME, ' 
 -- #1
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT IN ('_ruin_sync_users_copy_427be4d0_upd', '_ruin_sync_users_copy_427be4d0_del', '_ruin_sync_users_copy_427be4d0_ins', '_ruin_sync_users_back_4c0d8cb0_upd', '_ruin_sync_users_back_4c0d8cb0_del', '_ruin_sync_users_back_4c0d8cb0_ins');
 
 -- #2
 CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);

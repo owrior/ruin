@@ -506,6 +506,7 @@ impl PostgresDialect {
                 self.quote_literal(SCHEMA)
             ),
             format!("REVOKE ALL ON FUNCTION {f}() FROM PUBLIC"),
+            self.only_ruin(&link.to),
             format!(
                 "CREATE TRIGGER {f} AFTER INSERT OR UPDATE OR DELETE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
                 q(&sync.table)
@@ -735,6 +736,31 @@ impl PostgresDialect {
     /// table's name): its privileges (table- and column-level, any role's; the incoming one's own
     /// revoked first), its owner, comments on it and its columns, storage options, replica
     /// identity and per-column statistics targets.
+    /// The table a copy trigger writes (the shadow, or after the swap the old table) left to
+    /// ruin's role alone: every other role's privileges revoked (column ones with them), and
+    /// owned by ruin's role. The trigger runs as ruin's role, so a trigger another role could
+    /// put on that table (with the TRIGGER privilege, or as its owner) would run as ruin's role
+    /// too. Where ruin's role can't take it over, this fails (and the plan with it).
+    fn only_ruin(&self, table: &str) -> String {
+        let reg = format!("{}::regclass", self.quote_literal(&self.quote_ident(table)));
+        let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
+        let body = format!(
+            "DECLARE r record; BEGIN \
+             FOR r IN SELECT DISTINCT {who} AS who FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {reg} AND \
+             a.grantee <> c.relowner UNION SELECT DISTINCT {who} FROM pg_attribute t, aclexplode(t.attacl) a WHERE \
+             t.attrelid = {reg} AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {reg}, r.who); \
+             END LOOP; \
+             IF (SELECT relowner FROM pg_class WHERE oid = {reg}) <> (SELECT oid FROM pg_roles WHERE rolname = \
+             current_user) THEN BEGIN EXECUTE format('ALTER TABLE %s OWNER TO CURRENT_USER', {reg}); EXCEPTION WHEN \
+             insufficient_privilege THEN RAISE EXCEPTION 'ruin: % is owned by role %, which ruin''s role can''t \
+             take it from: its copy trigger runs as ruin''s role, so the owner could act as it through a trigger \
+             on it. Make ruin''s role a member of that role, or rebuild as it', {reg}, (SELECT \
+             pg_get_userbyid(relowner) FROM pg_class WHERE oid = {reg}); END; END IF; END"
+        );
+        let tag = dollar_tag(&body);
+        format!("DO {tag} {body} {tag}")
+    }
+
     fn carry_over(&self, from: &str, to: &str) -> String {
         let reg = |name: &str| format!("{}::regclass", self.quote_literal(&self.quote_ident(name)));
         let (src, dst) = (reg(from), reg(to));
@@ -823,6 +849,26 @@ impl PostgresDialect {
                 format!("SELECT count(*) FROM pg_publication_rel WHERE prrelid = {reg}"),
                 "publication membership",
             ),
+            // The reverse trigger records a divergence in `_ruin_meta` as ruin's role: no other
+            // role may put a trigger on it.
+            Statement {
+                sql: "SELECT coalesce((SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = \
+                      to_regclass('_ruin_meta') AND a.grantee <> c.relowner AND a.privilege_type = 'TRIGGER') + \
+                      (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('_ruin_meta') AND NOT tgisinternal) \
+                      + (SELECT count(*) FROM pg_class WHERE oid = to_regclass('_ruin_meta') AND relowner <> (SELECT oid \
+                      FROM pg_roles WHERE rolname = current_user)), 0)"
+                    .to_string(),
+                transactional: false,
+                kind: StepKind::Check {
+                    expect: "0".into(),
+                    message: format!(
+                        "_ruin_meta has triggers, belongs to another role, or another role may create triggers on it \
+                         (TRIGGER): the rebuild's copy triggers (feature {feature}) write it as ruin's role, so such \
+                         a trigger would run as ruin's role. Revoke TRIGGER on it and drop its triggers first"
+                    ),
+                },
+                locks: Vec::new(),
+            },
             check(
                 format!(
                     "SELECT count(*) FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid \
@@ -1188,6 +1234,25 @@ impl SqlWriter for PostgresDialect {
 
     /// The planner's estimate (-1, or 0, before the table is first vacuumed or analyzed).
     /// The batch and its cursor in one statement, so one transaction.
+    fn unordered_columns(&self, table: &str, columns: &[String]) -> Option<String> {
+        // A domain by its base type; an enum by `anyenum`'s; any other type by its own default
+        // btree class in `pg_catalog`, or one it coerces to as it is (`varchar` to `text`'s) where
+        // it has no default btree class of its own elsewhere (`citext` has).
+        Some(format!(
+            "SELECT coalesce(string_agg(a.attname || ' (' || format_type(a.atttypid, a.atttypmod) || ')', ', '), \
+             'none') FROM pg_attribute a JOIN pg_type ty ON ty.oid = a.atttypid JOIN pg_type bt ON bt.oid = CASE \
+             WHEN ty.typtype = 'd' THEN ty.typbasetype ELSE ty.oid END WHERE a.attrelid = to_regclass({}) AND \
+             a.attname::text = ANY({}) AND NOT (bt.typtype = 'e' OR (NOT EXISTS (SELECT 1 FROM pg_opclass oc JOIN \
+             pg_am am ON am.oid = oc.opcmethod WHERE am.amname = 'btree' AND oc.opcdefault AND oc.opcintype = bt.oid \
+             AND oc.opcnamespace <> 'pg_catalog'::regnamespace) AND EXISTS (SELECT 1 FROM pg_opclass oc JOIN pg_am \
+             am ON am.oid = oc.opcmethod WHERE am.amname = 'btree' AND oc.opcdefault AND oc.opcnamespace = \
+             'pg_catalog'::regnamespace AND (oc.opcintype = bt.oid OR EXISTS (SELECT 1 FROM pg_cast c WHERE \
+             c.castsource = bt.oid AND c.casttarget = oc.opcintype AND c.castmethod = 'b')))))",
+            self.quote_literal(&self.quote_ident(table)),
+            self.text_array(columns)
+        ))
+    }
+
     fn foreign_owner(&self, table: &str) -> Option<String> {
         Some(format!(
             "SELECT count(*) FROM pg_class WHERE oid = to_regclass({}) AND relowner <> (SELECT oid FROM pg_roles \
@@ -1196,11 +1261,12 @@ impl SqlWriter for PostgresDialect {
         ))
     }
 
-    fn foreign_triggers(&self, table: &str) -> String {
+    fn foreign_triggers(&self, table: &str, allowed: &[String]) -> String {
         let reg = format!("to_regclass({})", self.quote_literal(&self.quote_ident(table)));
         format!(
-            "SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = {reg} AND NOT tgisinternal AND tgname NOT LIKE \
-             '\\_ruin\\_%') + (SELECT count(*) FROM pg_rewrite WHERE ev_class = {reg})"
+            "SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = {reg} AND NOT tgisinternal AND tgname::text NOT IN \
+             ({})) + (SELECT count(*) FROM pg_rewrite WHERE ev_class = {reg})",
+            self.name_list(allowed)
         )
     }
 

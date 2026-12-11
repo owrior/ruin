@@ -6021,6 +6021,13 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn table_rebuild_leaves_its_tables_to_ruin() {
+            let mut db = $db;
+            $crate::table_rebuild_leaves_its_tables_to_ruin(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn table_rebuild_changes_the_key() {
             let mut db = $db;
             $crate::table_rebuild_changes_the_key(&mut *db);

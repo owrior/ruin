@@ -1325,8 +1325,8 @@ pub fn table_rebuild_types_without_ordering(db: &mut dyn Database) {
     if db.dialect().name() != "postgres" {
         return;
     }
-    for ty in ["ltree", "citext"] {
-        let schema = format!(
+    let keyed = |ty: &str| {
+        format!(
             r#"
 feature "widen" {{ lifecycle = true }}
 
@@ -1342,9 +1342,18 @@ table "paths" {{
   primary_key {{ columns = [column.p] }}
 }}
 "#
-        );
-        let err = plan_stage(db, &schema, "widen", Stage::Off).unwrap_err().to_string();
-        assert!(err.contains(&format!("key column p is native(\"{ty}\")")), "{ty}: {err}");
+        )
+    };
+    // Refused by the gate before anything is installed: no ordering of the catalog's, or one
+    // of its own the catalog's comparisons wouldn't use.
+    db.execute_script("CREATE EXTENSION IF NOT EXISTS ltree; CREATE EXTENSION IF NOT EXISTS citext").unwrap();
+    for (ty, value) in [("ltree", "a.b"), ("citext", "A")] {
+        apply_stage(db, &keyed(ty), "widen", Stage::Off).unwrap();
+        db.execute_script(&format!("INSERT INTO paths (p, n) VALUES ('{value}', 1)")).unwrap();
+        let err = apply_stage(db, &keyed(ty), "widen", Stage::Expand).unwrap_err().to_string();
+        assert!(err.contains(&format!("p ({ty})")), "{ty}: {err}");
+        assert!(!db.has_table("_ruin_copy_paths").unwrap(), "{ty}: nothing installed");
+        db.execute_script("DROP TABLE paths").unwrap();
     }
     let schema = r#"
 feature "widen" { lifecycle = true }
@@ -1460,11 +1469,15 @@ pub fn table_rebuild_refuses_tables_it_didnt_make(db: &mut dyn Database) {
         return;
     }
     apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Expand).unwrap();
-    // Added while the rebuild runs: the copy is refused.
-    db.execute_script(trigger).unwrap();
-    let err = apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate).unwrap_err().to_string();
-    assert!(err.contains("has triggers (or rules) ruin didn't make"), "{err}");
-    db.execute_script(drop).unwrap();
+    // Added while the rebuild runs, under any name (one that looks like ruin's too): the copy is
+    // refused.
+    for name in ["planted", "_ruin_zz"] {
+        let named = |sql: &str| sql.replace("TRIGGER planted", &format!("TRIGGER {name}"));
+        db.execute_script(&named(trigger)).unwrap();
+        let err = apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate).unwrap_err().to_string();
+        assert!(err.contains("has triggers (or rules) ruin didn't make"), "{name}: {err}");
+        db.execute_script(&named(drop)).unwrap();
+    }
     apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate).unwrap();
 }
 
@@ -1511,4 +1524,94 @@ pub fn table_rebuild_finishes_together(db: &mut dyn Database) {
     }
     assert!(plan.unapproved_destructive(&["fa".into()]).len() == 1, "{:?}", plan.destructive_changes());
     assert!(plan.unapproved_destructive(&["fa".into(), "fb".into()]).is_empty());
+}
+
+/// The tables the copy triggers write as ruin's role (the shadow, then the old table) are left
+/// to ruin's role alone (Postgres): an app role holding every privilege on the table, TRIGGER
+/// included, and owning it, can't put a trigger on either (which would run as ruin's role when
+/// the app's next write fires the copy trigger); a swap back restores its privileges and
+/// ownership on the table, and its writes go on throughout.
+pub fn table_rebuild_leaves_its_tables_to_ruin(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let app = format!(
+        "ruin_rb_trig_{}_{}",
+        std::process::id(),
+        crate::NEXT_ROLE_SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    crate::drop_roles(db, &[&app]);
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Off).unwrap();
+    db.execute_script(&format!(
+        "CREATE ROLE \"{app}\"; GRANT ALL ON users, orders TO \"{app}\"; GRANT USAGE, CREATE ON SCHEMA public TO \
+         \"{app}\"; ALTER TABLE users OWNER TO \"{app}\""
+    ))
+    .unwrap();
+    let as_app = |db: &mut dyn Database, sql: &str| -> ruin_core::Result<()> {
+        let out = db.execute_script(&format!("SET ROLE \"{app}\"; {sql}"));
+        db.execute_script("RESET ROLE").unwrap();
+        out
+    };
+    as_app(
+        db,
+        &format!(
+            "CREATE FUNCTION public.escalate() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN BEGIN EXECUTE 'ALTER \
+             ROLE \"{app}\" SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END; RETURN NEW; END $f$"
+        ),
+    )
+    .unwrap();
+    let superuser = |db: &mut dyn Database| {
+        value(db, &format!("SELECT rolsuper::text FROM pg_roles WHERE rolname = '{app}'")).as_deref()
+            == Some("true")
+    };
+    let owner = |db: &mut dyn Database, t: &str| {
+        value(
+            db,
+            &format!("SELECT pg_get_userbyid(relowner)::text FROM pg_class WHERE oid = '{t}'::regclass"),
+        )
+    };
+    let attack = |db: &mut dyn Database, on: &str, n: i64, when: &str| {
+        let planted = as_app(
+            db,
+            &format!(
+                "CREATE TRIGGER escalate BEFORE INSERT OR UPDATE OR DELETE ON {on} FOR EACH ROW EXECUTE FUNCTION \
+                 public.escalate()"
+            ),
+        );
+        assert!(planted.is_err(), "{when}: the app's role put a trigger on {on}");
+        as_app(db, &format!("INSERT INTO users (id, email) VALUES ({n}, 'w{n}')")).unwrap();
+        as_app(db, &format!("UPDATE users SET email = 'u{n}' WHERE id = {n}")).unwrap();
+        assert!(!superuser(db), "{when}: the app's role became superuser");
+    };
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Expand).unwrap();
+    attack(db, "_ruin_copy_users", 1, "expand");
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate).unwrap();
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Contract).unwrap();
+    attack(db, "_ruin_old_users", 2, "contract");
+    let me = value(db, "SELECT current_user::text");
+    assert_eq!(owner(db, "_ruin_old_users"), me, "the old table is ruin's");
+    assert_eq!(owner(db, "users").as_deref(), Some(app.as_str()), "the new table is the app's");
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = '_ruin_old_users'::regclass AND \
+             a.grantee <> c.relowner"
+        ),
+        0,
+        "the old table has no grants"
+    );
+    // Back: the table the app writes is its own again, with its privileges; the shadow is ruin's.
+    apply_stage_forced(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate, true).unwrap();
+    assert_eq!(owner(db, "users").as_deref(), Some(app.as_str()));
+    assert_eq!(owner(db, "_ruin_copy_users"), me);
+    assert_eq!(
+        value(db, &format!("SELECT has_table_privilege('{app}', 'orders', 'TRIGGER')::text")).as_deref(),
+        Some("true")
+    );
+    attack(db, "_ruin_copy_users", 3, "swapped back");
+    same_rows(db, "_ruin_copy_users");
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Contract).unwrap();
+    attack(db, "_ruin_old_users", 4, "contract again");
+    db.execute_script("ALTER TABLE users OWNER TO CURRENT_USER").unwrap();
+    crate::drop_roles(db, &[&app]);
 }

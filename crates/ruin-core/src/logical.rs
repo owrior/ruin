@@ -1094,10 +1094,14 @@ impl LogicalOp {
                     format!("verify {table} has no duplicate ({}) for {name}", columns.join(", ")),
                     Vec::new(),
                 ),
+                crate::table_copy::RebuildCheck::OrderedKey { columns } => (
+                    format!("verify {table}'s key ({}) is ordered by the catalog", columns.join(", ")),
+                    Vec::new(),
+                ),
                 crate::table_copy::RebuildCheck::OwnedByUs => {
                     (format!("verify {table} belongs to ruin's role"), Vec::new())
                 }
-                crate::table_copy::RebuildCheck::OnlyOurTriggers => {
+                crate::table_copy::RebuildCheck::OnlyOurTriggers { .. } => {
                     (format!("verify {table} has no triggers but ruin's"), Vec::new())
                 }
                 crate::table_copy::RebuildCheck::Carried { .. } => {

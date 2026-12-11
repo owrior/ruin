@@ -459,10 +459,23 @@ Built in #69. Where the build settles details this doc left open, or differs:
   never looked up in `pg_temp`), every relation is qualified with the schema (substituted when
   the function is created, from `current_schema()`), every comparison is
   `OPERATOR(pg_catalog.=)`, and there are no other function calls or casts but
-  `pg_catalog.text`'s. A key (old or new) of a type `pg_catalog` has no btree ordering for
-  (`json`, `xml`, an extension's like `ltree`, or `citext`, which would compare as text and miss
-  its index) is refused when planning, naming the column. Other columns of such types are
-  compared as text by the verify. The rebuild's own statements (the copy's key ranges and matches,
+  `pg_catalog.text`'s. A `json` key is refused when planning; a key (old or new) of a type ruin
+  doesn't model is looked up by the gate in the catalog (a domain by its base type, an enum as
+  such, any other type by a default btree class of `pg_catalog`'s, its own or one it coerces to
+  as it is) and refused where there is none (`ltree`) or where the type has a btree class of its
+  own elsewhere that the catalog's comparisons wouldn't use (`citext`), naming the column. Other
+  columns of such types are compared as text by the verify. (Domains, and enums the schema files
+  don't declare, aren't modelled by ruin anyway.)
+- **The tables the triggers write** (the shadow, and after the swap the old table) are left to
+  ruin's role: every other role's privileges on them revoked (column ones with them) and ruin's
+  role made their owner, when the triggers writing them are created (at expand, at the swap, at a
+  swap back). A role that could put a trigger on one (TRIGGER, which `GRANT ALL` includes, or
+  ownership) would otherwise have it run as ruin's role on its next write. Where ruin's role
+  can't take a table over, the plan fails. The swap copies the table's privileges and owner onto
+  the table moving in, either way, so the live table keeps them. `_ruin_meta`, which the reverse
+  trigger writes, must have no triggers, no role but its owner holding TRIGGER, and belong to
+  ruin's role (checked by the gate). The ownership check on a leftover shadow proves nothing
+  where the app's role can `SET ROLE` to ruin's: it has ruin's privileges then anyway. The rebuild's own statements (the copy's key ranges and matches,
   the verify) take `pg_catalog`'s operators too; ruin's other statements, run as a privileged
   role, don't, so a schema an untrusted role can create in (`public` before Postgres 15) exposes
   them however rebuilds are written. Covered by a test planting such an operator as the app's
@@ -525,7 +538,8 @@ Built in #69. Where the build settles details this doc left open, or differs:
   stopped right after creating (before its triggers, on any engine): on Postgres it must belong to
   ruin's role (one another role made could carry anything the copy, run as ruin's role, would
   run; MySQL triggers run as their definer, SQLite has no roles). Wherever the plan copies into or
-  swaps them, a check refuses triggers (and Postgres rules) on them that ruin didn't make.
+  swaps them, a check refuses triggers (and Postgres rules) on them but the rebuild's own, by
+  exact name.
 - **Tables referencing each other** can't be rebuilt at once (in one feature or two): each swap
   moves the keys of the tables it knows to the table moving in, not those of the other's shadow.
   Refused at load; rebuild one, finish it, then the other.

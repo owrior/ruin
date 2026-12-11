@@ -163,10 +163,11 @@ fn affinity(declared: &str) -> Affinity {
 }
 
 impl SqlWriter for SqliteDialect {
-    fn foreign_triggers(&self, table: &str) -> String {
+    fn foreign_triggers(&self, table: &str, allowed: &[String]) -> String {
         format!(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = {} AND name NOT GLOB '_ruin_*'",
-            self.quote_literal(table)
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = {} AND name NOT IN ({})",
+            self.quote_literal(table),
+            self.name_list(allowed)
         )
     }
 

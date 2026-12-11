@@ -37,6 +37,9 @@ SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('"users"') AND NOT t
 SELECT count(*) FROM pg_publication_rel WHERE prrelid = to_regclass('"users"');
 -- (check: must return 0)
 -- (runs outside transaction)
+SELECT coalesce((SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = to_regclass('_ruin_meta') AND a.grantee <> c.relowner AND a.privilege_type = 'TRIGGER') + (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('_ruin_meta') AND NOT tgisinternal) + (SELECT count(*) FROM pg_class WHERE oid = to_regclass('_ruin_meta') AND relowner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)), 0);
+-- (check: must return 0)
+-- (runs outside transaction)
 SELECT count(*) FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = to_regclass('"users"') AND v.oid <> d.refobjid AND (v.relnamespace <> current_schema()::regnamespace OR v.relkind = 'm');
 -- (check: must return none)
 -- (runs outside transaction)
@@ -45,7 +48,7 @@ SELECT coalesce(string_agg(DISTINCT n, ', ' ORDER BY n), 'none') FROM (SELECT 'v
 -- #1
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('"_ruin_copy_users"') AND NOT tgisinternal AND tgname NOT LIKE '\_ruin\_%') + (SELECT count(*) FROM pg_rewrite WHERE ev_class = to_regclass('"_ruin_copy_users"'));
+SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('"_ruin_copy_users"') AND NOT tgisinternal AND tgname::text NOT IN ('_ruin_sync_users_copy_427be4d0', '_ruin_sync_users_back_4c0d8cb0')) + (SELECT count(*) FROM pg_rewrite WHERE ev_class = to_regclass('"_ruin_copy_users"'));
 
 -- #2
 -- (runs outside transaction)
@@ -89,6 +92,7 @@ BEGIN
 END
 $ruin$$ruin1000$, '"__ruin_schema__"', pg_catalog.quote_ident(pg_catalog.current_schema())); END $ruin2000$;
 REVOKE ALL ON FUNCTION "_ruin_sync_users_back_4c0d8cb0"() FROM PUBLIC;
+DO $ruin$ DECLARE r record; BEGIN FOR r IN SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END AS who FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = '"_ruin_old_users"'::regclass AND a.grantee <> c.relowner UNION SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = '"_ruin_old_users"'::regclass AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', '"_ruin_old_users"'::regclass, r.who); END LOOP; IF (SELECT relowner FROM pg_class WHERE oid = '"_ruin_old_users"'::regclass) <> (SELECT oid FROM pg_roles WHERE rolname = current_user) THEN BEGIN EXECUTE format('ALTER TABLE %s OWNER TO CURRENT_USER', '"_ruin_old_users"'::regclass); EXCEPTION WHEN insufficient_privilege THEN RAISE EXCEPTION 'ruin: % is owned by role %, which ruin''s role can''t take it from: its copy trigger runs as ruin''s role, so the owner could act as it through a trigger on it. Make ruin''s role a member of that role, or rebuild as it', '"_ruin_old_users"'::regclass, (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = '"_ruin_old_users"'::regclass); END; END IF; END $ruin$;
 CREATE TRIGGER "_ruin_sync_users_back_4c0d8cb0" AFTER INSERT OR UPDATE OR DELETE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_back_4c0d8cb0"();
 INSERT INTO _ruin_meta (key, value) VALUES ('table_copy_feature:users', 'widen_user_id') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 

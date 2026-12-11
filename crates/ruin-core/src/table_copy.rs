@@ -48,6 +48,24 @@ impl TableRebuild {
         self.old.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default()
     }
 
+    /// The new shape's primary key columns.
+    pub fn new_key(&self) -> Vec<String> {
+        self.new.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default()
+    }
+
+    /// Key columns (old or new) of a type ruin doesn't know whether Postgres's catalog orders.
+    pub fn unknown_key_types(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (shape, keys) in [(&self.old, self.old_key()), (&self.new, self.new_key())] {
+            for c in keys {
+                if shape.columns.get(&c).is_some_and(|col| !pg_ordered(&col.ty)) && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
     /// Columns whose type changes, as `(name, old type, new type)`.
     pub fn type_changes(&self) -> Vec<(String, crate::types::LogicalType, crate::types::LogicalType)> {
         self.new
@@ -423,10 +441,20 @@ pub enum RebuildCheck {
     /// (Postgres): one another role made could carry anything the copy, run as ruin's role, would
     /// run.
     OwnedByUs,
+    /// The key columns `columns` (of types ruin doesn't know) have `pg_catalog`'s btree ordering
+    /// (Postgres): an enum, a domain over an ordered type, or a type that coerces to one without
+    /// an ordering of its own (`citext` has its own, which the catalog's comparisons wouldn't
+    /// use; `ltree` has none of the catalog's).
+    OrderedKey { columns: Vec<String> },
     /// `table` (a rebuild's shadow or old table) has no triggers (or Postgres rules) but ruin's:
     /// the copy and the swap, run as ruin's role, would fire them, and the swap would carry them
     /// onto the live table.
-    OnlyOurTriggers,
+    OnlyOurTriggers {
+        /// The rebuild's own copy triggers, by name (MySQL: each with its `_upd`, `_del` and
+        /// `_ins` parts): any other trigger, whatever its name, is refused.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed: Vec<String>,
+    },
     /// Every value of a child's column fits the old type (MySQL, swapping back where the swap
     /// widened it).
     Fits { table: String, column: crate::schema::Column, to: crate::types::LogicalType },
@@ -595,20 +623,19 @@ pub fn add_shadows(desired: &mut Schema, dialect: &dyn Dialect) -> Result<()> {
                 names.join(", ")
             )));
         }
-        // Postgres: the key (old or new) compared with `pg_catalog`'s operators only.
+        // Postgres: the key (old or new) compared with `pg_catalog`'s operators only. `json` has
+        // none; a type ruin doesn't know (an extension's, an enum, a domain) is looked up by the
+        // gate (`RebuildCheck::OrderedKey`).
         if engine == "postgres" {
-            let new_key = r.new.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default();
-            for (shape, keys) in [(&r.old, r.old_key()), (&r.new, new_key)] {
+            for (shape, keys) in [(&r.old, r.old_key()), (&r.new, r.new_key())] {
                 for c in keys {
                     let Some(col) = shape.columns.get(&c) else { continue };
-                    if !pg_ordered(&col.ty) {
+                    if matches!(col.ty, crate::types::LogicalType::Json) {
                         return Err(Error::Schema(format!(
-                            "table {}: rebuild (feature {}): key column {c} is {}, which Postgres's catalog has \
-                             no btree ordering for (an extension's type, `json` or the like): the copy triggers \
-                             and the copy match and walk keys with the catalog's operators only (one found through \
-                             the search path could be another role's), so they couldn't use it (or, for `citext`, \
-                             its index). Rebuilding a table keyed by it isn't supported",
-                            r.table, r.feature, col.ty
+                            "table {}: rebuild (feature {}): key column {c} is json, which has no ordering: the \
+                             copy triggers and the copy match and walk keys by it. Rebuilding a table keyed by it \
+                             isn't supported",
+                            r.table, r.feature
                         )));
                     }
                 }
@@ -940,13 +967,21 @@ pub fn resolve(
         out.tail.push(LogicalOp::ForgetCopy { feature: feature_of(&table), table });
     }
     // The shadows and old tables there are before the plan, for the trigger check below.
-    let existing: Vec<(String, String, Vec<String>)> = desired
+    let existing: Vec<(String, String, Vec<String>, Vec<String>)> = desired
         .table_rebuilds
         .iter()
         .map(|r| {
             let names =
                 [r.shadow(), r.retired()].into_iter().filter(|n| current.tables.contains_key(n)).collect();
-            (r.table.clone(), r.feature.clone(), names)
+            let mut allowed = Vec::new();
+            for sync in [forward_sync(r), reverse_sync(r)] {
+                if engine == "mysql" {
+                    allowed.extend(["_upd", "_del", "_ins"].map(|p| format!("{}{p}", sync.name)));
+                } else {
+                    allowed.push(sync.name);
+                }
+            }
+            (r.table.clone(), r.feature.clone(), names, allowed)
         })
         .collect();
     for r in desired.table_rebuilds.clone() {
@@ -1107,6 +1142,13 @@ pub fn resolve(
                     }
                     // The rebuild starts: nothing it would not carry, and existing rows satisfy the
                     // new keys, before anything is installed.
+                    if engine == "postgres" && !r.unknown_key_types().is_empty() {
+                        out.checks.push(LogicalOp::CheckRebuild {
+                            table: t.clone(),
+                            feature: r.feature.clone(),
+                            check: RebuildCheck::OrderedKey { columns: r.unknown_key_types() },
+                        });
+                    }
                     out.checks.push(LogicalOp::CheckRebuild {
                         table: t.clone(),
                         feature: r.feature.clone(),
@@ -1212,7 +1254,7 @@ pub fn resolve(
         }
     }
     // Nothing on them but ruin's own triggers, wherever the plan copies into or swaps them.
-    for (t, feature, names) in existing {
+    for (t, feature, names, allowed) in existing {
         let works = out.first.iter().chain(&out.tail).any(|op| match op {
             LogicalOp::CopyRows { copy, .. } | LogicalOp::CopyGaps { copy } => copy.table == t,
             LogicalOp::SwapTables { swap } => swap.table == t,
@@ -1223,7 +1265,7 @@ pub fn resolve(
                 out.checks.push(LogicalOp::CheckRebuild {
                     table: name,
                     feature: feature.clone(),
-                    check: RebuildCheck::OnlyOurTriggers,
+                    check: RebuildCheck::OnlyOurTriggers { allowed: allowed.clone() },
                 });
             }
         }
@@ -1609,13 +1651,11 @@ fn apply_swap_in(current: &mut Schema, desired: &mut Schema, r: &TableRebuild, d
     current.tables.insert(t.clone(), incoming);
     point_children_at(current, &s, &t);
     restore_children(current, desired, r, engine);
-    // Privileges belong to the table where they follow objects (Postgres): the old one keeps
-    // its own, and the swap copies them onto the new one (replacing what it had).
+    // Privileges belong to the table where they follow objects (Postgres): the swap copies the
+    // table's onto the new one (replacing what it had), and the old one is left to ruin's role
+    // (its reverse trigger runs as ruin's role).
     if dialect.capabilities().grants_follow_objects {
-        let grants: Vec<crate::schema::Grant> =
-            current.grants.iter().filter(|g| g.object == t).cloned().collect();
         current.grants.retain(|g| g.object != s && g.object != o);
-        current.grants.extend(grants.into_iter().map(|g| crate::schema::Grant { object: o.clone(), ..g }));
     }
     // Child columns the swap widens (MySQL).
     if engine == "mysql" {
@@ -1768,13 +1808,10 @@ fn apply_swap_back(current: &mut Schema, desired: &Schema, r: &TableRebuild, dia
     current.tables.insert(t.clone(), incoming);
     point_children_at(current, &o, &t);
     restore_children(current, desired, r, engine);
-    // Where privileges follow objects (Postgres), the new table keeps its own as the shadow, and
-    // the swap copies them onto the old one coming back.
+    // Where privileges follow objects (Postgres), the swap copies the new table's onto the old
+    // one coming back, and the new one, the shadow again, is left to ruin's role.
     if dialect.capabilities().grants_follow_objects {
-        let grants: Vec<crate::schema::Grant> =
-            current.grants.iter().filter(|g| g.object == t).cloned().collect();
         current.grants.retain(|g| g.object != s && g.object != o);
-        current.grants.extend(grants.into_iter().map(|g| crate::schema::Grant { object: s.clone(), ..g }));
     }
     if engine == "mysql" {
         let narrowed: BTreeMap<String, crate::types::LogicalType> =

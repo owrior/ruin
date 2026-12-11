@@ -114,7 +114,7 @@ Plan: 1 to add, 3 to change, 0 to destroy.
 
 -- #0
 -- (check: must return 0)
-SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = '_ruin_old_users' AND name NOT GLOB '_ruin_*';
+SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = '_ruin_old_users' AND name NOT IN ('_ruin_sync_users_copy_0980335a', '_ruin_sync_users_back_2f3b30d7');
 
 -- #1
 DROP TABLE "users";

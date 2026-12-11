@@ -399,18 +399,32 @@ pub trait SqlWriter {
         format!("{a} IS NOT DISTINCT FROM {b}")
     }
 
+    /// Lists `columns` of `table` whose type the catalog doesn't order (Postgres), or `none`.
+    fn unordered_columns(&self, _table: &str, _columns: &[String]) -> Option<String> {
+        None
+    }
+
     /// Counts `table` where another role than ruin's owns it (`None`: no table owners).
     fn foreign_owner(&self, _table: &str) -> Option<String> {
         None
     }
 
-    /// Counts the triggers on `table` that ruin didn't make (Postgres: rules too).
-    fn foreign_triggers(&self, table: &str) -> String {
+    /// Counts the triggers on `table` but those named `allowed` (Postgres: and its rules).
+    fn foreign_triggers(&self, table: &str, allowed: &[String]) -> String {
         format!(
             "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND \
-             EVENT_OBJECT_TABLE = {} AND TRIGGER_NAME NOT LIKE '\\_ruin\\_%'",
-            self.quote_literal(table)
+             EVENT_OBJECT_TABLE = {} AND TRIGGER_NAME NOT IN ({})",
+            self.quote_literal(table),
+            self.name_list(allowed)
         )
+    }
+
+    /// `'a', 'b'` (`''` for none), for `IN (...)`.
+    fn name_list(&self, names: &[String]) -> String {
+        if names.is_empty() {
+            return "''".to_string();
+        }
+        names.iter().map(|n| self.quote_literal(n)).collect::<Vec<_>>().join(", ")
     }
 
     /// The schema a table rebuild's statements take their comparison operators from, where an
@@ -1310,6 +1324,24 @@ fn check_rebuild<D: Dialect + ?Sized>(
             }
         }
         RebuildCheck::Carried { .. } => {}
+        RebuildCheck::OrderedKey { columns } => {
+            if let Some(sql) = d.unordered_columns(table, columns) {
+                out.push(Statement {
+                    sql,
+                    transactional: false,
+                    kind: StepKind::Check {
+                        expect: "none".into(),
+                        message: format!(
+                            "{table}'s key has a column of a type Postgres's catalog has no btree ordering for (an \
+                             extension's type, or one like citext with an ordering of its own): the rebuild's copy \
+                             triggers and copy (feature {feature}) match and walk keys with the catalog's operators \
+                             only, so rebuilding a table keyed by it isn't supported. Nothing was changed"
+                        ),
+                    },
+                    locks: Vec::new(),
+                });
+            }
+        }
         RebuildCheck::OwnedByUs => {
             if let Some(sql) = d.foreign_owner(table) {
                 out.push(Statement {
@@ -1326,8 +1358,8 @@ fn check_rebuild<D: Dialect + ?Sized>(
                 });
             }
         }
-        RebuildCheck::OnlyOurTriggers => out.push(Statement {
-            sql: d.foreign_triggers(table),
+        RebuildCheck::OnlyOurTriggers { allowed } => out.push(Statement {
+            sql: d.foreign_triggers(table, allowed),
             transactional: false,
             kind: StepKind::Check {
                 expect: "0".into(),
