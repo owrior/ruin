@@ -1063,6 +1063,20 @@ pub fn label(op: &LogicalOp, bindings: &[Binding]) -> Option<String> {
             return view.compat.as_ref().map(|c| c.feature.clone());
         }
         LogicalOp::FinishSwap { started, .. } => return Some(started.feature.clone()),
+        // A table rebuild's operations and copy triggers.
+        LogicalOp::CopyRows { copy, .. }
+        | LogicalOp::CopyGaps { copy }
+        | LogicalOp::VerifyCopied { copy } => {
+            return Some(copy.feature.clone());
+        }
+        LogicalOp::CheckRebuild { feature, .. }
+        | LogicalOp::ValidateForeignKeys { feature, .. }
+        | LogicalOp::ForgetSwap { feature, .. } => return Some(feature.clone()),
+        LogicalOp::ForgetCopy { feature, .. } => return feature.clone(),
+        LogicalOp::SwapTables { swap } => return Some(swap.feature.clone()),
+        LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } if sync.copy.is_some() => {
+            return sync.copy.as_ref().map(|c| c.feature.clone());
+        }
         LogicalOp::CreateSync { sync } | LogicalOp::DropSync { sync } if sync.rewrite.is_some() => {
             let e = &sync.rewrite.as_ref().expect("checked").r#enum;
             let features: BTreeSet<&str> = bindings

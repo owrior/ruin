@@ -163,6 +163,14 @@ fn affinity(declared: &str) -> Affinity {
 }
 
 impl SqlWriter for SqliteDialect {
+    fn foreign_triggers(&self, table: &str, allowed: &[String]) -> String {
+        format!(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = {} AND name NOT IN ({})",
+            self.quote_literal(table),
+            self.name_list(allowed)
+        )
+    }
+
     /// As the column would store and compare it. A numeric column's affinity turns text that is
     /// an integer (`'01'`, `' 1'`) into that integer and leaves everything else as it is (a table
     /// that isn't STRICT stores 1.5 and `'abc'` in an INTEGER column unchanged; 1.0 and 1 compare
@@ -482,7 +490,15 @@ impl Dialect for SqliteDialect {
             | LogicalOp::DeleteRow { .. }
             | LogicalOp::RunStep { .. }
             | LogicalOp::VerifyStep { .. }
-            | LogicalOp::RewriteValues { .. } => true,
+            | LogicalOp::RewriteValues { .. }
+            | LogicalOp::CopyRows { .. }
+            | LogicalOp::CopyGaps { .. }
+            | LogicalOp::VerifyCopied { .. }
+            | LogicalOp::CheckRebuild { .. }
+            | LogicalOp::SwapTables { .. }
+            | LogicalOp::ValidateForeignKeys { .. }
+            | LogicalOp::ForgetCopy { .. }
+            | LogicalOp::ForgetSwap { .. } => true,
             // Never planned: SQLite has no native enums.
             LogicalOp::CreateEnum { .. }
             | LogicalOp::DropEnum { .. }
@@ -622,6 +638,33 @@ impl Dialect for SqliteDialect {
             stmts.push(Statement::from("PRAGMA ignore_check_constraints = OFF".to_string()));
             return Ok(stmts);
         }
+        if let LogicalOp::SwapTables { swap } = op {
+            return self.swap_tables(swap);
+        }
+        if let LogicalOp::CheckRebuild {
+            table,
+            feature,
+            check: ruin_core::table_copy::RebuildCheck::Carried { .. },
+        } = op
+        {
+            // The rebuild drops the user's own triggers with the table's name: refused.
+            return Ok(vec![Statement {
+                sql: format!(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = {} AND name NOT GLOB \
+                     '_ruin_*'",
+                    self.quote_literal(table)
+                ),
+                transactional: true,
+                kind: ruin_core::StepKind::Check {
+                    expect: "0".into(),
+                    message: format!(
+                        "table {table} has triggers ruin doesn't manage, which the rebuild (feature {feature}) would \
+                         leave on the old table; drop them first, and create them again after the swap"
+                    ),
+                },
+                locks: Vec::new(),
+            }]);
+        }
         let LogicalOp::RebuildTable { from, to } = op else {
             let mut stmts = lower_standard(self, op)?;
             // Everything, batches included, runs in the plan's single transaction (see
@@ -674,6 +717,84 @@ impl Dialect for SqliteDialect {
         // Dropping the old table dropped the user's triggers on it; re-create them as stored
         // (the optimizer refuses rebuilds where that SQL may no longer fit).
         sql.extend(from.triggers.values().cloned().map(brief));
+        Ok(sql)
+    }
+}
+
+impl SqliteDialect {
+    /// A table rebuild's swap at contract (see `ruin_core::table_copy`): SQLite's table rebuild,
+    /// in the plan's transaction, keeping the old table as `_ruin_old_<table>` (without its
+    /// indexes, whose names the new table takes). Renamed with `legacy_alter_table` on, so the
+    /// foreign keys, views and triggers naming the table keep naming it, and read the new one.
+    /// Swapping back drops the new table and renames the old one back (losing the writes since).
+    fn swap_tables(&self, swap: &ruin_core::table_copy::Swap) -> Result<Vec<Statement>> {
+        let q = |c: &str| self.quote_ident(c);
+        let brief = |sql: String| Statement::from(sql).lock(write_lock(&swap.table, Duration::Brief));
+        let legacy = |on: bool| {
+            Statement::from(format!("PRAGMA legacy_alter_table = {}", if on { "ON" } else { "OFF" }))
+        };
+        let mut sql = Vec::new();
+        if swap.back {
+            sql.push(brief(self.drop_table(&swap.table)));
+            sql.push(legacy(true));
+            sql.push(brief(format!("ALTER TABLE {} RENAME TO {}", q(&swap.old), q(&swap.table))));
+            sql.push(legacy(false));
+            return Ok(sql);
+        }
+        let Some(to) = &swap.incoming else {
+            return Err(ruin_core::Error::Schema(format!(
+                "internal: swap of {} without its new shape",
+                swap.table
+            )));
+        };
+        let tmp = format!("{REBUILD_PREFIX}{}", to.name);
+        sql.push(brief(self.create_table(to, &tmp)?));
+        let shared: Vec<String> =
+            to.columns.values().filter(|c| !c.is_generated()).map(|c| c.name.clone()).collect();
+        let mut cols = self.quote_list(&shared);
+        if self.rowid_alias(to)?.is_none() {
+            cols = format!("rowid, {cols}");
+        }
+        sql.push(
+            Statement::from(format!(
+                "INSERT INTO {} ({cols}) SELECT {cols} FROM {}",
+                q(&tmp),
+                q(&swap.table)
+            ))
+            .lock(write_lock(&swap.table, Duration::Rewrite)),
+        );
+        for index in &swap.outgoing_indexes {
+            sql.push(brief(format!("DROP INDEX {}", q(index))));
+        }
+        sql.push(legacy(true));
+        sql.push(brief(format!("ALTER TABLE {} RENAME TO {}", q(&swap.table), q(&swap.old))));
+        sql.push(brief(format!("ALTER TABLE {} RENAME TO {}", q(&tmp), q(&swap.table))));
+        sql.push(legacy(false));
+        // An AUTOINCREMENT key goes on past the old table's sequence: ids handed out and then
+        // deleted aren't reused.
+        if to.columns.values().any(|c| c.identity) {
+            let (t, o) = (self.quote_literal(&swap.table), self.quote_literal(&swap.old));
+            sql.push(brief(format!(
+                "UPDATE sqlite_sequence SET seq = (SELECT max(seq) FROM sqlite_sequence WHERE name IN ({t}, {o})) \
+                 WHERE name = {t}"
+            )));
+            sql.push(brief(format!(
+                "INSERT INTO sqlite_sequence (name, seq) SELECT {t}, seq FROM sqlite_sequence WHERE name = {o} AND \
+                 NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = {t})"
+            )));
+        }
+        for index in to.indexes.values() {
+            sql.push(
+                Statement::from(self.create_index(&to.name, index))
+                    .lock(write_lock(&to.name, Duration::Build)),
+            );
+        }
+        // No copy triggers name the feature here: `feature finish` reads it from this record.
+        sql.push(Statement::from(self.meta_ddl()));
+        sql.push(Statement::from(self.meta_upsert(
+            &self.quote_literal(&ruin_core::table_copy::feature_key(&swap.table)),
+            &self.quote_literal(&swap.feature),
+        )));
         Ok(sql)
     }
 }

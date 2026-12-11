@@ -274,6 +274,7 @@ pub fn current_state(db: &mut dyn Database) -> Result<Schema> {
     schema.feature_records = crate::features::read(db)?;
     schema.value_renames_started = read_value_renames(db)?;
     schema.table_replaces_started = crate::table_replaces::read_started(db)?;
+    schema.table_copies = crate::table_copy::read_states(db)?;
     crate::roles::read(db, &mut schema)?;
     Ok(schema)
 }
@@ -284,6 +285,21 @@ pub fn current_state_for(db: &mut dyn Database, desired: &Schema) -> Result<Sche
     let mut schema = current_state(db)?;
     let reads = crate::data::reads(&schema, desired)?;
     schema.rows = crate::data::read(db, &reads)?;
+    // What a rebuild copies, and the tables whose key column it widens, for plan output.
+    let mut sized: Vec<String> = Vec::new();
+    for r in &desired.table_rebuilds {
+        sized.extend([r.table.clone(), r.retired()]);
+        sized.extend(
+            desired
+                .tables
+                .values()
+                .filter(|t| t.foreign_keys.iter().any(|fk| fk.ref_table == r.table))
+                .map(|t| t.name.clone()),
+        );
+    }
+    if !sized.is_empty() {
+        schema.table_sizes = db.table_sizes(&sized)?;
+    }
     Ok(schema)
 }
 
@@ -293,6 +309,8 @@ pub fn current_state_for(db: &mut dyn Database, desired: &Schema) -> Result<Sche
 /// in `unmanaged`, not in the tables).
 pub fn dump_state(db: &mut dyn Database) -> Result<Schema> {
     let mut schema = current_state(db)?;
+    // A rebuild's shadow and old table are ruin's (see `table_copy`), not the schema's.
+    schema.tables.retain(|name, _| !crate::table_copy::is_reserved_table(name));
     let meta = read_expression_meta(db)?;
     restore_enums(&mut schema, &meta, db.dialect());
     // The roles this database manages, with their privileges; the server's others are not its.

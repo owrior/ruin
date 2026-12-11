@@ -1,0 +1,94 @@
+---
+source: crates/ruin-postgres/tests/live.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (table_rebuild))"
+---
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 ? verify users has no duplicate (email) for users_email_idx  [widen_user_id]
+#2 + create table _ruin_copy_users  [widen_user_id]
+      id bigint not null
+      email varchar(100)
+      name varchar(100) not null default 'anon'
+#3 ~ alter column orders.user_id
+      type int -> bigint
+      ! table rewrite: orders.user_id: changing int to bigint rewrites the table under an ACCESS EXCLUSIVE lock
+      lock: ACCESS EXCLUSIVE on orders: reads and writes wait while it rewrites orders (time grows with the table)
+      lock: ACCESS EXCLUSIVE on users: reads and writes wait while it scans orders (time grows with the table); the foreign key is checked again
+#4 + create unique index _ruin_copy_users_email_idx on _ruin_copy_users (email)  (after #2)  [widen_user_id]
+#5 + create sync trigger _ruin_sync_users_copy_427be4d0 on users  [widen_user_id]
+      writes to users are written to _ruin_copy_users (matched by id), in the writer's transaction
+      lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
+#6 ~ copy users -> _ruin_copy_users (batches of 2)  [widen_user_id]
+      ! ~ <size> to copy: the shadow takes as much disk again, plus WAL or binlog for every row
+
+Linked steps:
+  lifecycle widen_user_id (#0, #1, #2, #4, #5, #6)
+      the structures lifecycle features control, as their stages have them
+
+Plan: 3 to add, 4 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_class c WHERE c.oid = to_regclass('"users"') AND (c.relrowsecurity OR EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid));
+-- (check: must return none)
+-- (runs outside transaction)
+SELECT coalesce(string_agg(tgname::text, ', ' ORDER BY tgname), 'none') FROM pg_trigger WHERE tgrelid = to_regclass('"users"') AND NOT tgisinternal AND tgname::text NOT IN ('');
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_publication_rel WHERE prrelid = to_regclass('"users"');
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT coalesce((SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = to_regclass('_ruin_meta') AND a.grantee <> c.relowner AND a.privilege_type = 'TRIGGER') + (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('_ruin_meta') AND NOT tgisinternal) + (SELECT count(*) FROM pg_class WHERE oid = to_regclass('_ruin_meta') AND relowner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)), 0);
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT count(*) FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = to_regclass('"users"') AND v.oid <> d.refobjid AND (v.relnamespace <> current_schema()::regnamespace OR v.relkind = 'm');
+-- (check: must return none)
+-- (runs outside transaction)
+SELECT coalesce(string_agg(DISTINCT n, ', ' ORDER BY n), 'none') FROM (SELECT 'view ' || v.oid::regclass::text AS n FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = to_regclass('"users"') AND v.oid <> to_regclass('"users"') AND NOT (v.relnamespace = current_schema()::regnamespace AND v.relname = ANY(ARRAY['user_emails']::text[])) UNION SELECT 'foreign key ' || c.conname || ' on ' || c.conrelid::regclass::text FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid WHERE c.contype = 'f' AND c.confrelid = to_regclass('"users"') AND c.conrelid <> to_regclass('"users"') AND NOT (r.relnamespace = current_schema()::regnamespace AND r.relname || '.' || c.conname = ANY(ARRAY['orders.orders_user_fk']::text[]))) x;
+
+-- #1
+-- (check: must return ok)
+-- (runs outside transaction)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM "users" WHERE "email" IS NOT NULL GROUP BY "email" HAVING count(*) > 1) THEN 'duplicates' ELSE 'ok' END;
+
+-- #2
+CREATE TABLE "_ruin_copy_users" (
+  "id" bigint NOT NULL,
+  "email" varchar(100),
+  "name" varchar(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY ("id")
+);
+
+-- #3
+ALTER TABLE "orders" ALTER COLUMN "user_id" TYPE bigint USING "user_id"::bigint;
+
+-- #4
+CREATE UNIQUE INDEX "_ruin_copy_users_email_idx" ON "_ruin_copy_users" ("email");
+
+-- #5
+DO $ruin2000$ BEGIN EXECUTE pg_catalog.replace($ruin1000$CREATE OR REPLACE FUNCTION "_ruin_sync_users_copy_427be4d0"() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $ruin$
+BEGIN
+  IF TG_OP OPERATOR(pg_catalog.=) 'DELETE' OR (TG_OP OPERATOR(pg_catalog.=) 'UPDATE' AND NOT (OLD."id" OPERATOR(pg_catalog.=) NEW."id")) THEN
+    DELETE FROM "__ruin_schema__"."_ruin_copy_users" WHERE "id" OPERATOR(pg_catalog.=) OLD."id";
+  END IF;
+  IF NOT (TG_OP OPERATOR(pg_catalog.=) 'DELETE') THEN
+    UPDATE "__ruin_schema__"."_ruin_copy_users" SET "id" = NEW."id", "email" = NEW."email", "name" = NEW."name" WHERE "id" OPERATOR(pg_catalog.=) NEW."id";
+    IF NOT FOUND THEN
+      INSERT INTO "__ruin_schema__"."_ruin_copy_users" ("id", "email", "name") OVERRIDING SYSTEM VALUE VALUES (NEW."id", NEW."email", NEW."name");
+    END IF;
+  END IF;
+  RETURN NULL;
+END
+$ruin$$ruin1000$, '"__ruin_schema__"', pg_catalog.quote_ident(pg_catalog.current_schema())); END $ruin2000$;
+REVOKE ALL ON FUNCTION "_ruin_sync_users_copy_427be4d0"() FROM PUBLIC;
+DO $ruin$ DECLARE r record; BEGIN SELECT string_agg(n, ', ') AS n INTO r FROM (SELECT 'trigger ' || tgname AS n FROM pg_trigger WHERE tgrelid = '"_ruin_copy_users"'::regclass AND NOT tgisinternal UNION ALL SELECT 'rule ' || rulename FROM pg_rewrite WHERE ev_class = '"_ruin_copy_users"'::regclass) x; IF r.n IS NOT NULL THEN RAISE EXCEPTION 'ruin: % has % ruin didn''t make: the copy trigger writing it runs as ruin''s role, so it would run them as ruin''s role. Nothing was changed; drop them (on the table, before it moves there) and set them up again after `feature finish`', '"_ruin_copy_users"'::regclass, r.n; END IF; FOR r IN SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END AS who FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = '"_ruin_copy_users"'::regclass AND a.grantee <> c.relowner UNION SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = '"_ruin_copy_users"'::regclass AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', '"_ruin_copy_users"'::regclass, r.who); END LOOP; IF (SELECT relowner FROM pg_class WHERE oid = '"_ruin_copy_users"'::regclass) <> (SELECT oid FROM pg_roles WHERE rolname = current_user) THEN BEGIN EXECUTE format('ALTER TABLE %s OWNER TO CURRENT_USER', '"_ruin_copy_users"'::regclass); EXCEPTION WHEN insufficient_privilege THEN RAISE EXCEPTION 'ruin: % is owned by role %, which ruin''s role can''t take it from: its copy trigger runs as ruin''s role, so the owner could act as it through a trigger on it. Make ruin''s role a member of that role, or rebuild as it', '"_ruin_copy_users"'::regclass, (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = '"_ruin_copy_users"'::regclass); END; END IF; END $ruin$;
+CREATE TRIGGER "_ruin_sync_users_copy_427be4d0" AFTER INSERT OR UPDATE OR DELETE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_copy_427be4d0"();
+
+-- #6
+-- (runs outside transaction)
+CREATE TABLE IF NOT EXISTS _ruin_meta (key VARCHAR(255) PRIMARY KEY, value TEXT NOT NULL);
+-- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
+-- (runs outside transaction)
+-- (keeps its place in _ruin_meta as :cursor)
+SELECT "id" FROM "users" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" LIMIT 2;
+WITH _ruin_cursor AS (INSERT INTO _ruin_meta (key, value) VALUES ('table_copy:users', :cursor) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value), _src AS (SELECT _s."id", _s."email", _s."name" FROM "users" AS _s WHERE TRUE AND _s."id" OPERATOR(pg_catalog.>) :after AND _s."id" OPERATOR(pg_catalog.<=) :last FOR SHARE) INSERT INTO "_ruin_copy_users" ("id", "email", "name") OVERRIDING SYSTEM VALUE SELECT "id", "email", "name" FROM _src ON CONFLICT ("id") DO NOTHING;

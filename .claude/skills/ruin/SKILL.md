@@ -1,6 +1,6 @@
 ---
 name: ruin
-description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, replaces_values, formerly rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), renaming a table with both app versions live (table-level replaces { table = table.<old> }, compatibility view), ruin feature advance, ruin feature set, ruin feature finish, rolling back a lifecycle feature, feature dependencies (requires), --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
+description: Use when managing a SQL database schema with ruin (declarative, Terraform-style plan/apply for SQLite, Postgres and MySQL), writing or editing ruin HCL schema files, planning/applying schema changes, running zero-downtime expand/migrate/contract migrations with lifecycle features, or adding ruin test fixtures. Triggers - ruin init, adopting an existing database, ruin plan, ruin apply, ruin.toml, schema/*.hcl, lifecycle feature, expand migrate contract, replaces, tighten, renamed_from, renaming an enum value (renamed_values, replaces_values, formerly rename_values), splitting or merging tables (moving columns to another table, replaces with table.<t>.column.<c>), renaming a table with both app versions live (table-level replaces { table = table.<old> }, compatibility view), rebuilding a table with both app versions live (rebuild { feature, before }: changing a primary key, widening int to bigint, shadow table, _ruin_copy_, _ruin_old_), ruin feature advance, ruin feature set, ruin feature finish, rolling back a lifecycle feature, feature dependencies (requires), --allow-destructive, data blocks, reference/seed data, ref(), prune, data steps, step blocks, one-off data migrations, backfill a column once, verify gates, personal dev databases, ruin.local.toml, disposable, --walk, database behind the schema files, stages more than one behind, app feature flags read from the database, _ruin_features, ruin features --json, --env-exports, database roles and grants (role, grant blocks, read-only role, GRANT SELECT, adopting a hand-made role).
 ---
 
 # ruin
@@ -1107,7 +1107,7 @@ feature "rename_users" { lifecycle = true }
 table "accounts" {
   replaces {
     table   = table.users                   # the existing table; no `mode` (a rebuild is a
-    feature = rename_users                  # separate `rebuild` block, later)
+    feature = rename_users                  # separate `rebuild` block)
   }
   column "id" { type = bigint }
   ...
@@ -1135,6 +1135,65 @@ table "accounts" {
   flight at the same time (order them with `requires`). A user view named after the old table is
   refused. `feature finish` removes the `replaces` block and rewrites views still reading the
   old name (`FROM accounts AS users`).
+
+**Rebuilding a table** (design: `docs/design/table-copy.md`): a `rebuild` block copies a table
+into a new storage shape under the same name, for what can't change in place without a long
+lock: a new primary key (and unique constraints or indexes that go with it), widening types
+(`int` -> `bigint`, a longer `varchar`). Files show the final shape; `before` re-declares, in
+full, what was different (`column` blocks differing only in type, which the new one must widen;
+`primary_key`; `unique` and `index` by name).
+
+```hcl
+feature "widen_user_id" { lifecycle = true }
+
+table "users" {
+  rebuild {
+    feature    = widen_user_id
+    batch_size = 5000                       # default 1000
+    before {
+      column "id" { type = int }
+    }
+  }
+  column "id"    { type = bigint }
+  column "email" { type = text }
+  primary_key { columns = [column.id] }
+}
+```
+
+- expand (Postgres, MySQL): existing rows are checked against any key new to the shape (a data
+  step with `before = [unique.<name>]` can fix them first), then a shadow table
+  `_ruin_copy_users` in the new shape is created, kept in step by triggers on `users` (in the
+  writer's transaction: a write breaking the new key fails, by design), and filled by a batched
+  copy whose cursor is kept in `_ruin_meta`, so an interrupted apply resumes where it stopped.
+  migrate re-copies anything the copy missed and checks the two tables match, both ways.
+- contract swaps the shadow in under the table's name (Postgres: one transaction, every lock
+  taken first; MySQL: foreign keys re-pointed first, then one atomic `RENAME TABLE`, resumable
+  after a crash at any statement). Foreign keys from other tables, views (Postgres, recreated
+  where their output changes type, privileges kept), sequences/`AUTO_INCREMENT`, and on Postgres
+  privileges (column ones too), owner, comments, storage options, replica identity and statistics
+  targets are carried over. The old table stays as `_ruin_old_users`, kept current by reverse
+  triggers, until `feature finish`: rolling back from contract (`--allow-backward`) swaps back
+  without losing writes. A write the old shape can't take (an id past `int`, a duplicate of the old
+  key) is skipped and recorded, never failed; rolling back is then refused.
+- MySQL: a child column referencing a widened key is widened too at contract (MySQL refuses a key
+  between differing types), copying that table: declare it `bigint` in the files; the swap then
+  needs `--allow-destructive=<feature>` and `--apply-non-destructive` holds it back. A check
+  constraint on the table is refused (MySQL can't rename one, and adding one copies the table).
+- SQLite: nothing until contract, which rebuilds the table in the plan's transaction keeping the
+  old one; rolling back restores it as it was, losing the writes since (needs
+  `--allow-destructive` as well as `--allow-backward`).
+- Refused: no primary key; another lifecycle feature changing the table while the rebuild is in
+  flight (until `feature finish`; order them with `requires`); a column group (multi-column
+  `replaces`) in the rebuild's own feature; a table whose rename (table-level `replaces`) isn't
+  finished yet, or created by a feature; a nullable column joining the new primary key (declare it
+  `null = false`); objects depending on the table that ruin doesn't manage or can't read (ignored
+  tables' foreign keys, ignored views, Postgres views whose SQL ruin can't parse), named by the
+  gate before expand, before the swap and before a swap back; two tables referencing each other
+  rebuilt at once (rebuild one, finish it, then the other); Postgres row-level security, triggers ruin doesn't manage, publication membership,
+  views in other schemas; MySQL and SQLite triggers ruin doesn't manage (drop a table's own
+  triggers for the rebuild and set them up again after `feature finish`). `before` can't declare
+  an index the table doesn't have yet (add new indexes in a change of their own). `feature finish` removes
+  the block; the next plan drops `_ruin_old_users` (DATA LOSS, `--allow-destructive`).
 
 `ruin features` shows where each environment is. Plans label operations `[feature]`, say where
 each stage stands (`f: ruin.toml says expand; the database recorded off: applying moves it to

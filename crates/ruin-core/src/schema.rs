@@ -89,6 +89,19 @@ pub struct Schema {
     /// [`crate::table_replaces`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_replaces_started: Vec<crate::table_replaces::Started>,
+    /// Desired state: tables rebuilt by a `rebuild` block, at every stage (see
+    /// [`crate::table_copy`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_rebuilds: Vec<crate::table_copy::TableRebuild>,
+    /// Current state: what `_ruin_meta` records about rebuilds (the copy's cursor, an
+    /// interrupted swap, a reverse trigger's skipped write), by table (see
+    /// [`crate::table_copy`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_copies: BTreeMap<String, crate::table_copy::CopyState>,
+    /// Current state: the size on disk of the tables a rebuild copies (and on MySQL, those whose
+    /// key column it widens), in bytes, for plan output. Left out of the fingerprint.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_sizes: BTreeMap<String, u64>,
     /// Current state: the schema (Postgres), database (MySQL) or attached database (SQLite,
     /// `main`) ruin manages, as views may qualify table names with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +236,11 @@ pub struct SyncTrigger {
     /// trigger and labels it); `source` and `reverse` are unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<SyncGroup>,
+    /// A table rebuild's copy trigger instead (see [`crate::table_copy`]): every write to this
+    /// table is written to the same row of another (the shadow, or after the swap the old
+    /// table). `column` is empty; `source` and `reverse` are unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<crate::table_copy::CopyLink>,
     /// Introspection found a delete trigger among its parts (MySQL's `_del`, which only
     /// cross-table syncs have), so dropping it drops that too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -353,6 +371,7 @@ impl SyncTrigger {
             rewrite: None,
             link: None,
             group: None,
+            copy: None,
             on_delete: false,
             incomplete: false,
         }

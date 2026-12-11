@@ -50,7 +50,7 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = current_schema()
   AND c.relkind IN ('r', 'p')
   AND NOT c.relispartition
-  AND c.relname NOT LIKE '\_ruin\_%'
+  AND (c.relname NOT LIKE '\_ruin\_%' OR c.relname LIKE '\_ruin\_copy\_%' OR c.relname LIKE '\_ruin\_old\_%')
   AND NOT EXISTS (SELECT 1 FROM pg_depend d
                   WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
 ORDER BY c.relname";

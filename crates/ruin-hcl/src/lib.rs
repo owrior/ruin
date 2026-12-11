@@ -281,6 +281,7 @@ fn resolve(
         star_views: Vec::new(),
         befores: BTreeMap::new(),
         table_replaces: Vec::new(),
+        table_rebuilds: Vec::new(),
     };
     check_view_names(bodies, features)?;
     let mut data_sets = Vec::new();
@@ -336,6 +337,7 @@ fn resolve(
     parser.check_overlaps()?;
     parser.settle_pairs();
     parser.rename_replaced_tables()?;
+    parser.check_rebuilds()?;
 
     Ok(Loaded {
         star_views: parser.star_views,
@@ -582,6 +584,8 @@ struct Parser<'a> {
     /// Table-level `replaces` (a table renamed through a lifecycle feature), at any stage, with
     /// the context naming each in errors.
     table_replaces: Vec<(ruin_core::table_replaces::TableReplace, String)>,
+    /// `rebuild` blocks (a table copied into a new shape), at any stage, with their contexts.
+    table_rebuilds: Vec<(ruin_core::table_copy::TableRebuild, String)>,
 }
 
 /// A view's `before { feature = f[.stage], sql = ... }`: `before.sql` while `f` is below `stage`
@@ -914,7 +918,7 @@ impl Parser<'_> {
         let own: Body = block
             .body
             .iter()
-            .filter(|s| !matches!(s, hcl::Structure::Block(b) if b.identifier.as_str() == "replaces"))
+            .filter(|s| !matches!(s, hcl::Structure::Block(b) if matches!(b.identifier.as_str(), "replaces" | "rebuild")))
             .cloned()
             .collect();
         let presence = self.features.presence(&own, &ctx, None)?;
@@ -1108,8 +1112,8 @@ impl Parser<'_> {
             if kind == "dialect" {
                 return Err(invalid(format!("{ctx}: `dialect` blocks are not supported yet")));
             }
-            if kind == "replaces" {
-                continue; // the table's own rename, read by table_replace()
+            if kind == "replaces" || kind == "rebuild" {
+                continue; // the table's own rename or rebuild, read by table_replace() / table_rebuild()
             }
 
             let child_name = label(child)?;
@@ -1383,8 +1387,166 @@ impl Parser<'_> {
             }
         }
         self.backfills.extend(group_fills);
+        let table = self.table_rebuild(block, table, &presence, &ctx)?;
         self.schema.tables.insert(name, table);
         Ok(())
+    }
+
+    /// `rebuild { feature = f, batch_size = n, before { ... } }` on `table` (as declared): the
+    /// table copied into its declared shape through lifecycle feature `f`, swapped in at contract
+    /// (see `ruin_core::table_copy`). Returns the table the stage has: until contract, `before`
+    /// applied to the declared one.
+    fn table_rebuild(
+        &mut self,
+        block: &Block,
+        table: Table,
+        presence: &Presence,
+        ctx: &str,
+    ) -> Result<Table> {
+        let mut blocks = block.body.blocks().filter(|b| b.identifier.as_str() == "rebuild");
+        let Some(rb) = blocks.next() else { return Ok(table) };
+        let rctx = format!("{ctx}, rebuild");
+        if blocks.next().is_some() {
+            return Err(invalid(format!(
+                "{ctx}: more than one `rebuild`; a table is rebuilt once at a time"
+            )));
+        }
+        check_attrs(&rb.body, &rctx, &["feature", "batch_size"])?;
+        let feature = self.features.shorthand_feature(&rb.body, &rctx)?;
+        let Some(stage) = self.features.stage(&feature) else {
+            return Err(invalid(format!("{rctx}: feature `{feature}` is not a lifecycle feature")));
+        };
+        let batch_size = features::batch_size(&rb.body, &rctx)?;
+        if !presence.bound_by.is_empty() || attr(&block.body, "renamed_from").is_some() {
+            return Err(invalid(format!(
+                "{rctx}: a table created, removed or renamed by a feature (`from`, `until`, `renamed_from`) can't be rebuilt in the same rollout; rebuild it in a feature of its own"
+            )));
+        }
+        if block.body.blocks().any(|b| b.identifier.as_str() == "replaces") {
+            return Err(invalid(format!(
+                "{rctx}: a table renamed (table-level `replaces`) can't be rebuilt until the rename is finished: rename it first, run `feature finish` on that feature (which removes the `replaces`), then rebuild it in a feature of its own"
+            )));
+        }
+        if let Some(group) = self.groups.iter().find(|g| g.table == table.name && g.feature == feature) {
+            return Err(invalid(format!(
+                "{rctx}: feature {feature} also splits or merges columns of {} ({} -> {}); a column group and a rebuild in one feature isn't supported (the swap would have to follow the group's stages): put the group in a feature of its own, run one after the other (requires = [feature.<first>.contract] on the later one, and finish the rebuild before the next change)",
+                table.name,
+                group.old.join(", "),
+                group.new.join(", ")
+            )));
+        }
+        let mut old = table.clone();
+        let mut changed = false;
+        for child in rb.body.blocks() {
+            let kind = child.identifier.as_str();
+            if kind != "before" {
+                return Err(invalid(format!(
+                    "{rctx}: unexpected block `{kind}`; the earlier shape goes in `before`"
+                )));
+            }
+            let bctx = format!("{rctx}, before");
+            check_attrs(&child.body, &bctx, &[])?;
+            for el in child.body.blocks() {
+                let kind = el.identifier.as_str();
+                let ectx = format!("{bctx}, {kind}");
+                match kind {
+                    "column" => {
+                        let col = parse_column(el, &bctx)?;
+                        let Some(new) = table.columns.get(&col.name) else {
+                            return Err(invalid(format!(
+                                "{ectx} {}: the table declares no such column; `before` re-declares columns the rebuild changes (a rebuild keeps the column names: rename in a feature of its own)",
+                                col.name
+                            )));
+                        };
+                        let mut same = col.clone();
+                        same.ty = new.ty.clone();
+                        same.renamed_from = new.renamed_from.clone();
+                        if same != *new {
+                            return Err(invalid(format!(
+                                "{ectx} {}: `before` may change a column's type only (to one the declared type widens); declare its nullability, default and the rest as the table does",
+                                col.name
+                            )));
+                        }
+                        if col.ty != new.ty {
+                            if !matches!(
+                                ruin_core::casts::classify_cast(&col.ty, &new.ty),
+                                ruin_core::casts::CastSafety::Safe
+                            ) {
+                                return Err(invalid(format!(
+                                    "{ectx} {}: {} to {} is not a widening, which is all a rebuild does to a type; to convert or narrow a column use a column-level `replaces` with `using`",
+                                    col.name, col.ty, new.ty
+                                )));
+                            }
+                            changed = true;
+                        }
+                        old.columns.insert(col.name.clone(), Column { renamed_from: Vec::new(), ..col });
+                    }
+                    "primary_key" => {
+                        check_attrs(&el.body, &ectx, &["columns"])?;
+                        let pk = PrimaryKey { columns: column_list(&el.body, &ectx)? };
+                        changed |= table.primary_key.as_ref() != Some(&pk);
+                        old.primary_key = Some(pk);
+                    }
+                    "unique" | "index" => {
+                        let name = label(el)?;
+                        let c = parse_constraint(el, kind, &name, &bctx)?;
+                        match c {
+                            TableConstraint::Index(i) => {
+                                changed |= table.indexes.get(&name) != Some(&i);
+                                old.indexes.insert(name, i);
+                            }
+                            TableConstraint::Unique(u) => {
+                                changed |= table.uniques.get(&name) != Some(&u);
+                                old.uniques.insert(name, u);
+                            }
+                            _ => unreachable!("index or unique"),
+                        }
+                    }
+                    other => {
+                        return Err(invalid(format!(
+                            "{bctx}: unexpected block `{other}`; `before` holds `column`, `primary_key`, `unique` and `index` blocks"
+                        )));
+                    }
+                }
+            }
+        }
+        if !changed {
+            return Err(invalid(format!(
+                "{rctx}: `before` changes nothing, so there is nothing to rebuild; give it the earlier shape of what changes (column types, the primary key, unique constraints, indexes)"
+            )));
+        }
+        if old.primary_key.is_none() {
+            return Err(invalid(format!(
+                "{rctx}: the table has no primary key before the rebuild; the copy walks rows and the triggers match them by it. Declare one first"
+            )));
+        }
+        // A column joining the primary key holds no NULLs in the new shape: the old table must
+        // refuse them too, or a row the old app writes there fails the copy and its own write.
+        if let Some(pk) = &table.primary_key {
+            let old_pk = old.primary_key.as_ref().map(|p| p.columns.clone()).unwrap_or_default();
+            if let Some(c) = pk
+                .columns
+                .iter()
+                .find(|c| !old_pk.contains(c) && old.columns.get(*c).is_some_and(|col| col.nullable))
+            {
+                return Err(invalid(format!(
+                    "{rctx}: column {c} joins the primary key but is nullable in the table as it is: a NULL there can't be copied, and the old app could keep writing them. Declare it `null = false` (the table as it is gets NOT NULL in the next plan, whatever the stage, checked against its rows) or make it NOT NULL in an earlier change"
+                )));
+            }
+        }
+        let name = table.name.clone();
+        self.table_rebuilds.push((
+            ruin_core::table_copy::TableRebuild {
+                feature,
+                table: name,
+                stage,
+                batch_size,
+                old: old.clone(),
+                new: table.clone(),
+            },
+            rctx,
+        ));
+        Ok(if stage < Stage::Contract { old } else { table })
     }
 
     /// `replaces { table = table.<old>, feature = f }` on table `name`: the table is renamed from
@@ -1445,6 +1607,68 @@ impl Parser<'_> {
             ruin_core::table_replaces::TableReplace { feature, old, new: name.to_string(), stage },
             rctx,
         ));
+        Ok(())
+    }
+
+    /// Checks each rebuild against the other lifecycle features: none may change the table while
+    /// the rebuild is in flight (from its expand until `feature finish`, its reverse triggers
+    /// running until then), and a table-level `replaces` or a column moving to or from it
+    /// neither.
+    fn check_rebuilds(&mut self) -> Result<()> {
+        use ruin_core::lifecycle::Stage::{Expand, Migrate, Off};
+        for (r, rctx) in &self.table_rebuilds {
+            let rebuilding = r.stage != Off;
+            let in_flight = |f: &str| self.features.stage(f).is_some_and(|s| matches!(s, Expand | Migrate));
+            let mut others: BTreeSet<String> = self
+                .bindings
+                .iter()
+                .filter(|b| b.feature != r.feature)
+                .filter(|b| match &b.element {
+                    Element::Table { table }
+                    | Element::Column { table, .. }
+                    | Element::Constraint { table, .. } => *table == r.table,
+                    _ => false,
+                })
+                .map(|b| b.feature.clone())
+                .collect();
+            others.extend(
+                self.table_replaces
+                    .iter()
+                    .filter(|(t, _)| t.old == r.table || t.new == r.table)
+                    .map(|(t, _)| t.feature.clone()),
+            );
+            others.extend(
+                self.moves.iter().filter(|m| m.from == r.table || m.to == r.table).map(|m| m.feature.clone()),
+            );
+            others.remove(&r.feature);
+            let clash = others.iter().find(|f| rebuilding && in_flight(f));
+            if let Some(other) = clash {
+                return Err(invalid(format!(
+                    "{rctx}: feature {other} changes table {} while feature {} rebuilds it (in flight until `feature finish`: the shadow and the triggers would have to follow its stages); run one after the other (requires = [feature.<first>.contract] on the later one, and finish the rebuild before the next change)",
+                    r.table, r.feature
+                )));
+            }
+        }
+        // Two rebuilds in flight where one table references the other: each swap moves the keys
+        // of the tables it knows to the table moving in, not those of the other's shadow.
+        for (a, actx) in &self.table_rebuilds {
+            for (b, _) in &self.table_rebuilds {
+                if a.table == b.table || a.stage == Off || b.stage == Off {
+                    continue;
+                }
+                let references =
+                    a.new.foreign_keys.iter().chain(&a.old.foreign_keys).any(|fk| fk.ref_table == b.table);
+                if references {
+                    return Err(invalid(format!(
+                        "{actx}: table {} references table {}, which is rebuilt too (feature {}); rebuilding both at \
+                         once isn't supported. Rebuild {} first, in a feature of its own, and `feature finish` it \
+                         before the rebuild of {} starts (or the other way round)",
+                        a.table, b.table, b.feature, b.table, a.table
+                    )));
+                }
+            }
+        }
+        self.schema.table_rebuilds = self.table_rebuilds.iter().map(|(r, _)| r.clone()).collect();
         Ok(())
     }
 
@@ -3162,6 +3386,7 @@ impl Parser<'_> {
             rewrite: None,
             link: None,
             group: Some(sync_group),
+            copy: None,
             on_delete: false,
             incomplete: false,
         })
@@ -4101,6 +4326,7 @@ fn build_sync(
         rewrite: None,
         link: None,
         group: None,
+        copy: None,
         on_delete: false,
         incomplete: false,
     })
@@ -6730,6 +6956,160 @@ table "accounts" {
         let flag = ENUM_RENAME.replace("lifecycle = true", "default = false");
         let e = parse_str(&flag).unwrap_err().to_string();
         assert!(e.contains("is an on/off feature"), "{e}");
+    }
+
+    const REBUILD: &str = r#"
+feature "widen" { lifecycle = true }
+
+table "users" {
+  rebuild {
+    feature    = widen
+    batch_size = 500
+    before {
+      column "id" { type = int }
+      primary_key { columns = [column.id] }
+    }
+  }
+  column "org" {
+    type    = int
+    null    = false
+    default = 0
+  }
+  column "id" { type = bigint }
+  primary_key { columns = [column.org, column.id] }
+}
+"#;
+
+    #[test]
+    fn rebuild_has_the_before_shape_until_contract() {
+        let at = |stage: &str| {
+            let overrides = [("widen".to_string(), stage.to_string())].into_iter().collect();
+            parse_str_with(REBUILD, &overrides).unwrap()
+        };
+        for stage in ["off", "expand", "migrate"] {
+            let loaded = at(stage);
+            let users = &loaded.schema.tables["users"];
+            assert_eq!(users.columns["id"].ty.to_string(), "int", "{stage}");
+            assert_eq!(users.primary_key.as_ref().unwrap().columns, ["id"], "{stage}");
+            assert_eq!(loaded.schema.table_rebuilds.len(), 1);
+        }
+        let loaded = at("contract");
+        let users = &loaded.schema.tables["users"];
+        assert_eq!(users.columns["id"].ty.to_string(), "bigint");
+        assert_eq!(users.primary_key.as_ref().unwrap().columns, ["org", "id"]);
+        let r = &loaded.schema.table_rebuilds[0];
+        assert_eq!((r.feature.as_str(), r.batch_size), ("widen", Some(500)));
+        assert_eq!(r.old_key(), ["id"]);
+    }
+
+    #[test]
+    fn rebuild_is_checked() {
+        let err = |src: &str| parse_str(src).unwrap_err().to_string();
+        let nothing = REBUILD
+            .replace("      column \"id\" { type = int }\n", "")
+            .replace("      primary_key { columns = [column.id] }\n", "");
+        assert!(err(&nothing).contains("changes nothing"), "{}", err(&nothing));
+        let narrowing =
+            REBUILD.replace("column \"id\" { type = bigint }", "column \"id\" { type = smallint }");
+        assert!(err(&narrowing).contains("is not a widening"), "{}", err(&narrowing));
+        let other =
+            REBUILD.replace("      column \"id\" { type = int }\n", "      column \"nope\" { type = int }\n");
+        assert!(err(&other).contains("no such column"), "{}", err(&other));
+        let default = REBUILD.replace(
+            "      column \"id\" { type = int }\n",
+            "      column \"id\" {\n        type    = int\n        default = 1\n      }\n",
+        );
+        assert!(err(&default).contains("type only"), "{}", err(&default));
+        let flag = REBUILD.replace("lifecycle = true", "default = false");
+        assert!(err(&flag).contains("is an on/off feature"), "{}", err(&flag));
+        let renamed =
+            REBUILD.replace("table \"users\" {", "table \"users\" {\n  renamed_from = [\"people\"]");
+        assert!(err(&renamed).contains("can't be rebuilt in the same rollout"), "{}", err(&renamed));
+        // Another feature changing the table while the rebuild is in flight.
+        let both = REBUILD.replace("feature \"widen\" { lifecycle = true }", "feature \"widen\" { lifecycle = true }\nfeature \"bio\" { lifecycle = true }")
+            .replace("  column \"id\" { type = bigint }", "  column \"id\" { type = bigint }\n  column \"bio\" {\n    type = text\n    from { feature = bio }\n  }");
+        let overrides =
+            [("widen".to_string(), "contract".to_string()), ("bio".to_string(), "expand".to_string())]
+                .into_iter()
+                .collect();
+        let e = parse_str_with(&both, &overrides).unwrap_err().to_string();
+        assert!(e.contains("feature bio changes table users while feature widen rebuilds it"), "{e}");
+        // One after the other is fine: the column at off while the rebuild runs, or the rebuild
+        // at off while the column feature runs.
+        let overrides =
+            [("widen".to_string(), "contract".to_string()), ("bio".to_string(), "off".to_string())]
+                .into_iter()
+                .collect();
+        parse_str_with(&both, &overrides).unwrap();
+        let overrides = [("widen".to_string(), "off".to_string()), ("bio".to_string(), "expand".to_string())]
+            .into_iter()
+            .collect();
+        parse_str_with(&both, &overrides).unwrap();
+        // Parent and child rebuilt together, in one feature or two.
+        for feature in ["widen", "widen2"] {
+            let both = format!(
+                "{}\nfeature \"widen2\" {{ lifecycle = true }}\ntable \"orders\" {{\n  rebuild {{\n    feature = {feature}\n    \
+                 before {{\n      column \"user_id\" {{ type = int }}\n    }}\n  }}\n  column \"id\" {{ type = int }}\n  \
+                 column \"org\" {{\n    type = int\n    null = false\n  }}\n  column \"user_id\" {{ type = bigint }}\n  primary_key {{ columns = [column.id] }}\n  \
+                 foreign_key \"orders_user_fk\" {{\n    columns    = [column.org, column.user_id]\n    references = \
+                 [table.users.column.org, table.users.column.id]\n  }}\n}}\n",
+                REBUILD
+            );
+            let overrides =
+                [("widen".to_string(), "expand".to_string()), ("widen2".to_string(), "expand".to_string())]
+                    .into_iter()
+                    .collect();
+            let e = parse_str_with(&both, &overrides).unwrap_err().to_string();
+            assert!(
+                e.contains("table orders references table users, which is rebuilt too"),
+                "{feature}: {e}"
+            );
+        }
+        // A nullable column joining the primary key.
+        let nullable = REBUILD.replace("    null    = false\n    default = 0\n", "    default = 0\n");
+        assert!(
+            err(&nullable).contains("column org joins the primary key but is nullable"),
+            "{}",
+            err(&nullable)
+        );
+        // A table rename (table-level `replaces`) in the same block, whatever its feature.
+        for feature in ["widen", "ren"] {
+            let renamed = REBUILD
+                .replace("feature \"widen\" { lifecycle = true }", "feature \"widen\" { lifecycle = true }\nfeature \"ren\" { lifecycle = true }")
+                .replace("table \"users\" {", &format!("table \"users\" {{\n  replaces {{\n    table   = table.people\n    feature = {feature}\n  }}"));
+            assert!(
+                err(&renamed).contains("can't be rebuilt until the rename is finished"),
+                "{}",
+                err(&renamed)
+            );
+        }
+        // A column group (#67) on the table: in the rebuild's feature, refused at any stage; in
+        // another feature, refused while both are in flight.
+        let grouped = |feature: &str| {
+            REBUILD
+                .replace("feature \"widen\" { lifecycle = true }", "feature \"widen\" { lifecycle = true }\nfeature \"grp\" { lifecycle = true }")
+                .replace(
+                    "  column \"id\" { type = bigint }",
+                    &format!(
+                        "  column \"id\" {{ type = bigint }}\n  column \"b\" {{\n    type = int\n    replaces {{\n      columns = [column.x, column.y]\n      feature = {feature}\n      using   = sql(\"coalesce(x, 0) + coalesce(y, 0)\")\n      reverse = {{\n        x = sql(\"b\")\n        y = sql(\"b - b\")\n      }}\n      before {{\n        column \"x\" {{ type = int }}\n        column \"y\" {{ type = int }}\n      }}\n    }}\n  }}"
+                    ),
+                )
+        };
+        for stage in ["off", "expand", "contract"] {
+            let overrides = [("widen".to_string(), stage.to_string())].into_iter().collect();
+            let e = parse_str_with(&grouped("widen"), &overrides).unwrap_err().to_string();
+            assert!(e.contains("feature widen also splits or merges columns of users (x, y -> b)"), "{e}");
+        }
+        let overrides =
+            [("widen".to_string(), "expand".to_string()), ("grp".to_string(), "expand".to_string())]
+                .into_iter()
+                .collect();
+        let e = parse_str_with(&grouped("grp"), &overrides).unwrap_err().to_string();
+        assert!(e.contains("feature grp changes table users while feature widen rebuilds it"), "{e}");
+        let overrides = [("widen".to_string(), "off".to_string()), ("grp".to_string(), "expand".to_string())]
+            .into_iter()
+            .collect();
+        parse_str_with(&grouped("grp"), &overrides).unwrap();
     }
 
     #[test]

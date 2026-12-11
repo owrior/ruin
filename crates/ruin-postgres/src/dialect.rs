@@ -98,6 +98,9 @@ impl PostgresDialect {
     /// fills whichever column is missing; on update it carries a change to the source over to the
     /// new column, or (with a reverse) an independent change to the new column back to the old.
     fn create_sync(&self, sync: &SyncTrigger) -> Result<Vec<String>> {
+        if let Some(link) = &sync.copy {
+            return Ok(self.create_copy_sync(sync, link));
+        }
         if let Some(rewrite) = &sync.rewrite {
             return Ok(self.create_rewrite_sync(sync, &rewrite.values));
         }
@@ -414,6 +417,522 @@ impl PostgresDialect {
                 q(&sync.table)
             ),
         ]
+    }
+
+    /// A table rebuild's copy trigger (see `ruin_core::table_copy`): an `AFTER` row trigger
+    /// writing each change to the same row of the other table, matched by the old key. A delete
+    /// (or an update moving the key) deletes the old key's row; then the row is updated, or
+    /// inserted where missing. Any other conflict (a key new to the shape) fails the writer's
+    /// statement, by design. In reverse (new table to old, after the swap) a write the old table
+    /// can't take is skipped and recorded in `_ruin_meta`, never failed.
+    fn create_copy_sync(&self, sync: &SyncTrigger, link: &ruin_core::table_copy::CopyLink) -> Vec<String> {
+        // The function runs as ruin's role (`SECURITY DEFINER`), so nothing in it may resolve
+        // through a schema the app's role can create in: the search path is `pg_catalog, pg_temp`
+        // (functions and operators are never looked up in `pg_temp`), every relation is qualified
+        // with the schema (substituted when the function is created), every operator and cast is
+        // `pg_catalog`'s, and there are no other function calls.
+        const SCHEMA: &str = "\"__ruin_schema__\"";
+        let q = |c: &str| self.quote_ident(c);
+        let eq = "OPERATOR(pg_catalog.=)";
+        let to = format!("{SCHEMA}.{}", q(&link.to));
+        let meta = format!("{SCHEMA}._ruin_meta");
+        let at = |rec: &str| {
+            link.key.iter().map(|k| format!("{} {eq} {rec}.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ")
+        };
+        // The old key's columns are NOT NULL on both sides (the old table's primary key, and
+        // `before` changes types only): equality is enough.
+        let same_key: Vec<String> = link.key.iter().map(|k| format!("OLD.{0} {eq} NEW.{0}", q(k))).collect();
+        let sets: Vec<String> = link.columns.iter().map(|c| format!("{} = NEW.{}", q(c), q(c))).collect();
+        let values: Vec<String> = link.columns.iter().map(|c| format!("NEW.{}", q(c))).collect();
+        let op = |name: &str| format!("TG_OP {eq} '{name}'");
+        let moved = format!("{} AND NOT ({})", op("UPDATE"), same_key.join(" AND "));
+        let insert = format!(
+            "INSERT INTO {to} ({}) OVERRIDING SYSTEM VALUE VALUES ({});",
+            self.quote_list(&link.columns),
+            values.join(", ")
+        );
+        let update = format!(
+            "UPDATE {to} SET {} WHERE {};\n    IF NOT FOUND THEN\n      {insert}\n    END IF;",
+            sets.join(", "),
+            at("NEW")
+        );
+        // Forward, the old key is unique on both sides: a row is updated, or inserted where
+        // missing. In reverse, a row new to the new table is inserted: one whose old key the old
+        // table has already (another row's, the old key no longer unique) fails, and is skipped
+        // as one the old table can't take, rather than overwriting that row.
+        let write = if link.reverse {
+            format!(
+                "IF {} OR ({moved}) THEN\n    {insert}\n  ELSIF {} THEN\n    {update}\n  END IF;",
+                op("INSERT"),
+                op("UPDATE")
+            )
+        } else {
+            format!("IF NOT ({}) THEN\n    {update}\n  END IF;", op("DELETE"))
+        };
+        let mut body = format!(
+            "IF {} OR ({moved}) THEN\n    DELETE FROM {to} WHERE {};\n  END IF;\n  {write}",
+            op("DELETE"),
+            at("OLD")
+        );
+        // A write the old table can't take is recorded as a divergence (rollback then refuses),
+        // not failed: the app's write goes on. A transient failure (deadlock, serialization,
+        // lock timeout, cancel) is raised: the writer retries and the reverse write with it, so
+        // it doesn't disable rollback. The record itself never fails the app's write either.
+        if link.reverse {
+            body = format!(
+                "BEGIN\n  {body}\n  EXCEPTION WHEN deadlock_detected OR serialization_failure OR lock_not_available \
+                 OR query_canceled THEN\n    RAISE;\n  WHEN OTHERS THEN\n    BEGIN\n      INSERT INTO {meta} (key, \
+                 value) VALUES ({}, CURRENT_TIMESTAMP::pg_catalog.text) ON CONFLICT (key) DO NOTHING;\n    EXCEPTION \
+                 WHEN OTHERS THEN\n      RAISE WARNING 'ruin: could not record that {} diverged: %', SQLERRM;\n    \
+                 END;\n  END;",
+                self.quote_literal(&ruin_core::table_copy::diverged_key(&link.table)),
+                link.table.replace('\'', "''").replace('%', "%%")
+            );
+        }
+        let body = format!("BEGIN\n  {body}\n  RETURN NULL;\nEND");
+        let f = q(&sync.name);
+        let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
+        let tag = dollar_tag(&body);
+        let create = format!(
+            "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = \
+             pg_catalog, pg_temp AS {tag}\n{body}\n{tag}"
+        );
+        let text = dollar_tag_after(&create, 1000);
+        let outer = dollar_tag_after(&format!("{create}{text}"), 2000);
+        vec![
+            format!(
+                "DO {outer} BEGIN EXECUTE pg_catalog.replace({text}{create}{text}, {}, \
+                 pg_catalog.quote_ident(pg_catalog.current_schema())); END {outer}",
+                self.quote_literal(SCHEMA)
+            ),
+            format!("REVOKE ALL ON FUNCTION {f}() FROM PUBLIC"),
+            self.only_ruin(&link.to),
+            format!(
+                "CREATE TRIGGER {f} AFTER INSERT OR UPDATE OR DELETE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
+                q(&sync.table)
+            ),
+        ]
+    }
+
+    /// A rebuild's swap (see `ruin_core::table_copy::Swap`), in one transaction whose first
+    /// statement takes every lock it needs (so a timeout strikes before anything is done, and
+    /// no writer slips in between the renames): the triggers of the direction ending dropped,
+    /// the tables and their indexes renamed, the sequences carried on, foreign keys from other
+    /// tables re-pointed (`NOT VALID`; validated after the commit), views reading the table
+    /// rebound, privileges and the rest carried over, and the triggers of the other direction
+    /// created. `ANALYZE` of the table moving in runs first, on its own.
+    fn swap_tables(&self, swap: &ruin_core::table_copy::Swap) -> Result<Vec<Statement>> {
+        let q = |c: &str| self.quote_ident(c);
+        let lit = |c: &str| self.quote_literal(c);
+        let (out_of, out_to) = swap.moving_out();
+        let (out_of, out_to) = (out_of.to_string(), out_to.to_string());
+        let incoming = swap.moving_in().to_string();
+        let table = swap.table.clone();
+        let brief = |t: &str| exclusive(t, Duration::Brief);
+        let mut out = Vec::new();
+        out.push(Statement::non_transactional(format!("ANALYZE {}", q(&incoming))).lock(Lock::table(
+            &incoming,
+            SHARE_UPDATE_EXCLUSIVE,
+            Blocks::Nothing,
+            Duration::Scan,
+        )));
+        // Every lock up front: the tables, the children (re-pointed), the views (rebound).
+        let mut locked: Vec<(String, bool)> = vec![(out_of.clone(), false), (incoming.clone(), false)];
+        for c in &swap.children {
+            if !locked.iter().any(|(t, _)| *t == c.table) {
+                locked.push((c.table.clone(), false));
+            }
+        }
+        for v in &swap.views {
+            locked.push((v.name.clone(), true));
+        }
+        let take: String = locked
+            .iter()
+            .map(|(name, view)| {
+                if *view {
+                    format!(
+                        " SELECT oid, relowner INTO r FROM pg_class WHERE oid = to_regclass({}); IF r.oid IS NOT \
+                         NULL THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', r.oid::regclass, \
+                         pg_get_userbyid(r.relowner)); EXCEPTION WHEN insufficient_privilege OR raise_exception THEN \
+                         NULL; END; END IF;",
+                        lit(&q(name))
+                    )
+                } else {
+                    format!(" LOCK TABLE {} IN ACCESS EXCLUSIVE MODE;", q(name))
+                }
+            })
+            .collect();
+        out.push(
+            Statement::from(format!("DO $ruin$ DECLARE r record; BEGIN{take} END $ruin$"))
+                .locks(locked.iter().map(|(t, _)| brief(t))),
+        );
+        for sync in &swap.drop_syncs {
+            let f = q(&sync.name);
+            out.push(
+                Statement::from(format!("DROP TRIGGER IF EXISTS {f} ON {}", q(&out_of))).lock(brief(&out_of)),
+            );
+            out.push(Statement::from(format!("DROP FUNCTION IF EXISTS {f}()")));
+        }
+        out.push(Statement::from(self.rename_table(&out_of, &out_to)).lock(brief(&out_of)));
+        out.push(Statement::from(self.rename_table(&incoming, &table)).lock(brief(&incoming)));
+        // The primary keys' indexes: the one moving out frees its name for the one moving in.
+        let prefix = if swap.back { "_ruin_copy_" } else { "_ruin_old_" };
+        let pkey = |t: &str| {
+            format!(
+                "(SELECT i.relname FROM pg_constraint c JOIN pg_class i ON i.oid = c.conindid WHERE c.conrelid = \
+                 {}::regclass AND c.contype = 'p')",
+                lit(&q(t))
+            )
+        };
+        out.push(
+            Statement::from(format!(
+                "DO $ruin$ DECLARE o name := {}; n name := {}; BEGIN IF o IS NOT NULL THEN EXECUTE format('ALTER \
+                 INDEX %I RENAME TO %I', o, CASE WHEN octet_length({p} || o) <= 63 THEN {p} || o ELSE \
+                 left({p} || o, 54) || '_' || left(encode(sha256(convert_to(o, 'UTF8')), 'hex'), 8) END); IF n IS NOT NULL THEN EXECUTE format('ALTER INDEX %I \
+                 RENAME TO %I', n, o); END IF; END IF; END $ruin$",
+                pkey(&out_to),
+                pkey(&table),
+                p = lit(prefix)
+            )),
+        );
+        // Renaming an index locks the index only (SHARE UPDATE EXCLUSIVE), not its table.
+        for change in swap.out_names.iter().chain(&swap.in_names) {
+            out.push(Statement::from(format!("ALTER INDEX {} RENAME TO {}", q(&change.from), q(&change.to))));
+        }
+        // Sequences go on past the higher of the two: ids handed out and deleted aren't reused.
+        for column in &swap.identities {
+            let body = format!(
+                "DECLARE s text := pg_get_serial_sequence({t}, {c}); o text := pg_get_serial_sequence({o}, {c}); m \
+                 bigint; l bigint; BEGIN IF s IS NULL THEN RETURN; END IF; EXECUTE format('SELECT max(%I) FROM %I', \
+                 {c}, {tn}) INTO m; IF o IS NOT NULL THEN EXECUTE format('SELECT CASE WHEN is_called THEN last_value \
+                 ELSE last_value - 1 END FROM %s', o) INTO l; END IF; IF coalesce(greatest(m, l), 0) > 0 THEN PERFORM \
+                 setval(s, greatest(m, l)); END IF; END",
+                t = lit(&q(&table)),
+                o = lit(&q(&out_to)),
+                c = lit(column),
+                tn = lit(&table),
+            );
+            let tag = dollar_tag(&body);
+            out.push(Statement::from(format!("DO {tag} {body} {tag}")));
+        }
+        for key in &swap.drop_self_keys {
+            let fk = key.display_name(&table);
+            out.push(
+                Statement::from(format!("ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}", q(&out_to), q(&fk)))
+                    .lock(brief(&out_to)),
+            );
+        }
+        for child in &swap.children {
+            let name = child.fk.display_name(&child.table);
+            out.push(
+                Statement::from(format!(
+                    "ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}",
+                    q(&child.table),
+                    q(&name)
+                ))
+                .lock(brief(&child.table))
+                .lock(brief(&out_to).with_note("the key's triggers there go too")),
+            );
+            out.push(
+                Statement::from(format!("{} NOT VALID", self.add_foreign_key(&child.table, &child.fk)))
+                    .locks([
+                        Lock::table(&child.table, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Duration::Brief),
+                        Lock::table(&table, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Duration::Brief),
+                    ]),
+            );
+        }
+        for key in &swap.self_keys {
+            out.push(
+                Statement::from(format!("{} NOT VALID", self.add_foreign_key(&table, key)))
+                    .lock(Lock::table(&table, SHARE_ROW_EXCLUSIVE, Blocks::Writes, Duration::Brief)),
+            );
+        }
+        out.extend(self.swap_views(swap));
+        out.push(
+            Statement::from(self.carry_over(&out_to, &table)).lock(
+                Lock::table(&table, SHARE_UPDATE_EXCLUSIVE, Blocks::Nothing, Duration::Brief)
+                    .with_note("ACCESS EXCLUSIVE where it changes the owner or the replica identity"),
+            ),
+        );
+        for sync in &swap.create_syncs {
+            let mut sync = sync.clone();
+            sync.table = table.clone();
+            let mut parts = self.create_sync(&sync)?;
+            let trigger = parts.pop().expect("a trigger");
+            out.extend(parts.into_iter().map(Statement::from));
+            out.push(Statement::from(trigger).lock(Lock::table(
+                &table,
+                SHARE_ROW_EXCLUSIVE,
+                Blocks::Writes,
+                Duration::Brief,
+            )));
+        }
+        // `feature finish` labels the old table's drop from this record.
+        if !swap.back {
+            out.push(Statement::from(
+                self.meta_upsert(&lit(&ruin_core::table_copy::feature_key(&table)), &lit(&swap.feature)),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Views reading the swapped table, which bind to it rather than its name: each replaced in
+    /// place (`CREATE OR REPLACE`, which keeps its privileges and owner) where its output keeps its
+    /// types; otherwise dropped (outermost first) and created again (innermost first), their
+    /// privileges, column privileges, owners and comments put back.
+    fn swap_views(&self, swap: &ruin_core::table_copy::Swap) -> Vec<Statement> {
+        let q = |c: &str| self.quote_ident(c);
+        let lit = |c: &str| self.quote_literal(c);
+        let brief = |t: &str| exclusive(t, Duration::Brief);
+        let mut out = Vec::new();
+        let recreated: Vec<&ruin_core::table_copy::SwapView> =
+            swap.views.iter().filter(|v| v.recreate).collect();
+        for v in swap.views.iter().filter(|v| !v.recreate) {
+            out.push(
+                Statement::from(format!(
+                    "CREATE OR REPLACE VIEW {} AS {}",
+                    q(&v.name),
+                    v.sql.trim().trim_end_matches(';')
+                ))
+                .lock(brief(&v.name)),
+            );
+        }
+        if recreated.is_empty() {
+            return out;
+        }
+        let oids: Vec<String> = recreated.iter().map(|v| format!("{}::regclass", lit(&q(&v.name)))).collect();
+        let oids = oids.join(", ");
+        let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
+        let mut body = format!(
+            "DECLARE r record; BEGIN CREATE TEMP TABLE _ruin_view_acl ON COMMIT DROP AS SELECT c.relname::text AS v, \
+             a.privilege_type AS p, a.is_grantable AS g, {who} AS who, NULL::text AS col FROM pg_class c, \
+             aclexplode(c.relacl) a WHERE c.oid IN ({oids}) AND a.grantee <> c.relowner UNION ALL SELECT \
+             c.relname::text, a.privilege_type, a.is_grantable, {who}, quote_ident(t.attname::text) FROM pg_class c \
+             JOIN pg_attribute t ON t.attrelid = c.oid, aclexplode(t.attacl) a WHERE c.oid IN ({oids}) AND t.attnum \
+             > 0; CREATE TEMP TABLE _ruin_view_owner ON COMMIT DROP AS SELECT c.relname::text AS v, \
+             pg_get_userbyid(c.relowner)::text AS o, obj_description(c.oid, 'pg_class') AS d FROM pg_class c WHERE \
+             c.oid IN ({oids});"
+        );
+        for v in recreated.iter().rev() {
+            body.push_str(&format!(" EXECUTE {};", lit(&format!("DROP VIEW {}", q(&v.name)))));
+        }
+        for v in &recreated {
+            body.push_str(&format!(
+                " EXECUTE {};",
+                lit(&format!("CREATE VIEW {} AS {}", q(&v.name), v.sql.trim().trim_end_matches(';')))
+            ));
+        }
+        body.push_str(
+            " FOR r IN SELECT * FROM _ruin_view_owner LOOP IF r.o <> current_user THEN BEGIN EXECUTE format('ALTER VIEW %I OWNER TO %I', r.v, r.o); EXCEPTION WHEN insufficient_privilege THEN NULL; END; END IF; IF r.d IS NOT NULL THEN EXECUTE format('COMMENT ON VIEW %I IS %L', r.v, r.d); END IF; END LOOP; FOR r IN SELECT * FROM _ruin_view_acl LOOP EXECUTE format('GRANT %s%s ON %I TO %s%s', r.p, coalesce(' (' || r.col || ')', ''), r.v, r.who, CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; DROP TABLE _ruin_view_acl; DROP TABLE _ruin_view_owner; END",
+        );
+        let tag = dollar_tag(&body);
+        out.push(
+            Statement::from(format!("DO {tag} {body} {tag}")).locks(recreated.iter().map(|v| brief(&v.name))),
+        );
+        out
+    }
+
+    /// Carries what the table moving out had over to the one moving in (`to`, by then under the
+    /// table's name): its privileges (table- and column-level, any role's; the incoming one's own
+    /// revoked first), its owner, comments on it and its columns, storage options, replica
+    /// identity and per-column statistics targets.
+    /// The table a copy trigger writes (the shadow, or after the swap the old table) left to
+    /// ruin's role alone: refused (raising, so the swap's transaction rolls back) if it has any
+    /// trigger or rule (ruin's own were dropped before; one carried over by the rename would run
+    /// as ruin's role), then every other role's privileges revoked (column ones with them), and
+    /// owned by ruin's role. The trigger runs as ruin's role, so a trigger another role could
+    /// put on that table (with the TRIGGER privilege, or as its owner) would run as ruin's role
+    /// too. Where ruin's role can't take it over, this fails (and the plan with it).
+    fn only_ruin(&self, table: &str) -> String {
+        let reg = format!("{}::regclass", self.quote_literal(&self.quote_ident(table)));
+        let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
+        let body = format!(
+            "DECLARE r record; BEGIN \
+             SELECT string_agg(n, ', ') AS n INTO r FROM (SELECT 'trigger ' || tgname AS n FROM pg_trigger WHERE \
+             tgrelid = {reg} AND NOT tgisinternal UNION ALL SELECT 'rule ' || rulename FROM pg_rewrite WHERE ev_class \
+             = {reg}) x; IF r.n IS NOT NULL THEN RAISE EXCEPTION 'ruin: % has % ruin didn''t make: the copy trigger \
+             writing it runs as ruin''s role, so it would run them as ruin''s role. Nothing was changed; drop them \
+             (on the table, before it moves there) and set them up again after `feature finish`', {reg}, r.n; END IF; \
+             FOR r IN SELECT DISTINCT {who} AS who FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {reg} AND \
+             a.grantee <> c.relowner UNION SELECT DISTINCT {who} FROM pg_attribute t, aclexplode(t.attacl) a WHERE \
+             t.attrelid = {reg} AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {reg}, r.who); \
+             END LOOP; \
+             IF (SELECT relowner FROM pg_class WHERE oid = {reg}) <> (SELECT oid FROM pg_roles WHERE rolname = \
+             current_user) THEN BEGIN EXECUTE format('ALTER TABLE %s OWNER TO CURRENT_USER', {reg}); EXCEPTION WHEN \
+             insufficient_privilege THEN RAISE EXCEPTION 'ruin: % is owned by role %, which ruin''s role can''t \
+             take it from: its copy trigger runs as ruin''s role, so the owner could act as it through a trigger \
+             on it. Make ruin''s role a member of that role, or rebuild as it', {reg}, (SELECT \
+             pg_get_userbyid(relowner) FROM pg_class WHERE oid = {reg}); END; END IF; END"
+        );
+        let tag = dollar_tag(&body);
+        format!("DO {tag} {body} {tag}")
+    }
+
+    fn carry_over(&self, from: &str, to: &str) -> String {
+        let reg = |name: &str| format!("{}::regclass", self.quote_literal(&self.quote_ident(name)));
+        let (src, dst) = (reg(from), reg(to));
+        let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
+        let body = format!(
+            "DECLARE r record; o name; BEGIN \
+             FOR r IN SELECT DISTINCT {who} AS who FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {dst} AND \
+             a.grantee <> c.relowner UNION SELECT DISTINCT {who} FROM pg_attribute t, aclexplode(t.attacl) a WHERE \
+             t.attrelid = {dst} AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {dst}, r.who); \
+             END LOOP; \
+             FOR r IN SELECT a.privilege_type AS p, a.is_grantable AS g, {who} AS who, NULL::text AS col FROM \
+             pg_class c, aclexplode(c.relacl) a WHERE c.oid = {src} AND a.grantee <> c.relowner UNION ALL SELECT \
+             a.privilege_type, a.is_grantable, {who}, quote_ident(t.attname::text) FROM pg_attribute t, \
+             aclexplode(t.attacl) a WHERE t.attrelid = {src} AND t.attnum > 0 AND NOT t.attisdropped AND EXISTS \
+             (SELECT 1 FROM pg_attribute n WHERE n.attrelid = {dst} AND n.attname = t.attname AND NOT \
+             n.attisdropped) LOOP EXECUTE format('GRANT %s%s ON %s TO %s%s', r.p, coalesce(' (' || r.col || ')', \
+             ''), {dst}, r.who, CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; \
+             SELECT pg_get_userbyid(relowner) INTO o FROM pg_class WHERE oid = {src}; IF o <> (SELECT \
+             pg_get_userbyid(relowner) FROM pg_class WHERE oid = {dst}) THEN BEGIN EXECUTE format('ALTER TABLE %s \
+             OWNER TO %I', {dst}, o); EXCEPTION WHEN insufficient_privilege THEN EXECUTE format('GRANT ALL ON %s TO \
+             %I', {dst}, o); END; END IF; \
+             EXECUTE format('COMMENT ON TABLE %s IS %L', {dst}, obj_description({src}, 'pg_class')); \
+             FOR r IN SELECT t.attname, col_description({src}, t.attnum) AS d FROM pg_attribute t WHERE t.attrelid = \
+             {src} AND t.attnum > 0 AND NOT t.attisdropped AND EXISTS (SELECT 1 FROM pg_attribute n WHERE \
+             n.attrelid = {dst} AND n.attname = t.attname AND NOT n.attisdropped) LOOP EXECUTE format('COMMENT ON \
+             COLUMN %s.%I IS %L', {dst}, r.attname, r.d); END LOOP; \
+             FOR r IN SELECT unnest(reloptions) AS opt FROM pg_class WHERE oid = {src} LOOP EXECUTE format('ALTER \
+             TABLE %s SET (%s)', {dst}, r.opt); END LOOP; \
+             SELECT relreplident::text AS i INTO r FROM pg_class WHERE oid = {src}; \
+             IF r.i = 'n' THEN EXECUTE format('ALTER TABLE %s REPLICA IDENTITY NOTHING', {dst}); \
+             ELSIF r.i = 'f' THEN EXECUTE format('ALTER TABLE %s REPLICA IDENTITY FULL', {dst}); \
+             ELSIF r.i = 'i' THEN FOR r IN SELECT regexp_replace(c.relname::text, '^_ruin_(old|copy)_', '') AS n \
+             FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid WHERE x.indrelid = {src} AND x.indisreplident \
+             LOOP IF EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid WHERE x.indrelid = \
+             {dst} AND c.relname = r.n) THEN EXECUTE format('ALTER TABLE %s REPLICA IDENTITY USING INDEX %I', {dst}, \
+             r.n); END IF; END LOOP; END IF; \
+             FOR r IN SELECT t.attname, t.attstattarget AS s FROM pg_attribute t WHERE t.attrelid = {src} AND \
+             t.attnum > 0 AND NOT t.attisdropped AND coalesce(t.attstattarget, -1) >= 0 AND EXISTS (SELECT 1 FROM \
+             pg_attribute n WHERE n.attrelid = {dst} AND n.attname = t.attname AND NOT n.attisdropped) LOOP \
+             EXECUTE format('ALTER TABLE %s ALTER COLUMN %I SET STATISTICS %s', {dst}, r.attname, r.s); END LOOP; \
+             END"
+        );
+        let tag = dollar_tag(&body);
+        format!("DO {tag} {body} {tag}")
+    }
+
+    /// What a rebuild's swap would not carry over, refused before it starts (and again before
+    /// the swap): row-level security, triggers ruin doesn't manage, publication membership, and
+    /// views in other schemas (which bind to the table, so would keep reading the old one).
+    fn rebuild_checks(
+        &self,
+        table: &str,
+        feature: &str,
+        views: &[String],
+        children: &[(String, String)],
+        triggers: &[String],
+    ) -> Vec<Statement> {
+        let reg = format!("to_regclass({})", self.quote_literal(&self.quote_ident(table)));
+        let check = |sql: String, what: &str| Statement {
+            sql,
+            transactional: false,
+            kind: StepKind::Check {
+                expect: "0".into(),
+                message: format!(
+                    "table {table} has {what}, which the rebuild's swap (feature {feature}) would not carry over to \
+                     the new table; remove it first (and set it up again after the swap)"
+                ),
+            },
+            locks: Vec::new(),
+        };
+        vec![
+            check(
+                format!(
+                    "SELECT count(*) FROM pg_class c WHERE c.oid = {reg} AND (c.relrowsecurity OR EXISTS (SELECT 1 \
+                     FROM pg_policy p WHERE p.polrelid = c.oid))"
+                ),
+                "row-level security or policies",
+            ),
+            // Any trigger but ruin's own (by exact name): the swap would carry it to a table the
+            // copy triggers write as ruin's role.
+            Statement {
+                sql: format!(
+                    "SELECT coalesce(string_agg(tgname::text, ', ' ORDER BY tgname), 'none') FROM pg_trigger WHERE \
+                     tgrelid = {reg} AND NOT tgisinternal AND tgname::text NOT IN ({})",
+                    self.name_list(triggers)
+                ),
+                transactional: false,
+                kind: StepKind::Check {
+                    expect: "none".into(),
+                    message: format!(
+                        "table {table} has triggers ruin doesn't manage: the rebuild's swap (feature {feature}) would \
+                         carry them to a table its copy triggers write as ruin's role, which would run them as \
+                         ruin's role. Drop them first, and set them up again after `feature finish`"
+                    ),
+                },
+                locks: Vec::new(),
+            },
+            check(
+                format!("SELECT count(*) FROM pg_publication_rel WHERE prrelid = {reg}"),
+                "publication membership",
+            ),
+            // The reverse trigger records a divergence in `_ruin_meta` as ruin's role: no other
+            // role may put a trigger on it.
+            Statement {
+                sql: "SELECT coalesce((SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = \
+                      to_regclass('_ruin_meta') AND a.grantee <> c.relowner AND a.privilege_type = 'TRIGGER') + \
+                      (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('_ruin_meta') AND NOT tgisinternal) \
+                      + (SELECT count(*) FROM pg_class WHERE oid = to_regclass('_ruin_meta') AND relowner <> (SELECT oid \
+                      FROM pg_roles WHERE rolname = current_user)), 0)"
+                    .to_string(),
+                transactional: false,
+                kind: StepKind::Check {
+                    expect: "0".into(),
+                    message: format!(
+                        "_ruin_meta has triggers, belongs to another role, or another role may create triggers on it \
+                         (TRIGGER): the rebuild's copy triggers (feature {feature}) write it as ruin's role, so such \
+                         a trigger would run as ruin's role. Drop its triggers, revoke TRIGGER on it, and if ruin \
+                         now runs as another role than the one that made it, `ALTER TABLE _ruin_meta OWNER TO \
+                         <ruin's role>`"
+                    ),
+                },
+                locks: Vec::new(),
+            },
+            check(
+                format!(
+                    "SELECT count(*) FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid \
+                     = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = {reg} AND v.oid <> \
+                     d.refobjid AND (v.relnamespace <> current_schema()::regnamespace OR v.relkind = 'm')"
+                ),
+                "views in other schemas, or materialized views, reading it",
+            ),
+            // Views (from `pg_depend`, whatever their SQL) and foreign keys on the table that the
+            // swap wouldn't move: ones ruin ignores, or views whose SQL it can't read.
+            Statement {
+                sql: format!(
+                    "SELECT coalesce(string_agg(DISTINCT n, ', ' ORDER BY n), 'none') FROM (SELECT 'view ' || \
+                     v.oid::regclass::text AS n FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v \
+                     ON v.oid = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = {reg} AND v.oid \
+                     <> {reg} AND NOT (v.relnamespace = current_schema()::regnamespace AND v.relname = ANY({})) UNION \
+                     SELECT 'foreign key ' || c.conname || ' on ' || c.conrelid::regclass::text FROM pg_constraint c \
+                     JOIN pg_class r ON r.oid = c.conrelid WHERE c.contype = 'f' AND c.confrelid = {reg} AND \
+                     c.conrelid <> {reg} AND NOT (r.relnamespace = current_schema()::regnamespace AND r.relname || '.' || \
+                     c.conname = ANY({}))) x",
+                    self.text_array(views),
+                    self.text_array(&children.iter().map(|(t, k)| format!("{t}.{k}")).collect::<Vec<_>>())
+                ),
+                transactional: false,
+                kind: StepKind::Check {
+                    expect: "none".into(),
+                    message: format!(
+                        "objects ruin doesn't manage, or views whose SQL it can't read, depend on table {table}: the \
+                         rebuild's swap (feature {feature}) would leave them on the old table, out of date. Drop \
+                         them for the rebuild (and create them again after it), or for a view ruin manages, write \
+                         its SQL so ruin can read which tables it uses"
+                    ),
+                },
+                locks: Vec::new(),
+            },
+        ]
+    }
+
+    /// `ARRAY['a', 'b']::text[]`.
+    fn text_array(&self, items: &[String]) -> String {
+        let items: Vec<String> = items.iter().map(|i| self.quote_literal(i)).collect();
+        format!("ARRAY[{}]::text[]", items.join(", "))
     }
 
     /// The function with `body` and the row trigger calling it, both named after the sync.
@@ -736,6 +1255,79 @@ impl SqlWriter for PostgresDialect {
     }
 
     /// The planner's estimate (-1, or 0, before the table is first vacuumed or analyzed).
+    /// The batch and its cursor in one statement, so one transaction.
+    fn unordered_columns(&self, table: &str, columns: &[String]) -> Option<String> {
+        // A domain by its base type; an enum by `anyenum`'s; any other type by its own default
+        // btree class in `pg_catalog`, or one it coerces to as it is (`varchar` to `text`'s) where
+        // it has no default btree class of its own elsewhere (`citext` has).
+        Some(format!(
+            "SELECT coalesce(string_agg(a.attname || ' (' || format_type(a.atttypid, a.atttypmod) || ')', ', '), \
+             'none') FROM pg_attribute a JOIN pg_type ty ON ty.oid = a.atttypid JOIN pg_type bt ON bt.oid = CASE \
+             WHEN ty.typtype = 'd' THEN ty.typbasetype ELSE ty.oid END WHERE a.attrelid = to_regclass({}) AND \
+             a.attname::text = ANY({}) AND NOT (bt.typtype = 'e' OR (NOT EXISTS (SELECT 1 FROM pg_opclass oc JOIN \
+             pg_am am ON am.oid = oc.opcmethod WHERE am.amname = 'btree' AND oc.opcdefault AND oc.opcintype = bt.oid \
+             AND oc.opcnamespace <> 'pg_catalog'::regnamespace) AND EXISTS (SELECT 1 FROM pg_opclass oc JOIN pg_am \
+             am ON am.oid = oc.opcmethod WHERE am.amname = 'btree' AND oc.opcdefault AND oc.opcnamespace = \
+             'pg_catalog'::regnamespace AND (oc.opcintype = bt.oid OR EXISTS (SELECT 1 FROM pg_cast c WHERE \
+             c.castsource = bt.oid AND c.casttarget = oc.opcintype AND c.castmethod = 'b')))))",
+            self.quote_literal(&self.quote_ident(table)),
+            self.text_array(columns)
+        ))
+    }
+
+    fn foreign_owner(&self, table: &str) -> Option<String> {
+        Some(format!(
+            "SELECT count(*) FROM pg_class WHERE oid = to_regclass({}) AND relowner <> (SELECT oid FROM pg_roles \
+             WHERE rolname = current_user)",
+            self.quote_literal(&self.quote_ident(table))
+        ))
+    }
+
+    fn foreign_triggers(&self, table: &str, allowed: &[String]) -> String {
+        let reg = format!("to_regclass({})", self.quote_literal(&self.quote_ident(table)));
+        format!(
+            "SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = {reg} AND NOT tgisinternal AND tgname::text NOT IN \
+             ({})) + (SELECT count(*) FROM pg_rewrite WHERE ev_class = {reg})",
+            self.name_list(allowed)
+        )
+    }
+
+    fn catalog_operators(&self) -> Option<&'static str> {
+        Some("pg_catalog")
+    }
+
+    fn copy_cursor_in_batch(&self) -> bool {
+        true
+    }
+
+    /// A rebuild's batch: rows read in share mode in a CTE, inserted unless the shadow has the
+    /// old key already (the triggers wrote it); identity columns take the values given.
+    fn copy_insert(&self, copy: &ruin_core::table_copy::TableCopy, gaps: bool) -> String {
+        let q = |c: &str| self.quote_ident(c);
+        let cols = self.quote_list(&copy.columns);
+        let src: Vec<String> = copy.columns.iter().map(|c| format!("_s.{}", q(c))).collect();
+        let keys: Vec<String> = copy.key.iter().map(|k| k.name.clone()).collect();
+        let missing = if gaps {
+            let matched: Vec<String> = copy
+                .key
+                .iter()
+                .map(|k| format!("_c.{0} OPERATOR(pg_catalog.=) _s.{0}", q(&k.name)))
+                .collect();
+            format!("NOT EXISTS (SELECT 1 FROM {} AS _c WHERE {})", q(&copy.shadow), matched.join(" AND "))
+        } else {
+            "TRUE".to_string()
+        };
+        format!(
+            "WITH _src AS (SELECT {} FROM {} AS _s WHERE {missing}{} FOR SHARE) INSERT INTO {} ({cols}) OVERRIDING \
+             SYSTEM VALUE SELECT {cols} FROM _src ON CONFLICT ({}) DO NOTHING",
+            src.join(", "),
+            q(&copy.table),
+            ruin_core::physical::RANGE_MARK,
+            q(&copy.shadow),
+            self.quote_list(&keys)
+        )
+    }
+
     fn estimate_rows(&self, table: &str) -> Option<String> {
         // A literal, not a parameter: to_regclass takes `cstring` on older servers.
         Some(format!(
@@ -950,6 +1542,31 @@ impl Dialect for PostgresDialect {
                 Ok(out)
             }
             LogicalOp::ReplaceView { to, .. } if to.compat.is_some() => Ok(self.compat_statements(to, true)),
+            LogicalOp::SwapTables { swap } => self.swap_tables(swap),
+            LogicalOp::CheckRebuild {
+                table,
+                feature,
+                check: ruin_core::table_copy::RebuildCheck::Carried { views, children, triggers },
+            } => Ok(self.rebuild_checks(table, feature, views, children, triggers)),
+            // After the swap commits: each key re-pointed `NOT VALID` checked, letting writes
+            // through. Every row of the new table was a row of the old one, so it holds; should it
+            // not, the key stays `NOT VALID` (still checking new writes) and the apply fails.
+            LogicalOp::ValidateForeignKeys { keys, .. } => Ok(keys
+                .iter()
+                .map(|(table, key)| {
+                    Statement::non_transactional(format!(
+                        "ALTER TABLE {} VALIDATE CONSTRAINT {}",
+                        self.quote_ident(table),
+                        self.quote_ident(key)
+                    ))
+                    .lock(Lock::table(
+                        table,
+                        SHARE_UPDATE_EXCLUSIVE,
+                        Blocks::Nothing,
+                        Duration::Scan,
+                    ))
+                })
+                .collect()),
             LogicalOp::AlterColumn { table, from, to } => Ok(self.alter_column_all(table, from, to)),
             // The primary key keeps the name it was created with (renamed tables, adopted
             // databases, names Postgres truncated), so look it up rather than assume
@@ -1141,9 +1758,11 @@ impl Dialect for PostgresDialect {
             }
             // The function locks no table; the trigger does.
             LogicalOp::CreateSync { sync } => {
-                let [function, trigger] =
-                    <[String; 2]>::try_from(self.create_sync(sync)?).expect("two statements");
-                Ok(vec![Statement::from(function), Statement::from(trigger).locks(self.locks(op))])
+                let mut parts = self.create_sync(sync)?;
+                let trigger = parts.pop().expect("a trigger");
+                let mut out: Vec<Statement> = parts.into_iter().map(Statement::from).collect();
+                out.push(Statement::from(trigger).locks(self.locks(op)));
+                Ok(out)
             }
             LogicalOp::DropSync { sync } => {
                 let f = self.quote_ident(&sync.name);
@@ -1684,6 +2303,11 @@ impl PostgresDialect {
             format!("DO {tag} {body} {tag}"),
         ]
     }
+}
+
+/// A dollar-quote tag from `$ruin<from>$` on that `body` doesn't contain.
+fn dollar_tag_after(body: &str, from: usize) -> String {
+    (from..).map(|i| format!("$ruin{i}$")).find(|tag| !body.contains(tag.as_str())).expect("some tag is free")
 }
 
 fn dollar_tag(body: &str) -> String {

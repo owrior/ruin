@@ -41,6 +41,7 @@ pub mod schema;
 pub mod sql;
 pub mod state;
 pub mod steps;
+pub mod table_copy;
 pub mod table_moves;
 pub mod table_replaces;
 pub mod types;

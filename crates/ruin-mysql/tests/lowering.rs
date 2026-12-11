@@ -13,6 +13,7 @@ fn run(name: &str) {
     // `from`'s data blocks stand for the rows already there, as in `ruin diff`.
     ruin_core::data::assume_applied(&mut from, &to).unwrap();
     let dialect = MysqlDialect::default();
+    ruin_core::table_copy::assume_applied(&mut from, &dialect);
     let plan = plan(&from, &to, &dialect, &PlanOptions::default()).unwrap();
     // In full, as `ruin plan -v` shows it: each statement with the locks it takes.
     let explained = plan.explain(ruin_core::Dialect::capabilities(&dialect));

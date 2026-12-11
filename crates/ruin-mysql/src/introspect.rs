@@ -39,7 +39,9 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
     let tables: Vec<(String, Option<String>)> = conn
         .query(
             "SELECT TABLE_NAME, TABLE_COLLATION FROM information_schema.TABLES \
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME NOT LIKE '\\_ruin\\_%' \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' \
+             AND (TABLE_NAME NOT LIKE '\\_ruin\\_%' OR TABLE_NAME LIKE '\\_ruin\\_copy\\_%' \
+                  OR TABLE_NAME LIKE '\\_ruin\\_old\\_%') \
              ORDER BY TABLE_NAME",
         )
         .map_err(my_err)?;

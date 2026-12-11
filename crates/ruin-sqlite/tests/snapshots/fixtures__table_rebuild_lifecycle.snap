@@ -1,0 +1,182 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: table_rebuild_lifecycle(& mut * db)"
+---
+=== off
+#0 + create table users
+      id int not null
+      email varchar(100)
+      name varchar(100) not null default 'anon'
+      status enum.user_status not null default 'active'
+#1 + create table orders  (after #0)
+      id int not null
+      user_id bigint
+#2 + create index users_email_idx on users (email)  (after #0)
+#3 + create view user_emails  (after #0)
+      SELECT users.id, users.email FROM users
+
+Plan: 4 to add, 0 to change, 0 to destroy.
+
+-- #0
+CREATE TABLE "users" (
+  "id" INTEGER NOT NULL,
+  "email" VARCHAR(100),
+  "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
+  "status" TEXT NOT NULL DEFAULT 'active',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_status_enum_d4de476e" CHECK ("status" IN ('active', 'closed'))
+);
+
+-- #1
+CREATE TABLE "orders" (
+  "id" INTEGER NOT NULL,
+  "user_id" BIGINT,
+  PRIMARY KEY ("id"),
+  CONSTRAINT "orders_user_fk" FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE CASCADE
+);
+
+-- #2
+CREATE INDEX "users_email_idx" ON "users" ("email");
+
+-- #3
+CREATE VIEW "user_emails" AS SELECT users.id, users.email FROM users;
+
+=== expand
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== off
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== expand
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== migrate
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+
+=== contract
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 ~ rebuild users in the new shape  [widen_user_id]
+      users rebuilt in the new shape, the old one kept as _ruin_old_users
+      ! users as it was is kept as _ruin_old_users until `feature finish`, without triggers: rolling back restores it as it is now, losing the writes since
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
+
+Linked steps:
+  lifecycle widen_user_id: migrate -> contract (#0, #1)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'users' AND name NOT GLOB '_ruin_*';
+
+-- #1
+CREATE TABLE "_ruin_new_users" (
+  "id" BIGINT NOT NULL,
+  "email" VARCHAR(100),
+  "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
+  "status" TEXT NOT NULL DEFAULT 'active',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_status_enum_d4de476e" CHECK ("status" IN ('active', 'closed'))
+);
+INSERT INTO "_ruin_new_users" (rowid, "id", "email", "name", "status") SELECT rowid, "id", "email", "name", "status" FROM "users";
+DROP INDEX "users_email_idx";
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE "users" RENAME TO "_ruin_old_users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+PRAGMA legacy_alter_table = OFF;
+CREATE INDEX "users_email_idx" ON "users" ("email");
+CREATE TABLE IF NOT EXISTS _ruin_meta (key VARCHAR(255) PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO _ruin_meta (key, value) VALUES ('table_copy_feature:users', 'widen_user_id') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
+=== migrate
+#0 ? verify _ruin_old_users has no triggers but ruin's  [widen_user_id]
+#1 ~ restore users from _ruin_old_users  [widen_user_id]
+      users dropped, _ruin_old_users renamed back to users
+      ! DATA LOSS: the writes to users since contract are lost: SQLite keeps _ruin_old_users without triggers, so it is restored as it was at contract
+#2 + create index users_email_idx on users (email)
+      lock: write lock on the database: writes wait while it builds an index on users (time grows with the table)
+#3 ~ forget the rebuild records of users  [widen_user_id]
+
+Linked steps:
+  lifecycle widen_user_id: contract -> migrate (#0, #1, #3)
+      rolls back to migrate: what contract added is undone, and what it relaxed or retired is restored
+
+Plan: 1 to add, 3 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = '_ruin_old_users' AND name NOT IN ('_ruin_sync_users_copy_0980335a', '_ruin_sync_users_back_2f3b30d7');
+
+-- #1
+DROP TABLE "users";
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE "_ruin_old_users" RENAME TO "users";
+PRAGMA legacy_alter_table = OFF;
+
+-- #2
+CREATE INDEX "users_email_idx" ON "users" ("email");
+
+-- #3
+DELETE FROM _ruin_meta WHERE "key" IN ('table_copy:users', 'table_copy_swap:users', 'table_copy_diverged:users', 'table_copy_feature:users');
+
+=== contract
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 ~ rebuild users in the new shape  [widen_user_id]
+      users rebuilt in the new shape, the old one kept as _ruin_old_users
+      ! users as it was is kept as _ruin_old_users until `feature finish`, without triggers: rolling back restores it as it is now, losing the writes since
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
+
+Linked steps:
+  lifecycle widen_user_id: migrate -> contract (#0, #1)
+      the old structures go and the new ones are tightened, now that no app version uses the old ones
+
+Plan: 0 to add, 2 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'users' AND name NOT GLOB '_ruin_*';
+
+-- #1
+CREATE TABLE "_ruin_new_users" (
+  "id" BIGINT NOT NULL,
+  "email" VARCHAR(100),
+  "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
+  "status" TEXT NOT NULL DEFAULT 'active',
+  PRIMARY KEY ("id"),
+  CONSTRAINT "users_status_enum_d4de476e" CHECK ("status" IN ('active', 'closed'))
+);
+INSERT INTO "_ruin_new_users" (rowid, "id", "email", "name", "status") SELECT rowid, "id", "email", "name", "status" FROM "users";
+DROP INDEX "users_email_idx";
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE "users" RENAME TO "_ruin_old_users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+PRAGMA legacy_alter_table = OFF;
+CREATE INDEX "users_email_idx" ON "users" ("email");
+CREATE TABLE IF NOT EXISTS _ruin_meta (key VARCHAR(255) PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO _ruin_meta (key, value) VALUES ('table_copy_feature:users', 'widen_user_id') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
+=== finished
+#0 - drop table _ruin_old_users  [widen_user_id]
+      ! DATA LOSS: drops table _ruin_old_users and all its rows
+#1 ~ forget the rebuild records of users  [widen_user_id]
+
+Linked steps:
+  lifecycle widen_user_id (#0, #1)
+      the structures lifecycle features control, as their stages have them
+
+Plan: 0 to add, 1 to change, 1 to destroy.
+
+-- #0
+DROP TABLE "_ruin_old_users";
+
+-- #1
+DELETE FROM _ruin_meta WHERE "key" IN ('table_copy:users', 'table_copy_swap:users', 'table_copy_diverged:users', 'table_copy_feature:users');

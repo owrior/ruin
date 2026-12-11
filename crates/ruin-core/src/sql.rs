@@ -202,6 +202,8 @@ pub trait SqlWriter {
                 estimate: self.estimate_rows(table),
                 pending: None,
                 catch_up: None,
+                cursor: None,
+                catalog_operators: false,
             },
             locks: Vec::new(),
         }
@@ -390,6 +392,203 @@ pub trait SqlWriter {
             None => self.batched_update_unkeyed(label, &link.to, &sets.join(", "), &exists, batch_size),
         });
         out
+    }
+
+    /// `a` equal to `b`, NULLs equal to each other.
+    fn null_safe_eq(&self, a: &str, b: &str) -> String {
+        format!("{a} IS NOT DISTINCT FROM {b}")
+    }
+
+    /// Lists `columns` of `table` whose type the catalog doesn't order (Postgres), or `none`.
+    fn unordered_columns(&self, _table: &str, _columns: &[String]) -> Option<String> {
+        None
+    }
+
+    /// Counts `table` where another role than ruin's owns it (`None`: no table owners).
+    fn foreign_owner(&self, _table: &str) -> Option<String> {
+        None
+    }
+
+    /// Counts the triggers on `table` but those named `allowed` (Postgres: and its rules).
+    fn foreign_triggers(&self, table: &str, allowed: &[String]) -> String {
+        format!(
+            "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND \
+             EVENT_OBJECT_TABLE = {} AND TRIGGER_NAME NOT IN ({})",
+            self.quote_literal(table),
+            self.name_list(allowed)
+        )
+    }
+
+    /// `'a', 'b'` (`''` for none), for `IN (...)`.
+    fn name_list(&self, names: &[String]) -> String {
+        if names.is_empty() {
+            return "''".to_string();
+        }
+        names.iter().map(|n| self.quote_literal(n)).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The schema a table rebuild's statements take their comparison operators from, where an
+    /// operator another role defines for a column's type must not be picked up (Postgres:
+    /// `pg_catalog`, so `=` reads `OPERATOR(pg_catalog.=)`); `None` for plain operators.
+    fn catalog_operators(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Operator `op` as [`SqlWriter::catalog_operators`] spells it.
+    fn catalog_op(&self, op: &str) -> String {
+        match self.catalog_operators() {
+            Some(schema) => format!("OPERATOR({schema}.{op})"),
+            None => op.to_string(),
+        }
+    }
+
+    /// Creates `_ruin_meta` where it doesn't exist (see `state::META_DDL`).
+    fn meta_ddl(&self) -> String {
+        crate::state::META_DDL.to_string()
+    }
+
+    /// Writes `value` (SQL) under `key` (SQL) in `_ruin_meta`, replacing what is there.
+    fn meta_upsert(&self, key: &str, value: &str) -> String {
+        format!(
+            "INSERT INTO _ruin_meta (key, value) VALUES ({key}, {value}) ON CONFLICT (key) DO UPDATE SET value = \
+             EXCLUDED.value"
+        )
+    }
+
+    /// Deletes `keys` (plain strings) from `_ruin_meta`.
+    fn meta_delete(&self, keys: &[String]) -> String {
+        let keys: Vec<String> = keys.iter().map(|k| self.quote_literal(k)).collect();
+        format!("DELETE FROM _ruin_meta WHERE {} IN ({})", self.quote_ident("key"), keys.join(", "))
+    }
+
+    /// Whether a rebuild's copy records its cursor in the same statement as each batch (one
+    /// transaction), else right after it.
+    fn copy_cursor_in_batch(&self) -> bool {
+        false
+    }
+
+    /// A rebuild's batch insert into the shadow: rows of the table in the batch's key range
+    /// ([`crate::physical::RANGE_MARK`]), each locked in share mode (so a concurrent delete
+    /// waits, or the batch skips a row it deleted), not those the shadow has already (written by
+    /// the triggers, newer). Any other conflict (on a key new to the shape) is an error.
+    fn copy_insert(&self, copy: &crate::table_copy::TableCopy, _gaps: bool) -> String {
+        let q = |c: &str| self.quote_ident(c);
+        let cols = self.quote_list(&copy.columns);
+        let src: Vec<String> = copy.columns.iter().map(|c| format!("_s.{}", q(c))).collect();
+        let matched: Vec<String> = copy.key.iter().map(|k| format!("_c.{0} = _s.{0}", q(&k.name))).collect();
+        format!(
+            "INSERT INTO {} ({cols}) SELECT {} FROM {} AS _s WHERE NOT EXISTS (SELECT 1 FROM {} AS _c WHERE {}){} \
+             FOR SHARE",
+            q(&copy.shadow),
+            src.join(", "),
+            q(&copy.table),
+            q(&copy.shadow),
+            matched.join(" AND "),
+            crate::physical::RANGE_MARK
+        )
+    }
+
+    /// A rebuild's copy (see `LogicalOp::CopyRows`), keeping its place in `_ruin_meta`.
+    fn copy_rows(&self, copy: &crate::table_copy::TableCopy, resume: Option<&[String]>) -> Vec<Statement> {
+        let key = self.quote_literal(&crate::table_copy::cursor_key(&copy.table));
+        let record = self.meta_upsert(&key, crate::physical::CURSOR_MARK);
+        let mut sql = self.copy_insert(copy, false);
+        let in_batch = self.copy_cursor_in_batch();
+        if in_batch {
+            sql = match sql.strip_prefix("WITH ") {
+                Some(rest) => format!("WITH _ruin_cursor AS ({record}), {rest}"),
+                None => format!("WITH _ruin_cursor AS ({record}) {sql}"),
+            };
+        }
+        let mut walk = self.keyset(
+            format!("copy {} -> {}", copy.table, copy.shadow),
+            &copy.table,
+            copy.key.clone(),
+            Some("_s"),
+            sql,
+            copy.batch_size,
+        );
+        if let StepKind::Keyset { cursor, catalog_operators, .. } = &mut walk.kind {
+            *catalog_operators = self.catalog_operators().is_some();
+            *cursor = Some(Box::new(crate::physical::Cursor {
+                start: resume.map(<[String]>::to_vec),
+                record: (!in_batch).then(|| record.clone()),
+                done: record,
+            }));
+        }
+        vec![Statement::non_transactional(self.meta_ddl()), walk]
+    }
+
+    /// Rows the copy missed, copied again (see `LogicalOp::CopyGaps`).
+    fn copy_gaps(&self, copy: &crate::table_copy::TableCopy) -> Vec<Statement> {
+        let mut walk = self.keyset(
+            format!("copy rows of {} missing from {}", copy.table, copy.shadow),
+            &copy.table,
+            copy.key.clone(),
+            Some("_s"),
+            self.copy_insert(copy, true),
+            copy.batch_size,
+        );
+        if let StepKind::Keyset { catalog_operators, .. } = &mut walk.kind {
+            *catalog_operators = self.catalog_operators().is_some();
+        }
+        vec![walk]
+    }
+
+    /// Whether the shadow holds exactly the table's rows (see `LogicalOp::VerifyCopied`): run
+    /// on its own, outside the swap's transaction; one statement, so one snapshot, in which the
+    /// triggers (writing both tables in the writer's transaction) keep them consistent.
+    fn verify_copied(&self, copy: &crate::table_copy::TableCopy) -> Statement {
+        let q = |c: &str| self.quote_ident(c);
+        let eq = self.catalog_op("=");
+        let same: Vec<String> = copy
+            .compared
+            .iter()
+            .map(|c| {
+                let (a, b) = (format!("_a.{}", q(c)), format!("_b.{}", q(c)));
+                match self.catalog_operators() {
+                    // No `=` of the catalog's for it (`json`, `xml`, an extension's type): as text.
+                    Some(schema) if copy.foreign_types.contains(c) => format!(
+                        "({a}::{schema}.text {eq} {b}::{schema}.text OR ({a} IS NULL AND {b} IS NULL))"
+                    ),
+                    Some(_) => format!("({a} {eq} {b} OR ({a} IS NULL AND {b} IS NULL))"),
+                    None => self.null_safe_eq(&a, &b),
+                }
+            })
+            .collect();
+        let keyed: Vec<String> = copy.key.iter().map(|k| format!("_a.{0} {eq} _b.{0}", q(&k.name))).collect();
+        let cond = keyed.into_iter().chain(same).collect::<Vec<_>>().join(" AND ");
+        let (t, s) = (q(&copy.table), q(&copy.shadow));
+        Statement {
+            sql: format!(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} AS _a WHERE NOT EXISTS (SELECT 1 FROM {s} AS _b WHERE \
+                 {cond})) OR EXISTS (SELECT 1 FROM {s} AS _b WHERE NOT EXISTS (SELECT 1 FROM {t} AS _a WHERE {cond})) \
+                 THEN 'differ' ELSE 'same' END"
+            ),
+            transactional: false,
+            kind: StepKind::Check {
+                expect: "same".into(),
+                message: if crate::table_copy::is_reserved_table(&copy.shadow)
+                    && copy.shadow.starts_with("_ruin_old_")
+                {
+                    format!(
+                        "{} does not hold exactly the rows of {} (feature {}): the reverse triggers missed writes \
+                         the old table couldn't take, so swapping back would lose them. Nothing was changed; keep \
+                         the feature at contract (or fix the rows of {} by hand)",
+                        copy.shadow, copy.table, copy.feature, copy.shadow
+                    )
+                } else {
+                    format!(
+                        "{} does not hold exactly the rows of {} (feature {}): the copy triggers should keep them \
+                         identical, so something wrote one of them directly, or the triggers were dropped. Nothing \
+                         was changed; set the feature back to off (which drops the shadow) and forward again to copy \
+                         anew",
+                        copy.shadow, copy.table, copy.feature
+                    )
+                },
+            },
+            locks: Vec::new(),
+        }
     }
 
     /// Rewrites rows of `column` holding `from` to `to` (an enum value rename), walking the
@@ -834,6 +1033,29 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         LogicalOp::RunStep { step, key, batch_size, .. } => {
             return Ok(lower_step(d, step, key, *batch_size, d.locks(op)));
         }
+        LogicalOp::CopyRows { copy, resume } => {
+            return Ok(d.copy_rows(copy, resume.as_deref()).into_iter().map(locked).collect());
+        }
+        LogicalOp::CopyGaps { copy } => return Ok(d.copy_gaps(copy).into_iter().map(locked).collect()),
+        LogicalOp::VerifyCopied { copy } => return Ok(vec![locked(d.verify_copied(copy))]),
+        LogicalOp::CheckRebuild { table, feature, check } => {
+            return Ok(check_rebuild(d, table, feature, check).into_iter().map(locked).collect());
+        }
+        LogicalOp::ForgetCopy { table, .. } => {
+            use crate::table_copy::{cursor_key, diverged_key, feature_key, swap_key};
+            return Ok(vec![Statement::from(d.meta_delete(&[
+                cursor_key(table),
+                swap_key(table),
+                diverged_key(table),
+                feature_key(table),
+            ]))]);
+        }
+        LogicalOp::ForgetSwap { table, .. } => {
+            return Ok(vec![Statement::from(d.meta_delete(&[crate::table_copy::swap_key(table)]))]);
+        }
+        LogicalOp::SwapTables { .. } | LogicalOp::ValidateForeignKeys { .. } => {
+            return Err(Error::Unsupported { dialect: d.name(), op: format!("{op:?}") });
+        }
         _ => {}
     }
     // Each statement with the operation whose locks it takes: the whole operation (`None`), or
@@ -1003,6 +1225,14 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         }
         LogicalOp::Backfill { .. }
         | LogicalOp::CopyAcross { .. }
+        | LogicalOp::CopyRows { .. }
+        | LogicalOp::CopyGaps { .. }
+        | LogicalOp::VerifyCopied { .. }
+        | LogicalOp::CheckRebuild { .. }
+        | LogicalOp::SwapTables { .. }
+        | LogicalOp::ValidateForeignKeys { .. }
+        | LogicalOp::ForgetCopy { .. }
+        | LogicalOp::ForgetSwap { .. }
         | LogicalOp::RewriteValues { .. }
         | LogicalOp::VerifyFilled { .. }
         | LogicalOp::VerifyEvaluates { .. }
@@ -1019,6 +1249,130 @@ pub fn lower_standard<D: Dialect + ?Sized>(d: &D, op: &LogicalOp) -> Result<Vec<
         .into_iter()
         .map(|(sql, change)| Statement::from(sql).locks(d.locks(change.as_ref().unwrap_or(op))))
         .collect())
+}
+
+/// A rebuild's checks (see `table_copy::RebuildCheck`). What the swap can't carry differs by
+/// engine: dialects lower `Carried` themselves (none here).
+fn check_rebuild<D: Dialect + ?Sized>(
+    d: &D,
+    table: &str,
+    feature: &str,
+    check: &crate::table_copy::RebuildCheck,
+) -> Vec<Statement> {
+    use crate::table_copy::RebuildCheck;
+    let q = |c: &str| d.quote_ident(c);
+    let mut out = Vec::new();
+    match check {
+        RebuildCheck::Unique { name, columns, nulls_distinct } => {
+            let cols = d.quote_list(columns);
+            // Rows with a NULL in the key never collide where NULLs are distinct; where they
+            // aren't, `GROUP BY` puts equal NULLs together as the index will.
+            let present: Vec<String> = if *nulls_distinct {
+                columns.iter().map(|c| format!("{} IS NOT NULL", q(c))).collect()
+            } else {
+                vec!["1 = 1".to_string()]
+            };
+            out.push(Statement {
+                sql: format!(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM {} WHERE {} GROUP BY {cols} HAVING count(*) > 1) THEN \
+                     'duplicates' ELSE 'ok' END",
+                    q(table),
+                    present.join(" AND ")
+                ),
+                transactional: false,
+                kind: StepKind::Check {
+                    expect: "ok".into(),
+                    message: format!(
+                        "{table} has rows sharing ({}), which {name} in the rebuilt shape (feature {feature}) makes \
+                         unique; nothing was installed. Fix those rows first (a data step with `before = \
+                         [unique.{name}]` runs ahead of this check)",
+                        columns.join(", ")
+                    ),
+                },
+                locks: Vec::new(),
+            });
+        }
+        RebuildCheck::Fits { table: child, column, to } => {
+            let range = || match (&column.ty, to) {
+                (crate::types::LogicalType::Int { .. }, crate::types::LogicalType::Int { bits })
+                    if *bits < 64 =>
+                {
+                    let max = (1i64 << (bits - 1)) - 1;
+                    Some(format!("{0} < {1} OR {0} > {max}", q(&column.name), -max - 1))
+                }
+                _ => None,
+            };
+            if let Some(fails) = d.cast_fails(&q(&column.name), &column.ty, to).or_else(range) {
+                out.push(Statement {
+                    sql: format!(
+                        "SELECT count(*) FROM {} WHERE {} IS NOT NULL AND ({fails})",
+                        q(child),
+                        q(&column.name)
+                    ),
+                    transactional: false,
+                    kind: StepKind::Check {
+                        expect: "0".into(),
+                        message: format!(
+                            "{child}.{} has values that don't fit {to}, which it must narrow back to with the key \
+                             it references (MySQL refuses a foreign key between differing types); rolling back \
+                             feature {feature} is refused. Finish the feature instead",
+                            column.name
+                        ),
+                    },
+                    locks: Vec::new(),
+                });
+            }
+        }
+        RebuildCheck::Carried { .. } => {}
+        RebuildCheck::OrderedKey { columns } => {
+            if let Some(sql) = d.unordered_columns(table, columns) {
+                out.push(Statement {
+                    sql,
+                    transactional: false,
+                    kind: StepKind::Check {
+                        expect: "none".into(),
+                        message: format!(
+                            "{table}'s key has a column of a type Postgres's catalog has no btree ordering for (an \
+                             extension's type, or one like citext with an ordering of its own): the rebuild's copy \
+                             triggers and copy (feature {feature}) match and walk keys with the catalog's operators \
+                             only, so rebuilding a table keyed by it isn't supported. Nothing was changed"
+                        ),
+                    },
+                    locks: Vec::new(),
+                });
+            }
+        }
+        RebuildCheck::OwnedByUs => {
+            if let Some(sql) = d.foreign_owner(table) {
+                out.push(Statement {
+                    sql,
+                    transactional: false,
+                    kind: StepKind::Check {
+                        expect: "0".into(),
+                        message: format!(
+                            "{table} belongs to another role, so ruin didn't make it, but the rebuild (feature \
+                             {feature}) would copy into it as ruin's role. Nothing was changed; drop or rename it first"
+                        ),
+                    },
+                    locks: Vec::new(),
+                });
+            }
+        }
+        RebuildCheck::OnlyOurTriggers { allowed } => out.push(Statement {
+            sql: d.foreign_triggers(table, allowed),
+            transactional: false,
+            kind: StepKind::Check {
+                expect: "0".into(),
+                message: format!(
+                    "{table} has triggers (or rules) ruin didn't make: the rebuild (feature {feature}) copies into \
+                     and swaps that table as ruin's role, which would run them, and the swap would carry them onto \
+                     the live table. Nothing was changed; drop them first"
+                ),
+            },
+            locks: Vec::new(),
+        }),
+    }
+    out
 }
 
 /// A data step's statements, for the plan (`steps::run` builds the ones it runs the same way). A

@@ -2167,6 +2167,7 @@ fn main() -> Result<()> {
             // that ran, and its flags for the values apps read.
             let mut current = from.schema.clone();
             ruin_core::data::assume_applied(&mut current, &to.schema)?;
+            ruin_core::table_copy::assume_applied(&mut current, &*dialect);
             for step in from.schema.steps.values() {
                 current.step_records.insert(step.name.clone(), ruin_core::steps::assume_ran(step));
             }
@@ -2536,10 +2537,14 @@ fn check_destructive(plan: &Plan, approved: Option<&[String]>, rerun: &str) -> R
             )
         }
         Some(features) => {
-            if let Some(unknown) = features.iter().find(|f| !plan.feature_stages.contains_key(*f)) {
+            // Features the schema files have, and those the plan finishes (recorded, no longer
+            // declared): their leftovers (a rebuild's old table) go with them.
+            let known: std::collections::BTreeSet<&String> =
+                plan.feature_stages.keys().chain(plan.recorded_stages.keys()).collect();
+            if let Some(unknown) = features.iter().find(|f| !known.contains(f)) {
                 bail!(
                     "--allow-destructive={unknown}: no lifecycle feature `{unknown}` in this plan (known: {})",
-                    plan.feature_stages.keys().cloned().collect::<Vec<_>>().join(", ")
+                    known.into_iter().cloned().collect::<Vec<_>>().join(", ")
                 );
             }
             let unapproved = plan.unapproved_destructive(features);

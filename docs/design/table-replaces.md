@@ -580,4 +580,4 @@ Across the three lifecycle designs (#38 [multi-column `replaces`](multi-column-r
 3. **#41 rename mode** (this doc)
 4. #38 groups
 5. #39 phase 2: `before`, cross-table derivation, the two-blocks pattern removed
-6. **#41 `rebuild`** ([Table rebuild](table-copy.md))
+6. **#41 `rebuild`** ([Table rebuild](table-copy.md)), built in #69

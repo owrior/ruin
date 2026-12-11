@@ -2850,3 +2850,55 @@ view "old_v" {
     let finished = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
     assert!(finished.contains("SELECT id, (items.pct / 100.0) AS ratio FROM items"), "{finished}");
 }
+
+/// `feature finish` on two rebuilds at once (SQLite: no copy triggers name them): each old
+/// table's drop belongs to its own feature, which `--allow-destructive=<feature>` approves though
+/// the feature is gone from the files.
+#[test]
+fn finished_rebuilds_are_approved_by_feature() {
+    let schema = r#"feature "fa" { lifecycle = true }
+feature "fb" { lifecycle = true }
+table "a" {
+  rebuild {
+    feature = fa
+    before {
+      column "id" { type = int }
+    }
+  }
+  column "id" { type = bigint }
+  primary_key { columns = [column.id] }
+}
+table "b" {
+  rebuild {
+    feature = fb
+    before {
+      column "id" { type = int }
+    }
+  }
+  column "id" { type = bigint }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let toml = |stage: &str| {
+        sqlite_toml(stage)
+            .replace(&format!("f = \"{stage}\""), &format!("fa = \"{stage}\"\nfb = \"{stage}\""))
+    };
+    let dir = project("finished-rebuilds", &toml("off"), schema);
+    ok(&dir, &["apply", "--auto-approve"]);
+    for stage in ["expand", "migrate", "contract"] {
+        std::fs::write(dir.join("ruin.toml"), toml(stage)).unwrap();
+        ok(&dir, &["apply", "--auto-approve"]);
+    }
+    ok(&dir, &["feature", "finish", "fa", "--yes"]);
+    ok(&dir, &["feature", "finish", "fb", "--yes"]);
+    let out = ruin(&dir, &["apply", "--auto-approve"]);
+    let err = stderr(&out);
+    assert!(err.contains("drops table _ruin_old_a and all its rows  [fa]"), "{err}");
+    assert!(err.contains("drops table _ruin_old_b and all its rows  [fb]"), "{err}");
+    let out = ruin(&dir, &["apply", "--auto-approve", "--allow-destructive=fa"]);
+    let err = stderr(&out);
+    assert!(err.contains("approves only changes belonging to fa"), "{err}");
+    assert!(err.contains("_ruin_old_b"), "{err}");
+    ok(&dir, &["apply", "--auto-approve", "--allow-destructive=fa,fb"]);
+    assert!(ok(&dir, &["plan"]).contains("No changes"));
+}

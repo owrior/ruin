@@ -89,7 +89,26 @@ pub fn sleep_between(allowed: bool) {
 /// before the last (`>` for `>`, `<` for `<=`). As a row value (`(a, b) > (1, 'x')`) where the
 /// engine walks an index for one; spelled out (`a > 1 OR (a = 1 AND b > 'x')`) where it does not
 /// (MySQL: a row value comparison gets no range scan, so every batch would read the whole table).
+#[cfg(test)]
 fn compare(cols: &[String], lits: &[String], strict: &str, op: &str, row_values: bool) -> String {
+    compare_with(cols, lits, strict, op, row_values, None)
+}
+
+/// [`compare`], each operator taken from schema `ops` where given (`OPERATOR(pg_catalog.>)`).
+fn compare_with(
+    cols: &[String],
+    lits: &[String],
+    strict: &str,
+    op: &str,
+    row_values: bool,
+    ops: Option<&str>,
+) -> String {
+    let qualify = |o: &str| match ops {
+        Some(schema) => format!("OPERATOR({schema}.{o})"),
+        None => o.to_string(),
+    };
+    let (strict, op, eq) = (qualify(strict), qualify(op), qualify("="));
+    let (strict, op) = (strict.as_str(), op.as_str());
     if cols.len() == 1 {
         return format!("{} {op} {}", cols[0], lits[0]);
     }
@@ -98,7 +117,7 @@ fn compare(cols: &[String], lits: &[String], strict: &str, op: &str, row_values:
     }
     let terms: Vec<String> = (0..cols.len())
         .map(|i| {
-            let mut parts: Vec<String> = (0..i).map(|j| format!("{} = {}", cols[j], lits[j])).collect();
+            let mut parts: Vec<String> = (0..i).map(|j| format!("{} {eq} {}", cols[j], lits[j])).collect();
             let o = if i + 1 == cols.len() { op } else { strict };
             parts.push(format!("{} {o} {}", cols[i], lits[i]));
             if parts.len() == 1 { parts.remove(0) } else { format!("({})", parts.join(" AND ")) }
@@ -116,13 +135,17 @@ pub struct Walk<'a> {
     pub reads: &'a [String],
     pub row_values: bool,
     pub limit: u32,
+    /// See `StepKind::Keyset::operators`.
+    pub operators: Option<&'a str>,
 }
 
 impl Walk<'_> {
     /// The query for the keys of the batch after `after` (`None` for the first).
     pub fn select_keys(&self, after: Option<&[String]>) -> String {
         let from = after
-            .map(|a| format!(" WHERE {}", compare(self.columns, a, ">", ">", self.row_values)))
+            .map(|a| {
+                format!(" WHERE {}", compare_with(self.columns, a, ">", ">", self.row_values, self.operators))
+            })
             .unwrap_or_default();
         format!(
             "SELECT {} FROM {}{from} ORDER BY {} LIMIT {}",
@@ -144,23 +167,56 @@ pub fn change(
     after: Option<&[String]>,
     last: Option<&[String]>,
 ) -> String {
-    let mut out = sql.to_string();
+    change_with(sql, range, row_values, after, last, None)
+}
+
+/// [`change`], its operators taken from schema `ops` where given.
+pub fn change_with(
+    sql: &str,
+    range: &[String],
+    row_values: bool,
+    after: Option<&[String]>,
+    last: Option<&[String]>,
+    ops: Option<&str>,
+) -> String {
+    let mut conditions = String::new();
     if let Some(a) = after {
-        out.push_str(&format!(" AND {}", compare(range, a, ">", ">", row_values)));
+        conditions.push_str(&format!(" AND {}", compare_with(range, a, ">", ">", row_values, ops)));
     }
     if let Some(l) = last {
-        out.push_str(&format!(" AND {}", compare(range, l, "<", "<=", row_values)));
+        conditions.push_str(&format!(" AND {}", compare_with(range, l, "<", "<=", row_values, ops)));
     }
-    out
+    // Inside the statement where it says so (a copy whose batch is a CTE), else at the end.
+    if sql.contains(crate::physical::RANGE_MARK) {
+        sql.replace(crate::physical::RANGE_MARK, &conditions)
+    } else {
+        format!("{sql}{conditions}")
+    }
+}
+
+/// A cursor record (see [`crate::physical::Cursor`]) as JSON: the last key walked, or `done`.
+pub fn cursor_record(after: Option<&[String]>) -> String {
+    match after {
+        Some(values) => serde_json::json!({ "after": values }).to_string(),
+        None => serde_json::json!({ "done": true }).to_string(),
+    }
+}
+
+/// `sql` with [`crate::physical::CURSOR_MARK`] replaced by `record` as a string literal.
+fn with_record(dialect: &dyn Dialect, sql: &str, record: &str) -> String {
+    sql.replace(crate::physical::CURSOR_MARK, &dialect.quote_literal(record))
 }
 
 /// A keyset step's two statements as the plan shows them, with `:after` and `:last` standing
 /// for the previous batch's last key and this batch's (numbered per column for a composite key).
 pub fn templates(step: &Step) -> Option<(String, String)> {
-    let StepKind::Keyset { table, columns, reads, range, row_values, limit, .. } = &step.kind else {
+    let StepKind::Keyset { table, columns, reads, range, row_values, limit, catalog_operators, .. } =
+        &step.kind
+    else {
         return None;
     };
-    let walk = Walk { table, columns, reads, row_values: *row_values, limit: *limit };
+    let operators = catalog_operators.then_some("pg_catalog");
+    let walk = Walk { table, columns, reads, row_values: *row_values, limit: *limit, operators };
     let holders = |name: &str| -> Vec<String> {
         if columns.len() == 1 {
             vec![format!(":{name}")]
@@ -169,7 +225,8 @@ pub fn templates(step: &Step) -> Option<(String, String)> {
         }
     };
     let (after, last) = (holders("after"), holders("last"));
-    Some((walk.select_keys(Some(&after)), change(&step.sql, range, *row_values, Some(&after), Some(&last))))
+    let change = change_with(&step.sql, range, *row_values, Some(&after), Some(&last), operators);
+    Some((walk.select_keys(Some(&after)), change.replace(crate::physical::CURSOR_MARK, ":cursor")))
 }
 
 /// After how long a running change reads its table's estimated size for progress output
@@ -208,13 +265,22 @@ pub fn run(
             estimate,
             pending,
             catch_up,
+            cursor,
+            catalog_operators,
         } => {
-            let walk = Walk { table, columns, reads, row_values: *row_values, limit: *limit };
+            let operators = catalog_operators.then_some("pg_catalog");
+            let walk = Walk { table, columns, reads, row_values: *row_values, limit: *limit, operators };
             let started = std::time::Instant::now();
             // Read once the change has run a while, and only for show: a failure to read one does
             // not stop the change.
             let mut total: Option<Option<u64>> = None;
-            let mut after: Option<Vec<String>> = None;
+            // A walk that keeps its place starts where the last one stopped.
+            let mut after: Option<Vec<String>> = match cursor.as_ref().and_then(|c| c.start.as_ref()) {
+                Some(start) => {
+                    Some(literals(dialect, key, &start.iter().cloned().map(Some).collect::<Vec<_>>(), label)?)
+                }
+                None => None,
+            };
             let (mut changed, mut batches, mut scanned) = (0, 0, 0);
             loop {
                 let found = conn.rows(&walk.select_keys(after.as_deref()))?;
@@ -233,7 +299,18 @@ pub fn run(
                 }
                 // The last batch has no upper bound.
                 let upto = more.then_some(last.as_slice());
-                let n = conn.exec(&change(&step.sql, range, *row_values, after.as_deref(), upto))?;
+                let mut sql = change_with(&step.sql, range, *row_values, after.as_deref(), upto, operators);
+                // The batch's place, recorded in the same statement where it holds the mark
+                // (Postgres: one transaction), else right after it.
+                let raw: Vec<String> = end.iter().map(|v| v.clone().unwrap_or_default()).collect();
+                let record = cursor_record(Some(&raw));
+                if cursor.is_some() {
+                    sql = with_record(dialect, &sql, &record);
+                }
+                let n = conn.exec(&sql)?;
+                if let Some(rec) = cursor.as_ref().and_then(|c| c.record.as_deref()) {
+                    conn.exec(&with_record(dialect, rec, &record))?;
+                }
                 changed += n;
                 batches += 1;
                 scanned += found.len() as u64;
@@ -255,6 +332,9 @@ pub fn run(
                 }
                 after = Some(last);
                 sleep_between(pause);
+            }
+            if let Some(c) = cursor {
+                conn.exec(&with_record(dialect, &c.done, &cursor_record(None)))?;
             }
             // Rows still pending after the walk: written behind it, or put back by something (a
             // trigger) undoing the change. The keyless form takes them, under the guard against a
@@ -426,7 +506,8 @@ mod tests {
     #[test]
     fn keyset_statements() {
         let cols = s(&["a", "b"]);
-        let walk = Walk { table: "t", columns: &cols, reads: &cols, row_values: true, limit: 10 };
+        let walk =
+            Walk { table: "t", columns: &cols, reads: &cols, row_values: true, limit: 10, operators: None };
         assert_eq!(walk.select_keys(None), "SELECT a, b FROM t ORDER BY a, b LIMIT 10");
         assert_eq!(
             walk.select_keys(Some(&s(&["1", "'x'"]))),
@@ -502,6 +583,8 @@ mod tests {
                 estimate: None,
                 pending: None,
                 catch_up: None,
+                cursor: None,
+                catalog_operators: false,
             },
             locks: Vec::new(),
         }
@@ -525,6 +608,37 @@ mod tests {
             ]
         );
         assert_eq!((report.batches, report.rows), (2, 2));
+    }
+
+    /// A walk keeping its place starts after the recorded key, records each batch's last key
+    /// (here after the batch: the cursor's own statement), and records `done` at the end; a mark
+    /// in the batch's SQL takes the range there instead of at the end.
+    #[test]
+    fn walk_with_a_cursor() {
+        let dialect = TestDialect;
+        let mut step = keyset_step(2);
+        step.sql =
+            format!("INSERT INTO s SELECT * FROM t WHERE TRUE{} FOR SHARE", crate::physical::RANGE_MARK);
+        if let StepKind::Keyset { cursor, .. } = &mut step.kind {
+            *cursor = Some(Box::new(crate::physical::Cursor {
+                start: Some(vec!["4".into()]),
+                record: Some(format!("RECORD {}", crate::physical::CURSOR_MARK)),
+                done: format!("DONE {}", crate::physical::CURSOR_MARK),
+            }));
+        }
+        let mut conn = Fake { keys: vec![keys(&["5", "6"]), keys(&["7"])], ..Fake::default() };
+        run(&dialect, &mut conn, &step, &mut ExecReport::default(), false).unwrap();
+        assert_eq!(conn.selects[0], "SELECT id FROM t WHERE id > 4 ORDER BY id LIMIT 2");
+        assert_eq!(
+            conn.changes,
+            vec![
+                "INSERT INTO s SELECT * FROM t WHERE TRUE AND id > 4 AND id <= 6 FOR SHARE".to_string(),
+                r#"RECORD '{"after":["6"]}'"#.to_string(),
+                "INSERT INTO s SELECT * FROM t WHERE TRUE AND id > 6 FOR SHARE".to_string(),
+                r#"RECORD '{"after":["7"]}'"#.to_string(),
+                r#"DONE '{"done":true}'"#.to_string(),
+            ]
+        );
     }
 
     #[test]

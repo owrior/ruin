@@ -1,0 +1,41 @@
+---
+source: crates/ruin-sqlite/tests/fixtures.rs
+expression: "$crate :: run_fixture(& mut * db, stringify! (table_rebuild_swap))"
+---
+#0 ? verify the swap can carry everything users has  [widen_user_id]
+#1 ? verify users has no duplicate (email) for users_email_idx  [widen_user_id]
+#2 ~ rebuild users in the new shape  [widen_user_id]
+      users rebuilt in the new shape, the old one kept as _ruin_old_users
+      ! users as it was is kept as _ruin_old_users until `feature finish`, without triggers: rolling back restores it as it is now, losing the writes since
+      lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
+
+Linked steps:
+  lifecycle widen_user_id (#0, #1, #2)
+      the structures lifecycle features control, as their stages have them
+
+Plan: 0 to add, 3 to change, 0 to destroy.
+
+-- #0
+-- (check: must return 0)
+SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'users' AND name NOT GLOB '_ruin_*';
+
+-- #1
+-- (check: must return ok)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM "users" WHERE "email" IS NOT NULL GROUP BY "email" HAVING count(*) > 1) THEN 'duplicates' ELSE 'ok' END;
+
+-- #2
+CREATE TABLE "_ruin_new_users" (
+  "id" BIGINT NOT NULL,
+  "email" VARCHAR(100),
+  "name" VARCHAR(100) NOT NULL DEFAULT 'anon',
+  PRIMARY KEY ("id")
+);
+INSERT INTO "_ruin_new_users" (rowid, "id", "email", "name") SELECT rowid, "id", "email", "name" FROM "users";
+DROP INDEX "users_email_idx";
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE "users" RENAME TO "_ruin_old_users";
+ALTER TABLE "_ruin_new_users" RENAME TO "users";
+PRAGMA legacy_alter_table = OFF;
+CREATE UNIQUE INDEX "users_email_idx" ON "users" ("email");
+CREATE TABLE IF NOT EXISTS _ruin_meta (key VARCHAR(255) PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO _ruin_meta (key, value) VALUES ('table_copy_feature:users', 'widen_user_id') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
