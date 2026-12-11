@@ -2027,6 +2027,12 @@ impl MysqlDialect {
             "SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout)"
                 .to_string(),
         ));
+        // `feature finish` labels the old table's drop from this record.
+        if !swap.back {
+            out.push(Statement::from(
+                self.meta_upsert(&lit(&ruin_core::table_copy::feature_key(&table)), &lit(&swap.feature)),
+            ));
+        }
         out.push(Statement::from(self.meta_delete(&[swap_key(&table)])));
         out
     }

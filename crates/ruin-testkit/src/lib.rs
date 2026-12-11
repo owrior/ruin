@@ -6000,6 +6000,27 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn table_rebuild_types_without_ordering() {
+            let mut db = $db;
+            $crate::table_rebuild_types_without_ordering(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_refuses_tables_it_didnt_make() {
+            let mut db = $db;
+            $crate::table_rebuild_refuses_tables_it_didnt_make(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_rebuild_finishes_together() {
+            let mut db = $db;
+            $crate::table_rebuild_finishes_together(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn table_rebuild_changes_the_key() {
             let mut db = $db;
             $crate::table_rebuild_changes_the_key(&mut *db);

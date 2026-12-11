@@ -666,6 +666,12 @@ impl PostgresDialect {
                 Duration::Brief,
             )));
         }
+        // `feature finish` labels the old table's drop from this record.
+        if !swap.back {
+            out.push(Statement::from(
+                self.meta_upsert(&lit(&ruin_core::table_copy::feature_key(&table)), &lit(&swap.feature)),
+            ));
+        }
         Ok(out)
     }
 
@@ -1182,6 +1188,22 @@ impl SqlWriter for PostgresDialect {
 
     /// The planner's estimate (-1, or 0, before the table is first vacuumed or analyzed).
     /// The batch and its cursor in one statement, so one transaction.
+    fn foreign_owner(&self, table: &str) -> Option<String> {
+        Some(format!(
+            "SELECT count(*) FROM pg_class WHERE oid = to_regclass({}) AND relowner <> (SELECT oid FROM pg_roles \
+             WHERE rolname = current_user)",
+            self.quote_literal(&self.quote_ident(table))
+        ))
+    }
+
+    fn foreign_triggers(&self, table: &str) -> String {
+        let reg = format!("to_regclass({})", self.quote_literal(&self.quote_ident(table)));
+        format!(
+            "SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = {reg} AND NOT tgisinternal AND tgname NOT LIKE \
+             '\\_ruin\\_%') + (SELECT count(*) FROM pg_rewrite WHERE ev_class = {reg})"
+        )
+    }
+
     fn catalog_operators(&self) -> Option<&'static str> {
         Some("pg_catalog")
     }

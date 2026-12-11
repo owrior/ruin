@@ -210,6 +210,88 @@ pub fn reserved(prefix: &str, name: &str) -> String {
     format!("{}_{hash}", &full[..cut])
 }
 
+/// Postgres's built-in types with a btree operator class in `pg_catalog` (as `format_type`
+/// spells them, without modifiers), beyond the ones ruin models.
+const PG_ORDERED: &[&str] = &[
+    "smallint",
+    "integer",
+    "bigint",
+    "int2",
+    "int4",
+    "int8",
+    "real",
+    "double precision",
+    "float4",
+    "float8",
+    "numeric",
+    "decimal",
+    "money",
+    "character varying",
+    "varchar",
+    "character",
+    "char",
+    "bpchar",
+    "text",
+    "name",
+    "bytea",
+    "boolean",
+    "bool",
+    "date",
+    "time",
+    "time without time zone",
+    "time with time zone",
+    "timetz",
+    "timestamp",
+    "timestamp without time zone",
+    "timestamp with time zone",
+    "timestamptz",
+    "interval",
+    "uuid",
+    "inet",
+    "cidr",
+    "macaddr",
+    "macaddr8",
+    "bit",
+    "bit varying",
+    "varbit",
+    "oid",
+    "pg_lsn",
+    "tsvector",
+    "tsquery",
+    "jsonb",
+];
+
+/// Whether a column of type `ty` has `pg_catalog`'s `=` and `<` on Postgres: the copy triggers
+/// and the walk compare keys with those only (an operator found through the search path could
+/// be another role's), and the verify compares other columns as text where they are missing.
+/// `json`, `xml`, geometric types and extensions' (`citext`, `ltree`, ...) don't.
+pub fn pg_ordered(ty: &crate::types::LogicalType) -> bool {
+    use crate::types::LogicalType;
+    match ty {
+        LogicalType::Json => false,
+        LogicalType::Native(name) => {
+            let mut base = name.trim().to_ascii_lowercase();
+            while let Some(rest) = base.strip_suffix("[]") {
+                base = rest.trim_end().to_string();
+            }
+            // Modifiers out: `timestamp(3) with time zone` -> `timestamp with time zone`.
+            let mut plain = String::new();
+            let mut depth = 0;
+            for ch in base.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ if depth == 0 => plain.push(ch),
+                    _ => {}
+                }
+            }
+            let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            PG_ORDERED.contains(&plain.as_str())
+        }
+        _ => true,
+    }
+}
+
 /// The shadow table a rebuild of `table` fills.
 pub fn shadow_name(table: &str) -> String {
     reserved("_ruin_copy_", table)
@@ -295,8 +377,9 @@ pub struct TableCopy {
     pub columns: Vec<String>,
     /// Every column both tables have (for comparing them).
     pub compared: Vec<String>,
-    /// Those of a type the engine doesn't define (an extension's): compared with the operators
-    /// the search path finds, where the others take the system catalog's.
+    /// Those of a type Postgres's catalog has no ordering for (`json`, `xml`, geometric and
+    /// extension types, see [`pg_ordered`]): compared as text there, where the others take the
+    /// catalog's `=`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreign_types: Vec<String>,
     pub batch_size: u32,
@@ -336,6 +419,14 @@ pub enum RebuildCheck {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         children: Vec<(String, String)>,
     },
+    /// `table` (a shadow no triggers or records account for) belongs to the role ruin runs as
+    /// (Postgres): one another role made could carry anything the copy, run as ruin's role, would
+    /// run.
+    OwnedByUs,
+    /// `table` (a rebuild's shadow or old table) has no triggers (or Postgres rules) but ruin's:
+    /// the copy and the swap, run as ruin's role, would fire them, and the swap would carry them
+    /// onto the live table.
+    OnlyOurTriggers,
     /// Every value of a child's column fits the old type (MySQL, swapping back where the swap
     /// widened it).
     Fits { table: String, column: crate::schema::Column, to: crate::types::LogicalType },
@@ -503,6 +594,25 @@ pub fn add_shadows(desired: &mut Schema, dialect: &dyn Dialect) -> Result<()> {
                 r.feature,
                 names.join(", ")
             )));
+        }
+        // Postgres: the key (old or new) compared with `pg_catalog`'s operators only.
+        if engine == "postgres" {
+            let new_key = r.new.primary_key.as_ref().map(|pk| pk.columns.clone()).unwrap_or_default();
+            for (shape, keys) in [(&r.old, r.old_key()), (&r.new, new_key)] {
+                for c in keys {
+                    let Some(col) = shape.columns.get(&c) else { continue };
+                    if !pg_ordered(&col.ty) {
+                        return Err(Error::Schema(format!(
+                            "table {}: rebuild (feature {}): key column {c} is {}, which Postgres's catalog has \
+                             no btree ordering for (an extension's type, `json` or the like): the copy triggers \
+                             and the copy match and walk keys with the catalog's operators only (one found through \
+                             the search path could be another role's), so they couldn't use it (or, for `citext`, \
+                             its index). Rebuilding a table keyed by it isn't supported",
+                            r.table, r.feature, col.ty
+                        )));
+                    }
+                }
+            }
         }
         // A foreign key of the table to itself keeps its columns' types in step with the key's
         // (MySQL refuses a key between differing types, error 3780).
@@ -829,6 +939,16 @@ pub fn resolve(
     for table in finished {
         out.tail.push(LogicalOp::ForgetCopy { feature: feature_of(&table), table });
     }
+    // The shadows and old tables there are before the plan, for the trigger check below.
+    let existing: Vec<(String, String, Vec<String>)> = desired
+        .table_rebuilds
+        .iter()
+        .map(|r| {
+            let names =
+                [r.shadow(), r.retired()].into_iter().filter(|n| current.tables.contains_key(n)).collect();
+            (r.table.clone(), r.feature.clone(), names)
+        })
+        .collect();
     for r in desired.table_rebuilds.clone() {
         let (t, s, o) = (r.table.clone(), r.shadow(), r.retired());
         let state = current.table_copies.get(&t).cloned().unwrap_or_default();
@@ -857,6 +977,29 @@ pub fn resolve(
                 }
             }
             continue;
+        }
+
+        // The old table is ruin's only where this rebuild's triggers or records account for it: one
+        // of that name made by someone else is refused, not swapped in. A shadow alone may be one
+        // an apply stopped right after creating (before its triggers): it must be ruin's role's
+        // (Postgres; MySQL triggers run as their definer, SQLite has no roles), and the copy's
+        // check refuses triggers on it that ruin didn't make.
+        let ours = !state.is_empty()
+            || current.syncs.values().any(|sy| sy.copy.as_ref().is_some_and(|l| l.table == t));
+        if !ours && has(current, &o) {
+            return Err(Error::Schema(format!(
+                "table {o} exists, but no rebuild of {t} made it (no copy triggers or records of one in {}): it is \
+                 a name the rebuild (feature {}) reserves. Drop or rename it first",
+                crate::state::META_TABLE,
+                r.feature
+            )));
+        }
+        if !ours && has(current, &s) {
+            out.checks.push(LogicalOp::CheckRebuild {
+                table: s.clone(),
+                feature: r.feature.clone(),
+                check: RebuildCheck::OwnedByUs,
+            });
         }
 
         if engine == "sqlite" {
@@ -1068,6 +1211,23 @@ pub fn resolve(
             }
         }
     }
+    // Nothing on them but ruin's own triggers, wherever the plan copies into or swaps them.
+    for (t, feature, names) in existing {
+        let works = out.first.iter().chain(&out.tail).any(|op| match op {
+            LogicalOp::CopyRows { copy, .. } | LogicalOp::CopyGaps { copy } => copy.table == t,
+            LogicalOp::SwapTables { swap } => swap.table == t,
+            _ => false,
+        });
+        if works {
+            for name in names {
+                out.checks.push(LogicalOp::CheckRebuild {
+                    table: name,
+                    feature: feature.clone(),
+                    check: RebuildCheck::OnlyOurTriggers,
+                });
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1094,13 +1254,7 @@ fn table_copy(r: &TableRebuild, dialect: &dyn Dialect, current: &Schema) -> Tabl
             .new
             .columns
             .values()
-            .filter(|c| {
-                matches!(c.ty, crate::types::LogicalType::Native(_))
-                    || r.old
-                        .columns
-                        .get(&c.name)
-                        .is_some_and(|o| matches!(o.ty, crate::types::LogicalType::Native(_)))
-            })
+            .filter(|c| !pg_ordered(&c.ty) || r.old.columns.get(&c.name).is_some_and(|o| !pg_ordered(&o.ty)))
             .map(|c| c.name.clone())
             .collect(),
         batch_size: r.batch_size.unwrap_or(crate::lifecycle::DEFAULT_BATCH_SIZE),

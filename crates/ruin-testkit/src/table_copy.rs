@@ -1317,3 +1317,198 @@ table "items" {
     );
     crate::drop_roles(db, &[&app]);
 }
+
+/// Postgres: a key of a type the catalog has no btree ordering for (an extension's, like
+/// `ltree` or `citext`) is refused before anything is planned; a `json` or `xml` column that
+/// isn't the key goes through every stage (compared as text where the copy is verified).
+pub fn table_rebuild_types_without_ordering(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    for ty in ["ltree", "citext"] {
+        let schema = format!(
+            r#"
+feature "widen" {{ lifecycle = true }}
+
+table "paths" {{
+  rebuild {{
+    feature = widen
+    before {{
+      column "n" {{ type = int }}
+    }}
+  }}
+  column "p" {{ type = native("{ty}") }}
+  column "n" {{ type = bigint }}
+  primary_key {{ columns = [column.p] }}
+}}
+"#
+        );
+        let err = plan_stage(db, &schema, "widen", Stage::Off).unwrap_err().to_string();
+        assert!(err.contains(&format!("key column p is native(\"{ty}\")")), "{ty}: {err}");
+    }
+    let schema = r#"
+feature "widen" { lifecycle = true }
+
+table "docs" {
+  rebuild {
+    feature = widen
+    before {
+      column "id" { type = int }
+    }
+  }
+  column "id" { type = bigint }
+  column "body" {
+    type = json
+    null = true
+  }
+  column "page" {
+    type = native("xml")
+    null = true
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    apply_stage(db, schema, "widen", Stage::Off).unwrap();
+    let write = |db: &mut dyn Database, id: i64| {
+        db.execute_script(&format!(
+            "INSERT INTO docs (id, body, page) VALUES ({id}, '{{\"a\": [1, 2]}}', '<p>{id}</p>'), ({}, NULL, NULL)",
+            id + 1
+        ))
+        .unwrap();
+        db.execute_script(&format!("UPDATE docs SET body = '{{\"b\": true}}' WHERE id = {id}")).unwrap();
+    };
+    write(db, 1);
+    for (i, stage) in [Stage::Expand, Stage::Migrate, Stage::Contract].into_iter().enumerate() {
+        apply_stage(db, schema, "widen", stage).unwrap_or_else(|e| panic!("{stage:?}: {e}"));
+        write(db, 10 * (i as i64 + 1));
+    }
+    apply_stage_forced(db, schema, "widen", Stage::Migrate, true)
+        .unwrap_or_else(|e| panic!("swap back: {e}"));
+    apply_stage(db, schema, "widen", Stage::Contract).unwrap();
+    assert_eq!(count(db, "SELECT count(*) FROM docs"), 8);
+    assert_eq!(count(db, "SELECT count(*) FROM docs WHERE body::text = '{\"b\": true}'"), 4);
+    crate::apply_converged(
+        db,
+        &ruin_hcl::parse_str(&finished_rebuild(schema)).unwrap(),
+        &ruin_core::PlanOptions::default(),
+    );
+}
+
+/// `schema` without its (one) `rebuild` block and lifecycle feature.
+fn finished_rebuild(schema: &str) -> String {
+    let start = schema.find("  rebuild {").expect("a rebuild block");
+    let end = start + schema[start..].find("\n  }\n").expect("its end") + "\n  }\n".len();
+    let out = format!("{}{}", &schema[..start], &schema[end..]);
+    let f = out.find("feature \"").expect("a feature");
+    let fe = f + out[f..].find('\n').unwrap() + 1;
+    format!("{}{}", &out[..f], &out[fe..])
+}
+
+/// A table under a name a rebuild reserves, made by someone else before the rebuild starts (here
+/// with a trigger of its own, which the copy, run as ruin's role, would fire), is refused rather
+/// than taken over; so is a trigger added to the shadow while the rebuild runs.
+pub fn table_rebuild_refuses_tables_it_didnt_make(db: &mut dyn Database) {
+    let engine = db.dialect().name();
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a')").unwrap();
+    let (make, trigger, drop) = match engine {
+        "postgres" => (
+            "CREATE TABLE _ruin_copy_users (id bigint PRIMARY KEY, email varchar(100), name varchar(100) NOT NULL \
+             DEFAULT 'anon', status user_status NOT NULL DEFAULT 'active')",
+            "CREATE FUNCTION planted() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NEW; END $f$; CREATE \
+             TRIGGER planted BEFORE INSERT ON _ruin_copy_users FOR EACH ROW EXECUTE FUNCTION planted()",
+            "DROP TRIGGER planted ON _ruin_copy_users; DROP FUNCTION planted()",
+        ),
+        "mysql" => (
+            "CREATE TABLE _ruin_copy_users (id bigint PRIMARY KEY, email varchar(100), name varchar(100) NOT NULL \
+             DEFAULT 'anon', status varchar(10) NOT NULL DEFAULT 'active')",
+            "CREATE TRIGGER planted BEFORE INSERT ON _ruin_copy_users FOR EACH ROW SET NEW.name = NEW.name",
+            "DROP TRIGGER planted",
+        ),
+        _ => (
+            "CREATE TABLE _ruin_old_users (id bigint PRIMARY KEY, email varchar(100))",
+            "CREATE TRIGGER planted BEFORE INSERT ON _ruin_old_users BEGIN SELECT 1; END",
+            "DROP TRIGGER planted",
+        ),
+    };
+    db.execute_script(make).unwrap();
+    db.execute_script(trigger).unwrap();
+    let err = apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Expand).unwrap_err().to_string();
+    if engine == "sqlite" {
+        assert!(err.contains("no rebuild of users made it"), "{err}");
+    } else {
+        // A shadow alone may be one an apply stopped after making: the trigger check refuses it.
+        assert!(err.contains("has triggers (or rules) ruin didn't make"), "{err}");
+    }
+    db.execute_script(drop).unwrap();
+    if engine == "postgres" {
+        // Made by another role, even with no triggers: refused too.
+        let other = format!("ruin_rb_other_{}", std::process::id());
+        crate::drop_roles(db, &[&other]);
+        db.execute_script(&format!(
+            "CREATE ROLE \"{other}\"; ALTER TABLE _ruin_copy_users OWNER TO \"{other}\""
+        ))
+        .unwrap();
+        let err = apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Expand).unwrap_err().to_string();
+        assert!(err.contains("belongs to another role"), "{err}");
+        db.execute_script("ALTER TABLE _ruin_copy_users OWNER TO CURRENT_USER").unwrap();
+        crate::drop_roles(db, &[&other]);
+    }
+    let made = if engine == "sqlite" { "_ruin_old_users" } else { "_ruin_copy_users" };
+    db.execute_script(&format!("DROP TABLE {made}")).unwrap();
+    if !copies(db) {
+        return;
+    }
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Expand).unwrap();
+    // Added while the rebuild runs: the copy is refused.
+    db.execute_script(trigger).unwrap();
+    let err = apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate).unwrap_err().to_string();
+    assert!(err.contains("has triggers (or rules) ruin didn't make"), "{err}");
+    db.execute_script(drop).unwrap();
+    apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate).unwrap();
+}
+
+/// Two rebuilds finished together: each old table's drop belongs to its own feature, which
+/// approves it although the feature is gone from the files.
+pub fn table_rebuild_finishes_together(db: &mut dyn Database) {
+    let one = |t: &str, f: &str| {
+        format!(
+            "table \"{t}\" {{\n  rebuild {{\n    feature = {f}\n    before {{\n      column \"id\" {{ type = int }}\n    }}\n  \
+             }}\n  column \"id\" {{ type = bigint }}\n  primary_key {{ columns = [column.id] }}\n}}\n"
+        )
+    };
+    let schema = format!(
+        "feature \"fa\" {{ lifecycle = true }}\nfeature \"fb\" {{ lifecycle = true }}\n{}{}",
+        one("a", "fa"),
+        one("b", "fb")
+    );
+    for stage in [Stage::Off, Stage::Expand, Stage::Migrate, Stage::Contract] {
+        let s = schema.replace(
+            "feature \"fa\" { lifecycle = true }",
+            &format!("feature \"fa\" {{\n  lifecycle = true\n  default = \"{stage}\"\n}}"),
+        );
+        apply_stage(db, &s, "fb", stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+    }
+    let done = "table \"a\" {\n  column \"id\" { type = bigint }\n  primary_key { columns = [column.id] }\n}\n\
+                table \"b\" {\n  column \"id\" { type = bigint }\n  primary_key { columns = [column.id] }\n}\n";
+    let loaded = ruin_hcl::parse_str(done).unwrap();
+    let current = ruin_core::state::current_state_for(db, &loaded).unwrap();
+    let options = ruin_core::PlanOptions {
+        recorded_stages: crate::read_feature_stages(db).unwrap(),
+        ..Default::default()
+    };
+    let plan = ruin_core::plan(&current, &loaded, db.dialect(), &options).unwrap();
+    for (old, f) in [("_ruin_old_a", "fa"), ("_ruin_old_b", "fb")] {
+        assert!(
+            plan.logical
+                .nodes
+                .iter()
+                .any(|n| matches!(&n.op, LogicalOp::DropTable { table } if table.name == old)
+                    && n.feature.as_deref() == Some(f)),
+            "{old} [{f}]\n{}",
+            plan.logical.explain()
+        );
+    }
+    assert!(plan.unapproved_destructive(&["fa".into()]).len() == 1, "{:?}", plan.destructive_changes());
+    assert!(plan.unapproved_destructive(&["fa".into(), "fb".into()]).is_empty());
+}

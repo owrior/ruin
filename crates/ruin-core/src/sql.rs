@@ -399,6 +399,20 @@ pub trait SqlWriter {
         format!("{a} IS NOT DISTINCT FROM {b}")
     }
 
+    /// Counts `table` where another role than ruin's owns it (`None`: no table owners).
+    fn foreign_owner(&self, _table: &str) -> Option<String> {
+        None
+    }
+
+    /// Counts the triggers on `table` that ruin didn't make (Postgres: rules too).
+    fn foreign_triggers(&self, table: &str) -> String {
+        format!(
+            "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND \
+             EVENT_OBJECT_TABLE = {} AND TRIGGER_NAME NOT LIKE '\\_ruin\\_%'",
+            self.quote_literal(table)
+        )
+    }
+
     /// The schema a table rebuild's statements take their comparison operators from, where an
     /// operator another role defines for a column's type must not be picked up (Postgres:
     /// `pg_catalog`, so `=` reads `OPERATOR(pg_catalog.=)`); `None` for plain operators.
@@ -518,10 +532,13 @@ pub trait SqlWriter {
             .iter()
             .map(|c| {
                 let (a, b) = (format!("_a.{}", q(c)), format!("_b.{}", q(c)));
-                if self.catalog_operators().is_some() && !copy.foreign_types.contains(c) {
-                    format!("({a} {eq} {b} OR ({a} IS NULL AND {b} IS NULL))")
-                } else {
-                    self.null_safe_eq(&a, &b)
+                match self.catalog_operators() {
+                    // No `=` of the catalog's for it (`json`, `xml`, an extension's type): as text.
+                    Some(schema) if copy.foreign_types.contains(c) => format!(
+                        "({a}::{schema}.text {eq} {b}::{schema}.text OR ({a} IS NULL AND {b} IS NULL))"
+                    ),
+                    Some(_) => format!("({a} {eq} {b} OR ({a} IS NULL AND {b} IS NULL))"),
+                    None => self.null_safe_eq(&a, &b),
                 }
             })
             .collect();
@@ -1293,6 +1310,35 @@ fn check_rebuild<D: Dialect + ?Sized>(
             }
         }
         RebuildCheck::Carried { .. } => {}
+        RebuildCheck::OwnedByUs => {
+            if let Some(sql) = d.foreign_owner(table) {
+                out.push(Statement {
+                    sql,
+                    transactional: false,
+                    kind: StepKind::Check {
+                        expect: "0".into(),
+                        message: format!(
+                            "{table} belongs to another role, so ruin didn't make it, but the rebuild (feature \
+                             {feature}) would copy into it as ruin's role. Nothing was changed; drop or rename it first"
+                        ),
+                    },
+                    locks: Vec::new(),
+                });
+            }
+        }
+        RebuildCheck::OnlyOurTriggers => out.push(Statement {
+            sql: d.foreign_triggers(table),
+            transactional: false,
+            kind: StepKind::Check {
+                expect: "0".into(),
+                message: format!(
+                    "{table} has triggers (or rules) ruin didn't make: the rebuild (feature {feature}) copies into \
+                     and swaps that table as ruin's role, which would run them, and the swap would carry them onto \
+                     the live table. Nothing was changed; drop them first"
+                ),
+            },
+            locks: Vec::new(),
+        }),
     }
     out
 }

@@ -222,22 +222,28 @@ SELECT "id" FROM "users" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" 
 WITH _ruin_cursor AS (INSERT INTO _ruin_meta (key, value) VALUES ('table_copy:users', :cursor) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value), _src AS (SELECT _s."id", _s."email", _s."name", _s."status" FROM "users" AS _s WHERE TRUE AND _s."id" OPERATOR(pg_catalog.>) :after AND _s."id" OPERATOR(pg_catalog.<=) :last FOR SHARE) INSERT INTO "_ruin_copy_users" ("id", "email", "name", "status") OVERRIDING SYSTEM VALUE SELECT "id", "email", "name", "status" FROM _src ON CONFLICT ("id") DO NOTHING;
 
 === migrate
-#0 ~ copy rows of users missing from _ruin_copy_users  [widen_user_id]
-#1 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
+#0 ? verify _ruin_copy_users has no triggers but ruin's  [widen_user_id]
+#1 ~ copy rows of users missing from _ruin_copy_users  [widen_user_id]
+#2 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
 
 Linked steps:
-  lifecycle widen_user_id: expand -> migrate (#0, #1)
+  lifecycle widen_user_id: expand -> migrate (#0, #1, #2)
       existing rows are copied into the new structures, in batches; old and new stay in step
 
-Plan: 0 to add, 2 to change, 0 to destroy.
+Plan: 0 to add, 3 to change, 0 to destroy.
 
 -- #0
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('"_ruin_copy_users"') AND NOT tgisinternal AND tgname NOT LIKE '\_ruin\_%') + (SELECT count(*) FROM pg_rewrite WHERE ev_class = to_regclass('"_ruin_copy_users"'));
+
+-- #1
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 SELECT "id" FROM "users" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" LIMIT 2;
 WITH _src AS (SELECT _s."id", _s."email", _s."name", _s."status" FROM "users" AS _s WHERE NOT EXISTS (SELECT 1 FROM "_ruin_copy_users" AS _c WHERE _c."id" OPERATOR(pg_catalog.=) _s."id") AND _s."id" OPERATOR(pg_catalog.>) :after AND _s."id" OPERATOR(pg_catalog.<=) :last FOR SHARE) INSERT INTO "_ruin_copy_users" ("id", "email", "name", "status") OVERRIDING SYSTEM VALUE SELECT "id", "email", "name", "status" FROM _src ON CONFLICT ("id") DO NOTHING;
 
--- #1
+-- #2
 -- (check: must return same)
 -- (runs outside transaction)
 SELECT CASE WHEN EXISTS (SELECT 1 FROM "users" AS _a WHERE NOT EXISTS (SELECT 1 FROM "_ruin_copy_users" AS _b WHERE _a."id" OPERATOR(pg_catalog.=) _b."id" AND (_a."id" OPERATOR(pg_catalog.=) _b."id" OR (_a."id" IS NULL AND _b."id" IS NULL)) AND (_a."email" OPERATOR(pg_catalog.=) _b."email" OR (_a."email" IS NULL AND _b."email" IS NULL)) AND (_a."name" OPERATOR(pg_catalog.=) _b."name" OR (_a."name" IS NULL AND _b."name" IS NULL)) AND (_a."status" OPERATOR(pg_catalog.=) _b."status" OR (_a."status" IS NULL AND _b."status" IS NULL)))) OR EXISTS (SELECT 1 FROM "_ruin_copy_users" AS _b WHERE NOT EXISTS (SELECT 1 FROM "users" AS _a WHERE _a."id" OPERATOR(pg_catalog.=) _b."id" AND (_a."id" OPERATOR(pg_catalog.=) _b."id" OR (_a."id" IS NULL AND _b."id" IS NULL)) AND (_a."email" OPERATOR(pg_catalog.=) _b."email" OR (_a."email" IS NULL AND _b."email" IS NULL)) AND (_a."name" OPERATOR(pg_catalog.=) _b."name" OR (_a."name" IS NULL AND _b."name" IS NULL)) AND (_a."status" OPERATOR(pg_catalog.=) _b."status" OR (_a."status" IS NULL AND _b."status" IS NULL)))) THEN 'differ' ELSE 'same' END;
@@ -245,7 +251,8 @@ SELECT CASE WHEN EXISTS (SELECT 1 FROM "users" AS _a WHERE NOT EXISTS (SELECT 1 
 === contract
 #0 ? verify the swap can carry everything users has  [widen_user_id]
 #1 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
-#2 ~ swap _ruin_copy_users in as users  [widen_user_id]
+#2 ? verify _ruin_copy_users has no triggers but ruin's  [widen_user_id]
+#3 ~ swap _ruin_copy_users in as users  [widen_user_id]
       users -> _ruin_old_users, _ruin_copy_users -> users
       re-point orders.orders_user_fk
       recreate view user_emails
@@ -257,14 +264,14 @@ SELECT CASE WHEN EXISTS (SELECT 1 FROM "users" AS _a WHERE NOT EXISTS (SELECT 1 
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
       lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
       lock: ACCESS EXCLUSIVE on _ruin_old_users: reads and writes wait, briefly; the key's triggers there go too
-#3 ~ validate orders.orders_user_fk  [widen_user_id]
+#4 ~ validate orders.orders_user_fk  [widen_user_id]
       lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
 
 Linked steps:
-  lifecycle widen_user_id: migrate -> contract (#0, #1, #2, #3)
+  lifecycle widen_user_id: migrate -> contract (#0, #1, #2, #3, #4)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
 
-Plan: 0 to add, 4 to change, 0 to destroy.
+Plan: 0 to add, 5 to change, 0 to destroy.
 
 -- #0
 -- (check: must return 0)
@@ -289,6 +296,11 @@ SELECT coalesce(string_agg(DISTINCT n, ', ' ORDER BY n), 'none') FROM (SELECT 'v
 SELECT CASE WHEN EXISTS (SELECT 1 FROM "users" AS _a WHERE NOT EXISTS (SELECT 1 FROM "_ruin_copy_users" AS _b WHERE _a."id" OPERATOR(pg_catalog.=) _b."id" AND (_a."id" OPERATOR(pg_catalog.=) _b."id" OR (_a."id" IS NULL AND _b."id" IS NULL)) AND (_a."email" OPERATOR(pg_catalog.=) _b."email" OR (_a."email" IS NULL AND _b."email" IS NULL)) AND (_a."name" OPERATOR(pg_catalog.=) _b."name" OR (_a."name" IS NULL AND _b."name" IS NULL)) AND (_a."status" OPERATOR(pg_catalog.=) _b."status" OR (_a."status" IS NULL AND _b."status" IS NULL)))) OR EXISTS (SELECT 1 FROM "_ruin_copy_users" AS _b WHERE NOT EXISTS (SELECT 1 FROM "users" AS _a WHERE _a."id" OPERATOR(pg_catalog.=) _b."id" AND (_a."id" OPERATOR(pg_catalog.=) _b."id" OR (_a."id" IS NULL AND _b."id" IS NULL)) AND (_a."email" OPERATOR(pg_catalog.=) _b."email" OR (_a."email" IS NULL AND _b."email" IS NULL)) AND (_a."name" OPERATOR(pg_catalog.=) _b."name" OR (_a."name" IS NULL AND _b."name" IS NULL)) AND (_a."status" OPERATOR(pg_catalog.=) _b."status" OR (_a."status" IS NULL AND _b."status" IS NULL)))) THEN 'differ' ELSE 'same' END;
 
 -- #2
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('"_ruin_copy_users"') AND NOT tgisinternal AND tgname NOT LIKE '\_ruin\_%') + (SELECT count(*) FROM pg_rewrite WHERE ev_class = to_regclass('"_ruin_copy_users"'));
+
+-- #3
 -- (runs outside transaction)
 ANALYZE "_ruin_copy_users";
 DO $ruin$ DECLARE r record; BEGIN LOCK TABLE "users" IN ACCESS EXCLUSIVE MODE; LOCK TABLE "_ruin_copy_users" IN ACCESS EXCLUSIVE MODE; LOCK TABLE "orders" IN ACCESS EXCLUSIVE MODE; SELECT oid, relowner INTO r FROM pg_class WHERE oid = to_regclass('"user_emails"'); IF r.oid IS NOT NULL THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', r.oid::regclass, pg_get_userbyid(r.relowner)); EXCEPTION WHEN insufficient_privilege OR raise_exception THEN NULL; END; END IF; END $ruin$;
@@ -331,15 +343,17 @@ END
 $ruin$$ruin1000$, '"__ruin_schema__"', pg_catalog.quote_ident(pg_catalog.current_schema())); END $ruin2000$;
 REVOKE ALL ON FUNCTION "_ruin_sync_users_back_2f3b30d7"() FROM PUBLIC;
 CREATE TRIGGER "_ruin_sync_users_back_2f3b30d7" AFTER INSERT OR UPDATE OR DELETE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_back_2f3b30d7"();
+INSERT INTO _ruin_meta (key, value) VALUES ('table_copy_feature:users', 'widen_user_id') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 
--- #3
+-- #4
 -- (runs outside transaction)
 ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_user_fk";
 
 === migrate
 #0 ? verify the swap can carry everything users has  [widen_user_id]
 #1 ? verify _ruin_old_users holds exactly the rows of users  [widen_user_id]
-#2 ~ swap _ruin_old_users back in as users  [widen_user_id]
+#2 ? verify _ruin_old_users has no triggers but ruin's  [widen_user_id]
+#3 ~ swap _ruin_old_users back in as users  [widen_user_id]
       users -> _ruin_copy_users, _ruin_old_users -> users
       re-point orders.orders_user_fk
       recreate view user_emails
@@ -350,14 +364,14 @@ ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_user_fk";
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
       lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
       lock: ACCESS EXCLUSIVE on _ruin_copy_users: reads and writes wait, briefly; the key's triggers there go too
-#3 ~ validate orders.orders_user_fk  [widen_user_id]
+#4 ~ validate orders.orders_user_fk  [widen_user_id]
       lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
 
 Linked steps:
-  lifecycle widen_user_id: contract -> migrate (#0, #1, #2, #3)
+  lifecycle widen_user_id: contract -> migrate (#0, #1, #2, #3, #4)
       rolls back to migrate: what contract added is undone, and what it relaxed or retired is restored
 
-Plan: 0 to add, 4 to change, 0 to destroy.
+Plan: 0 to add, 5 to change, 0 to destroy.
 
 -- #0
 -- (check: must return 0)
@@ -382,6 +396,11 @@ SELECT coalesce(string_agg(DISTINCT n, ', ' ORDER BY n), 'none') FROM (SELECT 'v
 SELECT CASE WHEN EXISTS (SELECT 1 FROM "users" AS _a WHERE NOT EXISTS (SELECT 1 FROM "_ruin_old_users" AS _b WHERE _a."id" OPERATOR(pg_catalog.=) _b."id" AND (_a."id" OPERATOR(pg_catalog.=) _b."id" OR (_a."id" IS NULL AND _b."id" IS NULL)) AND (_a."email" OPERATOR(pg_catalog.=) _b."email" OR (_a."email" IS NULL AND _b."email" IS NULL)) AND (_a."name" OPERATOR(pg_catalog.=) _b."name" OR (_a."name" IS NULL AND _b."name" IS NULL)) AND (_a."status" OPERATOR(pg_catalog.=) _b."status" OR (_a."status" IS NULL AND _b."status" IS NULL)))) OR EXISTS (SELECT 1 FROM "_ruin_old_users" AS _b WHERE NOT EXISTS (SELECT 1 FROM "users" AS _a WHERE _a."id" OPERATOR(pg_catalog.=) _b."id" AND (_a."id" OPERATOR(pg_catalog.=) _b."id" OR (_a."id" IS NULL AND _b."id" IS NULL)) AND (_a."email" OPERATOR(pg_catalog.=) _b."email" OR (_a."email" IS NULL AND _b."email" IS NULL)) AND (_a."name" OPERATOR(pg_catalog.=) _b."name" OR (_a."name" IS NULL AND _b."name" IS NULL)) AND (_a."status" OPERATOR(pg_catalog.=) _b."status" OR (_a."status" IS NULL AND _b."status" IS NULL)))) THEN 'differ' ELSE 'same' END;
 
 -- #2
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('"_ruin_old_users"') AND NOT tgisinternal AND tgname NOT LIKE '\_ruin\_%') + (SELECT count(*) FROM pg_rewrite WHERE ev_class = to_regclass('"_ruin_old_users"'));
+
+-- #3
 -- (runs outside transaction)
 ANALYZE "_ruin_old_users";
 DO $ruin$ DECLARE r record; BEGIN LOCK TABLE "users" IN ACCESS EXCLUSIVE MODE; LOCK TABLE "_ruin_old_users" IN ACCESS EXCLUSIVE MODE; LOCK TABLE "orders" IN ACCESS EXCLUSIVE MODE; SELECT oid, relowner INTO r FROM pg_class WHERE oid = to_regclass('"user_emails"'); IF r.oid IS NOT NULL THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', r.oid::regclass, pg_get_userbyid(r.relowner)); EXCEPTION WHEN insufficient_privilege OR raise_exception THEN NULL; END; END IF; END $ruin$;
@@ -413,14 +432,15 @@ $ruin$$ruin1000$, '"__ruin_schema__"', pg_catalog.quote_ident(pg_catalog.current
 REVOKE ALL ON FUNCTION "_ruin_sync_users_copy_0980335a"() FROM PUBLIC;
 CREATE TRIGGER "_ruin_sync_users_copy_0980335a" AFTER INSERT OR UPDATE OR DELETE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_copy_0980335a"();
 
--- #3
+-- #4
 -- (runs outside transaction)
 ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_user_fk";
 
 === contract
 #0 ? verify the swap can carry everything users has  [widen_user_id]
 #1 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
-#2 ~ swap _ruin_copy_users in as users  [widen_user_id]
+#2 ? verify _ruin_copy_users has no triggers but ruin's  [widen_user_id]
+#3 ~ swap _ruin_copy_users in as users  [widen_user_id]
       users -> _ruin_old_users, _ruin_copy_users -> users
       re-point orders.orders_user_fk
       recreate view user_emails
@@ -432,14 +452,14 @@ ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_user_fk";
       lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
       lock: ACCESS EXCLUSIVE on user_emails: reads and writes wait, briefly
       lock: ACCESS EXCLUSIVE on _ruin_old_users: reads and writes wait, briefly; the key's triggers there go too
-#3 ~ validate orders.orders_user_fk  [widen_user_id]
+#4 ~ validate orders.orders_user_fk  [widen_user_id]
       lock: SHARE UPDATE EXCLUSIVE on orders: reads and writes continue while it scans orders (time grows with the table)
 
 Linked steps:
-  lifecycle widen_user_id: migrate -> contract (#0, #1, #2, #3)
+  lifecycle widen_user_id: migrate -> contract (#0, #1, #2, #3, #4)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
 
-Plan: 0 to add, 4 to change, 0 to destroy.
+Plan: 0 to add, 5 to change, 0 to destroy.
 
 -- #0
 -- (check: must return 0)
@@ -464,6 +484,11 @@ SELECT coalesce(string_agg(DISTINCT n, ', ' ORDER BY n), 'none') FROM (SELECT 'v
 SELECT CASE WHEN EXISTS (SELECT 1 FROM "users" AS _a WHERE NOT EXISTS (SELECT 1 FROM "_ruin_copy_users" AS _b WHERE _a."id" OPERATOR(pg_catalog.=) _b."id" AND (_a."id" OPERATOR(pg_catalog.=) _b."id" OR (_a."id" IS NULL AND _b."id" IS NULL)) AND (_a."email" OPERATOR(pg_catalog.=) _b."email" OR (_a."email" IS NULL AND _b."email" IS NULL)) AND (_a."name" OPERATOR(pg_catalog.=) _b."name" OR (_a."name" IS NULL AND _b."name" IS NULL)) AND (_a."status" OPERATOR(pg_catalog.=) _b."status" OR (_a."status" IS NULL AND _b."status" IS NULL)))) OR EXISTS (SELECT 1 FROM "_ruin_copy_users" AS _b WHERE NOT EXISTS (SELECT 1 FROM "users" AS _a WHERE _a."id" OPERATOR(pg_catalog.=) _b."id" AND (_a."id" OPERATOR(pg_catalog.=) _b."id" OR (_a."id" IS NULL AND _b."id" IS NULL)) AND (_a."email" OPERATOR(pg_catalog.=) _b."email" OR (_a."email" IS NULL AND _b."email" IS NULL)) AND (_a."name" OPERATOR(pg_catalog.=) _b."name" OR (_a."name" IS NULL AND _b."name" IS NULL)) AND (_a."status" OPERATOR(pg_catalog.=) _b."status" OR (_a."status" IS NULL AND _b."status" IS NULL)))) THEN 'differ' ELSE 'same' END;
 
 -- #2
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('"_ruin_copy_users"') AND NOT tgisinternal AND tgname NOT LIKE '\_ruin\_%') + (SELECT count(*) FROM pg_rewrite WHERE ev_class = to_regclass('"_ruin_copy_users"'));
+
+-- #3
 -- (runs outside transaction)
 ANALYZE "_ruin_copy_users";
 DO $ruin$ DECLARE r record; BEGIN LOCK TABLE "users" IN ACCESS EXCLUSIVE MODE; LOCK TABLE "_ruin_copy_users" IN ACCESS EXCLUSIVE MODE; LOCK TABLE "orders" IN ACCESS EXCLUSIVE MODE; SELECT oid, relowner INTO r FROM pg_class WHERE oid = to_regclass('"user_emails"'); IF r.oid IS NOT NULL THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', r.oid::regclass, pg_get_userbyid(r.relowner)); EXCEPTION WHEN insufficient_privilege OR raise_exception THEN NULL; END; END IF; END $ruin$;
@@ -506,8 +531,9 @@ END
 $ruin$$ruin1000$, '"__ruin_schema__"', pg_catalog.quote_ident(pg_catalog.current_schema())); END $ruin2000$;
 REVOKE ALL ON FUNCTION "_ruin_sync_users_back_2f3b30d7"() FROM PUBLIC;
 CREATE TRIGGER "_ruin_sync_users_back_2f3b30d7" AFTER INSERT OR UPDATE OR DELETE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_back_2f3b30d7"();
+INSERT INTO _ruin_meta (key, value) VALUES ('table_copy_feature:users', 'widen_user_id') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 
--- #3
+-- #4
 -- (runs outside transaction)
 ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_user_fk";
 

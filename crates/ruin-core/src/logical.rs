@@ -1094,6 +1094,12 @@ impl LogicalOp {
                     format!("verify {table} has no duplicate ({}) for {name}", columns.join(", ")),
                     Vec::new(),
                 ),
+                crate::table_copy::RebuildCheck::OwnedByUs => {
+                    (format!("verify {table} belongs to ruin's role"), Vec::new())
+                }
+                crate::table_copy::RebuildCheck::OnlyOurTriggers => {
+                    (format!("verify {table} has no triggers but ruin's"), Vec::new())
+                }
                 crate::table_copy::RebuildCheck::Carried { .. } => {
                     (format!("verify the swap can carry everything {table} has"), Vec::new())
                 }

@@ -175,22 +175,28 @@ INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) SELECT _s.`id`,
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy:users', :cursor) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 
 === migrate
-#0 ~ copy rows of users missing from _ruin_copy_users  [widen_user_id]
-#1 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
+#0 ? verify _ruin_copy_users has no triggers but ruin's  [widen_user_id]
+#1 ~ copy rows of users missing from _ruin_copy_users  [widen_user_id]
+#2 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
 
 Linked steps:
-  lifecycle widen_user_id: expand -> migrate (#0, #1)
+  lifecycle widen_user_id: expand -> migrate (#0, #1, #2)
       existing rows are copied into the new structures, in batches; old and new stay in step
 
-Plan: 0 to add, 2 to change, 0 to destroy.
+Plan: 0 to add, 3 to change, 0 to destroy.
 
 -- #0
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+
+-- #1
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
 SELECT `id` FROM `users` WHERE `id` > :after ORDER BY `id` LIMIT 2;
 INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) SELECT _s.`id`, _s.`email`, _s.`name`, _s.`status` FROM `users` AS _s WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _c WHERE _c.`id` = _s.`id`) AND _s.`id` > :after AND _s.`id` <= :last FOR SHARE;
 
--- #1
+-- #2
 -- (check: must return same)
 -- (runs outside transaction)
 SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name` AND _a.`status` <=> _b.`status`)) OR EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE NOT EXISTS (SELECT 1 FROM `users` AS _a WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name` AND _a.`status` <=> _b.`status`)) THEN 'differ' ELSE 'same' END;
@@ -198,7 +204,8 @@ SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 
 === contract
 #0 ? verify the swap can carry everything users has  [widen_user_id]
 #1 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
-#2 ~ swap _ruin_copy_users in as users  [widen_user_id]
+#2 ? verify _ruin_copy_users has no triggers but ruin's  [widen_user_id]
+#3 ~ swap _ruin_copy_users in as users  [widen_user_id]
       users -> _ruin_old_users, _ruin_copy_users -> users
       re-point orders.orders_user_fk (orders.user_id int -> bigint)
       ! REWRITES TABLES: widens the type of orders.user_id (~ <size>) with the key it references (MySQL refuses a foreign key between differing types): MySQL copies each of those tables, blocking writes to it meanwhile, and its foreign key is unchecked until added back
@@ -209,10 +216,10 @@ SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 
       lock: metadata lock on users: reads and writes wait, briefly
 
 Linked steps:
-  lifecycle widen_user_id: migrate -> contract (#0, #1, #2)
+  lifecycle widen_user_id: migrate -> contract (#0, #1, #2, #3)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
 
-Plan: 0 to add, 3 to change, 0 to destroy.
+Plan: 0 to add, 4 to change, 0 to destroy.
 
 -- #0
 -- (check: must return 0)
@@ -226,6 +233,11 @@ SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('foreign key ', CONSTRAINT_NAME, ' 
 SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name` AND _a.`status` <=> _b.`status`)) OR EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE NOT EXISTS (SELECT 1 FROM `users` AS _a WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name` AND _a.`status` <=> _b.`status`)) THEN 'differ' ELSE 'same' END;
 
 -- #2
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+
+-- #3
 CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
@@ -246,13 +258,15 @@ DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_upd`;
 DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_del`;
 DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_ins`;
 SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_feature:users', 'widen_user_id') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
 
 === migrate
 #0 ? verify every orders.user_id fits int  [widen_user_id]
 #1 ? verify the swap can carry everything users has  [widen_user_id]
 #2 ? verify _ruin_old_users holds exactly the rows of users  [widen_user_id]
-#3 ~ swap _ruin_old_users back in as users  [widen_user_id]
+#3 ? verify _ruin_old_users has no triggers but ruin's  [widen_user_id]
+#4 ~ swap _ruin_old_users back in as users  [widen_user_id]
       users -> _ruin_copy_users, _ruin_old_users -> users
       re-point orders.orders_user_fk (orders.user_id bigint -> int)
       ! REWRITES TABLES: narrows the type of orders.user_id (~ <size>) with the key it references (MySQL refuses a foreign key between differing types): MySQL copies each of those tables, blocking writes to it meanwhile, and its foreign key is unchecked until added back
@@ -262,10 +276,10 @@ DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
       lock: metadata lock on users: reads and writes wait, briefly
 
 Linked steps:
-  lifecycle widen_user_id: contract -> migrate (#0, #1, #2, #3)
+  lifecycle widen_user_id: contract -> migrate (#0, #1, #2, #3, #4)
       rolls back to migrate: what contract added is undone, and what it relaxed or retired is restored
 
-Plan: 0 to add, 4 to change, 0 to destroy.
+Plan: 0 to add, 5 to change, 0 to destroy.
 
 -- #0
 -- (check: must return 0)
@@ -284,6 +298,11 @@ SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('foreign key ', CONSTRAINT_NAME, ' 
 SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 FROM `_ruin_old_users` AS _b WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name` AND _a.`status` <=> _b.`status`)) OR EXISTS (SELECT 1 FROM `_ruin_old_users` AS _b WHERE NOT EXISTS (SELECT 1 FROM `users` AS _a WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name` AND _a.`status` <=> _b.`status`)) THEN 'differ' ELSE 'same' END;
 
 -- #3
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_old_users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+
+-- #4
 CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id","back":true}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
@@ -309,7 +328,8 @@ DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
 === contract
 #0 ? verify the swap can carry everything users has  [widen_user_id]
 #1 ? verify _ruin_copy_users holds exactly the rows of users  [widen_user_id]
-#2 ~ swap _ruin_copy_users in as users  [widen_user_id]
+#2 ? verify _ruin_copy_users has no triggers but ruin's  [widen_user_id]
+#3 ~ swap _ruin_copy_users in as users  [widen_user_id]
       users -> _ruin_old_users, _ruin_copy_users -> users
       re-point orders.orders_user_fk (orders.user_id int -> bigint)
       ! REWRITES TABLES: widens the type of orders.user_id (~ <size>) with the key it references (MySQL refuses a foreign key between differing types): MySQL copies each of those tables, blocking writes to it meanwhile, and its foreign key is unchecked until added back
@@ -320,10 +340,10 @@ DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
       lock: metadata lock on users: reads and writes wait, briefly
 
 Linked steps:
-  lifecycle widen_user_id: migrate -> contract (#0, #1, #2)
+  lifecycle widen_user_id: migrate -> contract (#0, #1, #2, #3)
       the old structures go and the new ones are tightened, now that no app version uses the old ones
 
-Plan: 0 to add, 3 to change, 0 to destroy.
+Plan: 0 to add, 4 to change, 0 to destroy.
 
 -- #0
 -- (check: must return 0)
@@ -337,6 +357,11 @@ SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('foreign key ', CONSTRAINT_NAME, ' 
 SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name` AND _a.`status` <=> _b.`status`)) OR EXISTS (SELECT 1 FROM `_ruin_copy_users` AS _b WHERE NOT EXISTS (SELECT 1 FROM `users` AS _a WHERE _a.`id` = _b.`id` AND _a.`id` <=> _b.`id` AND _a.`email` <=> _b.`email` AND _a.`name` <=> _b.`name` AND _a.`status` <=> _b.`status`)) THEN 'differ' ELSE 'same' END;
 
 -- #2
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+
+-- #3
 CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
@@ -357,6 +382,7 @@ DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_upd`;
 DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_del`;
 DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_ins`;
 SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_feature:users', 'widen_user_id') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
 
 === finished

@@ -163,6 +163,13 @@ fn affinity(declared: &str) -> Affinity {
 }
 
 impl SqlWriter for SqliteDialect {
+    fn foreign_triggers(&self, table: &str) -> String {
+        format!(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = {} AND name NOT GLOB '_ruin_*'",
+            self.quote_literal(table)
+        )
+    }
+
     /// As the column would store and compare it. A numeric column's affinity turns text that is
     /// an integer (`'01'`, `' 1'`) into that integer and leaves everything else as it is (a table
     /// that isn't STRICT stores 1.5 and `'abc'` in an INTEGER column unchanged; 1.0 and 1 compare

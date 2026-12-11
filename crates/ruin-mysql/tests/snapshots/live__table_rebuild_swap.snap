@@ -3,7 +3,8 @@ source: crates/ruin-mysql/tests/live.rs
 expression: "$crate :: run_fixture(& mut * db, stringify! (table_rebuild_swap))"
 ---
 #0 ? verify the swap can carry everything users has  [widen_user_id]
-#1 ~ swap _ruin_copy_users in as users  [widen_user_id]
+#1 ? verify _ruin_copy_users has no triggers but ruin's  [widen_user_id]
+#2 ~ swap _ruin_copy_users in as users  [widen_user_id]
       users -> _ruin_old_users, _ruin_copy_users -> users
       re-point orders.orders_user_fk (orders.user_id int -> bigint)
       ! REWRITES TABLES: widens the type of orders.user_id (~ <size>) with the key it references (MySQL refuses a foreign key between differing types): MySQL copies each of those tables, blocking writes to it meanwhile, and its foreign key is unchecked until added back
@@ -14,10 +15,10 @@ expression: "$crate :: run_fixture(& mut * db, stringify! (table_rebuild_swap))"
       lock: metadata lock on users: reads and writes wait, briefly
 
 Linked steps:
-  lifecycle widen_user_id (#0, #1)
+  lifecycle widen_user_id (#0, #1, #2)
       the structures lifecycle features control, as their stages have them
 
-Plan: 0 to add, 2 to change, 0 to destroy.
+Plan: 0 to add, 3 to change, 0 to destroy.
 
 -- #0
 -- (check: must return 0)
@@ -26,6 +27,11 @@ SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE
 SELECT COALESCE(GROUP_CONCAT(DISTINCT CONCAT('foreign key ', CONSTRAINT_NAME, ' on ', TABLE_SCHEMA, '.', TABLE_NAME) ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME SEPARATOR ', '), 'none') FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME = 'users' AND NOT (TABLE_SCHEMA = DATABASE() AND (TABLE_NAME = 'users' OR CONCAT(TABLE_NAME, '.', CONSTRAINT_NAME) IN ('', 'orders.orders_user_fk')));
 
 -- #1
+-- (check: must return 0)
+-- (runs outside transaction)
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT LIKE '\_ruin\_%';
+
+-- #2
 CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
@@ -46,4 +52,5 @@ DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_427be4d0_upd`;
 DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_427be4d0_del`;
 DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_427be4d0_ins`;
 SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
+INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_feature:users', 'widen_user_id') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');

@@ -459,8 +459,10 @@ Built in #69. Where the build settles details this doc left open, or differs:
   never looked up in `pg_temp`), every relation is qualified with the schema (substituted when
   the function is created, from `current_schema()`), every comparison is
   `OPERATOR(pg_catalog.=)`, and there are no other function calls or casts but
-  `pg_catalog.text`'s. A key of a type `pg_catalog` has no equality for (an extension's) isn't
-  supported by the triggers. The rebuild's own statements (the copy's key ranges and matches,
+  `pg_catalog.text`'s. A key (old or new) of a type `pg_catalog` has no btree ordering for
+  (`json`, `xml`, an extension's like `ltree`, or `citext`, which would compare as text and miss
+  its index) is refused when planning, naming the column. Other columns of such types are
+  compared as text by the verify. The rebuild's own statements (the copy's key ranges and matches,
   the verify) take `pg_catalog`'s operators too; ruin's other statements, run as a privileged
   role, don't, so a schema an untrusted role can create in (`public` before Postgres 15) exposes
   them however rebuilds are written. Covered by a test planting such an operator as the app's
@@ -518,6 +520,12 @@ Built in #69. Where the build settles details this doc left open, or differs:
   caught); on MySQL, foreign keys (its views name tables by name). Views the same plan drops
   don't count. Before a swap back, the old table is also compared with the new one
   (`VerifyCopied`), a backstop for a missed write whose divergence record failed too.
+- **Names ruin reserves.** A `_ruin_old_<table>` that none of the rebuild's triggers or
+  `_ruin_meta` records account for is refused, not swapped in. A shadow alone may be one an apply
+  stopped right after creating (before its triggers, on any engine): on Postgres it must belong to
+  ruin's role (one another role made could carry anything the copy, run as ruin's role, would
+  run; MySQL triggers run as their definer, SQLite has no roles). Wherever the plan copies into or
+  swaps them, a check refuses triggers (and Postgres rules) on them that ruin didn't make.
 - **Tables referencing each other** can't be rebuilt at once (in one feature or two): each swap
   moves the keys of the tables it knows to the table moving in, not those of the other's shadow.
   Refused at load; rebuild one, finish it, then the other.
@@ -540,8 +548,8 @@ Built in #69. Where the build settles details this doc left open, or differs:
   fingerprint). `ruin features` doesn't show the old table's size yet.
 - **`--apply-non-destructive`** holds back a MySQL swap that rewrites child tables (the feature
   stays at migrate, the shadow in step); every other swap is not destructive.
-- **`feature finish`** drops `_ruin_old_<table>` labelled with the feature (from the copy
-  triggers, or on SQLite a `table_copy_feature:<table>` record the swap writes), so
+- **`feature finish`** drops `_ruin_old_<table>` labelled with the feature (from a
+  `table_copy_feature:<table>` record the swap writes, or the copy triggers), so
   `--allow-destructive=<feature>` covers it, for a feature the plan finishes too.
 - **MySQL self-references.** A foreign key from the table to its own widened key column must widen
   with it (MySQL refuses a key between differing types): refused when planning, naming the column.
