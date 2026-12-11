@@ -471,10 +471,16 @@ Built in #69. Where the build settles details this doc left open, or differs:
   role made their owner, when the triggers writing them are created (at expand, at the swap, at a
   swap back). A role that could put a trigger on one (TRIGGER, which `GRANT ALL` includes, or
   ownership) would otherwise have it run as ruin's role on its next write. Where ruin's role
-  can't take a table over, the plan fails. The swap copies the table's privileges and owner onto
+  can't take a table over, the plan fails. Any trigger or rule on such a table refuses it too,
+  checked in the swap's own transaction (a trigger the app's role puts on its own table, under
+  any name, moves with the table at the rename); the gate refuses triggers on the live table
+  other than ruin's own, by exact name, earlier and naming them. A table with triggers of its
+  own can't be rebuilt with them: drop them for the rebuild and set them up again after
+  `feature finish`. The swap copies the table's privileges and owner onto
   the table moving in, either way, so the live table keeps them. `_ruin_meta`, which the reverse
   trigger writes, must have no triggers, no role but its owner holding TRIGGER, and belong to
-  ruin's role (checked by the gate). The ownership check on a leftover shadow proves nothing
+  ruin's role (checked by the gate; where the role ruin runs as changed since it made the
+  table, `ALTER TABLE _ruin_meta OWNER TO <ruin's role>`). The ownership check on a leftover shadow proves nothing
   where the app's role can `SET ROLE` to ruin's: it has ruin's privileges then anyway. The rebuild's own statements (the copy's key ranges and matches,
   the verify) take `pg_catalog`'s operators too; ruin's other statements, run as a privileged
   role, don't, so a schema an untrusted role can create in (`public` before Postgres 15) exposes

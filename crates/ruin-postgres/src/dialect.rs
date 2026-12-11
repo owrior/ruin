@@ -737,7 +737,9 @@ impl PostgresDialect {
     /// revoked first), its owner, comments on it and its columns, storage options, replica
     /// identity and per-column statistics targets.
     /// The table a copy trigger writes (the shadow, or after the swap the old table) left to
-    /// ruin's role alone: every other role's privileges revoked (column ones with them), and
+    /// ruin's role alone: refused (raising, so the swap's transaction rolls back) if it has any
+    /// trigger or rule (ruin's own were dropped before; one carried over by the rename would run
+    /// as ruin's role), then every other role's privileges revoked (column ones with them), and
     /// owned by ruin's role. The trigger runs as ruin's role, so a trigger another role could
     /// put on that table (with the TRIGGER privilege, or as its owner) would run as ruin's role
     /// too. Where ruin's role can't take it over, this fails (and the plan with it).
@@ -746,6 +748,11 @@ impl PostgresDialect {
         let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
         let body = format!(
             "DECLARE r record; BEGIN \
+             SELECT string_agg(n, ', ') AS n INTO r FROM (SELECT 'trigger ' || tgname AS n FROM pg_trigger WHERE \
+             tgrelid = {reg} AND NOT tgisinternal UNION ALL SELECT 'rule ' || rulename FROM pg_rewrite WHERE ev_class \
+             = {reg}) x; IF r.n IS NOT NULL THEN RAISE EXCEPTION 'ruin: % has % ruin didn''t make: the copy trigger \
+             writing it runs as ruin''s role, so it would run them as ruin''s role. Nothing was changed; drop them \
+             (on the table, before it moves there) and set them up again after `feature finish`', {reg}, r.n; END IF; \
              FOR r IN SELECT DISTINCT {who} AS who FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {reg} AND \
              a.grantee <> c.relowner UNION SELECT DISTINCT {who} FROM pg_attribute t, aclexplode(t.attacl) a WHERE \
              t.attrelid = {reg} AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {reg}, r.who); \
@@ -816,6 +823,7 @@ impl PostgresDialect {
         feature: &str,
         views: &[String],
         children: &[(String, String)],
+        triggers: &[String],
     ) -> Vec<Statement> {
         let reg = format!("to_regclass({})", self.quote_literal(&self.quote_ident(table)));
         let check = |sql: String, what: &str| Statement {
@@ -838,13 +846,25 @@ impl PostgresDialect {
                 ),
                 "row-level security or policies",
             ),
-            check(
-                format!(
-                    "SELECT count(*) FROM pg_trigger WHERE tgrelid = {reg} AND NOT tgisinternal AND tgname NOT LIKE \
-                     '\\_ruin\\_%'"
+            // Any trigger but ruin's own (by exact name): the swap would carry it to a table the
+            // copy triggers write as ruin's role.
+            Statement {
+                sql: format!(
+                    "SELECT coalesce(string_agg(tgname::text, ', ' ORDER BY tgname), 'none') FROM pg_trigger WHERE \
+                     tgrelid = {reg} AND NOT tgisinternal AND tgname::text NOT IN ({})",
+                    self.name_list(triggers)
                 ),
-                "triggers ruin doesn't manage",
-            ),
+                transactional: false,
+                kind: StepKind::Check {
+                    expect: "none".into(),
+                    message: format!(
+                        "table {table} has triggers ruin doesn't manage: the rebuild's swap (feature {feature}) would \
+                         carry them to a table its copy triggers write as ruin's role, which would run them as \
+                         ruin's role. Drop them first, and set them up again after `feature finish`"
+                    ),
+                },
+                locks: Vec::new(),
+            },
             check(
                 format!("SELECT count(*) FROM pg_publication_rel WHERE prrelid = {reg}"),
                 "publication membership",
@@ -864,7 +884,9 @@ impl PostgresDialect {
                     message: format!(
                         "_ruin_meta has triggers, belongs to another role, or another role may create triggers on it \
                          (TRIGGER): the rebuild's copy triggers (feature {feature}) write it as ruin's role, so such \
-                         a trigger would run as ruin's role. Revoke TRIGGER on it and drop its triggers first"
+                         a trigger would run as ruin's role. Drop its triggers, revoke TRIGGER on it, and if ruin \
+                         now runs as another role than the one that made it, `ALTER TABLE _ruin_meta OWNER TO \
+                         <ruin's role>`"
                     ),
                 },
                 locks: Vec::new(),
@@ -1524,8 +1546,8 @@ impl Dialect for PostgresDialect {
             LogicalOp::CheckRebuild {
                 table,
                 feature,
-                check: ruin_core::table_copy::RebuildCheck::Carried { views, children },
-            } => Ok(self.rebuild_checks(table, feature, views, children)),
+                check: ruin_core::table_copy::RebuildCheck::Carried { views, children, triggers },
+            } => Ok(self.rebuild_checks(table, feature, views, children, triggers)),
             // After the swap commits: each key re-pointed `NOT VALID` checked, letting writes
             // through. Every row of the new table was a row of the old one, so it holds; should it
             // not, the key stays `NOT VALID` (still checking new writes) and the apply fails.

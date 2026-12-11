@@ -436,6 +436,9 @@ pub enum RebuildCheck {
         views: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         children: Vec<(String, String)>,
+        /// The sync triggers ruin manages on the table, by exact name: any other is refused.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        triggers: Vec<String>,
     },
     /// `table` (a shadow no triggers or records account for) belongs to the role ruin runs as
     /// (Postgres): one another role made could carry anything the copy, run as ruin's role, would
@@ -820,7 +823,9 @@ fn carried(current: &Schema, desired: &Schema, table: &str) -> RebuildCheck {
                 .collect::<Vec<_>>()
         })
         .collect();
-    RebuildCheck::Carried { views, children }
+    let triggers: Vec<String> =
+        current.syncs.values().filter(|sy| sy.table == table).map(|sy| sy.name.clone()).collect();
+    RebuildCheck::Carried { views, children, triggers }
 }
 
 /// Whether `table` has a primary key, unique constraint or plain unique index on exactly

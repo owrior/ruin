@@ -1586,6 +1586,41 @@ pub fn table_rebuild_leaves_its_tables_to_ruin(db: &mut dyn Database) {
     apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Expand).unwrap();
     attack(db, "_ruin_copy_users", 1, "expand");
     apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate).unwrap();
+    // A trigger the app puts on its own table, named like ruin's, would move with the table to
+    // where the copy triggers write as ruin's role: the swap is refused, early (the gate) and
+    // in its own transaction (should it be added after the gate ran).
+    let evil = "CREATE TRIGGER _ruin_evil BEFORE INSERT OR UPDATE OR DELETE ON users FOR EACH ROW EXECUTE FUNCTION \
+                public.escalate()";
+    let planted = |db: &mut dyn Database, when: &str| {
+        as_app(db, evil).unwrap();
+        let err = apply_stage_forced(
+            db,
+            TABLE_REBUILD,
+            REBUILD_FEATURE,
+            if when == "contract" { Stage::Contract } else { Stage::Migrate },
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("_ruin_evil"), "{when}: {err}");
+        as_app(db, "DROP TRIGGER _ruin_evil ON users").unwrap();
+        as_app(db, "INSERT INTO users (id, email) VALUES (900, 'x'); DELETE FROM users WHERE id = 900")
+            .unwrap();
+        assert!(!superuser(db), "{when}: the app's role became superuser");
+    };
+    planted(db, "contract");
+    assert!(!db.has_table("_ruin_old_users").unwrap(), "not swapped");
+    // The gate passed, the trigger added just before the swap: refused in the swap's transaction.
+    {
+        let (plan, _) =
+            crate::plan_stage_forced(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Contract, false, true)
+                .unwrap();
+        as_app(db, evil).unwrap();
+        let err = ruin_core::state::apply(db, &plan).unwrap_err().to_string();
+        assert!(err.contains("_ruin_evil"), "{err}");
+        assert!(!db.has_table("_ruin_old_users").unwrap(), "rolled back");
+        as_app(db, "DROP TRIGGER _ruin_evil ON users").unwrap();
+    }
     apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Contract).unwrap();
     attack(db, "_ruin_old_users", 2, "contract");
     let me = value(db, "SELECT current_user::text");
@@ -1600,6 +1635,19 @@ pub fn table_rebuild_leaves_its_tables_to_ruin(db: &mut dyn Database) {
         0,
         "the old table has no grants"
     );
+    // And before a swap back.
+    planted(db, "swap back");
+    assert!(db.has_table("_ruin_old_users").unwrap(), "not swapped back");
+    {
+        let (plan, _) =
+            crate::plan_stage_forced(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate, false, true)
+                .unwrap();
+        as_app(db, evil).unwrap();
+        let err = ruin_core::state::apply(db, &plan).unwrap_err().to_string();
+        assert!(err.contains("_ruin_evil"), "{err}");
+        assert!(db.has_table("_ruin_old_users").unwrap(), "rolled back");
+        as_app(db, "DROP TRIGGER _ruin_evil ON users").unwrap();
+    }
     // Back: the table the app writes is its own again, with its privileges; the shadow is ruin's.
     apply_stage_forced(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Migrate, true).unwrap();
     assert_eq!(owner(db, "users").as_deref(), Some(app.as_str()));
