@@ -326,9 +326,7 @@ Unqualified statements the review listed (introspection's `LIKE`/`!~` on `name`,
 carry-over, `only_ruin`, `carry_over`, `rebuild_checks`, the same-table syncs' `IS DISTINCT
 FROM`): all rewritten as above, and covered by the trap test. Smaller items: `NOT VALID` checks in
 dumps (decision 5), a step's `SET search_path` (re-pinned), link-default path (all configured
-schemas). The reported "dependency cycle" for a moved column with a default the old column lacks
-did not reproduce on `main` (PG 17, SQLite) with a split of one or two moved columns; it needs a
-repro before it is filed.
+schemas).
 
 ## Left open
 
