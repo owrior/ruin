@@ -196,6 +196,71 @@ impl LockTimeout {
     }
 }
 
+/// A failure an apply tries again: whatever the statement (or its transaction) did is rolled back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transient {
+    /// Waited longer than the lock timeout for a lock (Postgres `55P03 lock_not_available`).
+    LockTimeout,
+    /// Chosen as the victim of a deadlock with another transaction (Postgres `40P01
+    /// deadlock_detected`, MySQL `1213 ER_LOCK_DEADLOCK`), typically an application transaction
+    /// taking the same tables' locks in another order.
+    Deadlock,
+}
+
+/// The retries of one commit unit (a transaction, one statement outside one, or a statement of a
+/// batched step): lock timeouts and deadlocks share the policy's budget (`--lock-retries`) and
+/// its backoff. Which failures are safe to retry, and from where, is the driver's to say.
+#[derive(Debug, Clone)]
+pub struct Retries {
+    pub policy: LockTimeout,
+    /// Retries so far of the unit being run.
+    pub attempt: u32,
+    /// Retries in the whole run, by cause (for `ExecReport`).
+    pub lock_timeouts: u64,
+    pub deadlocks: u64,
+}
+
+impl Retries {
+    pub fn new(policy: LockTimeout) -> Self {
+        Retries { policy, attempt: 0, lock_timeouts: 0, deadlocks: 0 }
+    }
+
+    /// After `cause` stopped `what` (`step #3`), which was rolled back: whether to try again. If
+    /// so, says so on stderr and pauses first ([`LockTimeout::backoff`]), letting the transaction
+    /// in the way finish; once the budget is spent, nothing happens and the caller gives up.
+    pub fn again(&mut self, cause: Transient, what: &dyn fmt::Display) -> bool {
+        if self.attempt >= self.policy.retries {
+            return false;
+        }
+        self.attempt += 1;
+        let pause = self.policy.backoff(self.attempt);
+        let why = match cause {
+            Transient::LockTimeout => {
+                self.lock_timeouts += 1;
+                format!("waited longer than lock_timeout ({}ms) for a lock", self.policy.timeout.as_millis())
+            }
+            Transient::Deadlock => {
+                self.deadlocks += 1;
+                "deadlocked with another transaction and was rolled back".to_string()
+            }
+        };
+        eprintln!(
+            "ruin: {what} {why}; trying again in {}s (retry {} of {})",
+            pause.as_secs(),
+            self.attempt,
+            self.policy.retries
+        );
+        std::thread::sleep(pause);
+        true
+    }
+
+    /// Adds the run's retries to `report`.
+    pub fn report(&self, report: &mut crate::physical::ExecReport) {
+        report.lock_retries += self.lock_timeouts;
+        report.deadlock_retries += self.deadlocks;
+    }
+}
+
 /// The locks of one operation's statements, for a one-line-per-lock summary: one per lock mode
 /// and target, with the longest duration any of the statements holds it for, leaving out what
 /// another of them already says (a lock on the same target that lets no more through and is held

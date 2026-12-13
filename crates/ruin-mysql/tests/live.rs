@@ -139,6 +139,94 @@ fn table_rebuild_concurrent_writers() {
     ruin_testkit::table_rebuild_concurrent_writers(&mut *db, &connect);
 }
 
+/// Issue #87: outside a transaction, a backfill's batch chosen as a deadlock's victim (by an
+/// application transaction locking the same rows in another order) is rolled back alone and run
+/// again in place, after a pause: the batches before it stay committed, nothing runs twice, and
+/// the application's transaction goes through.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn batched_step_deadlock_is_retried_in_place() {
+    use ruin_core::physical::{Step, StepKind};
+    use std::time::Duration;
+    let (mut db, url) = fresh_db_and_url();
+    let values: Vec<String> = (1..=50).map(|i| format!("({i}, NULL, 0)")).collect();
+    db.execute_script(&format!(
+        "CREATE TABLE dl (id int PRIMARY KEY, n int, m int); INSERT INTO dl VALUES {}",
+        values.join(", ")
+    ))
+    .unwrap();
+    // The application locks rows 3.. first, then row 1, which the batch (locking in key order,
+    // and waiting for row 3) holds.
+    let (started, ready) = std::sync::mpsc::channel();
+    let app = std::thread::spawn(move || {
+        let mut app = MysqlDatabase::connect(&url).unwrap();
+        app.execute_script("BEGIN; UPDATE dl SET m = 1 WHERE id >= 3").unwrap();
+        started.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        app.execute_script("UPDATE dl SET m = 2 WHERE id = 1; COMMIT")
+    });
+    ready.recv().unwrap();
+    let plan = PhysicalPlan {
+        dialect: db.dialect().name().into(),
+        steps: vec![Step {
+            node: 0,
+            sql: "UPDATE dl SET n = id WHERE n IS NULL ORDER BY id LIMIT 100".into(),
+            transactional: false,
+            kind: StepKind::Batched { label: "backfill dl.n".into(), pending: None },
+            locks: Vec::new(),
+        }],
+    };
+    let report = db.execute(&plan).unwrap();
+    app.join().unwrap().unwrap();
+    assert!(report.deadlock_retries >= 1, "{report:?}");
+    assert_eq!(report.rows, 50, "{report:?}");
+    let q = |db: &mut Box<dyn Database>, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    assert_eq!(q(&mut db, "SELECT count(*) FROM dl WHERE n = id"), "50");
+    assert_eq!(q(&mut db, "SELECT m FROM dl WHERE id = 1"), "2");
+    assert_eq!(q(&mut db, "SELECT count(*) FROM dl WHERE m = 1"), "48");
+}
+
+/// Issue #87: a data step's unit (its SQL and its `_ruin_meta` record, one transaction) chosen
+/// as a deadlock's victim is rolled back whole and run again: the rows change once and the record
+/// is written once, with the second attempt's count.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn data_step_unit_deadlock_is_retried() {
+    use std::time::Duration;
+    let (mut db, url) = fresh_db_and_url();
+    let values: Vec<String> = (1..=50).map(|i| format!("({i}, 0)")).collect();
+    db.execute_script(&format!(
+        "CREATE TABLE dl (id int PRIMARY KEY, n int); INSERT INTO dl VALUES {}",
+        values.join(", ")
+    ))
+    .unwrap();
+    let (started, ready) = std::sync::mpsc::channel();
+    let app = std::thread::spawn(move || {
+        let mut app = MysqlDatabase::connect(&url).unwrap();
+        app.execute_script("BEGIN; UPDATE dl SET n = n + 100 WHERE id >= 3").unwrap();
+        started.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        app.execute_script("UPDATE dl SET n = n + 100 WHERE id = 1; COMMIT")
+    });
+    ready.recv().unwrap();
+    let record = |rows: u64| format!("done {rows}");
+    let unit = ruin_core::steps::StepUnit {
+        sql: Some("UPDATE dl SET n = n + 1 ORDER BY id"),
+        single: true,
+        check: None,
+        key: "step:dl",
+        record: &record,
+    };
+    let rows = db.run_step_unit(&unit).unwrap();
+    app.join().unwrap().unwrap();
+    assert_eq!(rows, 50);
+    assert_eq!(db.read_meta("step:dl").unwrap().as_deref(), Some("done 50"));
+    // Every row got the step's +1 once, and the application's +100.
+    let q = |db: &mut Box<dyn Database>, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
+    assert_eq!(q(&mut db, "SELECT count(*) FROM dl WHERE n = 101"), "49");
+    assert_eq!(q(&mut db, "SELECT n FROM dl WHERE id = 2"), "1");
+}
+
 #[test]
 #[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
 fn table_rename_progress_record_is_checked() {

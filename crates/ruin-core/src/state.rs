@@ -528,6 +528,7 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan, whole: bool) -> Result<ExecR
                 report.rows += done.rows;
                 report.batches += done.batches;
                 report.lock_retries += done.lock_retries;
+                report.deadlock_retries += done.deadlock_retries;
                 report.steps.extend(done.steps);
             }
             if let Some(LogicalOp::RunStep { step, key, batch_size, .. }) = then {

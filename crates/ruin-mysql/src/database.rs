@@ -1,5 +1,6 @@
 use mysql::prelude::Queryable;
 use mysql::{Conn, Opts, Row, TxOpts, Value};
+use ruin_core::locks::{LockTimeout, Retries, Transient};
 use ruin_core::steps::StepUnit;
 use ruin_core::{Database, Dialect, Error, ExecReport, PhysicalPlan, Result, Schema, StepKind, Version};
 
@@ -8,19 +9,53 @@ use crate::dialect::MysqlDialect;
 /// Runs every statement of `sql`, failing on the first error. (`query_drop` reports only the
 /// first statement's: dropping its result discards the errors of the rest.)
 fn run_all(conn: &mut impl Queryable, sql: &str) -> std::result::Result<(), mysql::Error> {
-    let mut result = conn.query_iter(sql)?;
+    run_counted(conn, sql).map(|_| ()).map_err(|(_, e)| e)
+}
+
+/// [`run_all`], with the rows the statements changed, or how many statements had finished (each
+/// committed, where DDL commits on its own) before the one that failed.
+fn run_counted(conn: &mut impl Queryable, sql: &str) -> std::result::Result<u64, (usize, mysql::Error)> {
+    let mut result = conn.query_iter(sql).map_err(|e| (0, e))?;
+    let (mut done, mut rows) = (0, 0);
     while let Some(set) = result.iter() {
+        rows += set.affected_rows();
         for row in set {
-            row?;
+            row.map_err(|e| (done, e))?;
         }
+        done += 1;
     }
-    Ok(())
+    Ok(rows)
+}
+
+/// `1213 ER_LOCK_DEADLOCK`: InnoDB (or the metadata lock manager) chose this statement's
+/// transaction as a deadlock's victim and rolled it back whole, or, in autocommit, the statement.
+const ER_LOCK_DEADLOCK: u16 = 1213;
+
+fn transient(e: &mysql::Error) -> Option<Transient> {
+    match e {
+        mysql::Error::MySqlError(e) if e.code == ER_LOCK_DEADLOCK => Some(Transient::Deadlock),
+        _ => None,
+    }
+}
+
+/// The error once the retry budget is spent.
+fn give_up(retries: &Retries, e: Error) -> Error {
+    let Error::Database(msg) = e else { return e };
+    Error::Database(format!(
+        "{msg}\n  gave up after {} attempt(s), the last one deadlocked with another transaction (SHOW ENGINE \
+         INNODB STATUS names it): something takes these rows' or tables' locks in another order. Apply again, \
+         or raise --lock-retries",
+        retries.attempt + 1
+    ))
 }
 use crate::introspect::introspect;
 
 pub struct MysqlDatabase {
     conn: Conn,
     dialect: MysqlDialect,
+    /// Its retries (and backoff) bound deadlock retries; its timeout isn't used (MySQL's
+    /// `lock_wait_timeout` is left as the server has it).
+    lock_timeout: LockTimeout,
 }
 
 pub(crate) fn my_err(e: mysql::Error) -> Error {
@@ -61,7 +96,7 @@ impl MysqlDatabase {
         }
         let version = Version::parse(&reported)
             .ok_or_else(|| Error::Database(format!("unrecognised mysql version `{reported}`")))?;
-        Ok(MysqlDatabase { conn, dialect: MysqlDialect::new(version)? })
+        Ok(MysqlDatabase { conn, dialect: MysqlDialect::new(version)?, lock_timeout: LockTimeout::default() })
     }
 
     fn meta_exists(&mut self) -> Result<bool> {
@@ -76,10 +111,13 @@ impl MysqlDatabase {
     }
 }
 
-/// A batched step's connection (autocommit: each batch commits on its own).
+/// A batched step's connection (autocommit: each batch commits on its own). A statement that
+/// deadlocks is rolled back alone (the batches before it stay committed), so it runs again in
+/// place, within the step's retries.
 struct Batches<'a> {
     conn: &'a mut Conn,
     node: ruin_core::NodeId,
+    retries: &'a mut Retries,
 }
 
 impl Batches<'_> {
@@ -87,17 +125,40 @@ impl Batches<'_> {
         let (node, sql) = (self.node, sql.to_string());
         move |e| Error::Database(format!("{}\n  while running step #{node}: {sql}", error_text(&e)))
     }
+
+    fn statement<T>(
+        &mut self,
+        sql: &str,
+        mut run: impl FnMut(&mut Conn) -> std::result::Result<T, mysql::Error>,
+    ) -> Result<T> {
+        loop {
+            match run(self.conn) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    if let Some(cause) = transient(&e) {
+                        if self.retries.again(cause, &format_args!("step #{}", self.node)) {
+                            continue;
+                        }
+                        return Err(give_up(self.retries, self.fail(sql)(e)));
+                    }
+                    return Err(self.fail(sql)(e));
+                }
+            }
+        }
+    }
 }
 
 impl ruin_core::batching::BatchConn for Batches<'_> {
     fn rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        let rows: Vec<Row> = self.conn.query(sql).map_err(self.fail(sql))?;
+        let rows: Vec<Row> = self.statement(sql, |c| c.query(sql))?;
         Ok(rows.iter().map(|r| (0..r.len()).map(|i| r.as_ref(i).and_then(value_text)).collect()).collect())
     }
 
     fn exec(&mut self, sql: &str) -> Result<u64> {
-        self.conn.query_drop(sql).map_err(self.fail(sql))?;
-        Ok(self.conn.affected_rows())
+        self.statement(sql, |c| {
+            c.query_drop(sql)?;
+            Ok(c.affected_rows())
+        })
     }
 }
 
@@ -149,28 +210,58 @@ impl Database for MysqlDatabase {
     }
 
     /// Steps run one by one: MySQL commits each DDL statement on its own.
+    ///
+    /// A statement chosen as a deadlock's victim (`1213`) is rolled back (DDL is atomic from
+    /// 8.0), and runs again after a pause, within the lock retries (`--lock-retries`), only where
+    /// nothing before it has committed that running again would repeat: a step's first statement
+    /// (a step of several statements that fails in a later one fails the apply, as before; the
+    /// next plan picks up from what committed), each statement of a batched step in place, and
+    /// checks, which only read.
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport> {
         let mut report = ExecReport::default();
+        let mut retries = Retries::new(self.lock_timeout);
         for step in &plan.steps {
-            let fail = |e: mysql::Error| {
+            retries.attempt = 0;
+            let fail = |e: &mysql::Error| {
                 Error::Database(format!(
                     "{}\n  while running step #{}: {}",
-                    error_text(&e),
+                    error_text(e),
                     step.node,
                     step.sql
                 ))
             };
+            let what = format_args!("step #{}", step.node);
             match &step.kind {
-                StepKind::Exec => run_all(&mut self.conn, &step.sql).map_err(fail)?,
+                StepKind::Exec => loop {
+                    match run_counted(&mut self.conn, &step.sql) {
+                        Ok(_) => break,
+                        Err((0, e)) if transient(&e).is_some() => {
+                            if !retries.again(Transient::Deadlock, &what) {
+                                return Err(give_up(&retries, fail(&e)));
+                            }
+                        }
+                        Err((_, e)) => return Err(fail(&e)),
+                    }
+                },
                 StepKind::Batched { .. } | StepKind::Keyset { .. } => ruin_core::batching::run(
                     &self.dialect,
-                    &mut Batches { conn: &mut self.conn, node: step.node },
+                    &mut Batches { conn: &mut self.conn, node: step.node, retries: &mut retries },
                     step,
                     &mut report,
                     true,
                 )?,
                 StepKind::Check { expect, message } => {
-                    let row: Option<Row> = self.conn.query_first(&step.sql).map_err(fail)?;
+                    let row: Option<Row> = loop {
+                        match self.conn.query_first(&step.sql) {
+                            Ok(row) => break row,
+                            Err(e) if transient(&e).is_some() => {
+                                if !retries.again(Transient::Deadlock, &what) {
+                                    return Err(give_up(&retries, fail(&e)));
+                                }
+                            }
+                            Err(e) => return Err(fail(&e)),
+                        }
+                    };
                     let got = row.and_then(|r| r.as_ref(0).and_then(value_text)).unwrap_or_default();
                     if got != *expect {
                         return Err(Error::Database(format!("{message} (check returned {got})")));
@@ -179,7 +270,12 @@ impl Database for MysqlDatabase {
                 StepKind::Data { .. } => return Err(ruin_core::steps::data_step_error(step.node)),
             }
         }
+        retries.report(&mut report);
         Ok(report)
+    }
+
+    fn set_lock_timeout(&mut self, policy: LockTimeout) {
+        self.lock_timeout = policy;
     }
 
     fn execute_script(&mut self, sql: &str) -> Result<()> {
@@ -256,32 +352,50 @@ impl Database for MysqlDatabase {
     }
 
     /// DML in the unit is transactional (InnoDB); DDL in a step's SQL commits on its own.
+    ///
+    /// A deadlock rolls the transaction back; it runs again (within the lock retries) when it
+    /// struck the SQL's first statement, before anything could have committed. Later on, DDL in
+    /// the SQL may have committed part of it, so it fails as before.
     fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64> {
         self.conn.query_drop(META_DDL).map_err(my_err)?;
-        let mut tx = self.conn.start_transaction(TxOpts::default()).map_err(my_err)?;
-        let fail = |sql: &str| {
-            let sql = sql.to_string();
-            move |e: mysql::Error| Error::Database(format!("{}\n  while running: {sql}", error_text(&e)))
+        let mut retries = Retries::new(self.lock_timeout);
+        let what = format_args!("data step unit ({})", unit.key);
+        loop {
+            match self.try_step_unit(unit) {
+                Ok(rows) => return Ok(rows),
+                Err((true, e)) => {
+                    if !retries.again(Transient::Deadlock, &what) {
+                        return Err(give_up(&retries, e));
+                    }
+                }
+                Err((false, e)) => return Err(e),
+            }
+        }
+    }
+}
+
+impl MysqlDatabase {
+    /// One attempt at [`Database::run_step_unit`]; on failure, whether it may run again (a
+    /// deadlock in the SQL's first statement).
+    fn try_step_unit(&mut self, unit: &StepUnit<'_>) -> std::result::Result<u64, (bool, Error)> {
+        let mut tx = self.conn.start_transaction(TxOpts::default()).map_err(|e| (false, my_err(e)))?;
+        let fail = |sql: &str, e: &mysql::Error| {
+            Error::Database(format!("{}\n  while running: {sql}", error_text(e)))
         };
         let mut rows = 0;
         if let Some(sql) = unit.sql {
-            let mut result = tx.query_iter(sql).map_err(fail(sql))?;
-            while let Some(set) = result.iter() {
-                rows += set.affected_rows();
-                for row in set {
-                    row.map_err(fail(sql))?;
-                }
-            }
+            rows = run_counted(&mut tx, sql)
+                .map_err(|(done, e)| (done == 0 && transient(&e).is_some(), fail(sql, &e)))?;
         }
         if let Some((query, message)) = unit.check {
-            let row: Option<Row> = tx.query_first(query).map_err(fail(query))?;
+            let row: Option<Row> = tx.query_first(query).map_err(|e| (false, fail(query, &e)))?;
             let got = row.and_then(|r| r.as_ref(0).and_then(value_text)).unwrap_or_default();
             if got != "1" {
-                return Err(Error::Database(format!("{message} (verify returned {got})")));
+                return Err((false, Error::Database(format!("{message} (verify returned {got})"))));
             }
         }
-        tx.exec_drop(META_UPSERT, (unit.key, (unit.record)(rows))).map_err(my_err)?;
-        tx.commit().map_err(my_err)?;
+        tx.exec_drop(META_UPSERT, (unit.key, (unit.record)(rows))).map_err(|e| (false, my_err(e)))?;
+        tx.commit().map_err(|e| (false, my_err(e)))?;
         Ok(rows)
     }
 }

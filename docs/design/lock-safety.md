@@ -70,7 +70,8 @@ later operations' locks held through long statements from that point.
   which queue only writers of the same rows. A retry there would also be harder: a timed-out
   concurrent build leaves an INVALID index behind.
 - What is retried is a commit unit (a transaction, or one statement outside one): units before
-  it stay committed, as they would after any failure. Each retry is
+  it stay committed, as they would after any failure. Deadlocks are retried the same way (see
+  below). Each retry is
   printed on stderr as it happens, and counted in `ExecReport::lock_retries` ("Waited longer
   than the lock timeout N time(s)" after the apply).
 - Plans show it in the Postgres lock note, under the locks: "ruin apply takes each transaction's
@@ -84,6 +85,92 @@ later operations' locks held through long statements from that point.
 - Not for MySQL (yet): `lock_wait_timeout` bounds metadata lock waits the same way, but
   MySQL's DDL commits statement by statement and some statements are not safe to run twice
   after a partial failure; a separate change.
+
+### Deadlocks (issue #87)
+
+A plan's transaction takes its locks one statement at a time, so an application transaction
+touching the same tables in another order can deadlock it: the plan renames `p.x` (`ACCESS
+EXCLUSIVE` on `p`) and then waits for `q`, which the application has written; the application
+then inserts into `c`, whose foreign key check waits for `p`. After `deadlock_timeout` (1s by
+default) Postgres rolls one of them back with `40P01 deadlock_detected`. Before #87 an apply
+chosen as the victim failed (cleanly, but for good). Now it is handled like a lock timeout:
+
+- *Where it is retried, and from where.* Lock timeouts and deadlocks share the retry budget
+  (`--lock-retries`), the backoff and the stderr line ("step #N deadlocked with another
+  transaction and was rolled back; trying again in 1s (retry 1 of 5)"); giving up says how many
+  attempts were made, that the last deadlocked, and that it rolled back. Counted in
+  `ExecReport::deadlock_retries` ("Rolled back as the victim of a deadlock ... N time(s)").
+  - A *transaction* (any number of statements, including batched steps inside it and the
+    up-front `LOCK TABLE`s) rolls back whole, at any statement or at `COMMIT` (deferred
+    constraint checks), so it runs again from its start. Units before it stay committed and are
+    not run again.
+  - A *statement outside a transaction* is rolled back whole (several in one simple query run
+    as one implicit transaction), so it runs again on its own. `DROP INDEX CONCURRENTLY`
+    stopped part-way leaves the index behind INVALID, which running it again drops.
+  - `CREATE [UNIQUE] INDEX CONCURRENTLY` is the exception: stopped, it leaves an INVALID index
+    of its name, so running it alone again would fail on the name. Its retry starts at the
+    `DROP INDEX CONCURRENTLY IF EXISTS` of that name the dialect always puts right before it
+    (same operation); a build without one is not retried (`retry_from`).
+  - A *batched step outside a transaction* (a backfill, a copy) commits each batch on its own:
+    the batch statement that deadlocked is rolled back alone and runs again in place. Running
+    the whole step again would also be correct (batches skip rows already done) but would walk
+    the table again; in place, nothing before it runs twice, and where a batch records its
+    position in the same statement (copy cursors), the record rolls back with it.
+  - A *data step's unit* (its SQL, its verify and its `_ruin_meta` record, one transaction; a
+    batch of a batched data step is one unit) rolls back whole, record included, and runs again:
+    the rows change once and the progress record is written once.
+- *Lock timeouts and deadlocks together.* With the defaults (`deadlock_timeout` 1s,
+  `lock_timeout` 2s) a deadlock is detected before the timeout would strike. With the locks of
+  a long statement taken up front (above), a deadlock, like a timeout, can only strike before
+  the long statement, unless a lock no statement declares (or a row lock of a batched step in
+  the same transaction) is in the cycle: then the long statement runs again, as for a timeout.
+- *The application's side.* Postgres rolls back the transaction whose wait passed
+  `deadlock_timeout` first, which is usually ruin (it waits while the application is still
+  working). When the application is chosen instead, ruin's statement goes on; the application
+  sees `40P01` as it would from any other transaction.
+
+**Taking the plan's locks up front, in a consistent order: not done.** Considered for #87, and
+left out, because it would not remove these deadlocks and would hold locks longer:
+
+1. A consistent order prevents deadlocks only between transactions that all follow it. Two
+   applies never run at once (the apply lock), and applications take locks in whatever order
+   their queries touch tables (foreign key checks lock the referenced table *after* the
+   referencing one). In the repro, `LOCK TABLE p, q` at the start (in any order) still holds
+   `p` while waiting for `q`, which the application holds while it waits for `p`: the same
+   cycle. Sorting by name, or parents before children, only changes which application
+   transactions it deadlocks with.
+2. Taking every lock at the start of the transaction, instead of just before its first
+   statement that holds others up, holds the later statements' blocking locks through the
+   earlier ones. That is what #31's second review rejected: a `tighten` contract's `ACCESS
+   EXCLUSIVE` held through its NOT NULL verification scan, which lets writes through. For a
+   transaction of brief statements only it would change little either way: the time between
+   its first lock and its last request is already a few milliseconds of catalog changes, and
+   the window that matters is the application's (how long it holds `q` before touching `p`).
+3. What would avoid the deadlock is never waiting while holding: take each lock with `NOWAIT`
+   (or a very short timeout) and roll back on any refusal. That trades each deadlock for a
+   retry on any contention at all, which `lock_timeout` with retry already does, more
+   gently.
+
+So the fix is the retry. The existing up-front locks (just before the first statement that
+holds others up, in plan order) stay as they are: they exist so that a timeout or deadlock
+can't repeat a rewrite.
+
+**MySQL** (`1213 ER_LOCK_DEADLOCK`, from InnoDB row locks or the metadata lock manager): before
+#87 nothing was retried. DDL commits statement by statement, so the rule is narrower: run
+again only what could not have committed anything.
+
+- A step's statement that deadlocks is rolled back (DDL is atomic from 8.0, which is ruin's
+  minimum, and DML in autocommit is one statement). It runs again when it is the step's first
+  statement; a step of several statements that deadlocks in a later one fails as before (the
+  earlier ones committed, and running them again could repeat them); the next plan starts from
+  what committed.
+- A batched step's statements run in autocommit and are retried in place, one at a time (the
+  copy cursor record, a separate statement on MySQL, too).
+- Checks only read, and are retried.
+- A data step's unit runs again when the deadlock struck its SQL's first statement (InnoDB
+  rolled the transaction back, and nothing in it had committed); later, DDL in the SQL may have
+  committed part of it, so it fails as before.
+- The budget and backoff are `--lock-retries`'; `--lock-timeout` is still Postgres only.
 
 ## 2. NOT NULL without a scan under `ACCESS EXCLUSIVE` (Postgres 12+)
 
@@ -282,6 +369,13 @@ connection releases it), described by `Dialect::apply_lock` and shown under the 
 - Postgres live, after review: `not_null_stays_in_a_plan_that_drops_a_view` (NULLs fail the
   apply, the view stays), `a_transaction_times_out_before_it_rewrites` (the timeout strikes on the
   up-front `LOCK TABLE`); the `key_change_with_foreign_keys` snapshot is one transaction again.
+- Deadlocks (#87), Postgres live: `deadlock_with_an_app_transaction_is_retried` (the issue's
+  repro: with no retries the apply fails saying it deadlocked and leaves `p.x`; with retries it
+  succeeds and the application's transaction commits), `batched_step_deadlock_is_retried_in_place`,
+  `data_step_unit_deadlock_is_retried` (the rows change once, the record is written once);
+  unit test `concurrent_builds_retry_from_the_leftover_drop`. MySQL live: the last two.
+  `ruin-sim` PG seeds 9578280645231412428, 18323575920300925536, 6261807766130046705,
+  1745670052743551079, 14197613785901964495 and 11139467032819365671 with `--threads 2`.
 - MySQL live: `apply_waits_for_the_apply_lock`. SQLite: `tests/apply_lock.rs` (waits for another
   writer, refuses a stale plan, nests, data steps keep foreign keys and their cascades).
 - Every engine (testkit): `before_steps_recheck_the_schema` (SQLite refuses the rest of a plan

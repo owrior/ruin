@@ -84,6 +84,7 @@ impl Database for Recorder<'_> {
             report.rows += r.rows;
             report.batches += r.batches;
             report.lock_retries += r.lock_retries;
+            report.deadlock_retries += r.deadlock_retries;
             report.steps.extend(r.steps);
         }
         Ok(report)
