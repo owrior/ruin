@@ -115,10 +115,16 @@ chosen as the victim failed (cleanly, but for good). Now it is handled like a lo
     the batch statement that deadlocked is rolled back alone and runs again in place. Running
     the whole step again would also be correct (batches skip rows already done) but would walk
     the table again; in place, nothing before it runs twice, and where a batch records its
-    position in the same statement (copy cursors), the record rolls back with it.
+    position in the same statement (copy cursors), the record rolls back with it. The budget is
+    per statement: each one that succeeds resets it, and the backoff with it
+    (`Retries::statement`), so an hours-long backfill that deadlocks now and then, far apart,
+    retries each time rather than failing at the sixth.
   - A *data step's unit* (its SQL, its verify and its `_ruin_meta` record, one transaction; a
     batch of a batched data step is one unit) rolls back whole, record included, and runs again:
-    the rows change once and the progress record is written once.
+    the rows change once and the progress record is written once. Its retries reach the report
+    through `StepUnit::retried` and `StepOutcome::retried`. Ruin sets no `lock_timeout` for data
+    steps (their row locks queue only writers of the same rows), so a `55P03` there is the
+    role's or database's own, and the messages say so rather than quoting `--lock-timeout`.
 - *Lock timeouts and deadlocks together.* With the defaults (`deadlock_timeout` 1s,
   `lock_timeout` 2s) a deadlock is detected before the timeout would strike. With the locks of
   a long statement taken up front (above), a deadlock, like a timeout, can only strike before
@@ -170,6 +176,11 @@ again only what could not have committed anything.
 - A data step's unit runs again when the deadlock struck its SQL's first statement (InnoDB
   rolled the transaction back, and nothing in it had committed); later, DDL in the SQL may have
   committed part of it, so it fails as before.
+- Not when that first statement is a procedure call (`CALL`, or `EXECUTE` of a prepared
+  statement, which may be one), in a data step or a plan's step: a procedure can `COMMIT` or
+  run DDL inside before the statement that deadlocks, and running it again would repeat what
+  it committed (`may_commit_inside`). No other single statement can commit part of itself:
+  DDL is atomic, and DML, triggers and stored functions can't commit.
 - The budget and backoff are `--lock-retries`'; `--lock-timeout` is still Postgres only.
 
 ## 2. NOT NULL without a scan under `ACCESS EXCLUSIVE` (Postgres 12+)
@@ -372,8 +383,13 @@ connection releases it), described by `Dialect::apply_lock` and shown under the 
 - Deadlocks (#87), Postgres live: `deadlock_with_an_app_transaction_is_retried` (the issue's
   repro: with no retries the apply fails saying it deadlocked and leaves `p.x`; with retries it
   succeeds and the application's transaction commits), `batched_step_deadlock_is_retried_in_place`,
-  `data_step_unit_deadlock_is_retried` (the rows change once, the record is written once);
-  unit test `concurrent_builds_retry_from_the_leftover_drop`. MySQL live: the last two.
+  `data_step_unit_deadlock_is_retried` (the rows change once, the record is written once, the
+  retry is counted), `concurrent_index_build_deadlock_is_retried_from_its_leftover_drop`; unit
+  tests `concurrent_builds_retry_from_the_leftover_drop`, `statement_retries_reset_after_each_success`.
+  MySQL live: the batched and data step tests, `deadlock_in_a_later_statement_is_not_retried`,
+  `data_step_procedure_call_deadlock_is_not_retried`; unit test `procedure_calls_may_commit_inside`.
+  The application takes its second lock only once ruin's statement is seen waiting
+  (`pg_stat_activity`, `innodb_trx`), so each deadlock happens, with ruin as its victim.
   `ruin-sim` PG seeds 9578280645231412428, 18323575920300925536, 6261807766130046705,
   1745670052743551079, 14197613785901964495 and 11139467032819365671 with `--threads 2`.
 - MySQL live: `apply_waits_for_the_apply_lock`. SQLite: `tests/apply_lock.rs` (waits for another

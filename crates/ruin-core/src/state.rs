@@ -456,6 +456,13 @@ pub fn apply(db: &mut dyn Database, plan: &Plan) -> Result<ExecReport> {
     Ok(report)
 }
 
+/// Adds a data step's outcome to `report`, its retries included.
+fn add_step(report: &mut ExecReport, outcome: crate::steps::StepOutcome) {
+    report.lock_retries += outcome.retried.lock_timeouts;
+    report.deadlock_retries += outcome.retried.deadlocks;
+    report.steps.push(outcome);
+}
+
 /// Fails if the database is not the one `plan` was made from (see [`Plan::verify_against`]).
 fn verify_unchanged(db: &mut dyn Database, plan: &Plan) -> Result<()> {
     let mut current = current_state(db)?;
@@ -542,7 +549,7 @@ fn apply_schema(db: &mut dyn Database, plan: &Plan, whole: bool) -> Result<ExecR
                 if !whole {
                     db.lock_apply()?;
                 }
-                report.steps.push(ran?);
+                add_step(&mut report, ran?);
                 if let Some(before) = before {
                     let after = schema_state(db)?;
                     if crate::planner::fingerprint(&after) != crate::planner::fingerprint(&before) {
@@ -660,7 +667,7 @@ fn apply_steps(db: &mut dyn Database, plan: &Plan, mut report: ExecReport) -> Re
                 crate::steps::record_checked(db, name, verify)?
             }
             LogicalOp::RunStep { step, key, batch_size, before_ddl: false, .. } => {
-                report.steps.push(crate::steps::run(db, step, key, *batch_size)?)
+                add_step(&mut report, crate::steps::run(db, step, key, *batch_size)?)
             }
             _ => {}
         }

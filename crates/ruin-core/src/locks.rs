@@ -207,6 +207,13 @@ pub enum Transient {
     Deadlock,
 }
 
+/// How many times something was run again, by cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Retried {
+    pub lock_timeouts: u64,
+    pub deadlocks: u64,
+}
+
 /// The retries of one commit unit (a transaction, one statement outside one, or a statement of a
 /// batched step): lock timeouts and deadlocks share the policy's budget (`--lock-retries`) and
 /// its backoff. Which failures are safe to retry, and from where, is the driver's to say.
@@ -218,11 +225,59 @@ pub struct Retries {
     /// Retries in the whole run, by cause (for `ExecReport`).
     pub lock_timeouts: u64,
     pub deadlocks: u64,
+    /// Whether waits run under the policy's timeout. Where the driver sets none (Postgres data
+    /// steps), a lock timeout is the role's or database's own, and messages don't quote the
+    /// policy's.
+    pub bounded: bool,
+    /// How [`Retries::again`] pauses (`std::thread::sleep`; tests skip it).
+    pub sleep: fn(std::time::Duration),
 }
 
 impl Retries {
     pub fn new(policy: LockTimeout) -> Self {
-        Retries { policy, attempt: 0, lock_timeouts: 0, deadlocks: 0 }
+        Retries {
+            policy,
+            attempt: 0,
+            lock_timeouts: 0,
+            deadlocks: 0,
+            bounded: true,
+            sleep: std::thread::sleep,
+        }
+    }
+
+    /// Runs `run`, one statement that commits (or rolls back) on its own, again in place after a
+    /// failure `classify` calls [`Transient`], while the budget allows. Each statement that
+    /// succeeds resets the budget: it is per statement, so a long backfill that deadlocks now
+    /// and then, hours apart, retries each time with a fresh budget and backoff. On failure, the
+    /// error with its cause, if transient (the budget is then spent).
+    pub fn statement<T, E>(
+        &mut self,
+        what: &dyn fmt::Display,
+        classify: impl Fn(&E) -> Option<Transient>,
+        mut run: impl FnMut() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, (Option<Transient>, E)> {
+        loop {
+            match run() {
+                Ok(v) => {
+                    self.attempt = 0;
+                    return Ok(v);
+                }
+                Err(e) => {
+                    let cause = classify(&e);
+                    if let Some(c) = cause
+                        && self.again(c, what)
+                    {
+                        continue;
+                    }
+                    return Err((cause, e));
+                }
+            }
+        }
+    }
+
+    /// The retries so far, by cause.
+    pub fn retried(&self) -> Retried {
+        Retried { lock_timeouts: self.lock_timeouts, deadlocks: self.deadlocks }
     }
 
     /// After `cause` stopped `what` (`step #3`), which was rolled back: whether to try again. If
@@ -237,7 +292,14 @@ impl Retries {
         let why = match cause {
             Transient::LockTimeout => {
                 self.lock_timeouts += 1;
-                format!("waited longer than lock_timeout ({}ms) for a lock", self.policy.timeout.as_millis())
+                if self.bounded {
+                    format!(
+                        "waited longer than lock_timeout ({}ms) for a lock",
+                        self.policy.timeout.as_millis()
+                    )
+                } else {
+                    "waited longer than its role's or database's lock_timeout for a lock".to_string()
+                }
             }
             Transient::Deadlock => {
                 self.deadlocks += 1;
@@ -250,7 +312,7 @@ impl Retries {
             self.attempt,
             self.policy.retries
         );
-        std::thread::sleep(pause);
+        (self.sleep)(pause);
         true
     }
 
@@ -433,6 +495,37 @@ mod tests {
 
     fn step(node: usize, transactional: bool, locks: Vec<Lock>) -> Step {
         Step { node, sql: String::new(), transactional, kind: StepKind::Exec, locks }
+    }
+
+    /// Each statement that succeeds resets the budget: deadlocks far apart in one long
+    /// backfill are each retried, with the backoff starting over.
+    #[test]
+    fn statement_retries_reset_after_each_success() {
+        let mut retries =
+            Retries::new(LockTimeout { timeout: std::time::Duration::from_secs(1), retries: 1 });
+        retries.sleep = |_| {};
+        let classify = |e: &&str| (*e == "deadlock").then_some(Transient::Deadlock);
+        // Each statement deadlocks once, then goes through: one retry each, never more.
+        for _ in 0..6 {
+            let mut failed = false;
+            let got = retries.statement(&"step #0", classify, || {
+                if failed {
+                    Ok(1)
+                } else {
+                    failed = true;
+                    Err("deadlock")
+                }
+            });
+            assert_eq!(got, Ok(1));
+            assert_eq!(retries.attempt, 0);
+        }
+        assert_eq!(retries.retried(), Retried { lock_timeouts: 0, deadlocks: 6 });
+        // Twice in a row spends the budget of one.
+        let got: std::result::Result<u8, _> = retries.statement(&"step #0", classify, || Err("deadlock"));
+        assert_eq!(got, Err((Some(Transient::Deadlock), "deadlock")));
+        // Other failures are not retried.
+        let got: std::result::Result<u8, _> = retries.statement(&"step #0", classify, || Err("syntax"));
+        assert_eq!(got, Err((None, "syntax")));
     }
 
     #[test]

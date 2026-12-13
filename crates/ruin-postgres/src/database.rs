@@ -55,11 +55,16 @@ fn give_up(retries: &Retries, cause: Transient, e: Error) -> Error {
     let Error::Database(msg) = e else { return e };
     let attempts = retries.attempt + 1;
     Error::Database(match cause {
-        Transient::LockTimeout => format!(
+        Transient::LockTimeout if retries.bounded => format!(
             "{msg}\n  gave up after {attempts} attempt(s), each waiting at most lock_timeout ({}ms): a long \
              transaction holds a lock this step needs (see pg_stat_activity). Apply again once it ends, or \
              raise --lock-timeout / --lock-retries",
             retries.policy.timeout.as_millis()
+        ),
+        Transient::LockTimeout => format!(
+            "{msg}\n  gave up after {attempts} attempt(s), each stopped by the role's or database's own \
+             lock_timeout (ruin sets none here): a long transaction holds a lock this step needs (see \
+             pg_stat_activity). Apply again once it ends, or raise --lock-retries"
         ),
         Transient::Deadlock => format!(
             "{msg}\n  gave up after {attempts} attempt(s), the last one deadlocked with another transaction \
@@ -211,23 +216,18 @@ impl<C: GenericClient> Batches<'_, C> {
         sql: &str,
         mut run: impl FnMut(&mut C) -> std::result::Result<T, postgres::Error>,
     ) -> Result<T> {
-        loop {
-            match run(self.client) {
-                Ok(v) => {
-                    self.transient = None;
-                    return Ok(v);
-                }
-                Err(e) => {
-                    self.transient = transient(&e);
-                    if let (Some(cause), Some(retries)) = (self.transient, self.retries.as_deref_mut())
-                        && retries.again(cause, &format_args!("step #{}", self.node))
-                    {
-                        continue;
-                    }
-                    return Err(batch_fail(self.node, sql)(e));
-                }
+        let client = &mut *self.client;
+        let result = match self.retries.as_deref_mut() {
+            // Each statement that succeeds resets the budget (see `Retries::statement`).
+            Some(retries) => {
+                retries.statement(&format_args!("step #{}", self.node), transient, || run(client))
             }
-        }
+            None => run(client).map_err(|e| (transient(&e), e)),
+        };
+        result.map_err(|(cause, e)| {
+            self.transient = cause;
+            batch_fail(self.node, sql)(e)
+        })
     }
 }
 
@@ -583,17 +583,22 @@ impl Database for PostgresDatabase {
     fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64> {
         self.client.batch_execute(state::META_DDL).map_err(pg_err)?;
         let mut retries = Retries::new(self.lock_timeout);
-        loop {
+        // Data steps take row locks, which queue only writers of the same rows: ruin sets no
+        // lock_timeout for them, so one that times out is the role's or database's own.
+        retries.bounded = false;
+        let result = loop {
             match self.try_step_unit(unit) {
-                Ok(rows) => return Ok(rows),
+                Ok(rows) => break Ok(rows),
                 Err(StepError::Transient(cause, e)) => {
                     if !retries.again(cause, &format_args!("data step unit ({})", unit.key)) {
-                        return Err(give_up(&retries, cause, e));
+                        break Err(give_up(&retries, cause, e));
                     }
                 }
-                Err(e) => return Err(e.into_error()),
+                Err(e) => break Err(e.into_error()),
             }
-        }
+        };
+        unit.retried.set(retries.retried());
+        result
     }
 
     fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {

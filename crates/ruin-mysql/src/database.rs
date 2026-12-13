@@ -38,6 +38,27 @@ fn transient(e: &mysql::Error) -> Option<Transient> {
     }
 }
 
+/// Whether `sql`'s first statement may have committed something before failing: a stored
+/// procedure (`CALL`, or `EXECUTE` of a prepared statement, which may be one) can commit or run
+/// DDL inside, so a deadlock after that would, on a retry, repeat what it committed. Any other
+/// statement that fails changed nothing: DDL is atomic (8.0), and DML, triggers and functions
+/// can't commit.
+fn may_commit_inside(sql: &str) -> bool {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix("--").or_else(|| rest.strip_prefix('#')) {
+            rest = r.split_once('\n').map_or("", |(_, r)| r);
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.split_once("*/").map_or("", |(_, r)| r);
+        } else {
+            break;
+        }
+    }
+    let word: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    word.eq_ignore_ascii_case("CALL") || word.eq_ignore_ascii_case("EXECUTE")
+}
+
 /// The error once the retry budget is spent.
 fn give_up(retries: &Retries, e: Error) -> Error {
     let Error::Database(msg) = e else { return e };
@@ -126,25 +147,19 @@ impl Batches<'_> {
         move |e| Error::Database(format!("{}\n  while running step #{node}: {sql}", error_text(&e)))
     }
 
+    /// Runs `run` (one statement), again in place after a deadlock while the budget allows;
+    /// each statement that succeeds resets it (see `Retries::statement`).
     fn statement<T>(
         &mut self,
         sql: &str,
         mut run: impl FnMut(&mut Conn) -> std::result::Result<T, mysql::Error>,
     ) -> Result<T> {
-        loop {
-            match run(self.conn) {
-                Ok(v) => return Ok(v),
-                Err(e) => {
-                    if let Some(cause) = transient(&e) {
-                        if self.retries.again(cause, &format_args!("step #{}", self.node)) {
-                            continue;
-                        }
-                        return Err(give_up(self.retries, self.fail(sql)(e)));
-                    }
-                    return Err(self.fail(sql)(e));
-                }
-            }
-        }
+        let conn = &mut *self.conn;
+        let what = format_args!("step #{}", self.node);
+        self.retries.statement(&what, transient, || run(conn)).map_err(|(cause, e)| match cause {
+            Some(_) => give_up(self.retries, self.fail(sql)(e)),
+            None => self.fail(sql)(e),
+        })
     }
 }
 
@@ -235,7 +250,7 @@ impl Database for MysqlDatabase {
                 StepKind::Exec => loop {
                     match run_counted(&mut self.conn, &step.sql) {
                         Ok(_) => break,
-                        Err((0, e)) if transient(&e).is_some() => {
+                        Err((0, e)) if transient(&e).is_some() && !may_commit_inside(&step.sql) => {
                             if !retries.again(Transient::Deadlock, &what) {
                                 return Err(give_up(&retries, fail(&e)));
                             }
@@ -354,29 +369,32 @@ impl Database for MysqlDatabase {
     /// DML in the unit is transactional (InnoDB); DDL in a step's SQL commits on its own.
     ///
     /// A deadlock rolls the transaction back; it runs again (within the lock retries) when it
-    /// struck the SQL's first statement, before anything could have committed. Later on, DDL in
-    /// the SQL may have committed part of it, so it fails as before.
+    /// struck the SQL's first statement, before anything could have committed, unless that
+    /// statement is a procedure call (see [`may_commit_inside`]). Later on, DDL in the SQL may
+    /// have committed part of it, so it fails as before.
     fn run_step_unit(&mut self, unit: &StepUnit<'_>) -> Result<u64> {
         self.conn.query_drop(META_DDL).map_err(my_err)?;
         let mut retries = Retries::new(self.lock_timeout);
         let what = format_args!("data step unit ({})", unit.key);
-        loop {
+        let result = loop {
             match self.try_step_unit(unit) {
-                Ok(rows) => return Ok(rows),
+                Ok(rows) => break Ok(rows),
                 Err((true, e)) => {
                     if !retries.again(Transient::Deadlock, &what) {
-                        return Err(give_up(&retries, e));
+                        break Err(give_up(&retries, e));
                     }
                 }
-                Err((false, e)) => return Err(e),
+                Err((false, e)) => break Err(e),
             }
-        }
+        };
+        unit.retried.set(retries.retried());
+        result
     }
 }
 
 impl MysqlDatabase {
     /// One attempt at [`Database::run_step_unit`]; on failure, whether it may run again (a
-    /// deadlock in the SQL's first statement).
+    /// deadlock in the SQL's first statement, not a procedure call).
     fn try_step_unit(&mut self, unit: &StepUnit<'_>) -> std::result::Result<u64, (bool, Error)> {
         let mut tx = self.conn.start_transaction(TxOpts::default()).map_err(|e| (false, my_err(e)))?;
         let fail = |sql: &str, e: &mysql::Error| {
@@ -384,8 +402,10 @@ impl MysqlDatabase {
         };
         let mut rows = 0;
         if let Some(sql) = unit.sql {
-            rows = run_counted(&mut tx, sql)
-                .map_err(|(done, e)| (done == 0 && transient(&e).is_some(), fail(sql, &e)))?;
+            rows = run_counted(&mut tx, sql).map_err(|(done, e)| {
+                let retry = done == 0 && transient(&e).is_some() && !may_commit_inside(sql);
+                (retry, fail(sql, &e))
+            })?;
         }
         if let Some((query, message)) = unit.check {
             let row: Option<Row> = tx.query_first(query).map_err(|e| (false, fail(query, &e)))?;
@@ -397,5 +417,28 @@ impl MysqlDatabase {
         tx.exec_drop(META_UPSERT, (unit.key, (unit.record)(rows))).map_err(|e| (false, my_err(e)))?;
         tx.commit().map_err(|e| (false, my_err(e)))?;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn procedure_calls_may_commit_inside() {
+        for sql in [
+            "CALL p()",
+            "  call p(1); UPDATE t SET a = 1",
+            "-- note\nCALL p()",
+            "# note\n/* more */ Call p()",
+            "EXECUTE stmt",
+        ] {
+            assert!(may_commit_inside(sql), "{sql}");
+        }
+        for sql in
+            ["UPDATE t SET a = 1; CALL p()", "/* CALL */ INSERT INTO t VALUES (1)", "CALLS", "DELETE FROM t"]
+        {
+            assert!(!may_commit_inside(sql), "{sql}");
+        }
     }
 }

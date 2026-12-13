@@ -139,6 +139,53 @@ fn table_rebuild_concurrent_writers() {
     ruin_testkit::table_rebuild_concurrent_writers(&mut *db, &connect);
 }
 
+/// Polls `sql` (a count) on `conn` until it is not 0: another session is waiting for a lock.
+/// Deadlock tests use it so that the application takes its second lock only once ruin waits.
+fn wait_for_lock_wait(conn: &mut dyn Database, sql: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while conn.query_scalar(sql).unwrap().as_deref() == Some("0") {
+        assert!(std::time::Instant::now() < deadline, "nothing waited for a lock: {sql}");
+        // Not faster: MySQL refreshes `innodb_trx` only when it was last read 0.1s ago or more.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// A table `dl (id, n, m)` of 50 rows, and an application transaction that has updated rows
+/// 3.. and, once ruin's statement starting with `waiter` waits for one of them (holding rows 1
+/// and 2, locked in key order), updates row 1 and commits: a deadlock, whose victim is ruin's
+/// statement (InnoDB rolls back the transaction that changed fewer rows). Returns the application's thread.
+fn deadlock_dl(db: &mut dyn Database, url: &str, waiter: &str) -> std::thread::JoinHandle<Result<()>> {
+    let values: Vec<String> = (1..=50).map(|i| format!("({i}, NULL, 0)")).collect();
+    db.execute_script(&format!(
+        "CREATE TABLE dl (id int PRIMARY KEY, n int, m int); INSERT INTO dl VALUES {}",
+        values.join(", ")
+    ))
+    .unwrap();
+    let (url, waiting) = (
+        url.to_string(),
+        format!(
+            "SELECT count(*) FROM information_schema.innodb_trx t JOIN information_schema.processlist p ON p.id = \
+             t.trx_mysql_thread_id WHERE p.db = DATABASE() AND t.trx_state = 'LOCK WAIT' AND t.trx_query = '{}'",
+            waiter.replace('\'', "''")
+        ),
+    );
+    let (started, ready) = std::sync::mpsc::channel();
+    let app = std::thread::spawn(move || {
+        let mut app = MysqlDatabase::connect(&url).unwrap();
+        let mut watch = MysqlDatabase::connect(&url).unwrap();
+        app.execute_script("BEGIN; UPDATE dl SET m = m + 1 WHERE id >= 3").unwrap();
+        started.send(()).unwrap();
+        wait_for_lock_wait(&mut watch, &waiting);
+        app.execute_script("UPDATE dl SET m = m + 10 WHERE id = 1; COMMIT")
+    });
+    ready.recv().unwrap();
+    app
+}
+
+fn count(db: &mut dyn Database, sql: &str) -> String {
+    db.query_scalar(sql).unwrap().unwrap_or_default()
+}
+
 /// Issue #87: outside a transaction, a backfill's batch chosen as a deadlock's victim (by an
 /// application transaction locking the same rows in another order) is rolled back alone and run
 /// again in place, after a pause: the batches before it stay committed, nothing runs twice, and
@@ -147,30 +194,14 @@ fn table_rebuild_concurrent_writers() {
 #[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
 fn batched_step_deadlock_is_retried_in_place() {
     use ruin_core::physical::{Step, StepKind};
-    use std::time::Duration;
     let (mut db, url) = fresh_db_and_url();
-    let values: Vec<String> = (1..=50).map(|i| format!("({i}, NULL, 0)")).collect();
-    db.execute_script(&format!(
-        "CREATE TABLE dl (id int PRIMARY KEY, n int, m int); INSERT INTO dl VALUES {}",
-        values.join(", ")
-    ))
-    .unwrap();
-    // The application locks rows 3.. first, then row 1, which the batch (locking in key order,
-    // and waiting for row 3) holds.
-    let (started, ready) = std::sync::mpsc::channel();
-    let app = std::thread::spawn(move || {
-        let mut app = MysqlDatabase::connect(&url).unwrap();
-        app.execute_script("BEGIN; UPDATE dl SET m = 1 WHERE id >= 3").unwrap();
-        started.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        app.execute_script("UPDATE dl SET m = 2 WHERE id = 1; COMMIT")
-    });
-    ready.recv().unwrap();
+    let sql = "UPDATE dl SET n = id WHERE n IS NULL ORDER BY id LIMIT 100";
+    let app = deadlock_dl(&mut *db, &url, sql);
     let plan = PhysicalPlan {
         dialect: db.dialect().name().into(),
         steps: vec![Step {
             node: 0,
-            sql: "UPDATE dl SET n = id WHERE n IS NULL ORDER BY id LIMIT 100".into(),
+            sql: sql.into(),
             transactional: false,
             kind: StepKind::Batched { label: "backfill dl.n".into(), pending: None },
             locks: Vec::new(),
@@ -178,53 +209,96 @@ fn batched_step_deadlock_is_retried_in_place() {
     };
     let report = db.execute(&plan).unwrap();
     app.join().unwrap().unwrap();
-    assert!(report.deadlock_retries >= 1, "{report:?}");
+    assert_eq!(report.deadlock_retries, 1, "{report:?}");
     assert_eq!(report.rows, 50, "{report:?}");
-    let q = |db: &mut Box<dyn Database>, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
-    assert_eq!(q(&mut db, "SELECT count(*) FROM dl WHERE n = id"), "50");
-    assert_eq!(q(&mut db, "SELECT m FROM dl WHERE id = 1"), "2");
-    assert_eq!(q(&mut db, "SELECT count(*) FROM dl WHERE m = 1"), "48");
+    assert_eq!(count(&mut *db, "SELECT count(*) FROM dl WHERE n = id"), "50");
+    assert_eq!(count(&mut *db, "SELECT m FROM dl WHERE id = 1"), "10");
+    assert_eq!(count(&mut *db, "SELECT count(*) FROM dl WHERE m = 1"), "48");
 }
 
 /// Issue #87: a data step's unit (its SQL and its `_ruin_meta` record, one transaction) chosen
-/// as a deadlock's victim is rolled back whole and run again: the rows change once and the record
-/// is written once, with the second attempt's count.
+/// as a deadlock's victim is rolled back whole and run again, and the retry is counted: the rows
+/// change once and the record is written once, with the second attempt's count.
 #[test]
 #[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
 fn data_step_unit_deadlock_is_retried() {
-    use std::time::Duration;
     let (mut db, url) = fresh_db_and_url();
-    let values: Vec<String> = (1..=50).map(|i| format!("({i}, 0)")).collect();
-    db.execute_script(&format!(
-        "CREATE TABLE dl (id int PRIMARY KEY, n int); INSERT INTO dl VALUES {}",
-        values.join(", ")
-    ))
-    .unwrap();
-    let (started, ready) = std::sync::mpsc::channel();
-    let app = std::thread::spawn(move || {
-        let mut app = MysqlDatabase::connect(&url).unwrap();
-        app.execute_script("BEGIN; UPDATE dl SET n = n + 100 WHERE id >= 3").unwrap();
-        started.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        app.execute_script("UPDATE dl SET n = n + 100 WHERE id = 1; COMMIT")
-    });
-    ready.recv().unwrap();
+    let sql = "UPDATE dl SET n = 1 ORDER BY id";
+    let app = deadlock_dl(&mut *db, &url, sql);
     let record = |rows: u64| format!("done {rows}");
     let unit = ruin_core::steps::StepUnit {
-        sql: Some("UPDATE dl SET n = n + 1 ORDER BY id"),
+        sql: Some(sql),
         single: true,
         check: None,
         key: "step:dl",
         record: &record,
+        retried: Default::default(),
     };
     let rows = db.run_step_unit(&unit).unwrap();
     app.join().unwrap().unwrap();
+    assert_eq!(unit.retried.get().deadlocks, 1);
     assert_eq!(rows, 50);
     assert_eq!(db.read_meta("step:dl").unwrap().as_deref(), Some("done 50"));
-    // Every row got the step's +1 once, and the application's +100.
-    let q = |db: &mut Box<dyn Database>, sql: &str| db.query_scalar(sql).unwrap().unwrap_or_default();
-    assert_eq!(q(&mut db, "SELECT count(*) FROM dl WHERE n = 101"), "49");
-    assert_eq!(q(&mut db, "SELECT n FROM dl WHERE id = 2"), "1");
+    // Every row got the step's change once, and the application's.
+    assert_eq!(count(&mut *db, "SELECT count(*) FROM dl WHERE n = 1"), "50");
+    assert_eq!(count(&mut *db, "SELECT m FROM dl WHERE id = 1"), "10");
+}
+
+/// Issue #87: DDL commits statement by statement, so a step whose later statement deadlocks is
+/// not retried: its first statement committed, and running the step again would repeat it. The
+/// apply fails with the deadlock; `other` was changed once.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn deadlock_in_a_later_statement_is_not_retried() {
+    use ruin_core::physical::{Step, StepKind};
+    let (mut db, url) = fresh_db_and_url();
+    db.execute_script("CREATE TABLE other (v int); INSERT INTO other VALUES (0)").unwrap();
+    let second = "UPDATE dl SET n = 1 ORDER BY id";
+    let app = deadlock_dl(&mut *db, &url, second);
+    let plan = PhysicalPlan {
+        dialect: "mysql".into(),
+        steps: vec![Step {
+            node: 0,
+            sql: format!("UPDATE other SET v = v + 1; {second}"),
+            transactional: false,
+            kind: StepKind::Exec,
+            locks: Vec::new(),
+        }],
+    };
+    let err = db.execute(&plan).unwrap_err().to_string();
+    app.join().unwrap().unwrap();
+    assert!(err.contains("ERROR 1213") && !err.contains("gave up"), "{err}");
+    assert_eq!(count(&mut *db, "SELECT v FROM other"), "1");
+    assert_eq!(count(&mut *db, "SELECT count(*) FROM dl WHERE n IS NULL"), "50");
+}
+
+/// Issue #87: a data step whose SQL is a procedure call is not retried after a deadlock: the
+/// procedure may have committed inside before it.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn data_step_procedure_call_deadlock_is_not_retried() {
+    let (mut db, url) = fresh_db_and_url();
+    db.execute_script("CREATE TABLE other (v int); INSERT INTO other VALUES (0)").unwrap();
+    db.execute_script(
+        "CREATE PROCEDURE bump() BEGIN UPDATE other SET v = v + 1; COMMIT; UPDATE dl SET n = 1 ORDER BY id; END",
+    )
+    .unwrap();
+    let app = deadlock_dl(&mut *db, &url, "UPDATE dl SET n = 1 ORDER BY id");
+    let record = |rows: u64| format!("done {rows}");
+    let unit = ruin_core::steps::StepUnit {
+        sql: Some("CALL bump()"),
+        single: false,
+        check: None,
+        key: "step:bump",
+        record: &record,
+        retried: Default::default(),
+    };
+    let err = db.run_step_unit(&unit).unwrap_err().to_string();
+    app.join().unwrap().unwrap();
+    assert!(err.contains("ERROR 1213") && !err.contains("gave up"), "{err}");
+    assert_eq!(unit.retried.get().deadlocks, 0);
+    assert_eq!(count(&mut *db, "SELECT v FROM other"), "1");
+    assert_eq!(db.read_meta("step:bump").unwrap(), None);
 }
 
 #[test]
