@@ -129,6 +129,14 @@ impl Database for Recorder<'_> {
     fn table_sizes(&mut self, tables: &[String]) -> Result<std::collections::BTreeMap<String, u64>> {
         self.inner.table_sizes(tables)
     }
+
+    fn untrusted_roles(&mut self, relations: Option<&[String]>) -> Result<Vec<ruin_core::Untrusted>> {
+        self.inner.untrusted_roles(relations)
+    }
+
+    fn set_trust(&mut self, trust: ruin_core::Trust) {
+        self.inner.set_trust(trust)
+    }
 }
 
 #[cfg(test)]

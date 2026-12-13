@@ -458,7 +458,16 @@ pub trait SqlWriter {
     /// Deletes `keys` (plain strings) from `_ruin_meta`.
     fn meta_delete(&self, keys: &[String]) -> String {
         let keys: Vec<String> = keys.iter().map(|k| self.quote_literal(k)).collect();
-        format!("DELETE FROM _ruin_meta WHERE {} IN ({})", self.quote_ident("key"), keys.join(", "))
+        let key = self.quote_ident("key");
+        match self.catalog_operators() {
+            // `key` is `varchar`, which has no `=` of its own on Postgres (#89).
+            Some(_) => format!(
+                "DELETE FROM _ruin_meta WHERE {key} {} ANY (ARRAY[{}]::text[])",
+                self.catalog_op("="),
+                keys.join(", ")
+            ),
+            None => format!("DELETE FROM _ruin_meta WHERE {key} IN ({})", keys.join(", ")),
+        }
     }
 
     /// Whether a rebuild's copy records its cursor in the same statement as each batch (one
@@ -845,10 +854,10 @@ pub trait SqlWriter {
         }
     }
 
-    /// `"a" = 1 AND "b" = 'x'`: the row with this key.
+    /// `"a" = 1 AND "b" = 'x'`: the row with this key (`=` as [`SqlWriter::catalog_op`] spells it).
     fn row_condition(&self, key: &Cells) -> String {
         key.iter()
-            .map(|(c, v)| format!("{} = {}", self.quote_ident(c), self.data_value(v)))
+            .map(|(c, v)| format!("{} {} {}", self.quote_ident(c), self.catalog_op("="), self.data_value(v)))
             .collect::<Vec<_>>()
             .join(" AND ")
     }

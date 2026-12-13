@@ -26,8 +26,10 @@ use ruin_core::lifecycle::{self, Stage};
 use ruin_core::state::{apply, current_state, current_state_for, read_feature_stages};
 use ruin_core::{Database, ExecReport, LogicalOp, Plan, PlanOptions, Schema, plan};
 
+mod security;
 mod table_copy;
 mod table_replaces;
+pub use security::*;
 pub use table_copy::*;
 pub use table_replaces::*;
 
@@ -1245,11 +1247,15 @@ pub fn legacy_sync_names_are_kept(db: &mut dyn Database) {
     let names = |db: &mut dyn Database| current_state(db).unwrap().syncs.into_keys().collect::<Vec<_>>();
     assert_eq!(names(db), legacy);
 
+    // On Postgres the triggers changed since (same-table rules 3, #89): replaced once, then kept.
     let (again, _) = apply_stage(db, RECIPE_RENAME, "email_rename", Stage::Expand).unwrap();
-    assert!(again.is_empty(), "{}", again.logical.explain());
+    let replaced = db.dialect().name() == "postgres";
+    assert_eq!(again.is_empty(), !replaced, "{}", again.logical.explain());
+    let held = if replaced { desired.syncs.keys().cloned().collect() } else { legacy.clone() };
+    assert_eq!(names(db), held);
     let (rename, _) = apply_stage(db, &recipe_rename_on_accounts(), "email_rename", Stage::Expand).unwrap();
     assert_eq!(sync_ops(&rename), Vec::<String>::new(), "{}", rename.logical.explain());
-    assert_eq!(names(db), legacy);
+    assert_eq!(names(db), held);
     db.execute_script("UPDATE accounts SET email = 'a2' WHERE id = 1").unwrap();
     assert_eq!(value(db, "SELECT email_address FROM accounts WHERE id = 1").as_deref(), Some("a2"));
 }
@@ -1317,7 +1323,8 @@ pub fn shadowed_lookup_names_survive_upgrade_and_rename(db: &mut dyn Database) {
         let old = if pre_64 {
             lifecycle::legacy_sync_name(&sync, &sync.table).unwrap()
         } else {
-            lifecycle::sync_name(
+            lifecycle::sync_name_under_rules(
+                lifecycle::SYNC_RULES,
                 &sync.table,
                 &sync.column,
                 &source,
@@ -1331,16 +1338,19 @@ pub fn shadowed_lookup_names_survive_upgrade_and_rename(db: &mut dyn Database) {
         }
         apply(db, &expand).unwrap();
 
+        // Replaced on SQLite (its old triggers read the lookup's column) and on Postgres (its
+        // triggers changed since: same-table rules 3, #89); kept on MySQL.
+        let replaced = sqlite || db.dialect().name() == "postgres";
         let (upgrade, _) = apply_stage(db, &orders, "f", Stage::Expand).unwrap();
         let expected =
-            if sqlite { vec![format!("drop {old}"), format!("create {}", sync.name)] } else { Vec::new() };
+            if replaced { vec![format!("drop {old}"), format!("create {}", sync.name)] } else { Vec::new() };
         let mut ops = sync_ops(&upgrade);
         ops.sort();
         let mut want = expected.clone();
         want.sort();
         assert_eq!(ops, want, "pre_64 = {pre_64}: {}", upgrade.logical.explain());
         let held = current_state(db).unwrap().syncs.into_keys().collect::<Vec<_>>();
-        assert_eq!(held, [if sqlite { sync.name.clone() } else { old.clone() }]);
+        assert_eq!(held, [if replaced { sync.name.clone() } else { old.clone() }]);
 
         // A later rename keeps it, whatever it is named.
         let (rename, _) = apply_stage(db, &accounts, "f", Stage::Expand).unwrap();
@@ -6587,6 +6597,55 @@ macro_rules! fixture_tests {
         fn table_rebuild_finishes_together() {
             let mut db = $db;
             $crate::table_rebuild_finishes_together(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn search_path_attacks_before_plan_and_apply() {
+            let mut db = $db;
+            $crate::search_path_attacks_before_plan_and_apply(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn table_moves_work_for_dml_only_roles() {
+            let mut db = $db;
+            $crate::table_moves_work_for_dml_only_roles(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn cross_table_trigger_functions_are_locked_down() {
+            let mut db = $db;
+            $crate::cross_table_trigger_functions_are_locked_down(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn untrusted_roles_are_reported() {
+            let mut db = $db;
+            $crate::untrusted_roles_are_reported(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn not_valid_checks_are_differences() {
+            let mut db = $db;
+            $crate::not_valid_checks_are_differences(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn link_triggers_run_as_the_tables_owner() {
+            let mut db = $db;
+            $crate::link_triggers_run_as_the_tables_owner(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn trust_is_checked_again_inside_each_transaction() {
+            let mut db = $db;
+            $crate::trust_is_checked_again_inside_each_transaction(&mut *db);
         }
 
         #[test]

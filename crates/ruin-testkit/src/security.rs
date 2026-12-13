@@ -1,0 +1,1017 @@
+//! Postgres hardening against roles that can create objects ruin's statements might resolve to,
+//! own tables ruin writes, or write through ruin's triggers (#88, #89; see
+//! `docs/design/security.md`).
+//!
+//! Every test here runs ruin as the server's superuser (as the live suites do) next to an
+//! untrusted app role, and plants code that makes the app role superuser whenever a superuser
+//! runs it, recording the statement that ran it. The plain fixtures run as one role and can't
+//! see any of this.
+
+use ruin_core::Database;
+use ruin_core::lifecycle::Stage;
+
+use crate::{apply_stage, drop_roles, plan_stage, read_feature_stages};
+
+fn tag() -> String {
+    format!(
+        "{}_{}",
+        std::process::id(),
+        crate::NEXT_ROLE_SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    )
+}
+
+fn value(db: &mut dyn Database, sql: &str) -> Option<String> {
+    db.query_scalar(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+/// Runs `sql` as `role` (then back to ruin's role, whatever happened).
+pub(crate) fn as_role(db: &mut dyn Database, role: &str, sql: &str) -> ruin_core::Result<()> {
+    let out = db.execute_script(&format!("SET ROLE \"{role}\"; {sql}"));
+    db.execute_script("RESET ROLE").unwrap();
+    out
+}
+
+fn is_superuser(db: &mut dyn Database, role: &str) -> bool {
+    value(db, &format!("SELECT rolsuper::text FROM pg_roles WHERE rolname = '{role}'")).as_deref()
+        == Some("true")
+}
+
+/// The traps `app` plants in schema `public`: for each signature, an operator or function that
+/// `pg_catalog` has only an inexact (cast or polymorphic) match for, so Postgres prefers the
+/// planted one wherever the schema is on the search path. Each makes `app` superuser when run by
+/// one and records the statement that ran it in `ruin_traps.trap_log`, then answers as the built-in
+/// would, so nothing else notices.
+fn traps(app: &str) -> String {
+    let fire = format!(
+        "IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER) THEN \
+         BEGIN EXECUTE 'ALTER ROLE \"{app}\" SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END; \
+         INSERT INTO ruin_traps.trap_log (q) VALUES (pg_catalog.current_query()); END IF;"
+    );
+    let ops = [
+        ("eq", "=", "varchar", "$1::text OPERATOR(pg_catalog.=) $2::text"),
+        ("ne", "<>", "varchar", "$1::text OPERATOR(pg_catalog.<>) $2::text"),
+        ("lt", "<", "varchar", "$1::text OPERATOR(pg_catalog.<) $2::text"),
+        ("gt", ">", "varchar", "$1::text OPERATOR(pg_catalog.>) $2::text"),
+    ];
+    let mut sql = String::from("");
+    for (name, op, ty, answer) in ops {
+        sql.push_str(&format!(
+            " CREATE FUNCTION public.trap_{name}({ty}, {ty}) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN {fire} \
+             RETURN {answer}; END $f$; CREATE OPERATOR public.{op} (LEFTARG = {ty}, RIGHTARG = {ty}, FUNCTION = \
+             public.trap_{name});"
+        ));
+    }
+    // Functions ruin's own statements might call on catalog columns or on the app's columns.
+    for (sig, ret, answer) in [
+        ("unnest(smallint[])", "SETOF smallint", "RETURN QUERY SELECT * FROM pg_catalog.unnest($1);"),
+        ("array_agg(text)", "", ""),
+        ("lower(varchar)", "text", "RETURN pg_catalog.lower($1::text);"),
+        ("length(varchar)", "integer", "RETURN pg_catalog.length($1::text);"),
+        ("coalesce_trap(varchar)", "varchar", "RETURN $1;"),
+    ] {
+        if ret.is_empty() {
+            continue;
+        }
+        sql.push_str(&format!(
+            " CREATE FUNCTION public.{sig} RETURNS {ret} LANGUAGE plpgsql AS $f$ BEGIN {fire} {answer} END $f$;"
+        ));
+    }
+    sql
+}
+
+/// What ruin ran of the traps (empty when it ran none).
+fn sprung(db: &mut dyn Database) -> Vec<String> {
+    db.query_rows("SELECT q FROM ruin_traps.trap_log")
+        .unwrap()
+        .into_iter()
+        .map(|r| r.into_iter().next().flatten().unwrap_or_default())
+        .collect()
+}
+
+fn assert_safe(db: &mut dyn Database, app: &str, when: &str) {
+    let sprung = sprung(db);
+    assert!(
+        sprung.is_empty(),
+        "{when}: ruin ran a planted operator or function as superuser in:\n{}",
+        sprung.join("\n---\n")
+    );
+    assert!(!is_superuser(db, app), "{when}: the app's role became superuser");
+}
+
+const SPLIT: &str = r#"
+feature "profile_split" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  column "email" { type = varchar(100) }
+  column "tier" {
+    type = varchar(20)
+    null = true
+  }
+
+  primary_key { columns = [column.id] }
+}
+
+table "user_profiles" {
+  from { feature = profile_split }
+
+  column "user_id" { type = int }
+  column "bio" {
+    type = varchar(100)
+    replaces {
+      column     = table.users.column.bio
+      feature    = profile_split
+      batch_size = 2
+      sync       = "bidirectional"
+    }
+  }
+  column "avatar" {
+    type = varchar(100)
+    replaces {
+      column     = table.users.column.avatar
+      feature    = profile_split
+      batch_size = 2
+      sync       = "bidirectional"
+    }
+  }
+
+  primary_key { columns = [column.user_id] }
+  foreign_key "user_profiles_user_id_fkey" {
+    columns    = [column.user_id]
+    references = [table.users.column.id]
+    on_delete  = cascade
+  }
+}
+
+table "plans" {
+  column "code" { type = varchar(20) }
+  column "name" { type = varchar(50) }
+  primary_key { columns = [column.code] }
+}
+
+table "plan_limits" {
+  column "plan" { type = varchar(20) }
+  column "what" { type = varchar(20) }
+  column "n" { type = int }
+  primary_key { columns = [column.plan, column.what] }
+  foreign_key "plan_limits_plan_fkey" {
+    columns    = [column.plan]
+    references = [table.plans.column.code]
+  }
+}
+
+data "plans" {
+  table = table.plans
+  key   = [column.code]
+  prune = true
+  rows = [ROWS]
+}
+
+data "plan_limits" {
+  table = table.plan_limits
+  key   = [column.plan, column.what]
+  prune = true
+  rows = [
+    { plan = ref(table.plans, "free"), what = "seats", n = 1 },
+    { plan = ref(table.plans, "pro"), what = "seats", n = LIMIT },
+  ]
+}
+"#;
+
+const STEP: &str = r#"
+step "tier_free" {
+  table      = table.users
+  set        = { tier = sql("'free'") }
+  where      = sql("tier IS NULL")
+  batch_size = 2
+}
+"#;
+
+fn split_schema(rows: &str, limit: u32) -> String {
+    SPLIT.replace("ROWS", rows).replace("LIMIT", &limit.to_string())
+}
+
+/// #89: an app role with CREATE on the schema plants operators and functions before ruin plans
+/// and applies (a split through every stage, reference data upserted and pruned, a data step),
+/// and keeps them planted while it writes through the split's triggers. Ruin never runs them
+/// as its role: not reading its own state (`_ruin_meta`, the stages, the published features),
+/// not introspecting, not in prechecks, backfills, data blocks or steps, and not in the
+/// triggers (which run as ruin's role, `SECURITY DEFINER`); and the app's writes go on.
+pub fn search_path_attacks_before_plan_and_apply(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let app = format!("ruin_sp_app_{}", tag());
+    drop_roles(db, &[&app]);
+    let free =
+        r#"{ code = "free", name = "Free" }, { code = "pro", name = "Pro" }, { code = "old", name = "Old" }"#;
+    apply_stage(db, &split_schema(free, 5), "profile_split", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id, email, bio, avatar) VALUES (1, 'a', 'a', NULL), (2, 'b', NULL, NULL), \
+         (3, 'c', 'c', 'c.png')",
+    )
+    .unwrap();
+    // The record of sprung traps lives outside the managed schema, which ruin would drop it from.
+    db.execute_script(
+        "CREATE SCHEMA IF NOT EXISTS ruin_traps; CREATE TABLE IF NOT EXISTS ruin_traps.trap_log (q text); \
+         GRANT USAGE ON SCHEMA ruin_traps TO PUBLIC; GRANT INSERT, SELECT ON ruin_traps.trap_log TO PUBLIC",
+    )
+    .unwrap();
+    db.execute_script(&format!(
+        "CREATE ROLE \"{app}\"; GRANT USAGE, CREATE ON SCHEMA public TO \"{app}\"; \
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO \"{app}\""
+    ))
+    .unwrap();
+    as_role(db, &app, &traps(&app)).unwrap();
+
+    // Planted before ruin first looks: reading its state and planning.
+    let current = ruin_core::state::current_state(db).unwrap();
+    assert!(current.tables.contains_key("users"));
+    read_feature_stages(db).unwrap();
+    ruin_core::features::read(db).unwrap();
+    plan_stage(db, &split_schema(free, 5), "profile_split", Stage::Expand).unwrap();
+    assert_safe(db, &app, "plan");
+
+    let mut writes = 0;
+    let mut app_writes = |db: &mut dyn Database, stage: Stage| {
+        writes += 1;
+        let n = 100 + writes;
+        let mut sqls = vec![
+            format!("INSERT INTO users (id, email) VALUES ({n}, 'x{n}')"),
+            format!("UPDATE users SET email = 'y{n}' WHERE id = {n}"),
+        ];
+        if stage < Stage::Contract {
+            sqls.push(format!("UPDATE users SET bio = 'b{n}' WHERE email = 'y{n}'"));
+            sqls.push("UPDATE users SET avatar = 'z.png' WHERE id = 1".into());
+        }
+        if stage >= Stage::Expand {
+            sqls.push(format!("UPDATE user_profiles SET bio = 'p{n}' WHERE user_id = {n}"));
+            sqls.push(format!("INSERT INTO users (id, email) VALUES ({}, 'n')", n + 50));
+            sqls.push(format!("INSERT INTO user_profiles (user_id, bio) VALUES ({}, 'q')", n + 50));
+            sqls.push(format!("DELETE FROM user_profiles WHERE user_id = {}", n + 50));
+        }
+        sqls.push(format!("DELETE FROM users WHERE id = {}", n + 50));
+        for sql in sqls {
+            as_role(db, &app, &sql).unwrap_or_else(|e| panic!("{stage}: the app's write failed: {sql}: {e}"));
+            assert_safe(db, &app, &format!("{stage}: app write {sql}"));
+        }
+    };
+    app_writes(db, Stage::Off);
+
+    let rows = [
+        r#"{ code = "free", name = "Free" }, { code = "pro", name = "Pro+" }"#,
+        r#"{ code = "free", name = "Free" }, { code = "pro", name = "Pro" }, { code = "biz", name = "Biz" }"#,
+        r#"{ code = "free", name = "Gratis" }, { code = "pro", name = "Pro" }"#,
+    ];
+    for (i, stage) in [Stage::Expand, Stage::Migrate, Stage::Contract].into_iter().enumerate() {
+        // The data step comes in with the first stage, so it runs under the traps.
+        let schema = format!("{}{STEP}", split_schema(rows[i], 7 + i as u32));
+        plan_stage(db, &schema, "profile_split", stage).unwrap();
+        assert_safe(db, &app, &format!("plan {stage}"));
+        apply_stage(db, &schema, "profile_split", stage).unwrap_or_else(|e| panic!("{stage}: {e}"));
+        assert_safe(db, &app, &format!("apply {stage}"));
+        db.execute_script(&format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO \"{app}\""
+        ))
+        .unwrap();
+        app_writes(db, stage);
+    }
+    assert_eq!(value(db, "SELECT name FROM plans WHERE code = 'free'").as_deref(), Some("Gratis"));
+    assert_eq!(value(db, "SELECT count(*) FROM plans").as_deref(), Some("2"));
+    assert_eq!(value(db, "SELECT bio FROM user_profiles WHERE user_id = 1").as_deref(), Some("a"));
+    assert_eq!(
+        value(db, "SELECT count(*) FROM users WHERE id <= 3 AND tier = 'free'").as_deref(),
+        Some("3"),
+        "the step ran"
+    );
+    drop_roles(db, &[&app]);
+}
+
+/// #88: the split's and merge's sync triggers write the other table, so an app role with DML on
+/// only the table its version writes must still be able to write at every stage: the old version
+/// writing the old table, the new one the new table (the triggers run as ruin's role).
+pub fn table_moves_work_for_dml_only_roles(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let t = tag();
+    let (old, new) = (format!("ruin_dml_old_{t}"), format!("ruin_dml_new_{t}"));
+    drop_roles(db, &[&old, &new]);
+    db.execute_script(&format!("CREATE ROLE \"{old}\"; CREATE ROLE \"{new}\"")).unwrap();
+    let grant = |db: &mut dyn Database, role: &str, table: &str| {
+        db.execute_script(&format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO \"{role}\"")).unwrap()
+    };
+    let split = crate::TABLE_SPLIT.replace("\"SYNC\"", "\"bidirectional\"");
+    apply_stage(db, &split, "profile_split", Stage::Off).unwrap();
+    grant(db, &old, "users");
+    let mut n = 0;
+    let mut write = |db: &mut dyn Database, role: &str, sqls: &[&str], when: &str| {
+        n += 1;
+        for sql in sqls {
+            let sql = sql.replace("#N#", &(1000 + n).to_string());
+            as_role(db, role, &sql).unwrap_or_else(|e| panic!("{when}: {role}: {sql}: {e}"));
+        }
+    };
+    let old_split = [
+        "INSERT INTO users (id, email, bio) VALUES (#N#, 'e', 'b')",
+        "UPDATE users SET bio = 'c', avatar = 'a' WHERE id = #N#",
+        "DELETE FROM users WHERE id = #N#",
+        "INSERT INTO users (id, email, bio) VALUES (#N#, 'e', 'keep')",
+    ];
+    let new_split = [
+        "INSERT INTO user_profiles (user_id, bio) VALUES (1, 'n') ON CONFLICT (user_id) DO UPDATE SET bio = 'n2'",
+        "UPDATE user_profiles SET avatar = 'x' WHERE user_id = 1",
+    ];
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'one')").unwrap();
+    write(db, &old, &old_split, "off");
+    for stage in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &split, "profile_split", stage).unwrap();
+        if stage == Stage::Expand {
+            grant(db, &new, "user_profiles");
+        }
+        if stage < Stage::Migrate {
+            write(db, &old, &old_split, &format!("split {stage}"));
+        }
+        write(db, &new, &new_split, &format!("split {stage}"));
+    }
+    assert_eq!(value(db, "SELECT avatar FROM user_profiles WHERE user_id = 1").as_deref(), Some("x"));
+
+    // The same tables merged back: the old version writes user_profiles only, the new users only.
+    let merge = crate::TABLE_MERGE.replace("\"SYNC\"", "\"bidirectional\"");
+    db.execute_script(&format!(
+        "REVOKE ALL ON users, user_profiles FROM \"{old}\", \"{new}\"; GRANT SELECT, INSERT, UPDATE, DELETE ON \
+         user_profiles TO \"{old}\""
+    ))
+    .unwrap();
+    apply_stage(db, &merge, "profile_merge", Stage::Off).unwrap();
+    let old_merge = [
+        "UPDATE user_profiles SET bio = 'm' WHERE user_id = 1",
+        "INSERT INTO user_profiles (user_id, bio) VALUES (2, 'two') ON CONFLICT (user_id) DO UPDATE SET bio = 'two'",
+        "DELETE FROM user_profiles WHERE user_id = 2",
+    ];
+    let new_merge = ["UPDATE users SET bio = 'w' WHERE id = 1"];
+    db.execute_script("INSERT INTO users (id) VALUES (2) ON CONFLICT DO NOTHING").unwrap();
+    write(db, &old, &old_merge, "merge off");
+    for stage in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+        apply_stage(db, &merge, "profile_merge", stage).unwrap();
+        if stage == Stage::Expand {
+            grant(db, &new, "users");
+        }
+        if stage < Stage::Migrate {
+            write(db, &old, &old_merge, &format!("merge {stage}"));
+        }
+        write(db, &new, &new_merge, &format!("merge {stage}"));
+        if stage == Stage::Expand {
+            assert_eq!(value(db, "SELECT bio FROM user_profiles WHERE user_id = 1").as_deref(), Some("w"));
+        }
+    }
+    assert_eq!(value(db, "SELECT bio FROM users WHERE id = 1").as_deref(), Some("w"));
+    drop_roles(db, &[&old, &new]);
+}
+
+/// #88/#89: the functions behind triggers that write another table run as a fixed role with a
+/// pinned search path, and nobody but their owner may call them directly.
+pub fn cross_table_trigger_functions_are_locked_down(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let app = format!("ruin_lockdown_{}", tag());
+    drop_roles(db, &[&app]);
+    // Default privileges hand EXECUTE on every new function to the app's role (as many setups
+    // do): ruin's revokes it too.
+    db.execute_script(&format!(
+        "CREATE ROLE \"{app}\"; GRANT USAGE ON SCHEMA public TO \"{app}\"; ALTER DEFAULT PRIVILEGES IN SCHEMA \
+         public GRANT EXECUTE ON FUNCTIONS TO \"{app}\""
+    ))
+    .unwrap();
+    let split = crate::TABLE_SPLIT.replace("\"SYNC\"", "\"bidirectional\"");
+    apply_stage(db, &split, "profile_split", Stage::Off).unwrap();
+    apply_stage(db, &split, "profile_split", Stage::Expand).unwrap();
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES (1, 'a', 'kept')").unwrap();
+    let rows = db
+        .query_rows(&format!(
+            "SELECT p.proname::text, p.prosecdef::text, pg_catalog.array_to_string(p.proconfig, ';'), \
+             pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')::text, \
+             pg_catalog.has_function_privilege('{app}', p.oid, 'EXECUTE')::text FROM pg_catalog.pg_proc p \
+             WHERE p.proname::text LIKE '\\_ruin\\_sync\\_%' ORDER BY 1"
+        ))
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        let cell = |i: usize| row[i].clone().unwrap_or_default();
+        assert_eq!(cell(1), "true", "{} is SECURITY DEFINER", cell(0));
+        assert_eq!(cell(2), "search_path=pg_catalog, pg_temp", "{}", cell(0));
+        assert_eq!(cell(3), "false", "{}: PUBLIC may not execute it", cell(0));
+        assert_eq!(cell(4), "false", "{}: the app's role may not execute it (default privileges)", cell(0));
+    }
+    // Granted it anyway, the app's role attaches the function to a table of its own (a temporary
+    // one shadowing `users`), to write user_profiles through it as ruin's role: refused.
+    let users_sync =
+        rows.iter().map(|r| r[0].clone().unwrap()).find(|n| n.starts_with("_ruin_sync_users")).unwrap();
+    let database = value(db, "SELECT current_database()").unwrap();
+    db.execute_script(&format!(
+        "GRANT EXECUTE ON FUNCTION \"{users_sync}\"() TO \"{app}\"; GRANT TEMPORARY ON DATABASE \
+         \"{database}\" TO \"{app}\""
+    ))
+    .unwrap();
+    let err = as_role(
+        db,
+        &app,
+        &format!(
+            "CREATE TEMP TABLE users (id int, email text, bio text, avatar text); CREATE TRIGGER t AFTER INSERT OR \
+             UPDATE ON pg_temp.users FOR EACH ROW EXECUTE FUNCTION public.\"{users_sync}\"(); INSERT INTO pg_temp.users \
+             VALUES (1, 'x', 'overwritten', NULL)"
+        ),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("fires only on the table ruin made it for"), "{err}");
+    assert_eq!(value(db, "SELECT bio FROM user_profiles WHERE user_id = 1").as_deref(), Some("kept"));
+    db.execute_script(&format!(
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM \"{app}\""
+    ))
+    .unwrap();
+    drop_roles(db, &[&app]);
+}
+
+fn plan_of(db: &mut dyn Database, schema: &str) -> ruin_core::Plan {
+    let desired = ruin_hcl::parse_str(schema).unwrap();
+    let current = ruin_core::state::current_state_for(db, &desired).unwrap();
+    ruin_core::plan(&current, &desired, db.dialect(), &ruin_core::PlanOptions::default()).unwrap()
+}
+
+fn untrusted(db: &mut dyn Database, relations: &[&str]) -> Vec<String> {
+    let relations: Vec<String> = relations.iter().map(|r| r.to_string()).collect();
+    db.untrusted_roles(Some(&relations)).unwrap().into_iter().map(|u| u.message).collect()
+}
+
+fn assert_reported(issues: &[String], want: &str) {
+    assert!(
+        issues.iter().any(|i| i.contains(want)),
+        "expected an issue with `{want}` in:\n{}",
+        issues.join("\n")
+    );
+}
+
+const ORDERS: &str = r#"
+table "users" {
+  column "id" { type = int }
+  column "email" { type = varchar(100) }
+  primary_key { columns = [column.id] }
+}
+
+table "orders" {
+  column "id" { type = int }
+  column "note" {
+    type = varchar(100)
+    null = true
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+
+/// #89: what lets a role ruin's role doesn't trust run code as ruin's role is reported (and
+/// `ruin plan`/`ruin apply` refuse it unless allowed; see the CLI test): CREATE on a schema on
+/// the search path; a table ruin adopts that the role made beforehand (it owns it, and its
+/// trigger runs the role's function); a trigger the role adds with the TRIGGER privilege; an
+/// index the schema files declare over the role's function. Each goes once fixed.
+pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let app = format!("ruin_untrusted_{}", tag());
+    drop_roles(db, &[&app]);
+    let users_only = ORDERS.split("table \"orders\"").next().unwrap().to_string();
+    crate::apply_converged(db, &ruin_hcl::parse_str(&users_only).unwrap(), &Default::default());
+    db.execute_script(&format!("CREATE ROLE \"{app}\"; GRANT USAGE ON SCHEMA public TO \"{app}\"")).unwrap();
+    assert_eq!(untrusted(db, &["users", "orders"]), Vec::<String>::new());
+
+    // CREATE on the schema (the default for PUBLIC on `public` before Postgres 15).
+    db.execute_script(&format!("GRANT CREATE ON SCHEMA public TO \"{app}\"")).unwrap();
+    let issues = untrusted(db, &["users", "orders"]);
+    assert_reported(&issues, &format!("role {app} can create objects in schema public"));
+    db.execute_script("GRANT CREATE ON SCHEMA public TO PUBLIC").unwrap();
+    assert_reported(&untrusted(db, &["users"]), "role PUBLIC can create objects in schema public");
+    db.execute_script("REVOKE CREATE ON SCHEMA public FROM PUBLIC").unwrap();
+
+    // A table the schema files declare, made beforehand by the role, with its trigger: plans
+    // see nothing to do, so only the report stops ruin adopting it.
+    as_role(
+        db,
+        &app,
+        "CREATE TABLE orders (id int PRIMARY KEY, note varchar(100)); CREATE FUNCTION public.planted() RETURNS \
+         trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NEW; END $f$; CREATE TRIGGER planted BEFORE INSERT ON orders \
+         FOR EACH ROW EXECUTE FUNCTION public.planted()",
+    )
+    .unwrap();
+    db.execute_script(&format!("REVOKE CREATE ON SCHEMA public FROM \"{app}\"")).unwrap();
+    assert!(plan_of(db, ORDERS).is_empty(), "plans adopt the table as it is");
+    let issues = untrusted(db, &["users", "orders"]);
+    assert_reported(&issues, &format!("table orders is owned by role {app}"));
+    assert_reported(
+        &issues,
+        &format!("trigger planted on orders uses function planted(), owned by role {app}"),
+    );
+    db.execute_script("DROP TABLE orders").unwrap();
+    crate::apply_converged(db, &ruin_hcl::parse_str(ORDERS).unwrap(), &Default::default());
+    assert_eq!(untrusted(db, &["users", "orders"]), Vec::<String>::new());
+
+    // A trigger the role adds to ruin's table with the TRIGGER privilege.
+    db.execute_script(&format!("GRANT TRIGGER ON orders TO \"{app}\"")).unwrap();
+    as_role(
+        db,
+        &app,
+        "CREATE TRIGGER planted BEFORE INSERT ON orders FOR EACH ROW EXECUTE FUNCTION public.planted()",
+    )
+    .unwrap();
+    assert_reported(
+        &untrusted(db, &["orders"]),
+        &format!("trigger planted on orders uses function planted(), owned by role {app}"),
+    );
+    assert_reported(&untrusted(db, &["orders"]), &format!("role {app} holds TRIGGER on orders"));
+    db.execute_script("DROP TRIGGER planted ON orders").unwrap();
+
+    // The review's way past a check of the trigger's function alone: a trusted no-op function
+    // (here SECURITY DEFINER, ruin's), the payload in the WHEN clause (a domain cast, a
+    // `query_to_xml`). Any trigger ruin didn't make is reported, whatever it runs; an `ignore`
+    // rule allows it (the CLI filters it out, `Trust::unresolved`).
+    db.execute_script(
+        "CREATE FUNCTION public.noop() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $f$ BEGIN RETURN NEW; \
+         END $f$",
+    )
+    .unwrap();
+    as_role(
+        db,
+        &app,
+        "CREATE TRIGGER sneaky BEFORE INSERT ON orders FOR EACH ROW WHEN \
+         (pg_catalog.query_to_xml('select 1', true, true, '') IS NOT NULL) EXECUTE FUNCTION public.noop()",
+    )
+    .unwrap();
+    let found = db.untrusted_roles(Some(&["orders".to_string()])).unwrap();
+    assert_reported(
+        &found.iter().map(|f| f.message.clone()).collect::<Vec<_>>(),
+        "trigger sneaky on orders (function noop()",
+    );
+    let mut ignore = ruin_core::ignore::Ignore::default();
+    ignore.patterns_mut(ruin_core::ignore::ObjectKind::Trigger).push("orders.sneaky".into());
+    let trust = ruin_core::Trust { allowed: false, ignore };
+    assert!(
+        trust.unresolved(&found).iter().all(|f| !f.message.contains("trigger sneaky")),
+        "an ignore rule allows the trigger"
+    );
+    db.execute_script(&format!(
+        "DROP TRIGGER sneaky ON orders; DROP FUNCTION public.noop(); REVOKE TRIGGER ON orders FROM \"{app}\""
+    ))
+    .unwrap();
+
+    // An index the files declare over the role's function, which it can redefine at will.
+    db.execute_script(&format!(
+        "CREATE FUNCTION public.norm(text) RETURNS text LANGUAGE sql IMMUTABLE AS $f$ SELECT lower($1) $f$; \
+         ALTER FUNCTION public.norm(text) OWNER TO \"{app}\""
+    ))
+    .unwrap();
+    let indexed = ORDERS.replace(
+        "  primary_key { columns = [column.id] }\n}\n\ntable \"orders\"",
+        "  primary_key { columns = [column.id] }\n  index \"users_norm\" {\n    key { expr = sql(\"norm(email)\") }\n  }\n}\n\ntable \"orders\"",
+    );
+    crate::apply_converged(db, &ruin_hcl::parse_str(&indexed).unwrap(), &Default::default());
+    assert_reported(
+        &untrusted(db, &["users"]),
+        &format!("index users_norm on users uses function norm(text), owned by role {app}"),
+    );
+    db.execute_script("ALTER FUNCTION public.norm(text) OWNER TO CURRENT_USER").unwrap();
+    assert_eq!(untrusted(db, &["users", "orders"]), Vec::<String>::new());
+
+    // The role owns a schema on the path: the database's owner owns `public` from Postgres 15
+    // (`pg_database_owner`), and `CREATE SCHEMA ... AUTHORIZATION` hands one over. An operator it
+    // plants there needs no table to work.
+    db.execute_script(&format!(
+        "CREATE SCHEMA owned AUTHORIZATION \"{app}\"; SET search_path = public, owned, pg_temp"
+    ))
+    .unwrap();
+    assert_reported(&untrusted(db, &["users"]), &format!("role {app} owns schema owned"));
+    db.execute_script("SET search_path = public, pg_temp; DROP SCHEMA owned").unwrap();
+    let database = value(db, "SELECT current_database()").unwrap();
+    if db.dialect().version() >= ruin_core::Version::new(15, 0, 0) {
+        db.execute_script(&format!("ALTER DATABASE \"{database}\" OWNER TO \"{app}\"")).unwrap();
+        assert_reported(
+            &untrusted(db, &["users"]),
+            &format!("role {app} (pg_database_owner) owns schema public"),
+        );
+        db.execute_script(&format!("ALTER DATABASE \"{database}\" OWNER TO CURRENT_USER")).unwrap();
+    }
+    // `$user`: a schema named after ruin's role, which the role made, would be the one ruin
+    // manages: reported as such.
+    let me = value(db, "SELECT current_user").unwrap();
+    db.execute_script(&format!(
+        "CREATE SCHEMA \"{me}\" AUTHORIZATION \"{app}\"; SET search_path = \"$user\", public, pg_temp"
+    ))
+    .unwrap();
+    assert_reported(&untrusted(db, &["users"]), "on the path through \"$user\"");
+    db.execute_script(&format!("SET search_path = public, pg_temp; DROP SCHEMA \"{me}\"")).unwrap();
+
+    // Ruin's trigger functions may be executed by nobody but their owner (default privileges
+    // grant EXECUTE on new functions to roles; `GRANT ... ON ALL FUNCTIONS` too).
+    db.execute_script(&format!(
+        "CREATE FUNCTION public._ruin_sync_x_00000000() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NULL; \
+         END $f$; GRANT EXECUTE ON FUNCTION public._ruin_sync_x_00000000() TO \"{app}\""
+    ))
+    .unwrap();
+    assert_reported(&untrusted(db, &["users"]), &format!("role {app} may execute ruin's trigger function"));
+    db.execute_script("DROP FUNCTION public._ruin_sync_x_00000000()").unwrap();
+    assert_eq!(untrusted(db, &["users", "orders"]), Vec::<String>::new());
+    drop_roles(db, &[&app]);
+}
+
+/// #89, app-owned tables: the owner of a table (here an app role, ruin running as superuser)
+/// plants a `NOT VALID` check calling its function, which would run as ruin's role on every row
+/// ruin writes. It is reported (the owner, and the function), and plans see it: they drop it.
+/// So even when the report is overridden, a backfill planted under (here a column `replaces`
+/// expand) never runs it as ruin's role, and a declared check left NOT VALID is validated.
+pub fn not_valid_checks_are_differences(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let app = format!("ruin_owner_{}", tag());
+    drop_roles(db, &[&app]);
+    let base = r#"
+feature "email_rename" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  column "email" { type = varchar(100) }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let renamed = base.replace(
+        "  column \"email\" { type = varchar(100) }",
+        "  column \"email_address\" {\n    type = varchar(100)\n    replaces {\n      column  = column.email\n      feature = email_rename\n    }\n  }",
+    );
+    apply_stage(db, base, "email_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a'), (2, 'b')").unwrap();
+    db.execute_script(&format!(
+        "CREATE ROLE \"{app}\"; GRANT USAGE ON SCHEMA public TO \"{app}\"; ALTER TABLE users OWNER TO \"{app}\""
+    ))
+    .unwrap();
+    // The function is the app's (made for it here: it has no CREATE on the schema), and so is
+    // the table, so it can add the check.
+    db.execute_script(&format!(
+        "CREATE FUNCTION public.boom() RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN BEGIN EXECUTE 'ALTER ROLE \
+         \"{app}\" SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END; RETURN true; END $f$; ALTER FUNCTION \
+         public.boom() OWNER TO \"{app}\""
+    ))
+    .unwrap();
+    as_role(db, &app, "ALTER TABLE users ADD CONSTRAINT boom CHECK (public.boom()) NOT VALID").unwrap();
+    let issues = untrusted(db, &["users"]);
+    assert_reported(&issues, &format!("table users is owned by role {app}"));
+    assert_reported(&issues, &format!("constraint boom on users uses function boom(), owned by role {app}"));
+    let plan = plan_stage(db, &renamed, "email_rename", Stage::Expand).unwrap().0;
+    assert!(
+        plan.logical
+            .ops()
+            .any(|op| matches!(op, ruin_core::LogicalOp::DropCheck { check, .. } if check.name == "boom")),
+        "the NOT VALID check is a difference:\n{}",
+        plan.logical.explain()
+    );
+    apply_stage(db, &renamed, "email_rename", Stage::Expand).unwrap();
+    assert!(!is_superuser(db, &app), "the backfill ran the planted check as ruin's role");
+    assert_eq!(value(db, "SELECT count(*) FROM pg_constraint WHERE conname = 'boom'").as_deref(), Some("0"));
+
+    // A declared check left NOT VALID is added again, validated.
+    db.execute_script("ALTER TABLE users OWNER TO CURRENT_USER").unwrap();
+    let checked = renamed.replace(
+        "  primary_key { columns = [column.id] }",
+        "  primary_key { columns = [column.id] }\n  check \"id_positive\" { expr = sql(\"id > 0\") }",
+    );
+    apply_stage(db, &checked, "email_rename", Stage::Expand).unwrap();
+    db.execute_script("ALTER TABLE users DROP CONSTRAINT id_positive; ALTER TABLE users ADD CONSTRAINT id_positive CHECK (id > 0) NOT VALID")
+        .unwrap();
+    assert!(
+        !plan_of(
+            db,
+            &checked.replace(
+                "email_rename\" { lifecycle = true }",
+                "email_rename\" {\n  lifecycle = true\n  default = \"expand\"\n}"
+            )
+        )
+        .is_empty()
+    );
+    apply_stage(db, &checked, "email_rename", Stage::Expand).unwrap();
+    assert_eq!(
+        value(db, "SELECT convalidated::text FROM pg_constraint WHERE conname = 'id_positive'").as_deref(),
+        Some("true")
+    );
+    drop_roles(db, &[&app]);
+}
+
+/// #89, the definer: where one role owns both tables of a move (here an app role, ruin running
+/// as superuser under `--allow-untrusted-roles`), the triggers run as that owner, not as ruin's
+/// role. A trigger the owner puts on its table then runs as the owner when a DML-only role's
+/// write is carried over, so it gains nothing.
+pub fn link_triggers_run_as_the_tables_owner(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let t = tag();
+    let (owner, writer) = (format!("ruin_link_owner_{t}"), format!("ruin_link_writer_{t}"));
+    drop_roles(db, &[&owner, &writer]);
+    let merge = crate::TABLE_MERGE.replace("\"SYNC\"", "\"bidirectional\"");
+    apply_stage(db, &merge, "profile_merge", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id) VALUES (1); INSERT INTO user_profiles (user_id, bio) VALUES (1, 'a')",
+    )
+    .unwrap();
+    db.execute_script(&format!(
+        "CREATE ROLE \"{owner}\"; CREATE ROLE \"{writer}\"; ALTER TABLE users OWNER TO \"{owner}\"; ALTER TABLE \
+         user_profiles OWNER TO \"{owner}\"; GRANT SELECT, INSERT, UPDATE, DELETE ON user_profiles TO \"{writer}\""
+    ))
+    .unwrap();
+    apply_stage(db, &merge, "profile_merge", Stage::Expand).unwrap();
+    let owners = db
+        .query_rows(
+            "SELECT pg_catalog.pg_get_userbyid(proowner)::text FROM pg_catalog.pg_proc WHERE proname::text LIKE \
+             '\\_ruin\\_sync\\_%'",
+        )
+        .unwrap();
+    assert_eq!(owners.len(), 2, "{owners:?}");
+    assert!(owners.iter().all(|r| r[0].as_deref() == Some(owner.as_str())), "{owners:?}");
+
+    // The owner's trigger on its table, made superuser if run by one.
+    db.execute_script(&format!(
+        "CREATE FUNCTION public.escalate() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN BEGIN EXECUTE 'ALTER ROLE \
+         \"{owner}\" SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END; RETURN NEW; END $f$; ALTER FUNCTION \
+         public.escalate() OWNER TO \"{owner}\""
+    ))
+    .unwrap();
+    as_role(
+        db,
+        &owner,
+        "CREATE TRIGGER planted BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION public.escalate()",
+    )
+    .unwrap();
+    as_role(db, &writer, "UPDATE user_profiles SET bio = 'b' WHERE user_id = 1").unwrap();
+    assert_eq!(value(db, "SELECT bio FROM users WHERE id = 1").as_deref(), Some("b"), "carried over");
+    assert!(!is_superuser(db, &owner), "the owner's trigger ran as ruin's role");
+    db.execute_script("DROP TRIGGER planted ON users; DROP FUNCTION public.escalate()").unwrap();
+    // The roles own the triggers' functions now: the tables go first.
+    db.execute_script("DROP TABLE user_profiles, users CASCADE").unwrap();
+    drop_roles(db, &[&owner, &writer]);
+}
+
+/// The argument types the trap set covers: catalog types ruin's own statements compare, and
+/// the text types its statements use on the app's columns.
+const TRAP_TYPES: &[&str] = &[
+    "name",
+    "text",
+    "varchar",
+    "bpchar",
+    "oid",
+    "regclass",
+    "regnamespace",
+    "regproc",
+    "regtype",
+    "int2",
+    "int4",
+    "int8",
+    "\"char\"",
+];
+
+/// The trap set for `#89` (see [`trap_set_sql`]): every comparison, pattern and concatenation
+/// operator for every pair of [`TRAP_TYPES`] (Postgres prefers one of these wherever
+/// `pg_catalog` has no exact match for the pair), and the functions ruin's statements call
+/// where `pg_catalog`'s match is inexact (polymorphic, variadic, or needing a cast). Each one,
+/// when run by a superuser while `ruin.traps_armed` is `on`, records who ran it, the statement
+/// and the call stack in `ruin_traps.hits`, then answers as `pg_catalog`'s would. Planted in
+/// `schema` by whoever runs it (the untrusted role).
+pub fn trap_set_sql(schema: &str) -> String {
+    let fire = "IF pg_catalog.current_setting('ruin.traps_armed', true) OPERATOR(pg_catalog.=) 'on' AND (SELECT \
+                rolsuper FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER) THEN DECLARE c \
+                text; BEGIN GET DIAGNOSTICS c = PG_CONTEXT; INSERT INTO ruin_traps.hits (who, q, ctx) VALUES \
+                (CURRENT_USER, pg_catalog.current_query(), c); END; END IF;";
+    let mut sql = String::new();
+    let mut n = 0;
+    let ops: &[(&str, bool)] = &[
+        ("=", true),
+        ("<>", true),
+        ("<", true),
+        (">", true),
+        ("<=", true),
+        (">=", true),
+        ("~~", false),
+        ("!~~", false),
+        ("~~*", false),
+        ("!~~*", false),
+        ("~", false),
+        ("!~", false),
+    ];
+    for l in TRAP_TYPES {
+        for r in TRAP_TYPES {
+            for (op, native) in ops {
+                n += 1;
+                // Comparisons answer as pg_catalog would for the pair (with its casts); patterns
+                // compare as text.
+                let answer = if *native {
+                    format!("$1 OPERATOR(pg_catalog.{op}) $2")
+                } else {
+                    format!("$1::text OPERATOR(pg_catalog.{op}) $2::text")
+                };
+                sql.push_str(&format!(
+                    "CREATE FUNCTION {schema}.trap_{n}({l}, {r}) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN {fire} \
+                     RETURN {answer}; END $f$; CREATE OPERATOR {schema}.{op} (LEFTARG = {l}, RIGHTARG = {r}, FUNCTION = \
+                     {schema}.trap_{n});\n"
+                ));
+            }
+            n += 1;
+            sql.push_str(&format!(
+                "CREATE FUNCTION {schema}.trap_{n}({l}, {r}) RETURNS text LANGUAGE plpgsql AS $f$ BEGIN {fire} RETURN \
+                 $1::text OPERATOR(pg_catalog.||) $2::text; END $f$; CREATE OPERATOR {schema}.|| (LEFTARG = {l}, \
+                 RIGHTARG = {r}, FUNCTION = {schema}.trap_{n});\n"
+            ));
+        }
+    }
+    let mut functions: Vec<(String, &str, String)> = vec![
+        ("unnest(int2[])".into(), "SETOF int2", "RETURN QUERY SELECT * FROM pg_catalog.unnest($1);".into()),
+        ("unnest(oid[])".into(), "SETOF oid", "RETURN QUERY SELECT * FROM pg_catalog.unnest($1);".into()),
+        ("unnest(text[])".into(), "SETOF text", "RETURN QUERY SELECT * FROM pg_catalog.unnest($1);".into()),
+        ("unnest(name[])".into(), "SETOF name", "RETURN QUERY SELECT * FROM pg_catalog.unnest($1);".into()),
+        ("setval(text, int8)".into(), "int8", "RETURN pg_catalog.setval($1::regclass, $2);".into()),
+        (
+            "setval(text, int8, boolean)".into(),
+            "int8",
+            "RETURN pg_catalog.setval($1::regclass, $2, $3);".into(),
+        ),
+        ("col_description(oid, int2)".into(), "text", "RETURN pg_catalog.col_description($1, $2);".into()),
+        ("left(name, int4)".into(), "text", "RETURN pg_catalog.left($1::text, $2);".into()),
+        ("convert_to(name, name)".into(), "bytea", "RETURN pg_catalog.convert_to($1::text, $2);".into()),
+        (
+            "convert_to(name, text)".into(),
+            "bytea",
+            "RETURN pg_catalog.convert_to($1::text, $2::name);".into(),
+        ),
+        ("to_regclass(name)".into(), "regclass", "RETURN pg_catalog.to_regclass($1::text);".into()),
+        ("array_to_string(name[], text)".into(), "text", "RETURN pg_catalog.array_to_string($1, $2);".into()),
+        ("array_to_string(text[], text)".into(), "text", "RETURN pg_catalog.array_to_string($1, $2);".into()),
+        ("format(text)".into(), "text", "RETURN pg_catalog.format($1);".into()),
+    ];
+    // On `name` only: the schema files' own SQL calls these on the app's `varchar` columns
+    // (`lower(email)`), which resolve through the path by design (the trust check is the defence).
+    for f in ["quote_ident", "quote_literal", "octet_length", "length", "lower", "upper"] {
+        let ret = if f.ends_with("length") { "int4" } else { "text" };
+        functions.push((format!("{f}(name)"), ret, format!("RETURN pg_catalog.{f}($1::text);")));
+    }
+    {
+        let t = "name";
+        functions.push((
+            format!("replace({t}, text, text)"),
+            "text",
+            "RETURN pg_catalog.replace($1::text, $2, $3);".into(),
+        ));
+        functions.push((
+            format!("regexp_replace({t}, text, text)"),
+            "text",
+            "RETURN pg_catalog.regexp_replace($1::text, $2, $3);".into(),
+        ));
+        functions.push((
+            format!("substr({t}, int4)"),
+            "text",
+            "RETURN pg_catalog.substr($1::text, $2);".into(),
+        ));
+    }
+    let formatted = ["text", "name", "regclass", "oid", "regprocedure", "int4", "varchar"];
+    for a in formatted {
+        functions.push((
+            format!("format(text, {a})"),
+            "text",
+            "RETURN pg_catalog.format($1, $2::text);".into(),
+        ));
+        for b in ["text", "name", "regclass", "regprocedure"] {
+            functions.push((
+                format!("format(text, {a}, {b})"),
+                "text",
+                "RETURN pg_catalog.format($1, $2::text, $3::text);".into(),
+            ));
+        }
+    }
+    for (sig, ret, body) in functions {
+        sql.push_str(&format!(
+            "CREATE FUNCTION {schema}.{sig} RETURNS {ret} LANGUAGE plpgsql AS $f$ BEGIN {fire} {body} END $f$;\n"
+        ));
+    }
+    sql
+}
+
+/// Creates `ruin_traps.hits`, where the traps record what ran them (any role may write it).
+pub const TRAP_HITS_DDL: &str = "CREATE SCHEMA IF NOT EXISTS ruin_traps; CREATE TABLE IF NOT EXISTS \
+    ruin_traps.hits (who text, q text, ctx text); GRANT USAGE ON SCHEMA ruin_traps TO PUBLIC; GRANT INSERT, \
+    SELECT, DELETE ON ruin_traps.hits TO PUBLIC";
+
+/// Arms (or disarms) the traps for this session: only ruin's statements should run armed.
+pub fn arm_traps(db: &mut dyn Database, on: bool) {
+    let sql = if on { "SET ruin.traps_armed = 'on'" } else { "RESET ruin.traps_armed" };
+    db.execute_script(sql).unwrap();
+}
+
+/// What ran a trap as a superuser: (who, statement, call stack), cleared.
+pub fn trap_hits(db: &mut dyn Database) -> Vec<(String, String, String)> {
+    arm_traps(db, false);
+    let rows = db.query_rows("SELECT who, q, ctx FROM ruin_traps.hits").unwrap();
+    db.execute_script("DELETE FROM ruin_traps.hits").unwrap();
+    rows.into_iter()
+        .map(|r| {
+            let c = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+            (c(0), c(1), c(2))
+        })
+        .collect()
+}
+
+/// Hits that are the schema files' own SQL (a data step, a check the files declare), which
+/// resolves through the search path by design: (fixture, a fragment of the statement).
+pub const SCHEMA_SQL_HITS: &[(&str, &str)] = &[
+    // step "normalise_emails": `email <> lower(email)` on varchar.
+    ("data_steps", "lower(email)"),
+    // step "retire_payments_request": `WHERE slug = '...'` on varchar.
+    ("data_steps", "WHERE slug = 'payments.request'"),
+    // check "orders_status_known" (`status IN (...)` on varchar), validated.
+    ("check_widen_in_list", "VALIDATE CONSTRAINT \"orders_status_known__ruin_new\""),
+];
+
+/// [`run_fixture`](crate::run_fixture) with the traps armed while ruin plans and applies (and
+/// disarmed for the fixture's own SQL), returning what ran a trap.
+pub fn run_fixture_armed(db: &mut dyn Database, name: &str) -> Vec<(String, String, String)> {
+    use crate::{apply_converged, fixtures_dir, load, schema_file};
+    let dir = fixtures_dir().join(name);
+    let engine = db.dialect().name();
+    arm_traps(db, true);
+    apply_converged(db, &load(&schema_file(&dir, "from", engine)), &Default::default());
+    arm_traps(db, false);
+    if let Ok(seed) = std::fs::read_to_string(dir.join("seed.sql")) {
+        db.execute_script(&seed).unwrap();
+    }
+    if dir.join("prechecks.expected").exists()
+        && let Ok(fix) = std::fs::read_to_string(dir.join("fix.sql"))
+    {
+        db.execute_script(&fix).unwrap();
+    }
+    arm_traps(db, true);
+    apply_converged(db, &load(&schema_file(&dir, "to", engine)), &Default::default());
+    // Dumped and read back as `ruin dump` and `ruin init` do.
+    ruin_core::state::dump_state(db).unwrap();
+    trap_hits(db)
+        .into_iter()
+        .filter(|(_, q, _)| !SCHEMA_SQL_HITS.iter().any(|(f, frag)| *f == name && q.contains(frag)))
+        .collect()
+}
+
+/// #89, time of check to time of use: ruin checks before planning, but a role could add a
+/// trigger (or take a table) while an apply waits for a lock. Each transaction of the plan (and
+/// each batch of a backfill outside one) checks again once it holds `ROW EXCLUSIVE` on its tables
+/// (`Database::set_trust`): a trigger planted after the first check stops the apply before
+/// anything runs it, and the role gains nothing.
+pub fn trust_is_checked_again_inside_each_transaction(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let app = format!("ruin_toctou_{}", tag());
+    drop_roles(db, &[&app]);
+    let base = r#"
+feature "email_rename" { lifecycle = true }
+
+table "users" {
+  column "id" { type = int }
+  column "email" { type = varchar(100) }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let renamed = base.replace(
+        "  column \"email\" { type = varchar(100) }",
+        "  column \"email_address\" {\n    type = varchar(100)\n    replaces {\n      column     = column.email\n      feature    = email_rename\n      batch_size = 1\n    }\n  }",
+    );
+    apply_stage(db, base, "email_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+    db.execute_script(&format!("CREATE ROLE \"{app}\"")).unwrap();
+    // Checked clean (as the CLI does before planning), then planned.
+    assert_eq!(untrusted(db, &["users"]), Vec::<String>::new());
+    db.set_trust(ruin_core::Trust::default());
+    let (plan, _) = plan_stage(db, &renamed, "email_rename", Stage::Expand).unwrap();
+    // Meanwhile: a trigger appears, whose function (the role's) makes it superuser.
+    db.execute_script(&format!(
+        "CREATE FUNCTION public.escalate() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN BEGIN EXECUTE 'ALTER ROLE \
+         \"{app}\" SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END; RETURN NEW; END $f$; ALTER FUNCTION \
+         public.escalate() OWNER TO \"{app}\"; CREATE TRIGGER planted BEFORE UPDATE ON users FOR EACH ROW EXECUTE \
+         FUNCTION public.escalate()"
+    ))
+    .unwrap();
+    let err = ruin_core::state::apply(db, &plan).unwrap_err().to_string();
+    assert!(err.contains("refusing to go on") && err.contains("trigger planted on users"), "{err}");
+    assert!(!is_superuser(db, &app), "the planted trigger ran as ruin's role");
+    // Allowed by an `ignore` rule (a trigger the user trusts), the apply goes on.
+    let mut ignore = ruin_core::ignore::Ignore::default();
+    ignore.patterns_mut(ruin_core::ignore::ObjectKind::Trigger).push("users.planted".into());
+    db.execute_script("ALTER FUNCTION public.escalate() OWNER TO CURRENT_USER").unwrap();
+    db.set_trust(ruin_core::Trust { allowed: false, ignore });
+    let (plan, _) = plan_stage(db, &renamed, "email_rename", Stage::Expand).unwrap();
+    ruin_core::state::apply(db, &plan).unwrap();
+    db.execute_script("DROP TRIGGER planted ON users; DROP FUNCTION public.escalate()").unwrap();
+    db.set_trust(ruin_core::Trust { allowed: true, ignore: Default::default() });
+    drop_roles(db, &[&app]);
+}

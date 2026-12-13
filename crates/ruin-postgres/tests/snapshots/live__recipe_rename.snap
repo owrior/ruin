@@ -9,7 +9,7 @@ expression: "$crate :: recipe_rename(& mut * db)"
 #1 + add column users.email_address  [email_rename]
       email_address text
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#2 + create sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #1)  [email_rename]
+#2 + create sync trigger _ruin_sync_users_email_address_c9d09401 on users  (after #1)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
@@ -26,7 +26,7 @@ Plan: 2 to add, 2 to change, 0 to destroy.
 #0 ? verify users.email_address has no NULL rows  [email_rename]
       required before it is tightened
       lock: ACCESS SHARE on users: reads and writes continue while it scans users (time grows with the table)
-#1 - drop sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #0)  [email_rename]
+#1 - drop sync trigger _ruin_sync_users_email_address_c9d09401 on users  (after #0)  [email_rename]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #2 ~ alter column users.email_address  (after #1, #0)  [email_rename]
       set not null

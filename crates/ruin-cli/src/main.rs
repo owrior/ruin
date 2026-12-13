@@ -44,6 +44,12 @@ struct Cli {
     #[arg(long, short, global = true)]
     verbose: bool,
 
+    /// Plan and apply even where roles ruin's role doesn't trust could run code as it (Postgres:
+    /// they can create in a schema on its search path, or own a table or a function ruin runs),
+    /// warning instead of refusing. See docs/design/security.md.
+    #[arg(long, global = true)]
+    allow_untrusted_roles: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -413,6 +419,10 @@ struct EnvConfig {
     /// overrides it.
     #[serde(default)]
     batch_pause: Option<String>,
+    /// Warn instead of refusing where roles ruin's role doesn't trust could run code as it, as
+    /// `--allow-untrusted-roles` does (see docs/design/security.md).
+    #[serde(default)]
+    allow_untrusted_roles: bool,
     /// This environment's section of `ruin.local.toml`, if any.
     #[serde(skip)]
     local: Option<LocalEnv>,
@@ -594,6 +604,21 @@ impl Cli {
 
     /// Whether the environment in use is disposable, as `[env.dev] is disposable (ruin.toml)`.
     /// Never with `--url` alone: the environment's settings describe its own database.
+    /// Whether untrusted roles only warn (`--allow-untrusted-roles`, or the environment's
+    /// `allow_untrusted_roles`), and where that comes from.
+    fn allows_untrusted_roles(&self) -> Result<Option<String>> {
+        if self.allow_untrusted_roles {
+            return Ok(Some("--allow-untrusted-roles".into()));
+        }
+        if !self.uses_env() {
+            return Ok(None);
+        }
+        let Some(env) = self.env_config()? else { return Ok(None) };
+        Ok(env
+            .allow_untrusted_roles
+            .then(|| format!("[env.{}] allow_untrusted_roles ({})", self.env_name(), self.config.display())))
+    }
+
     fn disposable(&self) -> Result<Option<String>> {
         if !self.uses_env() {
             return Ok(None);
@@ -1822,6 +1847,13 @@ fn main() -> Result<()> {
             let desired = cli.desired()?;
             let disposable = cli.disposable()?;
             let (mut db, missing) = registry::connect_for_plan(&cli.url()?)?;
+            check_trust(
+                &cli,
+                db.as_mut(),
+                Some(&trust_relations(&desired.schema)),
+                Some(&desired.schema),
+                "plan",
+            )?;
             let mut current = state::current_state_for(db.as_mut(), &desired.schema)?;
             let identity = check_identity(&cli, db.as_mut(), &current, *reclaim, "plan")?;
             guard_empty_schema(&cli, &desired.schema, &current, *allow_empty_schema)?;
@@ -1966,6 +1998,8 @@ fn main() -> Result<()> {
 
         Command::Dump { check, data } => {
             let mut db = connect(&cli.url()?)?;
+            let desired = cli.desired().ok().map(|d| d.schema);
+            check_trust(&cli, db.as_mut(), None, desired.as_ref(), "dump")?;
             if !data.is_empty() {
                 let current = state::current_state(db.as_mut())?;
                 for table in data {
@@ -1973,7 +2007,10 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let schema = state::dump_state(db.as_mut())?;
+            let (schema, notes) = state::dump_state_with_notes(db.as_mut())?;
+            for note in &notes {
+                eprintln!("ruin dump: {note}");
+            }
             print_unmanaged(&schema);
             let hcl = ruin_hcl::to_hcl(&schema);
             if !check {
@@ -2005,6 +2042,7 @@ fn main() -> Result<()> {
                     exclude,
                     split: *split,
                     force: *force,
+                    allow_untrusted_roles: cli.allow_untrusted_roles,
                 },
             )?;
         }
@@ -2228,6 +2266,19 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
     }
     ruin_core::batching::set_pause(cli.batch_pause(flags)?);
     ruin_core::batching::set_progress(Some(progress_sink()));
+    let verb = if flags.plan_only { "plan" } else { "apply" };
+    match plan_file {
+        None => {
+            let desired = cli.desired()?.schema;
+            check_trust(cli, db.as_mut(), Some(&trust_relations(&desired)), Some(&desired), verb)?
+        }
+        // A saved plan: every relation in the schema, and the schema files' `ignore` rules where
+        // they are at hand.
+        Some(_) => {
+            let desired = cli.desired().ok().map(|d| d.schema);
+            check_trust(cli, db.as_mut(), None, desired.as_ref(), verb)?
+        }
+    }
     let mut current = state::current_state(db.as_mut())?;
     let disposable = cli.disposable()?;
     if let Some(path) = plan_file {
@@ -2499,6 +2550,70 @@ impl Run<'_> {
     }
 }
 
+/// The schema files' tables and views and their former names: what [`check_trust`] covers.
+fn trust_relations(desired: &Schema) -> Vec<String> {
+    let mut relations: Vec<String> = desired.tables.keys().chain(desired.views.keys()).cloned().collect();
+    relations.extend(desired.tables.values().flat_map(|t| t.renamed_from.iter().cloned()));
+    relations
+}
+
+/// For read-only commands that run only ruin's own statements on a database (`features --live`,
+/// reading a recorded stage): says on stderr what `plan` and `apply` would refuse there.
+fn warn_untrusted(db: &mut dyn Database, env: &str) -> Result<()> {
+    let findings = db.untrusted_roles(None)?;
+    if !findings.is_empty() {
+        eprintln!(
+            "Warning: in {env}'s database, roles ruin's role doesn't trust could run code as it (`ruin plan` and `ruin \
+             apply` refuse there; see docs/design/security.md):"
+        );
+        for f in &findings {
+            eprintln!("  - {}", f.message);
+        }
+    }
+    Ok(())
+}
+
+/// Before anything but ruin's own catalog queries has run, refuses to go on where a role ruin's
+/// role doesn't trust could run code as it (see `Database::untrusted_roles` and
+/// docs/design/security.md); warns instead where the user allowed it (`--allow-untrusted-roles`,
+/// `allow_untrusted_roles`). A trigger ruin didn't make is the user's
+/// when an `ignore` rule of `desired` covers it. The policy also goes to the database, which
+/// checks again inside each transaction of the plan (#89). `relations`: `None` for every table
+/// and view in the schema.
+fn check_trust(
+    cli: &Cli,
+    db: &mut dyn Database,
+    relations: Option<&[String]>,
+    desired: Option<&Schema>,
+    what: &str,
+) -> Result<()> {
+    let allowed = cli.allows_untrusted_roles()?;
+    let trust = ruin_core::Trust {
+        allowed: allowed.is_some(),
+        ignore: desired.map(|d| d.ignore.clone()).unwrap_or_default(),
+    };
+    let findings = db.untrusted_roles(relations)?;
+    let open = trust.unresolved(&findings);
+    db.set_trust(trust);
+    if open.is_empty() {
+        return Ok(());
+    }
+    let list = open.iter().map(|i| format!("  - {}", i.message)).collect::<Vec<_>>().join("\n");
+    match allowed {
+        None => bail!(
+            "refusing to {what}: roles ruin's role doesn't trust could run code as it here:\n{list}\nFix these (see \
+             docs/design/security.md), or pass --allow-untrusted-roles (or set allow_untrusted_roles = true for the \
+             environment in ruin.toml) to go ahead anyway"
+        ),
+        Some(source) => {
+            eprintln!(
+                "Warning: roles ruin's role doesn't trust could run code as it here ({source}):\n{list}\n"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// The lifecycle features the plan's destructive changes belong to, sorted.
 fn destructive_features(plan: &Plan) -> Vec<String> {
     let mut features: Vec<String> = plan.destructive_changes().into_iter().flat_map(|c| c.features).collect();
@@ -2752,6 +2867,7 @@ impl FeatureTable {
             }
             let cells = if let Some(recorded) = &mut recorded {
                 let read = env.resolved_url(env_name).and_then(|url| connect(&url)).and_then(|mut db| {
+                    warn_untrusted(db.as_mut(), env_name)?;
                     let stages = state::read_feature_stages(db.as_mut())?;
                     let claim = identity::read(db.as_mut())?;
                     let rows = ruin_core::features::read(db.as_mut())?;
@@ -3087,10 +3203,10 @@ impl FeatureReport {
             let loaded =
                 ruin_hcl::load(&env.schema, &overrides).with_context(|| format!("environment {env_name}"))?;
             let (rows, database_error) = if live {
-                let read = env
-                    .resolved_url(env_name)
-                    .and_then(|url| connect(&url))
-                    .and_then(|mut db| Ok(ruin_core::features::read(db.as_mut())?));
+                let read = env.resolved_url(env_name).and_then(|url| connect(&url)).and_then(|mut db| {
+                    warn_untrusted(db.as_mut(), env_name)?;
+                    Ok(ruin_core::features::read(db.as_mut())?)
+                });
                 match read {
                     Ok(rows) => (Some(rows), None),
                     Err(e) => (None, Some(format!("{e:#}").lines().next().unwrap_or_default().to_string())),
@@ -3285,6 +3401,7 @@ fn set_features(cli: &Cli, moves: &[(&str, Option<&str>)], local: bool, flags: &
                 }
                 let mut db = connect(&cli.url()?)
                     .with_context(|| format!("reading the stage {env}'s database has recorded for {name}"))?;
+                warn_untrusted(db.as_mut(), &env)?;
                 let recorded =
                     state::read_feature_stages(db.as_mut())?.get(name).copied().unwrap_or(Stage::Off);
                 let Some(next) = recorded.next() else {

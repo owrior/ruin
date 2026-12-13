@@ -8,10 +8,10 @@ expression: "$crate :: table_split_lifecycle(& mut * db)"
       bio text
       avatar text
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
-#1 + create sync trigger _ruin_sync_user_profiles_bio_18e40db9 on user_profiles  (after #0)  [profile_split]
+#1 + create sync trigger _ruin_sync_user_profiles_bio_e4d21ff8 on user_profiles  (after #0)  [profile_split]
       writes to user_profiles.{bio, avatar} are written to the same users row
       deleting a user_profiles row clears them in users
-#2 + create sync trigger _ruin_sync_users_bio_c1b0451e on users  (after #0)  [profile_split]
+#2 + create sync trigger _ruin_sync_users_bio_8ab6903c on users  (after #0)  [profile_split]
       writes to users.{bio, avatar} are written to the same user_profiles row (inserted if missing and there is a value)
       lock: SHARE ROW EXCLUSIVE on users: writes wait, briefly
 #3 ~ copy bio, avatar from users to user_profiles  (after #0, #1, #2)  [profile_split]
@@ -34,48 +34,58 @@ CREATE TABLE "user_profiles" (
 );
 
 -- #1
-CREATE OR REPLACE FUNCTION "_ruin_sync_user_profiles_bio_18e40db9"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+DO $ruin2000$ BEGIN EXECUTE pg_catalog.replace(pg_catalog.replace(pg_catalog.replace($ruin1000$CREATE OR REPLACE FUNCTION "_ruin_sync_user_profiles_bio_e4d21ff8"() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $ruin$
 BEGIN
-  IF TG_OP = 'DELETE' THEN
-    UPDATE "users" SET "bio" = NULL, "avatar" = NULL WHERE "id" = OLD."user_id" AND ("users"."bio" IS NOT NULL OR "users"."avatar" IS NOT NULL);
+  IF TG_RELID OPERATOR(pg_catalog.<>) __ruin_relid__::pg_catalog.oid THEN
+    RAISE EXCEPTION 'ruin: % fires only on the table ruin made it for', TG_NAME;
+  END IF;
+  IF TG_OP OPERATOR(pg_catalog.=) 'DELETE' THEN
+    UPDATE "__ruin_schema__"."users" SET "bio" = NULL, "avatar" = NULL WHERE "id" OPERATOR(pg_catalog.=) OLD."user_id" AND ("__ruin_schema__"."users"."bio" IS NOT NULL OR "__ruin_schema__"."users"."avatar" IS NOT NULL);
     RETURN NULL;
   END IF;
-  IF TG_OP = 'UPDATE' AND NEW."bio" IS NOT DISTINCT FROM OLD."bio" AND NEW."avatar" IS NOT DISTINCT FROM OLD."avatar" THEN
+  IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' AND (NEW."bio")::pg_catalog.text IS NOT DISTINCT FROM (OLD."bio")::pg_catalog.text AND (NEW."avatar")::pg_catalog.text IS NOT DISTINCT FROM (OLD."avatar")::pg_catalog.text THEN
     RETURN NULL;
   END IF;
-  IF TG_OP = 'INSERT' THEN
-    UPDATE "users" SET "bio" = coalesce(NEW."bio", "users"."bio"), "avatar" = coalesce(NEW."avatar", "users"."avatar") WHERE "id" = NEW."user_id" AND ("users"."bio" IS DISTINCT FROM coalesce(NEW."bio", "users"."bio") OR "users"."avatar" IS DISTINCT FROM coalesce(NEW."avatar", "users"."avatar"));
-    UPDATE "user_profiles" SET "bio" = _o."bio", "avatar" = _o."avatar" FROM "users" AS _o WHERE "user_profiles"."user_id" = NEW."user_id" AND _o."id" = "user_profiles"."user_id" AND ("user_profiles"."bio" IS DISTINCT FROM _o."bio" OR "user_profiles"."avatar" IS DISTINCT FROM _o."avatar");
+  IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
+    UPDATE "__ruin_schema__"."users" SET "bio" = coalesce(NEW."bio", "__ruin_schema__"."users"."bio"), "avatar" = coalesce(NEW."avatar", "__ruin_schema__"."users"."avatar") WHERE "id" OPERATOR(pg_catalog.=) NEW."user_id" AND (("__ruin_schema__"."users"."bio")::pg_catalog.text IS DISTINCT FROM (coalesce(NEW."bio", "__ruin_schema__"."users"."bio"))::pg_catalog.text OR ("__ruin_schema__"."users"."avatar")::pg_catalog.text IS DISTINCT FROM (coalesce(NEW."avatar", "__ruin_schema__"."users"."avatar"))::pg_catalog.text);
+    UPDATE "__ruin_schema__"."user_profiles" SET "bio" = _o."bio", "avatar" = _o."avatar" FROM "__ruin_schema__"."users" AS _o WHERE "__ruin_schema__"."user_profiles"."user_id" OPERATOR(pg_catalog.=) NEW."user_id" AND _o."id" OPERATOR(pg_catalog.=) "__ruin_schema__"."user_profiles"."user_id" AND (("__ruin_schema__"."user_profiles"."bio")::pg_catalog.text IS DISTINCT FROM (_o."bio")::pg_catalog.text OR ("__ruin_schema__"."user_profiles"."avatar")::pg_catalog.text IS DISTINCT FROM (_o."avatar")::pg_catalog.text);
   ELSE
-    UPDATE "users" SET "bio" = NEW."bio", "avatar" = NEW."avatar" WHERE "id" = NEW."user_id" AND ("users"."bio" IS DISTINCT FROM NEW."bio" OR "users"."avatar" IS DISTINCT FROM NEW."avatar");
+    UPDATE "__ruin_schema__"."users" SET "bio" = NEW."bio", "avatar" = NEW."avatar" WHERE "id" OPERATOR(pg_catalog.=) NEW."user_id" AND (("__ruin_schema__"."users"."bio")::pg_catalog.text IS DISTINCT FROM (NEW."bio")::pg_catalog.text OR ("__ruin_schema__"."users"."avatar")::pg_catalog.text IS DISTINCT FROM (NEW."avatar")::pg_catalog.text);
   END IF;
   RETURN NULL;
 END
-$ruin$;
-CREATE TRIGGER "_ruin_sync_user_profiles_bio_18e40db9" AFTER INSERT OR UPDATE OR DELETE ON "user_profiles" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_user_profiles_bio_18e40db9"();
+$ruin$$ruin1000$, '"__ruin_schema__"', pg_catalog.quote_ident(pg_catalog.current_schema())), '__ruin_relid__', ('"user_profiles"'::pg_catalog.regclass::pg_catalog.oid)::pg_catalog.text), '__ruin_path__', pg_catalog.current_setting('search_path')); END $ruin2000$;
+REVOKE ALL ON FUNCTION "_ruin_sync_user_profiles_bio_e4d21ff8"() FROM PUBLIC;
+DO $ruin2000$ DECLARE f pg_catalog.oid := '"_ruin_sync_user_profiles_bio_e4d21ff8"()'::pg_catalog.regprocedure::pg_catalog.oid; r record; o pg_catalog.oid; BEGIN FOR r IN SELECT DISTINCT a.grantee FROM pg_catalog.pg_proc p CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) a WHERE p.oid OPERATOR(pg_catalog.=) f AND a.grantee OPERATOR(pg_catalog.<>) p.proowner LOOP EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM %s', f::pg_catalog.regprocedure, CASE WHEN r.grantee OPERATOR(pg_catalog.=) 0::pg_catalog.oid THEN 'PUBLIC'::pg_catalog.text ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(r.grantee)) END); END LOOP; o := (SELECT relowner FROM pg_catalog.pg_class WHERE oid OPERATOR(pg_catalog.=) '"users"'::pg_catalog.regclass::pg_catalog.oid); IF o OPERATOR(pg_catalog.=) (SELECT relowner FROM pg_catalog.pg_class WHERE oid OPERATOR(pg_catalog.=) '"user_profiles"'::pg_catalog.regclass::pg_catalog.oid) AND o OPERATOR(pg_catalog.<>) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER) THEN BEGIN EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO %I', f::pg_catalog.regprocedure, pg_catalog.pg_get_userbyid(o)); EXCEPTION WHEN insufficient_privilege THEN NULL; END; END IF; END $ruin2000$;
+CREATE TRIGGER "_ruin_sync_user_profiles_bio_e4d21ff8" AFTER INSERT OR UPDATE OR DELETE ON "user_profiles" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_user_profiles_bio_e4d21ff8"();
 
 -- #2
-CREATE OR REPLACE FUNCTION "_ruin_sync_users_bio_c1b0451e"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+DO $ruin2000$ BEGIN EXECUTE pg_catalog.replace(pg_catalog.replace(pg_catalog.replace($ruin1000$CREATE OR REPLACE FUNCTION "_ruin_sync_users_bio_8ab6903c"() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $ruin$
 BEGIN
-  IF TG_OP = 'UPDATE' AND NEW."bio" IS NOT DISTINCT FROM OLD."bio" AND NEW."avatar" IS NOT DISTINCT FROM OLD."avatar" THEN
+  IF TG_RELID OPERATOR(pg_catalog.<>) __ruin_relid__::pg_catalog.oid THEN
+    RAISE EXCEPTION 'ruin: % fires only on the table ruin made it for', TG_NAME;
+  END IF;
+  IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' AND (NEW."bio")::pg_catalog.text IS NOT DISTINCT FROM (OLD."bio")::pg_catalog.text AND (NEW."avatar")::pg_catalog.text IS NOT DISTINCT FROM (OLD."avatar")::pg_catalog.text THEN
     RETURN NULL;
   END IF;
-  IF TG_OP = 'INSERT' THEN
-    UPDATE "user_profiles" SET "bio" = coalesce("user_profiles"."bio", NEW."bio"), "avatar" = coalesce("user_profiles"."avatar", NEW."avatar") WHERE "user_id" = NEW."id" AND ("user_profiles"."bio" IS DISTINCT FROM coalesce("user_profiles"."bio", NEW."bio") OR "user_profiles"."avatar" IS DISTINCT FROM coalesce("user_profiles"."avatar", NEW."avatar"));
+  IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
+    UPDATE "__ruin_schema__"."user_profiles" SET "bio" = coalesce("__ruin_schema__"."user_profiles"."bio", NEW."bio"), "avatar" = coalesce("__ruin_schema__"."user_profiles"."avatar", NEW."avatar") WHERE "user_id" OPERATOR(pg_catalog.=) NEW."id" AND (("__ruin_schema__"."user_profiles"."bio")::pg_catalog.text IS DISTINCT FROM (coalesce("__ruin_schema__"."user_profiles"."bio", NEW."bio"))::pg_catalog.text OR ("__ruin_schema__"."user_profiles"."avatar")::pg_catalog.text IS DISTINCT FROM (coalesce("__ruin_schema__"."user_profiles"."avatar", NEW."avatar"))::pg_catalog.text);
     IF NOT FOUND AND (NEW."bio" IS NOT NULL OR NEW."avatar" IS NOT NULL) THEN
-      INSERT INTO "user_profiles" ("user_id", "bio", "avatar") VALUES (NEW."id", NEW."bio", NEW."avatar") ON CONFLICT DO NOTHING;
+      INSERT INTO "__ruin_schema__"."user_profiles" ("user_id", "bio", "avatar") VALUES (NEW."id", NEW."bio", NEW."avatar") ON CONFLICT DO NOTHING;
     END IF;
-    UPDATE "users" SET "bio" = _o."bio", "avatar" = _o."avatar" FROM "user_profiles" AS _o WHERE "users"."id" = NEW."id" AND _o."user_id" = "users"."id" AND ("users"."bio" IS DISTINCT FROM _o."bio" OR "users"."avatar" IS DISTINCT FROM _o."avatar");
+    UPDATE "__ruin_schema__"."users" SET "bio" = _o."bio", "avatar" = _o."avatar" FROM "__ruin_schema__"."user_profiles" AS _o WHERE "__ruin_schema__"."users"."id" OPERATOR(pg_catalog.=) NEW."id" AND _o."user_id" OPERATOR(pg_catalog.=) "__ruin_schema__"."users"."id" AND (("__ruin_schema__"."users"."bio")::pg_catalog.text IS DISTINCT FROM (_o."bio")::pg_catalog.text OR ("__ruin_schema__"."users"."avatar")::pg_catalog.text IS DISTINCT FROM (_o."avatar")::pg_catalog.text);
   ELSE
-    UPDATE "user_profiles" SET "bio" = NEW."bio", "avatar" = NEW."avatar" WHERE "user_id" = NEW."id" AND ("user_profiles"."bio" IS DISTINCT FROM NEW."bio" OR "user_profiles"."avatar" IS DISTINCT FROM NEW."avatar");
+    UPDATE "__ruin_schema__"."user_profiles" SET "bio" = NEW."bio", "avatar" = NEW."avatar" WHERE "user_id" OPERATOR(pg_catalog.=) NEW."id" AND (("__ruin_schema__"."user_profiles"."bio")::pg_catalog.text IS DISTINCT FROM (NEW."bio")::pg_catalog.text OR ("__ruin_schema__"."user_profiles"."avatar")::pg_catalog.text IS DISTINCT FROM (NEW."avatar")::pg_catalog.text);
     IF NOT FOUND AND (NEW."bio" IS NOT NULL OR NEW."avatar" IS NOT NULL) THEN
-      INSERT INTO "user_profiles" ("user_id", "bio", "avatar") VALUES (NEW."id", NEW."bio", NEW."avatar") ON CONFLICT DO NOTHING;
+      INSERT INTO "__ruin_schema__"."user_profiles" ("user_id", "bio", "avatar") VALUES (NEW."id", NEW."bio", NEW."avatar") ON CONFLICT DO NOTHING;
     END IF;
   END IF;
   RETURN NULL;
 END
-$ruin$;
-CREATE TRIGGER "_ruin_sync_users_bio_c1b0451e" AFTER INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_bio_c1b0451e"();
+$ruin$$ruin1000$, '"__ruin_schema__"', pg_catalog.quote_ident(pg_catalog.current_schema())), '__ruin_relid__', ('"users"'::pg_catalog.regclass::pg_catalog.oid)::pg_catalog.text), '__ruin_path__', pg_catalog.current_setting('search_path')); END $ruin2000$;
+REVOKE ALL ON FUNCTION "_ruin_sync_users_bio_8ab6903c"() FROM PUBLIC;
+DO $ruin2000$ DECLARE f pg_catalog.oid := '"_ruin_sync_users_bio_8ab6903c"()'::pg_catalog.regprocedure::pg_catalog.oid; r record; o pg_catalog.oid; BEGIN FOR r IN SELECT DISTINCT a.grantee FROM pg_catalog.pg_proc p CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) a WHERE p.oid OPERATOR(pg_catalog.=) f AND a.grantee OPERATOR(pg_catalog.<>) p.proowner LOOP EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM %s', f::pg_catalog.regprocedure, CASE WHEN r.grantee OPERATOR(pg_catalog.=) 0::pg_catalog.oid THEN 'PUBLIC'::pg_catalog.text ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(r.grantee)) END); END LOOP; o := (SELECT relowner FROM pg_catalog.pg_class WHERE oid OPERATOR(pg_catalog.=) '"user_profiles"'::pg_catalog.regclass::pg_catalog.oid); IF o OPERATOR(pg_catalog.=) (SELECT relowner FROM pg_catalog.pg_class WHERE oid OPERATOR(pg_catalog.=) '"users"'::pg_catalog.regclass::pg_catalog.oid) AND o OPERATOR(pg_catalog.<>) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER) THEN BEGIN EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO %I', f::pg_catalog.regprocedure, pg_catalog.pg_get_userbyid(o)); EXCEPTION WHEN insufficient_privilege THEN NULL; END; END IF; END $ruin2000$;
+CREATE TRIGGER "_ruin_sync_users_bio_8ab6903c" AFTER INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_bio_8ab6903c"();
 
 -- #3
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
@@ -88,9 +98,9 @@ SELECT "user_id" FROM "user_profiles" WHERE "user_id" > :after ORDER BY "user_id
 UPDATE "user_profiles" SET "bio" = coalesce("user_profiles"."bio", (SELECT _s."bio" FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id")), "avatar" = coalesce("user_profiles"."avatar", (SELECT _s."avatar" FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id")) WHERE EXISTS (SELECT 1 FROM "users" AS _s WHERE _s."id" = "user_profiles"."user_id" AND (("user_profiles"."bio" IS NULL AND _s."bio" IS NOT NULL) OR ("user_profiles"."avatar" IS NULL AND _s."avatar" IS NOT NULL))) AND "user_profiles"."user_id" > :after AND "user_profiles"."user_id" <= :last;
 
 === contract
-#0 - drop sync trigger _ruin_sync_user_profiles_bio_18e40db9 on user_profiles  [profile_split]
+#0 - drop sync trigger _ruin_sync_user_profiles_bio_e4d21ff8 on user_profiles  [profile_split]
       lock: ACCESS EXCLUSIVE on user_profiles: reads and writes wait, briefly
-#1 - drop sync trigger _ruin_sync_users_bio_c1b0451e on users  [profile_split]
+#1 - drop sync trigger _ruin_sync_users_bio_8ab6903c on users  [profile_split]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #2 - drop column users.bio  (after #0, #1)  [profile_split]
       ! DATA LOSS: drops column users.bio
@@ -106,12 +116,12 @@ Linked steps:
 Plan: 0 to add, 0 to change, 4 to destroy.
 
 -- #0
-DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_18e40db9" ON "user_profiles";
-DROP FUNCTION IF EXISTS "_ruin_sync_user_profiles_bio_18e40db9"();
+DROP TRIGGER IF EXISTS "_ruin_sync_user_profiles_bio_e4d21ff8" ON "user_profiles";
+DROP FUNCTION IF EXISTS "_ruin_sync_user_profiles_bio_e4d21ff8"();
 
 -- #1
-DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_c1b0451e" ON "users";
-DROP FUNCTION IF EXISTS "_ruin_sync_users_bio_c1b0451e"();
+DROP TRIGGER IF EXISTS "_ruin_sync_users_bio_8ab6903c" ON "users";
+DROP FUNCTION IF EXISTS "_ruin_sync_users_bio_8ab6903c"();
 
 -- #2
 ALTER TABLE "users" DROP COLUMN "bio";

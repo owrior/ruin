@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
-assertion_line: 116
 expression: "$crate :: column_split_lifecycle(& mut * db)"
 ---
 === off
@@ -48,7 +47,7 @@ CREATE VIEW "v_old" AS SELECT id, name FROM people;
 #3 + add column people.last  (after #0, #1)  [name_split]
       last varchar(50)
       lock: ACCESS EXCLUSIVE on people: reads and writes wait, briefly
-#4 + create sync trigger _ruin_sync_people_first_06579c35 on people  (after #2, #3, #0, #1)  [name_split]
+#4 + create sync trigger _ruin_sync_people_first_c0996f59 on people  (after #2, #3, #0, #1)  [name_split]
       writes to {name} fill {first, last}
         first = split_part(name, ' ', 1)
         last = nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')
@@ -85,21 +84,21 @@ ALTER TABLE "people" ADD COLUMN "first" varchar(50);
 ALTER TABLE "people" ADD COLUMN "last" varchar(50);
 
 -- #4
-CREATE OR REPLACE FUNCTION "_ruin_sync_people_first_06579c35"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_people_first_c0996f59"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
 BEGIN
-  IF TG_OP = 'INSERT' THEN
+  IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
     IF NEW."first" IS NOT NULL OR NEW."last" IS NOT NULL THEN NEW."name" := (nullif(concat_ws(' ', NEW.first, NEW.last), ''));
     ELSIF NEW."name" IS NOT NULL THEN NEW."first" := (split_part(NEW.name, ' ', 1)); NEW."last" := (nullif(SUBSTR(NEW.name, length(split_part(NEW.name, ' ', 1)) + 2), ''));
     END IF;
   ELSE
-    IF (NEW."name" IS DISTINCT FROM OLD."name") AND NEW."first" IS NOT DISTINCT FROM OLD."first" AND NEW."last" IS NOT DISTINCT FROM OLD."last" THEN NEW."first" := (split_part(NEW.name, ' ', 1)); NEW."last" := (nullif(SUBSTR(NEW.name, length(split_part(NEW.name, ' ', 1)) + 2), ''));
-    ELSIF (NEW."first" IS DISTINCT FROM OLD."first" OR NEW."last" IS DISTINCT FROM OLD."last") AND NEW."name" IS NOT DISTINCT FROM OLD."name" AND (NEW."first" IS DISTINCT FROM (split_part(NEW.name, ' ', 1)) OR NEW."last" IS DISTINCT FROM (nullif(SUBSTR(NEW.name, length(split_part(NEW.name, ' ', 1)) + 2), ''))) THEN NEW."name" := (nullif(concat_ws(' ', NEW.first, NEW.last), ''));
+    IF ((NEW."name")::pg_catalog.text IS DISTINCT FROM (OLD."name")::pg_catalog.text) AND (NEW."first")::pg_catalog.text IS NOT DISTINCT FROM (OLD."first")::pg_catalog.text AND (NEW."last")::pg_catalog.text IS NOT DISTINCT FROM (OLD."last")::pg_catalog.text THEN NEW."first" := (split_part(NEW.name, ' ', 1)); NEW."last" := (nullif(SUBSTR(NEW.name, length(split_part(NEW.name, ' ', 1)) + 2), ''));
+    ELSIF ((NEW."first")::pg_catalog.text IS DISTINCT FROM (OLD."first")::pg_catalog.text OR (NEW."last")::pg_catalog.text IS DISTINCT FROM (OLD."last")::pg_catalog.text) AND (NEW."name")::pg_catalog.text IS NOT DISTINCT FROM (OLD."name")::pg_catalog.text AND ((NEW."first")::pg_catalog.text IS DISTINCT FROM ((split_part(NEW.name, ' ', 1)))::pg_catalog.text OR (NEW."last")::pg_catalog.text IS DISTINCT FROM ((nullif(SUBSTR(NEW.name, length(split_part(NEW.name, ' ', 1)) + 2), '')))::pg_catalog.text) THEN NEW."name" := (nullif(concat_ws(' ', NEW.first, NEW.last), ''));
     END IF;
   END IF;
   RETURN NEW;
 END
 $ruin$;
-CREATE TRIGGER "_ruin_sync_people_first_06579c35" BEFORE INSERT OR UPDATE ON "people" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_people_first_06579c35"();
+CREATE TRIGGER "_ruin_sync_people_first_c0996f59" BEFORE INSERT OR UPDATE ON "people" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_people_first_c0996f59"();
 
 -- #5
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
@@ -125,7 +124,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 === contract
 #0 - drop index people_name_idx on people  [name_split]
       lock: SHARE UPDATE EXCLUSIVE on people: reads and writes continue; waits for transactions already using the table
-#1 - drop sync trigger _ruin_sync_people_first_06579c35 on people  [name_split]
+#1 - drop sync trigger _ruin_sync_people_first_c0996f59 on people  [name_split]
       lock: ACCESS EXCLUSIVE on people: reads and writes wait, briefly
 #2 ~ replace view v_old  [name_split]
       SELECT id, CAST((nullif(concat_ws(' ', people.first, people.last), '')) AS VARCHAR(100)) COLLATE "default" AS name FROM people
@@ -145,8 +144,8 @@ Plan: 0 to add, 1 to change, 3 to destroy.
 DROP INDEX CONCURRENTLY "people_name_idx";
 
 -- #1
-DROP TRIGGER IF EXISTS "_ruin_sync_people_first_06579c35" ON "people";
-DROP FUNCTION IF EXISTS "_ruin_sync_people_first_06579c35"();
+DROP TRIGGER IF EXISTS "_ruin_sync_people_first_c0996f59" ON "people";
+DROP FUNCTION IF EXISTS "_ruin_sync_people_first_c0996f59"();
 
 -- #2
 CREATE OR REPLACE VIEW "v_old" AS SELECT id, CAST((nullif(concat_ws(' ', people.first, people.last), '')) AS VARCHAR(100)) COLLATE "default" AS name FROM people;

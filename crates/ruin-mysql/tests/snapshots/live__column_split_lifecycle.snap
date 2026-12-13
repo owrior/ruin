@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
-assertion_line: 112
 expression: "$crate :: column_split_lifecycle(& mut * db)"
 ---
 === off
@@ -48,7 +47,7 @@ CREATE VIEW `v_old` AS SELECT id, name FROM people;
 #3 + add column people.last  (after #0, #1)  [name_split]
       last varchar(50)
       lock: ALGORITHM=INSTANT on people: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
-#4 + create sync trigger _ruin_sync_people_first_ff9350c2 on people  (after #2, #3, #0, #1)  [name_split]
+#4 + create sync trigger _ruin_sync_people_first_0104cb19 on people  (after #2, #3, #0, #1)  [name_split]
       writes to {name} fill {first, last}
         first = substring_index(name, ' ', 1)
         last = nullif(substr(name, char_length(substring_index(name, ' ', 1)) + 2), '')
@@ -85,8 +84,8 @@ ALTER TABLE `people` ADD COLUMN `first` VARCHAR(50);
 ALTER TABLE `people` ADD COLUMN `last` VARCHAR(50);
 
 -- #4
-CREATE TRIGGER `_ruin_sync_people_first_ff9350c2_upd` BEFORE UPDATE ON `people` FOR EACH ROW BEGIN IF (NOT (NEW.`name` <=> OLD.`name`)) AND NEW.`first` <=> OLD.`first` AND NEW.`last` <=> OLD.`last` THEN SET NEW.`first` = (substring_index(NEW.name, ' ', 1)); SET NEW.`last` = (nullif(SUBSTR(NEW.name, char_length(substring_index(NEW.name, ' ', 1)) + 2), '')); ELSEIF (NOT (NEW.`first` <=> OLD.`first`) OR NOT (NEW.`last` <=> OLD.`last`)) AND NEW.`name` <=> OLD.`name` AND (NOT (NEW.`first` <=> (substring_index(NEW.name, ' ', 1))) OR NOT (NEW.`last` <=> (nullif(SUBSTR(NEW.name, char_length(substring_index(NEW.name, ' ', 1)) + 2), '')))) THEN SET NEW.`name` = (nullif(concat_ws(' ', NEW.first, NEW.last), '')); END IF; END;
-CREATE TRIGGER `_ruin_sync_people_first_ff9350c2_ins` BEFORE INSERT ON `people` FOR EACH ROW BEGIN IF NEW.`first` IS NOT NULL OR NEW.`last` IS NOT NULL THEN SET NEW.`name` = (nullif(concat_ws(' ', NEW.first, NEW.last), '')); ELSEIF NEW.`name` IS NOT NULL THEN SET NEW.`first` = (substring_index(NEW.name, ' ', 1)); SET NEW.`last` = (nullif(SUBSTR(NEW.name, char_length(substring_index(NEW.name, ' ', 1)) + 2), '')); END IF; END;
+CREATE TRIGGER `_ruin_sync_people_first_0104cb19_upd` BEFORE UPDATE ON `people` FOR EACH ROW BEGIN IF (NOT (NEW.`name` <=> OLD.`name`)) AND NEW.`first` <=> OLD.`first` AND NEW.`last` <=> OLD.`last` THEN SET NEW.`first` = (substring_index(NEW.name, ' ', 1)); SET NEW.`last` = (nullif(SUBSTR(NEW.name, char_length(substring_index(NEW.name, ' ', 1)) + 2), '')); ELSEIF (NOT (NEW.`first` <=> OLD.`first`) OR NOT (NEW.`last` <=> OLD.`last`)) AND NEW.`name` <=> OLD.`name` AND (NOT (NEW.`first` <=> (substring_index(NEW.name, ' ', 1))) OR NOT (NEW.`last` <=> (nullif(SUBSTR(NEW.name, char_length(substring_index(NEW.name, ' ', 1)) + 2), '')))) THEN SET NEW.`name` = (nullif(concat_ws(' ', NEW.first, NEW.last), '')); END IF; END;
+CREATE TRIGGER `_ruin_sync_people_first_0104cb19_ins` BEFORE INSERT ON `people` FOR EACH ROW BEGIN IF NEW.`first` IS NOT NULL OR NEW.`last` IS NOT NULL THEN SET NEW.`name` = (nullif(concat_ws(' ', NEW.first, NEW.last), '')); ELSEIF NEW.`name` IS NOT NULL THEN SET NEW.`first` = (substring_index(NEW.name, ' ', 1)); SET NEW.`last` = (nullif(SUBSTR(NEW.name, char_length(substring_index(NEW.name, ' ', 1)) + 2), '')); END IF; END;
 
 -- #5
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
@@ -112,7 +111,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 === contract
 #0 - drop index people_name_idx on people  [name_split]
       lock: ALGORITHM=INPLACE on people: reads and writes wait, briefly
-#1 - drop sync trigger _ruin_sync_people_first_ff9350c2 on people  [name_split]
+#1 - drop sync trigger _ruin_sync_people_first_0104cb19 on people  [name_split]
       lock: metadata lock on people: reads and writes wait, briefly
 #2 ~ replace view v_old  [name_split]
       SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people
@@ -131,8 +130,8 @@ Plan: 0 to add, 1 to change, 3 to destroy.
 DROP INDEX `people_name_idx` ON `people`;
 
 -- #1
-DROP TRIGGER IF EXISTS `_ruin_sync_people_first_ff9350c2_ins`;
-DROP TRIGGER IF EXISTS `_ruin_sync_people_first_ff9350c2_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_people_first_0104cb19_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_people_first_0104cb19_upd`;
 
 -- #2
 CREATE OR REPLACE VIEW `v_old` AS SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people;

@@ -21,12 +21,12 @@ Plan: 0 to add, 2 to change, 0 to destroy.
 -- #0
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'codes__ruin_pkey' AND c.relnamespace = current_schema()::regnamespace AND i.indrelid <> '"codes"'::regclass;
+SELECT pg_catalog.count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'codes__ruin_pkey' AND c.relnamespace = pg_catalog.current_schema()::regnamespace::oid AND i.indrelid <> '"codes"'::regclass::oid;
 -- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "codes__ruin_pkey";
 -- (runs outside transaction)
 CREATE UNIQUE INDEX CONCURRENTLY "codes__ruin_pkey" ON "codes" ("id");
-DO $ruin$ BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', 'codes', conname) FROM pg_constraint WHERE conrelid = '"codes"'::regclass AND contype = 'p'); END $ruin$;
+DO $ruin$ BEGIN EXECUTE (SELECT pg_catalog.format('ALTER TABLE %I DROP CONSTRAINT %I', 'codes'::text, conname) FROM pg_constraint WHERE conrelid = '"codes"'::regclass::oid AND contype = 'p'); END $ruin$;
 ALTER TABLE "codes" ADD CONSTRAINT "codes_pkey" PRIMARY KEY USING INDEX "codes__ruin_pkey";
 
 -- #1

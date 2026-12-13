@@ -42,4 +42,4 @@ ALTER TABLE "nodes" ADD CONSTRAINT "nodes_owner_fk" FOREIGN KEY ("owner_id") REF
 DO $ruin$ BEGIN ALTER TABLE "nodes" VALIDATE CONSTRAINT "nodes_owner_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "nodes" DROP CONSTRAINT "nodes_owner_fk"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"nodes"'::regclass AND conname = 'nodes_owner_fk';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"nodes"'::regclass::oid AND conname = 'nodes_owner_fk';

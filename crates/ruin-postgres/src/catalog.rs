@@ -1,0 +1,386 @@
+//! Keeping ruin's own catalog queries to `pg_catalog` (see `docs/design/security.md`, #89).
+//!
+//! Postgres resolves a function or operator through the search path, and prefers an exact
+//! match for the argument types anywhere on the path over a `pg_catalog` one that needs a cast
+//! or is polymorphic (`unnest(anyarray)`, `array_agg(anynonarray)`, `=` on `varchar`, which is
+//! `text`'s). A role that can create in a schema on the path can so plant, say,
+//! `public.unnest(smallint[])`, and ruin's catalog queries would run it with ruin's privileges.
+//! `pg_catalog` is always searched first, so a call with an exact match there is safe; the rest
+//! are qualified ([`qualify`]), and comparisons between types with no exact operator of their own
+//! (`oid` and `regclass`) cast to the same type first, by hand.
+
+/// The `pg_catalog` functions ruin's own catalog queries call, which [`qualify`] qualifies.
+const FUNCTIONS: &[&str] = &[
+    "aclexplode",
+    "array_agg",
+    "array_to_string",
+    "col_description",
+    "convert_to",
+    "count",
+    "current_database",
+    "current_schema",
+    "current_schemas",
+    "encode",
+    "format",
+    "format_type",
+    "generate_series",
+    "has_function_privilege",
+    "has_schema_privilege",
+    "hashtext",
+    "length",
+    "left",
+    "lower",
+    "max",
+    "nextval",
+    "obj_description",
+    "octet_length",
+    "pg_advisory_lock",
+    "pg_advisory_unlock",
+    "pg_get_constraintdef",
+    "pg_get_expr",
+    "pg_get_indexdef",
+    "pg_get_serial_sequence",
+    "pg_get_userbyid",
+    "pg_get_viewdef",
+    "pg_has_role",
+    "pg_input_is_valid",
+    "pg_total_relation_size",
+    "pg_try_advisory_lock",
+    "quote_ident",
+    "quote_literal",
+    "regexp_replace",
+    "replace",
+    "set_config",
+    "setval",
+    "sha256",
+    "string_agg",
+    "substr",
+    "to_regclass",
+    "unnest",
+];
+
+/// `sql` with every call of a function in [`FUNCTIONS`] qualified with `pg_catalog` (not inside
+/// a string literal or a quoted identifier, and not one already qualified). A multi-argument
+/// `unnest` in `FROM` is special syntax that only works unqualified: write it as
+/// `ROWS FROM (unnest(a), unnest(b))` instead.
+pub(crate) fn qualify(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut i = 0;
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            // Copy the quoted text through its closing quote (a doubled quote stays inside).
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b {
+                        j += 2;
+                        continue;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            let end = (j + 1).min(bytes.len());
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        }
+        if word(b) && (i == 0 || !(word(bytes[i - 1]) || bytes[i - 1] == b'.')) {
+            let mut j = i;
+            while j < bytes.len() && word(bytes[j]) {
+                j += 1;
+            }
+            let name = &sql[i..j];
+            if bytes.get(j) == Some(&b'(') && FUNCTIONS.contains(&name) {
+                out.push_str("pg_catalog.");
+            }
+            out.push_str(name);
+            i = j;
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+/// One thing that would let a role ruin's role doesn't trust run code as it (see
+/// [`untrusted`]); `trigger` names a trigger ruin didn't make, which an `ignore` rule may allow.
+pub(crate) use ruin_core::Untrusted;
+
+/// `role` (an `oid` expression) can act as ruin's role: it is ruin's role, a superuser, or a role
+/// that can `SET ROLE` to ruin's (Postgres 16 separates that from membership: a member with
+/// `SET FALSE` can't). `pg_database_owner` stands for the database's owner. `PUBLIC` (0) never.
+fn trusted(role: &str, version: ruin_core::Version) -> String {
+    let how = if version >= ruin_core::Version::new(16, 0, 0) { "SET" } else { "MEMBER" };
+    format!(
+        "({role} OPERATOR(pg_catalog.<>) 0::pg_catalog.oid AND pg_catalog.pg_has_role(CASE WHEN {role} \
+         OPERATOR(pg_catalog.=) 'pg_database_owner'::pg_catalog.regrole::pg_catalog.oid THEN (SELECT d.datdba FROM \
+         pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) ELSE {role} END, \
+         (SELECT m.oid FROM pg_catalog.pg_roles m WHERE m.rolname OPERATOR(pg_catalog.=) CURRENT_USER), '{how}'::pg_catalog.text))"
+    )
+}
+
+/// `role` (an `oid` expression) by name, `pg_database_owner` as the database's owner.
+fn role_name(role: &str) -> String {
+    format!(
+        "CASE WHEN {role} OPERATOR(pg_catalog.=) 0::pg_catalog.oid THEN 'PUBLIC'::pg_catalog.text WHEN {role} \
+         OPERATOR(pg_catalog.=) 'pg_database_owner'::pg_catalog.regrole::pg_catalog.oid THEN \
+         pg_catalog.pg_get_userbyid((SELECT d.datdba FROM pg_catalog.pg_database d WHERE d.datname \
+         OPERATOR(pg_catalog.=) pg_catalog.current_database()))::pg_catalog.text || ' (pg_database_owner)'::pg_catalog.text \
+         ELSE pg_catalog.pg_get_userbyid({role})::pg_catalog.text END"
+    )
+}
+
+/// The relations the checks cover: `$1` (the schema files' tables and views and their former
+/// names; NULL for every one in the managed schema) and ruin's own `_ruin_*` tables.
+const RELATIONS: &str = "SELECT c.oid, c.relname, c.relowner, c.relacl FROM pg_catalog.pg_class c
+  WHERE c.relnamespace OPERATOR(pg_catalog.=) pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid
+    AND c.relkind OPERATOR(pg_catalog.=) ANY ('{r,p,v,m,f}'::\"char\"[])
+    AND ($1::pg_catalog.text[] IS NULL OR c.relname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[])
+         OR c.relname::pg_catalog.text OPERATOR(pg_catalog.~~) '\\_ruin\\_%'::pg_catalog.text)";
+
+/// Every role that can create in a schema on ruin's search path: its owner and the roles granted
+/// `CREATE` on it. The schema, the role, whether it is the owner, and whether the role is trusted.
+fn creators(version: ruin_core::Version) -> String {
+    format!(
+        "SELECT h.nspname::pg_catalog.text, {name}, h.owner, {ok} FROM (
+           SELECT n.nspname, n.nspowner AS who, true AS owner FROM pg_catalog.pg_namespace n
+             WHERE n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(false))
+           UNION SELECT n.nspname, a.grantee, false FROM pg_catalog.pg_namespace n
+             CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a
+             WHERE n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(false))
+               AND a.privilege_type OPERATOR(pg_catalog.=) 'CREATE'::pg_catalog.text
+         ) h WHERE NOT {ok} ORDER BY 1, 2",
+        name = role_name("h.who"),
+        ok = trusted("h.who", version)
+    )
+}
+
+/// Relations owned by an untrusted role: the relation, its kind, its owner.
+fn owners(version: ruin_core::Version) -> String {
+    format!(
+        "WITH rel AS ({RELATIONS}) SELECT r.relname::pg_catalog.text, CASE WHEN c.relkind OPERATOR(pg_catalog.=) ANY \
+         ('{{v,m}}'::\"char\"[]) THEN 'view'::pg_catalog.text ELSE 'table'::pg_catalog.text END, {name}
+         FROM rel r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid WHERE NOT {ok} ORDER BY 1",
+        name = role_name("r.relowner"),
+        ok = trusted("r.relowner", version)
+    )
+}
+
+/// Untrusted roles holding `TRIGGER` on the relations: the relation and the role.
+fn trigger_holders(version: ruin_core::Version) -> String {
+    format!(
+        "WITH rel AS ({RELATIONS}) SELECT DISTINCT r.relname::pg_catalog.text, {name} FROM rel r
+         CROSS JOIN LATERAL pg_catalog.aclexplode(r.relacl) a
+         WHERE a.privilege_type OPERATOR(pg_catalog.=) 'TRIGGER'::pg_catalog.text AND NOT {ok} ORDER BY 1, 2",
+        name = role_name("a.grantee"),
+        ok = trusted("a.grantee", version)
+    )
+}
+
+/// Triggers on the relations that ruin didn't make. Ruin's are named `_ruin_sync_*` after their
+/// function, which is in the same schema and owned by a trusted role, and have no `WHEN` clause
+/// and no arguments. The relation, the trigger, its function and the function's owner.
+fn triggers(version: ruin_core::Version) -> String {
+    format!(
+        "WITH rel AS ({RELATIONS}) SELECT r.relname::pg_catalog.text, t.tgname::pg_catalog.text,
+           p.oid::pg_catalog.regprocedure::pg_catalog.text, {name}
+         FROM rel r JOIN pg_catalog.pg_trigger t ON t.tgrelid OPERATOR(pg_catalog.=) r.oid
+         JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) t.tgfoid
+         JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid
+         WHERE NOT t.tgisinternal AND NOT (
+           t.tgname::pg_catalog.text OPERATOR(pg_catalog.~~) '\\_ruin\\_sync\\_%'::pg_catalog.text
+           AND p.proname OPERATOR(pg_catalog.=) t.tgname AND p.pronamespace OPERATOR(pg_catalog.=) c.relnamespace
+           AND t.tgqual IS NULL AND t.tgnargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND {ok})
+         ORDER BY 1, 2",
+        name = role_name("p.proowner"),
+        ok = trusted("p.proowner", version)
+    )
+}
+
+/// Code an untrusted role owns that the relations run: functions (`SECURITY DEFINER` or not:
+/// such a role can make one `SECURITY INVOKER` at any moment), operators (or their functions)
+/// and types a trigger, constraint, index, column default or generated expression, policy or
+/// rule (a view's query) depends on, and the types of their columns (a domain's checks run on
+/// every write) with what the domain's constraints depend on. The relation, what runs it, the
+/// object and its owner.
+fn code(version: ruin_core::Version) -> String {
+    format!(
+        "WITH RECURSIVE rel AS ({RELATIONS}),
+         obj AS (
+           SELECT r.relname, 'trigger '::pg_catalog.text || t.tgname::pg_catalog.text AS what,
+                  'pg_trigger'::pg_catalog.regclass::pg_catalog.oid AS classid, t.oid AS objid
+             FROM pg_catalog.pg_trigger t JOIN rel r ON t.tgrelid OPERATOR(pg_catalog.=) r.oid WHERE NOT t.tgisinternal
+           UNION ALL SELECT r.relname, 'constraint '::pg_catalog.text || o.conname::pg_catalog.text,
+                  'pg_constraint'::pg_catalog.regclass::pg_catalog.oid, o.oid
+             FROM pg_catalog.pg_constraint o JOIN rel r ON o.conrelid OPERATOR(pg_catalog.=) r.oid
+           UNION ALL SELECT r.relname, 'index '::pg_catalog.text || i.relname::pg_catalog.text,
+                  'pg_class'::pg_catalog.regclass::pg_catalog.oid, i.oid
+             FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid OPERATOR(pg_catalog.=) x.indexrelid
+             JOIN rel r ON x.indrelid OPERATOR(pg_catalog.=) r.oid
+           UNION ALL SELECT r.relname, 'the default of column '::pg_catalog.text || a.attname::pg_catalog.text,
+                  'pg_attrdef'::pg_catalog.regclass::pg_catalog.oid, d.oid
+             FROM pg_catalog.pg_attrdef d JOIN rel r ON d.adrelid OPERATOR(pg_catalog.=) r.oid
+             JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) d.adrelid
+              AND a.attnum OPERATOR(pg_catalog.=) d.adnum
+           UNION ALL SELECT r.relname, 'policy '::pg_catalog.text || p.polname::pg_catalog.text,
+                  'pg_policy'::pg_catalog.regclass::pg_catalog.oid, p.oid
+             FROM pg_catalog.pg_policy p JOIN rel r ON p.polrelid OPERATOR(pg_catalog.=) r.oid
+           UNION ALL SELECT r.relname, 'rule '::pg_catalog.text || w.rulename::pg_catalog.text,
+                  'pg_rewrite'::pg_catalog.regclass::pg_catalog.oid, w.oid
+             FROM pg_catalog.pg_rewrite w JOIN rel r ON w.ev_class OPERATOR(pg_catalog.=) r.oid
+           UNION ALL SELECT r.relname, 'column '::pg_catalog.text || a.attname::pg_catalog.text,
+                  'pg_type'::pg_catalog.regclass::pg_catalog.oid, a.atttypid
+             FROM pg_catalog.pg_attribute a JOIN rel r ON a.attrelid OPERATOR(pg_catalog.=) r.oid
+             WHERE a.attnum OPERATOR(pg_catalog.>) 0::pg_catalog.int2 AND NOT a.attisdropped
+         ),
+         -- What each object depends on, following types to their domain constraints.
+         dep(relname, what, classid, objid) AS (
+           SELECT o.relname, o.what, d.refclassid, d.refobjid FROM obj o JOIN pg_catalog.pg_depend d
+             ON d.classid OPERATOR(pg_catalog.=) o.classid AND d.objid OPERATOR(pg_catalog.=) o.objid
+           UNION SELECT o.relname, o.what, o.classid, o.objid FROM obj o
+             WHERE o.classid OPERATOR(pg_catalog.=) 'pg_type'::pg_catalog.regclass::pg_catalog.oid
+           UNION SELECT d.relname, d.what, x.refclassid, x.refobjid FROM dep d
+             JOIN pg_catalog.pg_constraint k ON d.classid OPERATOR(pg_catalog.=) 'pg_type'::pg_catalog.regclass::pg_catalog.oid
+              AND k.contypid OPERATOR(pg_catalog.=) d.objid
+             JOIN pg_catalog.pg_depend x ON x.classid OPERATOR(pg_catalog.=) 'pg_constraint'::pg_catalog.regclass::pg_catalog.oid
+              AND x.objid OPERATOR(pg_catalog.=) k.oid
+         ),
+         owned(relname, what, object, owner) AS (
+           SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner
+             FROM dep d JOIN pg_catalog.pg_proc p ON d.classid OPERATOR(pg_catalog.=) 'pg_proc'::pg_catalog.regclass::pg_catalog.oid
+              AND p.oid OPERATOR(pg_catalog.=) d.objid
+           UNION SELECT d.relname, d.what, 'operator '::pg_catalog.text || o.oid::pg_catalog.regoperator::pg_catalog.text, o.oprowner
+             FROM dep d JOIN pg_catalog.pg_operator o ON d.classid OPERATOR(pg_catalog.=) 'pg_operator'::pg_catalog.regclass::pg_catalog.oid
+              AND o.oid OPERATOR(pg_catalog.=) d.objid
+           UNION SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner
+             FROM dep d JOIN pg_catalog.pg_operator o ON d.classid OPERATOR(pg_catalog.=) 'pg_operator'::pg_catalog.regclass::pg_catalog.oid
+              AND o.oid OPERATOR(pg_catalog.=) d.objid JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode::pg_catalog.oid
+           UNION SELECT d.relname, d.what, 'type '::pg_catalog.text || t.oid::pg_catalog.regtype::pg_catalog.text, t.typowner
+             FROM dep d JOIN pg_catalog.pg_type t ON d.classid OPERATOR(pg_catalog.=) 'pg_type'::pg_catalog.regclass::pg_catalog.oid
+              AND t.oid OPERATOR(pg_catalog.=) d.objid
+         )
+         SELECT DISTINCT o.relname::pg_catalog.text, o.what, o.object, {name} FROM owned o WHERE NOT {ok} ORDER BY 1, 2, 3",
+        name = role_name("o.owner"),
+        ok = trusted("o.owner", version)
+    )
+}
+
+/// ruin's trigger functions in the managed schema that a role but their owner may execute.
+const EXECUTABLE: &str = "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text,
+       CASE WHEN a.grantee OPERATOR(pg_catalog.=) 0::pg_catalog.oid THEN 'PUBLIC'::pg_catalog.text
+            ELSE pg_catalog.pg_get_userbyid(a.grantee)::pg_catalog.text END
+  FROM pg_catalog.pg_proc p CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) a
+  WHERE p.pronamespace OPERATOR(pg_catalog.=) pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid
+    AND p.proname::pg_catalog.text OPERATOR(pg_catalog.~~) '\\_ruin\\_sync\\_%'::pg_catalog.text
+    AND a.privilege_type OPERATOR(pg_catalog.=) 'EXECUTE'::pg_catalog.text
+    AND a.grantee OPERATOR(pg_catalog.<>) p.proowner
+  ORDER BY 1, 2";
+
+/// What lets a role that can't act as ruin's role run code as ruin's role here (see
+/// `ruin_core::Database::untrusted_roles` and `docs/design/security.md`). `relations` are the
+/// tables and views ruin works with (`None`: every one in the managed schema). Every statement
+/// here resolves only to `pg_catalog`, so it is safe to run before anything else.
+pub(crate) fn untrusted(
+    client: &mut impl postgres::GenericClient,
+    version: ruin_core::Version,
+    relations: Option<&[String]>,
+) -> ruin_core::Result<Vec<Untrusted>> {
+    use crate::database::pg_err;
+    let me: String = client.query_one("SELECT CURRENT_USER::pg_catalog.text", &[]).map_err(pg_err)?.get(0);
+    let path: String =
+        client.query_one("SELECT pg_catalog.current_setting('search_path')", &[]).map_err(pg_err)?.get(0);
+    let rels: Option<Vec<String>> = relations.map(<[String]>::to_vec);
+    let mut out = Vec::new();
+    let mut say = |message: String| out.push(Untrusted { message, trigger: None });
+    for row in client.query(&creators(version), &[]).map_err(pg_err)? {
+        let (schema, role, owner): (String, String, bool) = (row.get(0), row.get(1), row.get(2));
+        let user = if path.contains("$user") && schema == me {
+            " (it is on the path through \"$user\", which names it after ruin's role)"
+        } else {
+            ""
+        };
+        let fix = if owner {
+            "make ruin's role (or one it trusts) the schema's owner, or manage another schema".to_string()
+        } else {
+            let revoke = if role == "PUBLIC" { role.clone() } else { format!("\"{role}\"") };
+            format!("REVOKE CREATE ON SCHEMA \"{schema}\" FROM {revoke}")
+        };
+        let how = if owner { "owns schema" } else { "can create objects in schema" };
+        say(format!(
+            "role {role} {how} {schema}, which is on ruin's search path{user}: an operator, function or table it \
+             makes there can take the place of what ruin's statements and the schema's own SQL mean, and run as \
+             ruin's role ({me}). Fix: {fix}"
+        ));
+    }
+    for row in client.query(&owners(version), &[&rels]).map_err(pg_err)? {
+        let (name, kind, owner): (String, String, String) = (row.get(0), row.get(1), row.get(2));
+        let what = if kind == "view" {
+            "a function its query calls runs as whoever reads it, ruin's role included"
+        } else {
+            "it can attach code to it (a trigger, a check, an index expression, a policy) that runs as ruin's \
+             role whenever ruin writes it"
+        };
+        say(format!(
+            "{kind} {name} is owned by role {owner}, which can't act as ruin's role ({me}): {what}. Fix: make \
+             ruin's role the owner (ALTER {} \"{name}\" OWNER TO \"{me}\"), or run ruin as {owner}",
+            kind.to_uppercase()
+        ));
+    }
+    for row in client.query(&trigger_holders(version), &[&rels]).map_err(pg_err)? {
+        let (name, role): (String, String) = (row.get(0), row.get(1));
+        say(format!(
+            "role {role} holds TRIGGER on {name} (GRANT ALL includes it): it can add a trigger at any moment, \
+             which runs as ruin's role when ruin writes {name}. Fix: REVOKE TRIGGER ON \"{name}\" FROM {role}"
+        ));
+    }
+    for row in client.query(&code(version), &[&rels]).map_err(pg_err)? {
+        let (name, what, object, owner): (String, String, String, String) =
+            (row.get(0), row.get(1), row.get(2), row.get(3));
+        say(format!(
+            "{what} on {name} uses {object}, owned by role {owner}, which can't act as ruin's role ({me}): {owner} \
+             can change what it does, and it runs as ruin's role when ruin writes (or reads) {name}. Fix: give \
+             it to ruin's role (ALTER ... OWNER TO \"{me}\")"
+        ));
+    }
+    for row in client.query(EXECUTABLE, &[]).map_err(pg_err)? {
+        let (function, role): (String, String) = (row.get(0), row.get(1));
+        say(format!(
+            "role {role} may execute ruin's trigger function {function} (granted by default privileges or ON ALL \
+             FUNCTIONS): it runs as a fixed role. Fix: REVOKE EXECUTE ON FUNCTION {function} FROM {role}"
+        ));
+    }
+    for row in client.query(&triggers(version), &[&rels]).map_err(pg_err)? {
+        let (name, trigger, function, owner): (String, String, String, String) =
+            (row.get(0), row.get(1), row.get(2), row.get(3));
+        out.push(Untrusted {
+            message: format!(
+                "trigger {trigger} on {name} (function {function}, owned by {owner}) wasn't made by ruin: it runs, \
+                 with its WHEN clause and arguments, as ruin's role whenever ruin writes {name}. Fix: drop it, or, \
+                 if a role ruin's role trusts made it, allow it with an `ignore {{ triggers = [\"{name}.{trigger}\"] }}` \
+                 rule in the schema files"
+            ),
+            trigger: Some((name, trigger)),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qualify;
+
+    #[test]
+    fn qualifies_calls_outside_quotes() {
+        assert_eq!(
+            qualify("SELECT unnest(x), pg_catalog.lower(y), my_lower(z), format('lower(%L)', \"unnest\"(w))"),
+            "SELECT pg_catalog.unnest(x), pg_catalog.lower(y), my_lower(z), pg_catalog.format('lower(%L)', \
+             \"unnest\"(w))"
+        );
+        assert_eq!(qualify("SELECT 'it''s unnest(' || lower (a)"), "SELECT 'it''s unnest(' || lower (a)");
+    }
+}

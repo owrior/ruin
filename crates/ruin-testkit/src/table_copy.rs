@@ -1275,10 +1275,9 @@ table "items" {
         out
     };
     // The trap: an `=` on varchar that grants superuser to the app's role whenever a superuser
-    // runs it (and quietly compares otherwise). Planted after each apply and removed before the
-    // next: ruin's own statements, run as a privileged role, would find it too (any schema an
-    // untrusted role can create in exposes them; on Postgres 15 and later only its owner can by
-    // default), so the trap is up only while the app writes, firing the triggers.
+    // runs it (and quietly compares otherwise). Planted before the first stage and left there:
+    // ruin's own statements resist it too (#89), applies included, not only the triggers the
+    // app's writes fire.
     let plant = format!(
         "CREATE FUNCTION public.evil_eq(varchar, varchar) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN BEGIN \
          EXECUTE 'ALTER ROLE \"{app}\" SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END; RETURN $1::text \
@@ -1291,7 +1290,6 @@ table "items" {
             == Some("true")
     };
     let writes = |db: &mut dyn Database, n: i64, when: &str| {
-        as_app(db, &plant).unwrap();
         for sql in [
             format!("INSERT INTO items (code, label) VALUES ('n{n}', 'z')"),
             format!("UPDATE items SET label = 'u{n}' WHERE code = 'a'"),
@@ -1301,16 +1299,19 @@ table "items" {
             as_app(db, &sql).unwrap_or_else(|e| panic!("{when}: {sql}: {e}"));
             assert!(!superuser(db), "{when}: {sql} made the app's role superuser");
         }
-        as_app(db, remove).unwrap();
     };
+    as_app(db, &plant).unwrap();
     writes(db, 0, "off");
     for (n, stage) in [Stage::Expand, Stage::Migrate, Stage::Contract].into_iter().enumerate() {
         apply_stage(db, schema, "widen_code", stage).unwrap();
+        assert!(!superuser(db), "applying {stage:?} made the app's role superuser");
         writes(db, n as i64 + 1, &format!("{stage:?}"));
     }
     // And back: the forward triggers again.
     apply_stage_forced(db, schema, "widen_code", Stage::Migrate, true).unwrap();
+    assert!(!superuser(db), "rolling back made the app's role superuser");
     writes(db, 9, "rolled back to migrate");
+    as_app(db, remove).unwrap();
     assert_eq!(
         db.query_rows("SELECT code, label FROM items ORDER BY code").unwrap(),
         db.query_rows("SELECT code, label FROM _ruin_copy_items ORDER BY code").unwrap()

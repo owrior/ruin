@@ -31,7 +31,7 @@ ALTER TABLE "orders" ADD CONSTRAINT "orders_priority_known__ruin_new" CHECK (pri
 DO $ruin$ BEGIN ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_priority_known__ruin_new"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "orders" DROP CONSTRAINT "orders_priority_known__ruin_new"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"orders"'::regclass AND conname = 'orders_priority_known__ruin_new';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"orders"'::regclass::oid AND conname = 'orders_priority_known__ruin_new';
 -- lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
 ALTER TABLE "orders" DROP CONSTRAINT "orders_priority_known";
 -- lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
@@ -47,7 +47,7 @@ ALTER TABLE "orders" ADD CONSTRAINT "orders_status_known__ruin_new" CHECK (statu
 DO $ruin$ BEGIN ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_status_known__ruin_new"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "orders" DROP CONSTRAINT "orders_status_known__ruin_new"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"orders"'::regclass AND conname = 'orders_status_known__ruin_new';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"orders"'::regclass::oid AND conname = 'orders_status_known__ruin_new';
 -- lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly
 ALTER TABLE "orders" DROP CONSTRAINT "orders_status_known";
 -- lock: ACCESS EXCLUSIVE on orders: reads and writes wait, briefly

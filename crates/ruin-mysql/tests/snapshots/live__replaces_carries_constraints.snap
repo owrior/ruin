@@ -20,7 +20,7 @@ expression: "$crate :: replaces_carries_constraints(& mut * db)"
       lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table)
 #5 + add foreign key users_email_address_fk on users(email_address) -> allowed(addr)  (after #0, #1)  [er]
       lock: ALGORITHM=COPY, LOCK=SHARED on users: writes wait while it rewrites users (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
-#6 + create sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #1)  [er]
+#6 + create sync trigger _ruin_sync_users_email_address_c9d09401 on users  (after #1)  [er]
       writes to email fill email_address
       writes to email_address fill email
       lock: metadata lock on users: reads and writes wait, briefly
@@ -47,7 +47,7 @@ Plan: 6 to add, 2 to change, 0 to destroy.
       lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
 #5 - drop unique users_email_key on users  (after #1, #3, #0)  [er]
       lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
-#6 - drop sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #0)  [er]
+#6 - drop sync trigger _ruin_sync_users_email_address_c9d09401 on users  (after #0)  [er]
       lock: metadata lock on users: reads and writes wait, briefly
 #7 ~ alter column users.email_address  (after #1, #4, #5, #2, #3, #6, #0)  [er]
       set not null

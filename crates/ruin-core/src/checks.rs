@@ -19,6 +19,12 @@ use std::collections::BTreeSet;
 use crate::dialect::Dialect;
 use crate::logical::LogicalOp;
 
+/// What introspection puts after the expression of a check the engine has not validated
+/// (Postgres' `NOT VALID`), so it differs from every check the schema files can declare: plans
+/// drop it, or add it again where the files declare it (see `docs/design/security.md`). A
+/// dump leaves it to an `ignore` rule instead ([`crate::state::dump_state`]).
+pub const NOT_VALID: &str = " NOT VALID";
+
 /// Whether every row `from` admits is admitted by `to`: both test the same column against
 /// literal lists and `to`'s list contains `from`'s. Compared as written first; then, if the
 /// dialect's normalised check form keeps literals' case (MySQL's lowercases everything, so

@@ -50,7 +50,7 @@ ALTER TABLE "users" ADD COLUMN "email_address" varchar(255);
 -- #2
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_address_key' AND c.relnamespace = current_schema()::regnamespace AND i.indrelid <> '"users"'::regclass;
+SELECT pg_catalog.count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_address_key' AND c.relnamespace = pg_catalog.current_schema()::regnamespace::oid AND i.indrelid <> '"users"'::regclass::oid;
 -- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "users_email_address_key";
 -- (runs outside transaction)
@@ -117,7 +117,7 @@ ALTER TABLE "users" ADD CONSTRAINT "users_email_address__ruin_not_null" CHECK ("
 DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_email_address__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_email_address__ruin_not_null';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass::oid AND conname = 'users_email_address__ruin_not_null';
 ALTER TABLE "users" ALTER COLUMN "email_address" SET NOT NULL;
 ALTER TABLE "users" DROP CONSTRAINT "users_email_address__ruin_not_null";
 

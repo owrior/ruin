@@ -559,8 +559,25 @@ table "items" {
     let (plan, desired) = plan_stage(db, schema, "f", Stage::Expand).unwrap();
     ruin_core::state::apply(db, &plan).unwrap();
     let names: Vec<&String> = desired.syncs.keys().collect();
+    // As named before groups, under the same-table rules of the time (2), which MySQL and SQLite
+    // keep (#89 changed only Postgres' triggers).
+    let older: Vec<String> = desired
+        .syncs
+        .values()
+        .map(|sync| {
+            let reverse = sync.reverse.as_ref().map(|r| (r.column.clone(), r.value.clone()));
+            lifecycle::sync_name_under_rules(
+                lifecycle::SYNC_RULES,
+                &sync.table,
+                &sync.column,
+                sync.source.as_ref().unwrap(),
+                reverse.as_ref(),
+                sync.default.as_deref(),
+            )
+        })
+        .collect();
     assert_eq!(
-        names,
+        older,
         [
             "_ruin_sync_items_cents_69f75749",
             "_ruin_sync_items_email_address_9b89d2d6",
@@ -569,6 +586,7 @@ table "items" {
         "{}",
         plan.logical.explain()
     );
+    assert_eq!(names.len(), 3);
     for name in &names {
         assert!(lifecycle::legacy_sync_name(&desired.syncs[*name], "items").is_some());
     }

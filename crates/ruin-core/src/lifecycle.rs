@@ -165,6 +165,18 @@ pub enum BackfillSource {
 /// the new column before contract (see `docs/design/expand-migrate-contract.md`, #27).
 pub const SYNC_RULES: u32 = 2;
 
+/// Version of what a column's (or a column group's) sync trigger does, hashed into its name. 3:
+/// on Postgres, the trigger compares values as text and `TG_OP` with `pg_catalog`'s `=`, so a
+/// ruin backfill firing it resolves no operator through the search path (#89). Nothing changed
+/// on MySQL and SQLite, where a trigger made under [`SYNC_RULES`] is kept ([`adopt_sync_names`]).
+pub const SAME_TABLE_RULES: u32 = 3;
+
+/// Version of what a table move's sync triggers do (see [`link_sync_name`]). 3: on Postgres they
+/// run as a fixed role (`SECURITY DEFINER`) with a pinned search path, every relation qualified
+/// and `pg_catalog`'s operators (#88, #89; `docs/design/security.md`). Nothing changed on MySQL
+/// and SQLite, where a trigger made under 2 is kept ([`adopt_sync_names`]).
+pub const LINK_RULES: u32 = 3;
+
 /// The first 4 bytes of a definition's SHA-256, in hex.
 fn short_hash(definition: &serde_json::Value) -> String {
     use sha2::{Digest, Sha256};
@@ -182,9 +194,10 @@ fn copy_definition(
     source: &BackfillSource,
     reverse: Option<&(String, BackfillSource)>,
     default: Option<&str>,
+    rules: u32,
 ) -> serde_json::Value {
     serde_json::json!({
-        "column": column, "source": source, "reverse": reverse, "default": default, "rules": SYNC_RULES,
+        "column": column, "source": source, "reverse": reverse, "default": default, "rules": rules,
     })
 }
 
@@ -192,13 +205,18 @@ fn rewrite_definition(column: &str, values: &[(String, String)]) -> serde_json::
     serde_json::json!({ "column": column, "rewrite": values })
 }
 
-fn link_definition(column: &str, link: &crate::schema::TableLink) -> serde_json::Value {
-    serde_json::json!({ "column": column, "link": link, "rules": SYNC_RULES })
+fn link_definition(column: &str, link: &crate::schema::TableLink, rules: u32) -> serde_json::Value {
+    serde_json::json!({ "column": column, "link": link, "rules": rules })
 }
 
 /// A column group's definition as names hash it: transforms through [`hashed_transform`], and
 /// the feature left out (renaming the feature changes nothing the trigger does).
-fn group_definition(table: &str, column: &str, group: &crate::schema::SyncGroup) -> serde_json::Value {
+fn group_definition(
+    table: &str,
+    column: &str,
+    group: &crate::schema::SyncGroup,
+    rules: u32,
+) -> serde_json::Value {
     let hashed = |pairs: &[(String, BackfillSource)]| -> Vec<(String, BackfillSource)> {
         pairs.iter().map(|(c, v)| (c.clone(), hashed_transform(v, table).0)).collect()
     };
@@ -210,7 +228,7 @@ fn group_definition(table: &str, column: &str, group: &crate::schema::SyncGroup)
             "reverse": hashed(&group.reverse),
             "defaults": group.defaults,
         },
-        "rules": SYNC_RULES,
+        "rules": rules,
     })
 }
 
@@ -233,7 +251,20 @@ pub fn sync_name(
     reverse: Option<&(String, BackfillSource)>,
     default: Option<&str>,
 ) -> String {
-    let (definition, qualified) = hashed_copy(table, column, source, reverse, default);
+    sync_name_under_rules(SAME_TABLE_RULES, table, column, source, reverse, default)
+}
+
+/// [`sync_name`] as ruin gave it under same-table rules `rules` (an older version's name, which
+/// [`adopt_sync_names`] keeps where only Postgres' triggers changed since).
+pub fn sync_name_under_rules(
+    rules: u32,
+    table: &str,
+    column: &str,
+    source: &BackfillSource,
+    reverse: Option<&(String, BackfillSource)>,
+    default: Option<&str>,
+) -> String {
+    let (definition, qualified) = hashed_copy(table, column, source, reverse, default, rules);
     let hash = short_hash(&flag_qualified(definition, qualified));
     format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
 }
@@ -246,6 +277,7 @@ fn hashed_copy(
     source: &BackfillSource,
     reverse: Option<&(String, BackfillSource)>,
     default: Option<&str>,
+    rules: u32,
 ) -> (serde_json::Value, bool) {
     let (source, mut qualified) = hashed_transform(source, table);
     let reverse = reverse.map(|(c, v)| {
@@ -253,7 +285,7 @@ fn hashed_copy(
         qualified |= q;
         (c.clone(), v)
     });
-    (copy_definition(column, &source, reverse.as_ref(), default), qualified)
+    (copy_definition(column, &source, reverse.as_ref(), default, rules), qualified)
 }
 
 fn flag_qualified(mut definition: serde_json::Value, qualified: bool) -> serde_json::Value {
@@ -264,7 +296,7 @@ fn flag_qualified(mut definition: serde_json::Value, qualified: bool) -> serde_j
 }
 
 /// A copy sync's [`hashed_copy`] (on the table it is on now).
-fn copy_parts(sync: &crate::schema::SyncTrigger) -> Option<(serde_json::Value, bool)> {
+fn copy_parts(sync: &crate::schema::SyncTrigger, rules: u32) -> Option<(serde_json::Value, bool)> {
     if sync.link.is_some() || sync.rewrite.is_some() || sync.group.is_some() {
         return None;
     }
@@ -275,6 +307,7 @@ fn copy_parts(sync: &crate::schema::SyncTrigger) -> Option<(serde_json::Value, b
         sync.source.as_ref()?,
         reverse.as_ref(),
         sync.default.as_deref(),
+        rules,
     ))
 }
 
@@ -341,7 +374,7 @@ fn legacy_sync_stem(table: &str, column: &str) -> String {
 /// `table_moves`): like [`sync_name`], `column` being the first moved column of `table`, hashing
 /// the link.
 pub fn link_sync_name(table: &str, column: &str, link: &crate::schema::TableLink) -> String {
-    let hash = short_hash(&link_definition(column, link));
+    let hash = short_hash(&link_definition(column, link, LINK_RULES));
     format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
 }
 
@@ -350,7 +383,7 @@ pub fn link_sync_name(table: &str, column: &str, link: &crate::schema::TableLink
 /// column, hashing the group (its transforms as [`hashed_transform`] gives them, so a group's
 /// name survives a table rename like any other sync's).
 pub fn group_sync_name(table: &str, column: &str, group: &crate::schema::SyncGroup) -> String {
-    let hash = short_hash(&group_definition(table, column, group));
+    let hash = short_hash(&group_definition(table, column, group, SAME_TABLE_RULES));
     format!("_ruin_sync_{}_{hash}", sync_stem(table, column))
 }
 
@@ -362,12 +395,12 @@ pub fn legacy_sync_name(sync: &crate::schema::SyncTrigger, table: &str) -> Optio
         return None; // groups came after #64
     }
     let definition = if let Some(link) = &sync.link {
-        link_definition(&sync.column, link)
+        link_definition(&sync.column, link, SYNC_RULES)
     } else if let Some(rewrite) = &sync.rewrite {
         rewrite_definition(&sync.column, &rewrite.values)
     } else {
         // Without the `qualified` flag (#62), which names before #64 never had.
-        copy_parts(sync)?.0
+        copy_parts(sync, SYNC_RULES)?.0
     };
     // serde_json sorts object keys (its `preserve_order` feature is off), so where `table` is
     // added makes no difference to the text hashed; `legacy_names_hash_as_before` pins it.
@@ -454,12 +487,36 @@ pub fn adopt_sync_names(
             continue;
         }
         let Some((_, hash)) = split_sync_name(&want.name) else { continue };
-        let parts = copy_parts(want);
+        let pg = dialect == "postgres";
+        let parts = copy_parts(want, SYNC_RULES);
         // Triggers made before #62 for a transform it qualifies read the lookup table's column
         // on SQLite: not kept there.
         let stale = dialect == "sqlite" && parts.as_ref().is_some_and(|(_, q)| *q);
-        let unflagged = parts.filter(|(_, q)| *q && !stale).map(|(d, _)| short_hash(&d));
-        let legacy: Vec<String> = if stale {
+        // Triggers made under the rules before the current ones, which changed only what
+        // Postgres' triggers do (#89): kept elsewhere. A column's: with its `qualified` flag, or
+        // (from #64 on, where SQLite's aren't stale) without; a group's, a table move's (link
+        // rules 2) and a rebuild's copy trigger (copy rules 3).
+        let mut older: Vec<String> = Vec::new();
+        if !pg {
+            if let Some((definition, qualified)) = &parts {
+                older.push(short_hash(&flag_qualified(definition.clone(), *qualified)));
+                if *qualified && !stale {
+                    older.push(short_hash(definition));
+                }
+            }
+            if let Some(group) = &want.group {
+                older.push(short_hash(&group_definition(&want.table, &want.column, group, SYNC_RULES)));
+            }
+            if let Some(link) = &want.link {
+                older.push(short_hash(&link_definition(&want.column, link, SYNC_RULES)));
+            }
+            if let Some(copy) = &want.copy {
+                older.push(crate::table_copy::copy_hash(copy, crate::table_copy::COPY_RULES_BEFORE_4));
+            }
+        }
+        // Nor, on Postgres, a trigger under its name from before #64 (its rules are older too),
+        // but an enum rename's, which didn't change.
+        let legacy: Vec<String> = if stale || (pg && want.rewrite.is_none()) {
             Vec::new()
         } else {
             names_of(desired, &want.table).iter().filter_map(|t| legacy_sync_name(want, t)).collect()
@@ -468,7 +525,7 @@ pub fn adopt_sync_names(
             let ours = !desired.syncs.contains_key(key)
                 && have.table == want.table
                 && (split_sync_name(&have.name)
-                    .is_some_and(|(_, h)| h == hash || unflagged.as_deref() == Some(h))
+                    .is_some_and(|(_, h)| h == hash || older.iter().any(|o| o == h))
                     || legacy.contains(&have.name));
             ours.then(|| key.clone())
         });
@@ -1231,17 +1288,24 @@ mod tests {
     }
 
     /// A lookup keeping the table's name for a shadowed column (#62) hashes as the same
-    /// definition did without it, plus a flag. Postgres and MySQL keep a trigger under the name
-    /// that definition got from #64 on or before it (with the table); SQLite replaces it.
+    /// definition did without it, plus a flag. MySQL keeps a trigger under the name that
+    /// definition got from #64 on or before it (with the table); SQLite replaces it, and so does
+    /// Postgres, whose triggers changed since (same-table rules 3, #89).
     #[test]
     fn shadowed_lookups_keep_their_old_names_except_on_sqlite() {
         use crate::schema::{Schema, SyncTrigger, Table};
         let before = BackfillSource::Sql("(SELECT s.label FROM statuses s WHERE s.code = code)".into());
         let now = BackfillSource::Sql("(SELECT s.label FROM statuses s WHERE s.code = orders.code)".into());
-        // Nothing qualified: the name #64 gives.
-        let unflagged =
-            format!("_ruin_sync_orders_label_{}", short_hash(&copy_definition("label", &before, None, None)));
-        assert_eq!(sync_name("orders", "label", &before, None, None), unflagged);
+        // Nothing qualified: the name #64 gave (under the rules of the time), and gives now.
+        let unflagged = format!(
+            "_ruin_sync_orders_label_{}",
+            short_hash(&copy_definition("label", &before, None, None, SYNC_RULES))
+        );
+        let current_rules = format!(
+            "_ruin_sync_orders_label_{}",
+            short_hash(&copy_definition("label", &before, None, None, SAME_TABLE_RULES))
+        );
+        assert_eq!(sync_name("orders", "label", &before, None, None), current_rules);
         let name = sync_name("orders", "label", &now, None, None);
         assert_ne!(name, unflagged);
         // Renamed, the transform names the new table: same hash.
@@ -1256,13 +1320,15 @@ mod tests {
         // Before #64: the same definition with the table, no flag.
         let pre64 = format!(
             "_ruin_sync_orders_label_{}",
-            short_hash(&with_table(copy_definition("label", &before, None, None), "orders"))
+            short_hash(&with_table(copy_definition("label", &before, None, None, SYNC_RULES), "orders"))
         );
         assert_eq!(legacy_sync_name(&want, "orders").as_deref(), Some(pre64.as_str()));
 
         for (held, dialect, kept) in [
             (&unflagged, "mysql", true),
-            (&pre64, "postgres", true),
+            (&pre64, "mysql", true),
+            (&unflagged, "postgres", false),
+            (&pre64, "postgres", false),
             (&unflagged, "sqlite", false),
             (&pre64, "sqlite", false),
         ] {
@@ -1665,6 +1731,37 @@ mod tests {
         current
     }
 
+    /// A table move's triggers made under link rules 2 are kept where only Postgres' triggers
+    /// changed (MySQL, SQLite), and replaced once on Postgres (#88, #89).
+    #[test]
+    fn link_triggers_under_older_rules_are_replaced_on_postgres_only() {
+        let link = crate::schema::TableLink {
+            feature: "split".into(),
+            from: "users".into(),
+            to: "user_profiles".into(),
+            key: vec![("id".into(), "user_id".into())],
+            columns: vec![("bio".into(), "bio".into())],
+            to_child: true,
+            both_ways: false,
+            back: false,
+            defaults: vec![None],
+        };
+        let want = crate::table_moves::syncs(&link, false).remove(0);
+        let old = format!(
+            "_ruin_sync_{}_{}",
+            sync_stem("users", "bio"),
+            short_hash(&link_definition("bio", want.link.as_ref().unwrap(), SYNC_RULES))
+        );
+        assert_ne!(old, want.name);
+        for (dialect, kept) in [("mysql", true), ("sqlite", true), ("postgres", false)] {
+            let mut desired = Schema::default();
+            desired.syncs.insert(want.name.clone(), want.clone());
+            let mut current = introspected(&old, "users");
+            adopt_sync_names(&mut current, &mut desired, dialect);
+            assert_eq!(current.syncs.contains_key(&want.name), kept, "{dialect}: {:?}", current.syncs.keys());
+        }
+    }
+
     #[test]
     fn renamed_tables_keep_their_sync_triggers() {
         for (old_table, new_table) in
@@ -1686,16 +1783,20 @@ mod tests {
             let kept = current.syncs.get(&sync.name).unwrap();
             assert_eq!((kept.name.as_str(), kept.column.as_str()), (old.as_str(), "email_address"));
 
-            // Made by an older ruin, before or after the rename.
+            // Made by an older ruin, before or after the rename: kept on MySQL; on Postgres its
+            // body is older than the same-table rules (#89), so it is replaced.
             for table in [old_table, new_table] {
                 let legacy = legacy_sync_name(&make(table), table).unwrap();
-                let mut current = introspected(&legacy, new_table);
-                adopt_sync_names(&mut current, &mut desired, "postgres");
-                assert_eq!(
-                    current.syncs.get(&sync.name).map(|s| s.name.as_str()),
-                    Some(legacy.as_str()),
-                    "{table}"
-                );
+                for (dialect, kept) in [("mysql", true), ("postgres", false)] {
+                    let mut current = introspected(&legacy, new_table);
+                    let mut desired = desired.clone();
+                    adopt_sync_names(&mut current, &mut desired, dialect);
+                    assert_eq!(
+                        current.syncs.get(&sync.name).map(|s| s.name.as_str()) == Some(legacy.as_str()),
+                        kept,
+                        "{table}, {dialect}"
+                    );
+                }
             }
 
             // On another table, or for another definition: not ours.

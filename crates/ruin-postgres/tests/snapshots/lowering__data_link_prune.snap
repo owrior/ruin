@@ -1,6 +1,6 @@
 ---
 source: crates/ruin-postgres/tests/lowering.rs
-expression: "format!(\"{}\\n\\n{}\", plan.logical.explain(), plan.physical.to_sql())"
+expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())"
 ---
 #0 + row capabilities[vat.validate]
       code = "vat.validate"
@@ -17,7 +17,7 @@ Plan: 2 to add, 0 to change, 1 to destroy.
 INSERT INTO "capabilities" ("code", "name") VALUES ('vat.validate', 'VAT validation');
 
 -- #1
-INSERT INTO "plan_capabilities" ("plan_id", "capability_id") VALUES ((SELECT "id" FROM "plans" WHERE "code" = 'pro'), (SELECT "id" FROM "capabilities" WHERE "code" = 'vat.validate'));
+INSERT INTO "plan_capabilities" ("plan_id", "capability_id") VALUES ((SELECT "id" FROM "plans" WHERE "code" OPERATOR(pg_catalog.=) 'pro'), (SELECT "id" FROM "capabilities" WHERE "code" OPERATOR(pg_catalog.=) 'vat.validate'));
 
 -- #2
-DELETE FROM "plan_capabilities" WHERE "plan_id" = (SELECT "id" FROM "plans" WHERE "code" = 'free') AND "capability_id" = (SELECT "id" FROM "capabilities" WHERE "code" = 'export');
+DELETE FROM "plan_capabilities" WHERE "plan_id" OPERATOR(pg_catalog.=) (SELECT "id" FROM "plans" WHERE "code" OPERATOR(pg_catalog.=) 'free') AND "capability_id" OPERATOR(pg_catalog.=) (SELECT "id" FROM "capabilities" WHERE "code" OPERATOR(pg_catalog.=) 'export');

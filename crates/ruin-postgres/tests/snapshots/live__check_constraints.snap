@@ -44,7 +44,7 @@ ALTER TABLE "accounts" ADD CONSTRAINT "balance_non_negative" CHECK (balance >= 0
 DO $ruin$ BEGIN ALTER TABLE "accounts" VALIDATE CONSTRAINT "balance_non_negative"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "accounts" DROP CONSTRAINT "balance_non_negative"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"accounts"'::regclass AND conname = 'balance_non_negative';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"accounts"'::regclass::oid AND conname = 'balance_non_negative';
 
 -- #2
 ALTER TABLE "accounts" DROP CONSTRAINT IF EXISTS "credit_non_negative";
@@ -53,7 +53,7 @@ ALTER TABLE "accounts" ADD CONSTRAINT "credit_non_negative" CHECK (credit >= 0) 
 DO $ruin$ BEGIN ALTER TABLE "accounts" VALIDATE CONSTRAINT "credit_non_negative"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "accounts" DROP CONSTRAINT "credit_non_negative"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"accounts"'::regclass AND conname = 'credit_non_negative';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"accounts"'::regclass::oid AND conname = 'credit_non_negative';
 
 -- #3
 ALTER TABLE "accounts" DROP CONSTRAINT IF EXISTS "kind_known";
@@ -62,4 +62,4 @@ ALTER TABLE "accounts" ADD CONSTRAINT "kind_known" CHECK (kind IN ('a', 'b')) NO
 DO $ruin$ BEGIN ALTER TABLE "accounts" VALIDATE CONSTRAINT "kind_known"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "accounts" DROP CONSTRAINT "kind_known"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"accounts"'::regclass AND conname = 'kind_known';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"accounts"'::regclass::oid AND conname = 'kind_known';

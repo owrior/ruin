@@ -73,6 +73,8 @@ pub struct InitArgs<'a> {
     pub exclude: &'a [String],
     pub split: Split,
     pub force: bool,
+    /// `--allow-untrusted-roles`: warn instead of refusing (see docs/design/security.md).
+    pub allow_untrusted_roles: bool,
 }
 
 /// What [`adopt`] decided: the schema to write (adopted objects, the ignore rules and why).
@@ -599,7 +601,35 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
         }
     }
 
-    let dumped = state::dump_state(db.as_mut())?;
+    // Before reading anything: adopting a table trusts what is on it. Refused like `plan` (unless
+    // allowed); a trigger ruin didn't make is only warned about, as adopting it is the user's call
+    // (an `ignore` rule for it keeps `plan` from refusing it).
+    let findings = db.untrusted_roles(None)?;
+    let (triggers, others): (Vec<_>, Vec<_>) = findings.iter().partition(|f| f.trigger.is_some());
+    if !others.is_empty() {
+        let list = others.iter().map(|f| format!("  - {}", f.message)).collect::<Vec<_>>().join("\n");
+        if args.allow_untrusted_roles {
+            eprintln!("Warning: roles ruin's role doesn't trust could run code as it here:\n{list}\n");
+        } else {
+            anyhow::bail!(
+                "refusing to adopt: roles ruin's role doesn't trust could run code as it here:\n{list}\nFix these \
+                 (see docs/design/security.md), or pass --allow-untrusted-roles to go ahead anyway"
+            );
+        }
+    }
+    if !triggers.is_empty() {
+        eprintln!(
+            "Warning: triggers ruin didn't make run as ruin's role when it writes their tables; `ruin plan` refuses \
+             them unless an `ignore` rule covers them:"
+        );
+        for f in &triggers {
+            eprintln!("  - {}", f.message);
+        }
+    }
+    let (dumped, notes) = state::dump_state_with_notes(db.as_mut())?;
+    for note in &notes {
+        eprintln!("Note: {note}");
+    }
     let adoption = adopt(dumped, args.tables, args.exclude);
     let hand_made = hand_made_roles(db.as_mut(), &adoption.schema)?;
     let files = split_files(&adoption.schema, args.split);

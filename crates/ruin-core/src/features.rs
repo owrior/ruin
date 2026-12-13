@@ -185,7 +185,8 @@ pub fn write_sql(dialect: &dyn Dialect, changes: &[&Change], now: &str) -> Strin
                 "INSERT INTO _ruin_features (name, kind, value, updated_at) VALUES ({name}, {kind}, {value}, {at});\n"
             ),
             Some(_) => format!(
-                "UPDATE _ruin_features SET kind = {kind}, value = {value}, updated_at = {at} WHERE name = {name};\n"
+                "UPDATE _ruin_features SET kind = {kind}, value = {value}, updated_at = {at} WHERE name {} {name};\n",
+                dialect.catalog_op("=")
             ),
         });
     }

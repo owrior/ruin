@@ -32,7 +32,7 @@ Plan: 1 to add, 0 to change, 0 to destroy.
       lock: ALGORITHM=INSTANT on orders: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
 #7 + add foreign key orders_status_fk on orders(status_id) -> statuses(id)  (after #5, #6, #0, #4)  [status_lookup]
       lock: ALGORITHM=COPY, LOCK=SHARED on orders: writes wait while it rewrites orders (time grows with the table); MySQL copies the table to add a foreign key while foreign_key_checks is on
-#8 + create sync trigger _ruin_sync_orders_status_id_5ea88135 on orders  (after #6, #4)  [status_lookup]
+#8 + create sync trigger _ruin_sync_orders_status_id_8643c6c5 on orders  (after #6, #4)  [status_lookup]
       writes fill status_id = (SELECT s.id FROM statuses s WHERE s.code = status)
       writes to status_id fill status
       ! may fail: orders: old-app writes fail if the transform errors on a value they write (e.g. a value that does not convert); check the expression handles every value
@@ -55,7 +55,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
       lock: consistent read on orders: reads and writes continue while it scans orders (time grows with the table)
 #1 - drop check orders_status_enum_d75ec760 on orders  (after #0)
       lock: ALGORITHM=INSTANT on orders: reads and writes wait, briefly
-#2 - drop sync trigger _ruin_sync_orders_status_id_5ea88135 on orders  (after #0)  [status_lookup]
+#2 - drop sync trigger _ruin_sync_orders_status_id_8643c6c5 on orders  (after #0)  [status_lookup]
       lock: metadata lock on orders: reads and writes wait, briefly
 #3 ~ alter column orders.status_id  (after #1, #2, #0)  [status_lookup]
       set not null

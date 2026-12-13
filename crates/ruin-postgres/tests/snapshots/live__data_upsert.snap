@@ -44,7 +44,7 @@ ALTER TABLE "plans" ADD COLUMN "launch_day" date;
 ALTER TABLE "plans" ADD COLUMN "settings" json;
 
 -- #4
-UPDATE "plans" SET "monthly_credits" = 40000, "tier" = 'paid', "ratio" = 0.1, "launch_day" = '2024-06-01', "settings" = '{"features":["export","api"],"seats":5}' WHERE "code" = 'pro';
+UPDATE "plans" SET "monthly_credits" = 40000, "tier" = 'paid', "ratio" = 0.1, "launch_day" = '2024-06-01', "settings" = '{"features":["export","api"],"seats":5}' WHERE "code" OPERATOR(pg_catalog.=) 'pro';
 
 -- #5
 INSERT INTO "plans" ("code", "name", "monthly_credits", "price", "active", "tier", "settings") VALUES ('team', 'Team', 100000, 49.5, FALSE, 'paid', '{"seats":20}');

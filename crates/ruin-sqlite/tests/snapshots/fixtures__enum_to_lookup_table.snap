@@ -31,7 +31,7 @@ Plan: 1 to add, 0 to change, 0 to destroy.
       ! table rewrite: orders is recreated and its rows copied
       ! may fail: orders: fails if existing rows violate foreign key (status_id) -> statuses
       lock: write lock on the database: writes wait while it rewrites orders (time grows with the table)
-#6 + create sync trigger _ruin_sync_orders_status_id_5ea88135 on orders  (after #5, #4)  [status_lookup]
+#6 + create sync trigger _ruin_sync_orders_status_id_8643c6c5 on orders  (after #5, #4)  [status_lookup]
       writes fill status_id = (SELECT s.id FROM statuses s WHERE s.code = status)
       writes to status_id fill status
       ! may fail: orders: old-app writes fail if the transform errors on a value they write (e.g. a value that does not convert); check the expression handles every value
@@ -53,7 +53,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 #0 ? verify orders.status_id has no NULL rows  [status_lookup]
       required before it is tightened
       lock: write lock on the database: writes wait while it scans orders (time grows with the table)
-#1 - drop sync trigger _ruin_sync_orders_status_id_5ea88135 on orders  (after #0)  [status_lookup]
+#1 - drop sync trigger _ruin_sync_orders_status_id_8643c6c5 on orders  (after #0)  [status_lookup]
 #2 ± rebuild table orders  (after #1, #0)  [status_lookup]
       ~ status_id: set not null
       - status
