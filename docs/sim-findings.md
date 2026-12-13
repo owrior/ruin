@@ -32,6 +32,7 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 | 16 | [Insert triggers turned a deliberate NULL into the default](#16-insert-triggers-turned-a-deliberate-null-into-the-default) | all | high | failed application writes during a migration | fixed (#27, before release) |
 | 17 | [Renaming a column in an expression index next to a rebuilt foreign key: "dependency cycle"](#17-renaming-a-column-in-an-expression-index-next-to-a-rebuilt-foreign-key-dependency-cycle) | MySQL | high | plan refused | open |
 | 18 | [Widening a column left its MySQL functional index at the old length (ERROR 3907)](#18-widening-a-column-left-its-mysql-functional-index-at-the-old-length-error-3907) | MySQL | medium | writes refused after the apply | open |
+| 19 | [View created on a chain of views still broken further down (ERROR 1356)](#19-view-created-on-a-chain-of-views-still-broken-further-down-mysql-error-1356) | MySQL | high | partial apply | fixed (#80) |
 
 ### 1. Pre-checks skip constraints on columns the plan adds
 
@@ -341,10 +342,25 @@ row when the simulator finds something new; keep the seed so it can be replayed 
 - **Without the simulator**: widening a column under an expression index is ordinary; the
   first long value the application writes afterwards fails, in production.
 
+### 19. View created on a chain of views still broken further down (MySQL ERROR 1356)
+
+- **Found**: MySQL 8.4, seed 11238629041238835742 (round 38), at db47b43 (#80).
+- **Shape**: a chain `v274 -> v223 -> v9 -> t110`; one round renames `t110` and replaces `v9`
+  to read the new name, keeps `v223`, and adds `v274` on top of it.
+- **What happened**: the optimizer ordered a view's creation (or replacement) only after what it
+  reads directly. `v274` reads `v223`, which the plan leaves alone, so it was created right after
+  the rename and before `v9` was replaced. MySQL checks the whole chain when a view is created:
+  "ERROR 1356 ... references invalid table(s)", with the rename already applied.
+- **Fix**: a view created or replaced also goes after what it reads through views the plan leaves
+  alone, down the chain (`optimizer::indirect_view_reads`).
+- **Status**: fixed (#80). Replay: `scripts/sim-server.sh mysql 8.4 -- run 11238629041238835742`.
+- **Without the simulator**: needs a new view over an unchanged view over one being changed, in
+  one plan; a user would see the apply fail part-way.
+
 ## Tally
 
 | Engine | Seeds run | ruin bugs |
 |---|---|---|
 | SQLite | thousands | 6 (1 limitation open, 5 fixed) |
 | Postgres 17 | 625+ | 3 (fixed) |
-| MySQL 8.4 | 886+ | 11 (9 fixed, 2 open) |
+| MySQL 8.4 | 886+ | 12 (10 fixed, 2 open) |

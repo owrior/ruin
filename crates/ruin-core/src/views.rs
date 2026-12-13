@@ -80,6 +80,44 @@ pub fn expression_tables(expr: &str) -> BTreeSet<String> {
     BTreeSet::new()
 }
 
+/// Whether SQL (a view's query, or an expression) names the type `name` where a type goes: a
+/// `CAST(... AS name)`, a `...::name` or a typed literal `name '...'` (arrays of it too). A
+/// column or alias that happens to share the name doesn't count. Unparseable SQL counts when
+/// it mentions the name at all, erring towards yes.
+pub fn names_type(sql: &str, name: &str) -> bool {
+    let mut found = false;
+    let mut check = |e: &Expr| {
+        let ty = match e {
+            Expr::Cast { data_type, .. } => data_type,
+            Expr::TypedString(t) => &t.data_type,
+            _ => return ControlFlow::<()>::Continue(()),
+        };
+        if crate::optimizer::mentions_identifier(&ty.to_string(), name) {
+            found = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    };
+    let dialects: [&dyn ParserDialect; 3] = [&PostgreSqlDialect {}, &GenericDialect {}, &MySqlDialect {}];
+    for dialect in dialects {
+        if let Ok(statements) = Parser::parse_sql(dialect, sql) {
+            let _ = visit_expressions(&statements, &mut check);
+            return found;
+        }
+        // The whole text: an expression followed by anything else isn't one.
+        let whole = Parser::new(dialect).try_with_sql(sql).and_then(|mut p| {
+            let expr = p.parse_expr()?;
+            p.expect_token(&sqlparser::tokenizer::Token::EOF)?;
+            Ok(expr)
+        });
+        if let Ok(expr) = whole {
+            let _ = visit_expressions(&expr, &mut check);
+            return found;
+        }
+    }
+    crate::optimizer::mentions_identifier(sql, name)
+}
+
 /// Column names an expression mentions (unqualified), e.g. for a check constraint. Unparseable
 /// expressions yield none.
 pub fn referenced_columns(expr: &str) -> BTreeSet<String> {
@@ -436,6 +474,20 @@ pub fn may_read_column_of(sql: &str, table: &str, column: &str) -> bool {
     refs.wildcards.contains(&table)
         || refs.natural
         || refs.using.iter().any(|c| c.eq_ignore_ascii_case(column))
+        || refs.unqualified.iter().chain(&refs.quoted).any(|c| c.eq_ignore_ascii_case(column))
+        || refs.qualified.iter().any(|(q, c)| {
+            c.eq_ignore_ascii_case(column) && refs.aliases.get(q).is_none_or(|tables| tables.contains(&table))
+        })
+}
+
+/// Whether a view names `table`'s `column` outright (unqualified, qualified by `table` or an
+/// alias of it, or in a `USING` list), or cannot be parsed. Unlike [`may_read_column_of`], a `*`
+/// or a `NATURAL JOIN` doesn't count: those stand for the columns the table has when the view is
+/// created, so they never read a column added after it (#85).
+pub fn names_column_of(sql: &str, table: &str, column: &str) -> bool {
+    let Some(refs) = view_refs(sql) else { return true };
+    let table = table.to_lowercase();
+    refs.using.iter().any(|c| c.eq_ignore_ascii_case(column))
         || refs.unqualified.iter().chain(&refs.quoted).any(|c| c.eq_ignore_ascii_case(column))
         || refs.qualified.iter().any(|(q, c)| {
             c.eq_ignore_ascii_case(column) && refs.aliases.get(q).is_none_or(|tables| tables.contains(&table))
@@ -1998,6 +2050,23 @@ mod tests {
         let natural = "SELECT o.id FROM users u NATURAL JOIN orders o";
         assert!(may_read_column_of(natural, "users", "email"));
         assert!(may_read_column_of(sql, "orders", "email"));
+        // Named outright: not through `*` or NATURAL, which stand for the columns there now (#85).
+        assert!(!names_column_of(natural, "users", "email"));
+        assert!(!names_column_of("SELECT * FROM users", "users", "email"));
+        assert!(names_column_of(using, "users", "email"));
+        assert!(names_column_of(sql, "orders", "email") && !names_column_of(sql, "users", "email"));
+        assert!(names_column_of("SELECT u.id, u.email FROM users u NATURAL JOIN orders o", "users", "email"));
+        assert!(names_column_of("not sql at all (", "users", "email"));
+        // A type by its place: casts and typed literals, not a column or alias of that name (#83).
+        assert!(names_type("SELECT id, CAST(label AS tier) AS k FROM t2", "tier"));
+        assert!(names_type("SELECT CASE WHEN x THEN 'high'::tier END AS r FROM t", "tier"));
+        assert!(names_type("SELECT 'a'::\"tier\"[] FROM t", "tier"));
+        assert!(names_type("(CASE WHEN level > 5 THEN 'high' ELSE 'low' END)::tier", "tier"));
+        assert!(names_type("CAST(level AS tier)", "TIER"));
+        assert!(!names_type("SELECT id, tier FROM other", "tier"));
+        assert!(!names_type("SELECT id, label AS tier FROM other", "tier"));
+        assert!(!names_type("CASE WHEN tier = 'high' THEN 10 ELSE 1 END", "tier"));
+        assert!(names_type("not sql at all ( tier", "tier"));
         // Unqualified, starred or unparseable: maybe.
         assert!(may_read_column_of(
             "SELECT email FROM users u JOIN orders o ON o.id = u.id",
