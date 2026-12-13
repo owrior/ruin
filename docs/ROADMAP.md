@@ -295,6 +295,13 @@ Design: [`design/lock-safety.md`](design/lock-safety.md). Issue #31, from the de
   and runs again after 1s, 2s, 4s... (`--lock-retries`, 5), then fails saying why. Concurrent
   builds, validations and row batches wait as long as it takes: they queue nobody. The plan's
   lock note says so.
+- **Deadlocks retried** (#87): a transaction rolled back as a deadlock's victim (Postgres
+  `40P01`, MySQL `1213`) runs again within the same budget and backoff, where that is safe: a
+  whole transaction, a lone statement, a concurrent index build from the drop of its leftover,
+  a batch of a batched step in place, a data step's unit with its record (MySQL: only what
+  can't have committed anything). Taking the plan's locks up front in a consistent order was
+  considered and left out: it doesn't stop deadlocks with applications, which lock in their own
+  order (see the design).
 - **NOT NULL without a scan under `ACCESS EXCLUSIVE`** (Postgres 12+): `tighten`, `replaces`
   contracts and any column made NOT NULL on its own add `CHECK (c IS NOT NULL) NOT VALID`
   (`<table>_<column>__ruin_not_null`), validate it outside the transaction, then `SET NOT NULL`

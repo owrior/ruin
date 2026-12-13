@@ -241,8 +241,9 @@ struct ApplyFlags {
     /// default), `500ms`, or `0` to wait as long as it takes.
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     lock_timeout: Option<std::time::Duration>,
-    /// Postgres: how many times a statement (or its transaction) that waited longer than
-    /// --lock-timeout runs again, after a pause of 1s, 2s, 4s... (default 5).
+    /// How many times a statement (or its transaction) runs again after it waited longer than
+    /// --lock-timeout (Postgres) or was rolled back as a deadlock's victim (Postgres, MySQL),
+    /// after a pause of 1s, 2s, 4s... (default 5).
     #[arg(long, value_name = "N")]
     lock_retries: Option<u32>,
     /// Pause between batches of backfills, copies, enum value rewrites and data steps
@@ -2474,6 +2475,12 @@ impl Run<'_> {
                 "Waited longer than the lock timeout {} time(s), each time letting the table's queries through \
                  and trying again.",
                 report.lock_retries
+            );
+        }
+        if report.deadlock_retries > 0 {
+            println!(
+                "Rolled back as the victim of a deadlock with another transaction {} time(s), and tried again.",
+                report.deadlock_retries
             );
         }
         for step in &report.steps {

@@ -846,6 +846,9 @@ pub struct StepUnit<'a> {
     pub check: Option<(&'a str, &'a str)>,
     pub key: &'a str,
     pub record: &'a dyn Fn(u64) -> String,
+    /// Set by the driver: how many times it ran the unit again after a lock timeout or a
+    /// deadlock rolled it back (see `locks::Retries`), for `ExecReport`.
+    pub retried: std::cell::Cell<crate::locks::Retried>,
 }
 
 /// What running a step did.
@@ -856,6 +859,9 @@ pub struct StepOutcome {
     pub batches: u64,
     /// Batches that an earlier, interrupted apply had committed.
     pub resumed_after: Option<u64>,
+    /// Units run again after a lock timeout or a deadlock rolled them back (see
+    /// [`StepUnit::retried`]).
+    pub retried: crate::locks::Retried,
 }
 
 /// A record of `step` having run, for offline plans (`ruin diff`), where the `from` side's steps
@@ -951,7 +957,18 @@ pub fn run(
     let record_key = format!("{RECORD_PREFIX}{}", step.name);
     let fp = fingerprint(step);
     let previous = read_records(db)?.remove(&step.name);
-    let mut outcome = StepOutcome { name: step.name.clone(), rows: 0, batches: 0, resumed_after: None };
+    let mut outcome = StepOutcome {
+        name: step.name.clone(),
+        rows: 0,
+        batches: 0,
+        resumed_after: None,
+        retried: Default::default(),
+    };
+    let count = |outcome: &mut StepOutcome, unit: &StepUnit<'_>| {
+        let r = unit.retried.get();
+        outcome.retried.lock_timeouts += r.lock_timeouts;
+        outcome.retried.deadlocks += r.deadlocks;
+    };
     if previous.as_ref().is_some_and(|r| r.status == RecordStatus::Done) {
         // Run by someone else since this plan was made.
         return Ok(outcome);
@@ -978,15 +995,33 @@ pub fn run(
         Action::Verify => {}
         Action::Sql { sql } => {
             let done = |rows| record(RecordStatus::Done, rows, 0, None);
-            let unit = StepUnit { sql: Some(sql), single: false, check, key: &record_key, record: &done };
-            outcome.rows = db.run_step_unit(&unit)?;
+            let unit = StepUnit {
+                sql: Some(sql),
+                single: false,
+                check,
+                key: &record_key,
+                record: &done,
+                retried: Default::default(),
+            };
+            let ran = db.run_step_unit(&unit);
+            count(&mut outcome, &unit);
+            outcome.rows = ran?;
         }
         Action::Set { table, set, filter, .. } => match batch_size {
             None => {
                 let sql = update_all(db.dialect(), table, set, filter.as_deref());
                 let done = |rows| record(RecordStatus::Done, rows, 1, None);
-                let unit = StepUnit { sql: Some(&sql), single: true, check, key: &record_key, record: &done };
-                outcome.rows = db.run_step_unit(&unit)?;
+                let unit = StepUnit {
+                    sql: Some(&sql),
+                    single: true,
+                    check,
+                    key: &record_key,
+                    record: &done,
+                    retried: Default::default(),
+                };
+                let ran = db.run_step_unit(&unit);
+                count(&mut outcome, &unit);
+                outcome.rows = ran?;
                 outcome.batches = 1;
             }
             Some(limit) => {
@@ -1033,8 +1068,11 @@ pub fn run(
                         check: None,
                         key: &record_key,
                         record: &progress,
+                        retried: Default::default(),
                     };
-                    let changed = db.run_step_unit(&unit).map_err(|e| {
+                    let ran = db.run_step_unit(&unit);
+                    count(&mut outcome, &unit);
+                    let changed = ran.map_err(|e| {
                         Error::Database(format!(
                             "step {} failed in batch {}: {e}\n  batches before it are committed; the next apply \
                              resumes after them",
@@ -1062,8 +1100,17 @@ pub fn run(
                 }
                 let (rows, batches) = (outcome.rows, outcome.batches);
                 let done = |_| record(RecordStatus::Done, rows, batches, None);
-                let unit = StepUnit { sql: None, single: true, check, key: &record_key, record: &done };
-                db.run_step_unit(&unit)?;
+                let unit = StepUnit {
+                    sql: None,
+                    single: true,
+                    check,
+                    key: &record_key,
+                    record: &done,
+                    retried: Default::default(),
+                };
+                let ran = db.run_step_unit(&unit);
+                count(&mut outcome, &unit);
+                ran?;
             }
         },
     }
