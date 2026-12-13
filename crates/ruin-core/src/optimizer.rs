@@ -926,6 +926,9 @@ fn without_cycle_keys(op: &LogicalOp, created: &CycleKeys, dropped: &CycleKeys) 
     })
 }
 
+/// Views waiting for fills (see [`late_views`]), with the `(table, column)` fills each waits for.
+type Late = BTreeMap<String, BTreeSet<(String, String)>>;
+
 /// Orders the plan so every operation runs after the ones it depends on.
 ///
 /// Ties are broken by phase (drops of constraints first, table drops last), then by the order the
@@ -993,12 +996,12 @@ impl OptimizerRule for DependencyOrder {
             LogicalPlan::put_back(&ops).into_iter().filter(|k| k.0 != "index" || tied.contains(k)).collect();
         let phases: Vec<u8> = ops.iter().map(|op| phase(op, &put_back)).collect();
         let indirect = indirect_view_reads(&ops, ctx.desired);
-        let attempt = |late: &BTreeMap<String, BTreeSet<(String, String)>>| {
+        let attempt = |late: &Late, late_drops: &Late| {
             // edges[b] = set of a such that a must run before b.
             let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
             for (b, edges) in before.iter_mut().enumerate() {
                 for (a, op) in ops.iter().enumerate() {
-                    let edge = late_view_edge(&ops[a], &ops[b], late).unwrap_or_else(|| {
+                    let edge = late_view_edge(&ops[a], &ops[b], late, late_drops).unwrap_or_else(|| {
                         must_precede(view(a), view(b))
                             || reads_after(op, &reads[b].0, &reads[b].1)
                             || reads_through_views(&ops[a], &ops[b], &indirect)
@@ -1026,25 +1029,35 @@ impl OptimizerRule for DependencyOrder {
             (before, order)
         };
         // Views waiting for a fill (`late_views`) can't where something the fill needs first
-        // needs them dropped first (a table rebuilt around them, say): then they keep the usual
-        // order, back before the fill. Only those caught in the loop do (#85: one view's loop
-        // used to send every view back before the fill, those reading the column it fills too).
+        // needs them dropped first (a table rebuilt around them, a type recreated under them):
+        // a view whose drop or create is on such a loop has its drop ordered as usual, its create
+        // still after the fill; one still on a loop keeps the usual order for both, back before
+        // the fill. Views merely waiting behind the loop keep theirs (#85: one view's loop used to
+        // send every view back before the fill, those reading the column it fills too).
         let mut late = late_views(&ops);
-        let (mut before, mut order) = attempt(&late);
+        let mut late_drops = late.clone();
+        let (mut before, mut order) = attempt(&late, &late_drops);
         while order.len() != n && !late.is_empty() {
-            let stuck: BTreeSet<&str> = (0..n)
-                .filter(|i| !order.contains(i))
+            let placed: BTreeSet<usize> = order.iter().copied().collect();
+            let looped: BTreeSet<String> = (0..n)
+                .filter(|i| !placed.contains(i) && on_cycle(&before, &placed, *i))
                 .filter_map(|i| match &ops[i] {
-                    LogicalOp::DropView { view } | LogicalOp::CreateView { view } => Some(view.name.as_str()),
+                    LogicalOp::DropView { view } | LogicalOp::CreateView { view } => Some(view.name.clone()),
                     _ => None,
                 })
+                .filter(|name| late.contains_key(name))
                 .collect();
-            let before_len = late.len();
-            late.retain(|name, _| !stuck.contains(name.as_str()));
-            if late.len() == before_len {
+            let (freed, stuck): (Vec<&String>, Vec<&String>) =
+                looped.iter().partition(|name| late_drops.contains_key(*name));
+            if !freed.is_empty() {
+                late_drops.retain(|name, _| !freed.contains(&name));
+            } else if !stuck.is_empty() {
+                late.retain(|name, _| !stuck.contains(&name));
+            } else {
                 late.clear();
+                late_drops.clear();
             }
-            (before, order) = attempt(&late);
+            (before, order) = attempt(&late, &late_drops);
         }
         if order.len() != n {
             let stuck: Vec<_> = (0..n)
@@ -1087,6 +1100,22 @@ impl OptimizerRule for DependencyOrder {
             .collect();
         Ok(LogicalPlan { nodes, groups: Vec::new() })
     }
+}
+
+/// Whether `i` must run before itself: it is reachable from itself through `before` (each
+/// step's predecessors), among the steps not yet `placed`.
+fn on_cycle(before: &[BTreeSet<usize>], placed: &BTreeSet<usize>, i: usize) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut walk: Vec<usize> = before[i].iter().copied().filter(|a| !placed.contains(a)).collect();
+    while let Some(a) = walk.pop() {
+        if a == i {
+            return true;
+        }
+        if seen.insert(a) {
+            walk.extend(before[a].iter().copied().filter(|p| !placed.contains(p)));
+        }
+    }
+    false
 }
 
 /// `put_back`: what the plan drops and puts back under the same name (see
@@ -1486,11 +1515,10 @@ fn late_views(ops: &[LogicalOp]) -> BTreeMap<String, BTreeSet<(String, String)>>
 /// after the fills it waits for, and its drop before only what changes a column the old query
 /// may read (or the table itself), not the rest of the plan's work on that table (the new
 /// column added, a sync trigger made). `None`: [`must_precede`] decides.
-fn late_view_edge(
-    a: &LogicalOp,
-    b: &LogicalOp,
-    late: &BTreeMap<String, BTreeSet<(String, String)>>,
-) -> Option<bool> {
+///
+/// `late` holds the views whose create waits, `late_drops` those whose drop waits too (a view
+/// whose drop has to go before the fill, on a loop otherwise, is only in `late`).
+fn late_view_edge(a: &LogicalOp, b: &LogicalOp, late: &Late, late_drops: &Late) -> Option<bool> {
     use LogicalOp::*;
     let filled = |op: &LogicalOp, waits: &BTreeSet<(String, String)>| match op {
         Backfill { table, .. } => {
@@ -1501,21 +1529,25 @@ fn late_view_edge(
         }
         _ => false,
     };
-    if let DropView { view } | CreateView { view } = b
-        && let Some(waits) = late.get(&view.name)
+    let waits_for = |op: &LogicalOp| match op {
+        DropView { view } => late_drops.get(&view.name),
+        CreateView { view } => late.get(&view.name),
+        _ => None,
+    };
+    if let Some(waits) = waits_for(b)
         && filled(a, waits)
     {
         return Some(true);
     }
     // An enum recreated converts the columns using it: the view reading one is dropped first,
     // late or not (`b.table_name()` is the enum's, so the check below wouldn't see it).
-    if let (DropView { view: old }, RecreateEnum { columns, .. }) = (a, b)
-        && late.contains_key(&old.name)
+    if let (DropView { view: old }, RecreateEnum { to, columns, .. }) = (a, b)
+        && late_drops.contains_key(&old.name)
     {
-        return Some(view_reads_enum_column(old, columns));
+        return Some(view_uses_enum(old, &to.name, columns));
     }
     if let DropView { view: old } = a
-        && late.contains_key(&old.name)
+        && late_drops.contains_key(&old.name)
         && old.depends_on.iter().any(|d| d == b.table_name())
     {
         let reads = |table: &str, column: &str| crate::views::may_read_column_of(&old.sql, table, column);
@@ -1555,11 +1587,15 @@ fn late_view_edge(
     None
 }
 
-/// Whether `view` may read one of `columns` (of an enum recreated).
-fn view_reads_enum_column(view: &crate::schema::View, columns: &[crate::logical::EnumColumn]) -> bool {
-    columns.iter().any(|c| {
-        view.depends_on.contains(&c.table) && crate::views::may_read_column_of(&view.sql, &c.table, &c.column)
-    })
+/// Whether `view` uses an enum recreated (`name`): it may read one of the `columns` it
+/// converts, or names the type (a cast, as in a derived old-form query: Postgres won't drop the
+/// old type while a view casts to it).
+fn view_uses_enum(view: &crate::schema::View, name: &str, columns: &[crate::logical::EnumColumn]) -> bool {
+    mentions_identifier(&view.sql, name)
+        || columns.iter().any(|c| {
+            view.depends_on.contains(&c.table)
+                && crate::views::may_read_column_of(&view.sql, &c.table, &c.column)
+        })
 }
 
 /// Whether a view replaced in place (`from` to `to`) must be replaced before `op`: `op` removes
@@ -1763,13 +1799,13 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
 
     // A view reading a column an enum recreation converts is dropped before it (Postgres can't
     // retype a column a view reads) and created after it, not by phase alone.
-    if let (DropView { view }, RecreateEnum { columns, .. }) = (a, b)
-        && view_reads_enum_column(view, columns)
+    if let (DropView { view }, RecreateEnum { to, columns, .. }) = (a, b)
+        && view_uses_enum(view, &to.name, columns)
     {
         return true;
     }
-    if let (RecreateEnum { columns, .. }, CreateView { view }) = (a, b)
-        && view_reads_enum_column(view, columns)
+    if let (RecreateEnum { to, columns, .. }, CreateView { view }) = (a, b)
+        && view_uses_enum(view, &to.name, columns)
     {
         return true;
     }
@@ -2234,5 +2270,15 @@ mod tests {
         for h in ["drop view v_nat", "create view v_nat", "drop view v_new", "create view v_new"] {
             assert!(filled < at(&order, h), "{h} before the backfill: {order:#?}");
         }
+    }
+
+    /// Only steps on a loop are on a cycle, not those waiting behind it (#85 review).
+    #[test]
+    fn cycles_hold_only_their_own_steps() {
+        // 0 <-> 1 is a loop; 2 waits for 1; 3 is placed.
+        let before: Vec<BTreeSet<usize>> = vec![[1].into(), [0, 3].into(), [1].into(), BTreeSet::new()];
+        let placed: BTreeSet<usize> = [3].into();
+        let on: Vec<bool> = (0..3).map(|i| on_cycle(&before, &placed, i)).collect();
+        assert_eq!(on, [true, true, false]);
     }
 }

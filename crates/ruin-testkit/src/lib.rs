@@ -3376,6 +3376,65 @@ view "v_nat" {
     finish_plans_nothing(db, schema, "f");
 }
 
+/// A view whose drop has to go before the fill (`vb`: dropped before the enum recreation
+/// converting `kind`, which the new column's transform waits for) is still created after it, and
+/// so is `vb2`, which only waited behind that loop: neither reads the new column half filled
+/// (#85 review). Postgres: the only engine here recreating a type around its columns.
+pub fn only_looped_views_skip_the_fill(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let schema = |values: &str| {
+        format!(
+            r#"
+feature "f" {{ lifecycle = true }}
+enum "tier" {{
+  values = [{values}]
+}}
+table "b" {{
+  column "id" {{ type = int }}
+  column "kind" {{ type = enum.tier }}
+  column "level" {{
+    type  = int
+    until = f
+  }}
+  column "rank" {{
+    type = enum.tier
+    replaces {{
+      column  = column.level
+      feature = f
+      using   = sql("CASE WHEN level > 5 THEN 'high'::tier ELSE 'low'::tier END")
+    }}
+  }}
+  primary_key {{ columns = [column.id] }}
+}}
+view "vb" {{
+  sql = "SELECT id, kind, rank FROM b"
+}}
+view "vb2" {{
+  sql = "SELECT id, rank FROM b"
+}}
+"#
+        )
+    };
+    apply_stage(db, &schema(r#""low", "high", "legacy""#), "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO b (id, kind, level) VALUES (1, 'low', 7)").unwrap();
+    let (plan, _) = apply_stage(db, &schema(r#""low", "high", "top""#), "f", Stage::Expand).unwrap();
+    let explain = plan.logical.explain();
+    let backfill = position(&plan, |op| matches!(op, LogicalOp::Backfill { .. }));
+    // Both old queries name the type (vb2's derived `'high'::tier`), so both go before it is
+    // recreated; both new ones are created only once the backfill is done.
+    let recreated = position(&plan, |op| matches!(op, LogicalOp::RecreateEnum { .. }));
+    for v in ["vb", "vb2"] {
+        let dropped = position(&plan, |op| matches!(op, LogicalOp::DropView { view } if view.name == v));
+        let created = position(&plan, |op| matches!(op, LogicalOp::CreateView { view } if view.name == v));
+        assert!(dropped < recreated, "{v} dropped after the type changed:\n{explain}");
+        assert!(created > backfill, "{v} created before the backfill:\n{explain}");
+    }
+    assert_eq!(db.query_scalar("SELECT rank::text FROM vb2").unwrap().as_deref(), Some("high"));
+    assert_eq!(db.query_scalar("SELECT rank::text FROM vb").unwrap().as_deref(), Some("high"));
+}
+
 /// A view created on top of a chain of views goes after every view down the chain is in place,
 /// not only the one it reads (#80: MySQL checks the whole chain, `View 'vm' references invalid
 /// table(s)`, while `vz` under it still read the renamed table).
@@ -6654,6 +6713,13 @@ macro_rules! fixture_tests {
         fn transforms_wait_for_the_types_they_cast_to() {
             let mut db = $db;
             $crate::transforms_wait_for_the_types_they_cast_to(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn only_looped_views_skip_the_fill() {
+            let mut db = $db;
+            $crate::only_looped_views_skip_the_fill(&mut *db);
         }
 
         #[test]
