@@ -3311,6 +3311,258 @@ view "v_dep" {
     assert_eq!(db.query_scalar("SELECT email_address FROM v_dep").unwrap().as_deref(), Some("a@x"));
 }
 
+/// A `NATURAL JOIN` view reads any column of the tables it joins, so a view switched to a new
+/// column dropped and created around a change (Postgres, another type) and the NATURAL view
+/// itself are recreated. Neither switches before the backfill fills the column (#85): the
+/// NATURAL view's drop no longer has to precede the column's addition (its join stands for the
+/// columns there when it was made), which had made a loop that sent every view back before the
+/// fill.
+pub fn natural_join_views_wait_for_backfills(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "users" {
+  column "id" { type = int }
+  column "email" {
+    type  = varchar(100)
+    until = f
+  }
+  column "email_address" {
+    type = varchar(255)
+    replaces {
+      column  = column.email
+      feature = f
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+table "orders" {
+  column "id" { type = int }
+  column "total" { type = int }
+  primary_key { columns = [column.id] }
+}
+view "v_new" {
+  sql = "SELECT id, email_address FROM users"
+}
+view "v_nat" {
+  sql = "SELECT u.id, u.email_address, o.total FROM users u NATURAL JOIN orders o"
+}
+"#;
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id, email) VALUES (1, 'a@x'); INSERT INTO orders (id, total) VALUES (1, 5)",
+    )
+    .unwrap();
+    let (plan, _) = apply_stage(db, schema, "f", Stage::Expand).unwrap();
+    let explain = plan.logical.explain();
+    let backfill = position(&plan, |op| matches!(op, LogicalOp::Backfill { .. }));
+    let rebuilt = plan.logical.ops().any(|op| matches!(op, LogicalOp::RebuildTable { .. }));
+    if !rebuilt {
+        for view in ["v_new", "v_nat"] {
+            let ops = view_ops(&plan, view);
+            assert!(!ops.is_empty(), "{view} not switched:\n{explain}");
+            assert!(ops.iter().all(|&i| i > backfill), "{view} switched before the backfill:\n{explain}");
+        }
+    }
+    assert_eq!(db.query_scalar("SELECT email_address FROM v_new").unwrap().as_deref(), Some("a@x"));
+    assert_eq!(db.query_scalar("SELECT email_address FROM v_nat").unwrap().as_deref(), Some("a@x"));
+    for s in [Stage::Migrate, Stage::Contract] {
+        apply_stage(db, schema, "f", s).unwrap();
+        assert_eq!(
+            db.query_scalar("SELECT email_address FROM v_nat").unwrap().as_deref(),
+            Some("a@x"),
+            "{s}"
+        );
+    }
+    finish_plans_nothing(db, schema, "f");
+}
+
+/// A view created on top of a chain of views goes after every view down the chain is in place,
+/// not only the one it reads (#80: MySQL checks the whole chain, `View 'vm' references invalid
+/// table(s)`, while `vz` under it still read the renamed table).
+pub fn views_order_by_their_whole_chain(db: &mut dyn Database) {
+    let before = r#"
+table "t1" {
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+view "vz" {
+  sql = "SELECT id FROM t1"
+}
+view "vm" {
+  sql = "SELECT id FROM vz"
+}
+"#;
+    apply_converged(db, &load_str(before), &PlanOptions::default());
+    db.execute_script("INSERT INTO t1 (id) VALUES (7)").unwrap();
+    let after = r#"
+table "t2" {
+  renamed_from = "t1"
+  column "id" { type = int }
+  primary_key { columns = [column.id] }
+}
+view "vz" {
+  sql = "SELECT id FROM t2"
+}
+view "vm" {
+  sql = "SELECT id FROM vz"
+}
+view "va" {
+  sql = "SELECT id FROM vm"
+}
+"#;
+    let plan = apply_converged(db, &load_str(after), &PlanOptions::default());
+    let explain = plan.logical.explain();
+    let created = position(&plan, |op| matches!(op, LogicalOp::CreateView { view } if view.name == "va"));
+    for op in view_ops(&plan, "vz") {
+        assert!(op < created, "va created before vz under it changed:\n{explain}");
+    }
+    let renamed = position(&plan, |op| matches!(op, LogicalOp::RenameTable { .. }));
+    assert!(renamed < created, "{explain}");
+    assert_eq!(db.query_scalar("SELECT id FROM va").unwrap().as_deref(), Some("7"));
+}
+
+/// A bare `CASE` transform with a `reverse` (#82): Postgres's sync trigger put it unparenthesized
+/// in a plpgsql `IF` condition, which ended at the `CASE`'s own `THEN`. Both directions sync.
+pub fn case_transforms_sync_both_ways(db: &mut dyn Database) {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "t" {
+  column "id" { type = int }
+  column "level" {
+    type  = int
+    until = f
+  }
+  column "big" {
+    type = bool
+    replaces {
+      column  = column.level
+      feature = f
+      using   = sql("CASE WHEN level > 5 THEN true ELSE false END")
+      reverse = sql("CASE WHEN big THEN 10 ELSE 1 END")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO t (id, level) VALUES (1, 7), (2, 3)").unwrap();
+    apply_stage(db, schema, "f", Stage::Expand).unwrap();
+    let big = |db: &mut dyn Database, id: i32| {
+        db.query_scalar(&format!("SELECT CASE WHEN big THEN 'y' ELSE 'n' END FROM t WHERE id = {id}"))
+            .unwrap()
+    };
+    let level = |db: &mut dyn Database, id: i32| {
+        db.query_scalar(&format!("SELECT level FROM t WHERE id = {id}")).unwrap()
+    };
+    assert_eq!(big(db, 1).as_deref(), Some("y"));
+    assert_eq!(big(db, 2).as_deref(), Some("n"));
+    // The old version writes level; the new version writes big.
+    db.execute_script("INSERT INTO t (id, level) VALUES (3, 9)").unwrap();
+    assert_eq!(big(db, 3).as_deref(), Some("y"));
+    db.execute_script("UPDATE t SET level = 2 WHERE id = 1").unwrap();
+    assert_eq!(big(db, 1).as_deref(), Some("n"));
+    db.execute_script("INSERT INTO t (id, big) VALUES (4, true)").unwrap();
+    assert_eq!(level(db, 4).as_deref(), Some("10"));
+    db.execute_script("UPDATE t SET big = true WHERE id = 2").unwrap();
+    assert_eq!(level(db, 2).as_deref(), Some("10"));
+    for s in [Stage::Migrate, Stage::Contract] {
+        apply_stage(db, schema, "f", s).unwrap();
+    }
+    assert_eq!(big(db, 4).as_deref(), Some("y"));
+    finish_plans_nothing(db, schema, "f");
+}
+
+/// A transform casting to an enum type created at the same stage (Postgres; #83): its check on
+/// every row, sync trigger and backfill run once `CREATE TYPE` has, as do those casting to a value
+/// added to an existing type.
+pub fn transforms_wait_for_the_types_they_cast_to(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let schema = r#"
+feature "f" { lifecycle = true }
+enum "tier" {
+  values = ["low", "high"]
+  from { feature = f }
+}
+table "t" {
+  column "id" { type = int }
+  column "level" {
+    type  = int
+    until = f
+  }
+  column "tier" {
+    type = enum.tier
+    replaces {
+      column  = column.level
+      feature = f
+      using   = sql("(CASE WHEN level > 5 THEN 'high' ELSE 'low' END)::tier")
+      reverse = sql("CASE WHEN tier = 'high' THEN 10 ELSE 1 END")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    apply_stage(db, schema, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO t (id, level) VALUES (1, 7), (2, 3)").unwrap();
+    let (plan, _) = plan_stage(db, schema, "f", Stage::Expand).unwrap();
+    let explain = plan.logical.explain();
+    let created = position(&plan, |op| matches!(op, LogicalOp::CreateEnum { .. }));
+    for (i, op) in plan.logical.ops().enumerate() {
+        if matches!(
+            op,
+            LogicalOp::VerifyEvaluates { .. } | LogicalOp::CreateSync { .. } | LogicalOp::Backfill { .. }
+        ) {
+            assert!(created < i, "#{i} runs before the type it casts to:\n{explain}");
+        }
+    }
+    apply(db, &plan).unwrap();
+    assert_eq!(db.query_scalar("SELECT tier::text FROM t WHERE id = 1").unwrap().as_deref(), Some("high"));
+    db.execute_script("INSERT INTO t (id, level) VALUES (3, 1)").unwrap();
+    assert_eq!(db.query_scalar("SELECT tier::text FROM t WHERE id = 3").unwrap().as_deref(), Some("low"));
+    for s in [Stage::Migrate, Stage::Contract] {
+        apply_stage(db, schema, "f", s).unwrap();
+    }
+    finish_plans_nothing(db, schema, "f");
+
+    // A value added to the type at the stage the transform first casts to it.
+    let added = r#"
+feature "g" { lifecycle = true }
+enum "tier" {
+  values = ["low", "high", "top"]
+}
+table "t" {
+  column "id" { type = int }
+  column "tier" {
+    type  = enum.tier
+    until = g
+  }
+  column "rank" {
+    type = enum.tier
+    replaces {
+      column  = column.tier
+      feature = g
+      using   = sql("CASE WHEN tier = 'high' THEN 'top'::tier ELSE tier END")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+"#;
+    let (plan, _) = plan_stage(db, added, "g", Stage::Expand).unwrap();
+    let explain = plan.logical.explain();
+    let value = position(&plan, |op| matches!(op, LogicalOp::AddEnumValue { .. }));
+    for (i, op) in plan.logical.ops().enumerate() {
+        if matches!(
+            op,
+            LogicalOp::VerifyEvaluates { .. } | LogicalOp::CreateSync { .. } | LogicalOp::Backfill { .. }
+        ) {
+            assert!(value < i, "#{i} runs before the value it casts to:\n{explain}");
+        }
+    }
+    apply(db, &plan).unwrap();
+    assert_eq!(db.query_scalar("SELECT rank::text FROM t WHERE id = 1").unwrap().as_deref(), Some("top"));
+}
+
 /// A view reading a same-named column of another table (`o.email` beside `u.email`) is switched
 /// off `users.email` before contract drops it: the other table's `email` isn't it (#63).
 pub fn view_switch_tells_tables_apart(db: &mut dyn Database) {
@@ -6374,6 +6626,34 @@ macro_rules! fixture_tests {
         fn older_typed_copies_plan_nothing() {
             let mut db = $db;
             $crate::older_typed_copies_plan_nothing(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn natural_join_views_wait_for_backfills() {
+            let mut db = $db;
+            $crate::natural_join_views_wait_for_backfills(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn views_order_by_their_whole_chain() {
+            let mut db = $db;
+            $crate::views_order_by_their_whole_chain(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn case_transforms_sync_both_ways() {
+            let mut db = $db;
+            $crate::case_transforms_sync_both_ways(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn transforms_wait_for_the_types_they_cast_to() {
+            let mut db = $db;
+            $crate::transforms_wait_for_the_types_they_cast_to(&mut *db);
         }
 
         #[test]

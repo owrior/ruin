@@ -992,13 +992,16 @@ impl OptimizerRule for DependencyOrder {
         let put_back: Vec<_> =
             LogicalPlan::put_back(&ops).into_iter().filter(|k| k.0 != "index" || tied.contains(k)).collect();
         let phases: Vec<u8> = ops.iter().map(|op| phase(op, &put_back)).collect();
+        let indirect = indirect_view_reads(&ops, ctx.desired);
         let attempt = |late: &BTreeMap<String, BTreeSet<(String, String)>>| {
             // edges[b] = set of a such that a must run before b.
             let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
             for (b, edges) in before.iter_mut().enumerate() {
                 for (a, op) in ops.iter().enumerate() {
                     let edge = late_view_edge(&ops[a], &ops[b], late).unwrap_or_else(|| {
-                        must_precede(view(a), view(b)) || reads_after(op, &reads[b].0, &reads[b].1)
+                        must_precede(view(a), view(b))
+                            || reads_after(op, &reads[b].0, &reads[b].1)
+                            || reads_through_views(&ops[a], &ops[b], &indirect)
                     });
                     if a != b && edge {
                         edges.insert(a);
@@ -1024,11 +1027,24 @@ impl OptimizerRule for DependencyOrder {
         };
         // Views waiting for a fill (`late_views`) can't where something the fill needs first
         // needs them dropped first (a table rebuilt around them, say): then they keep the usual
-        // order, back before the fill.
-        let late = late_views(&ops);
+        // order, back before the fill. Only those caught in the loop do (#85: one view's loop
+        // used to send every view back before the fill, those reading the column it fills too).
+        let mut late = late_views(&ops);
         let (mut before, mut order) = attempt(&late);
-        if order.len() != n && !late.is_empty() {
-            (before, order) = attempt(&BTreeMap::new());
+        while order.len() != n && !late.is_empty() {
+            let stuck: BTreeSet<&str> = (0..n)
+                .filter(|i| !order.contains(i))
+                .filter_map(|i| match &ops[i] {
+                    LogicalOp::DropView { view } | LogicalOp::CreateView { view } => Some(view.name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let before_len = late.len();
+            late.retain(|name, _| !stuck.contains(name.as_str()));
+            if late.len() == before_len {
+                late.clear();
+            }
+            (before, order) = attempt(&late);
         }
         if order.len() != n {
             let stuck: Vec<_> = (0..n)
@@ -1216,6 +1232,32 @@ fn index_leads_with(index: &crate::schema::Index, columns: &[String]) -> bool {
             .all(|k| k.column().is_some_and(|c| columns.iter().any(|r| r.eq_ignore_ascii_case(c))))
 }
 
+/// The SQL transforms an operation evaluates: a check's expression, a backfill's values, a sync
+/// trigger's `using` and `reverse` (a column group's too).
+fn transforms(op: &LogicalOp) -> Vec<&str> {
+    use crate::lifecycle::BackfillSource;
+    fn sql(v: &BackfillSource) -> Option<&str> {
+        match v {
+            BackfillSource::Sql(e) => Some(e),
+            BackfillSource::Column(_) => None,
+        }
+    }
+    match op {
+        LogicalOp::VerifyEvaluates { expr, .. } => vec![expr.as_str()],
+        LogicalOp::Backfill { source, group, .. } => {
+            std::iter::once(source).chain(group.iter().map(|(_, v)| v)).filter_map(sql).collect()
+        }
+        LogicalOp::CreateSync { sync } => sync
+            .source
+            .iter()
+            .chain(sync.reverse.iter().map(|r| &r.value))
+            .chain(sync.group.iter().flat_map(|g| g.forward.iter().chain(&g.reverse).map(|(_, v)| v)))
+            .filter_map(sql)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Other tables an operation reads rows of: those a transform's subqueries read (a lookup,
 /// `(SELECT s.id FROM statuses s WHERE s.code = orders.status)`), for the check that tries it on
 /// every row and the backfill that runs it. They must be in their final shape first, and hold
@@ -1308,6 +1350,76 @@ fn generated_reads(column: &crate::schema::Column, other: &str) -> bool {
         && column.generated.as_ref().is_some_and(|g| {
             crate::views::referenced_columns(&g.expr).iter().any(|c| c.eq_ignore_ascii_case(other))
         })
+}
+
+/// For each view the plan creates or replaces, what it reads through views the plan leaves
+/// alone: the tables and views those read, and so on down the chain (#80). MySQL checks the
+/// whole chain when a view is created or replaced, so a view on top of an unchanged view goes
+/// after what that one reads is in place (a view under it replaced, a table renamed). Views the
+/// plan creates or replaces themselves stop the walk: they are ordered by their own reads.
+fn indirect_view_reads(ops: &[LogicalOp], desired: &Schema) -> BTreeMap<String, BTreeSet<String>> {
+    let changed: BTreeSet<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            LogicalOp::CreateView { view } | LogicalOp::DropView { view } => Some(view.name.as_str()),
+            LogicalOp::ReplaceView { to, .. } => Some(to.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let kept = |name: &str| desired.views.get(name).filter(|_| !changed.contains(name));
+    let mut out = BTreeMap::new();
+    for op in ops {
+        let (LogicalOp::CreateView { view } | LogicalOp::ReplaceView { to: view, .. }) = op else { continue };
+        let mut reads = BTreeSet::new();
+        let mut walk: Vec<&crate::schema::View> = view.depends_on.iter().filter_map(|d| kept(d)).collect();
+        let mut seen: BTreeSet<&str> = walk.iter().map(|v| v.name.as_str()).collect();
+        while let Some(through) = walk.pop() {
+            for d in &through.depends_on {
+                if !view.depends_on.contains(d) && *d != view.name {
+                    reads.insert(d.clone());
+                }
+                if let Some(next) = kept(d)
+                    && seen.insert(next.name.as_str())
+                {
+                    walk.push(next);
+                }
+            }
+        }
+        if !reads.is_empty() {
+            out.insert(view.name.clone(), reads);
+        }
+    }
+    out
+}
+
+/// Whether a view created or replaced (`b`) goes after `a` because of what it reads through
+/// views the plan leaves alone ([`indirect_view_reads`]): `a` puts in place a table or view down
+/// that chain, as the direct rules of [`must_precede`] would order it were the view reading it
+/// directly. Removals aren't: the view in between would be broken by them either way.
+fn reads_through_views(a: &LogicalOp, b: &LogicalOp, indirect: &BTreeMap<String, BTreeSet<String>>) -> bool {
+    use LogicalOp::*;
+    let (CreateView { view } | ReplaceView { to: view, .. }) = b else { return false };
+    let Some(reads) = indirect.get(&view.name) else { return false };
+    if let ReplaceView { from, to } = b
+        && view_replace_first(from, to, a)
+    {
+        return false;
+    }
+    match a {
+        DropView { .. }
+        | DropTable { .. }
+        | DropColumn { .. }
+        | Backfill { .. }
+        | CopyAcross { .. }
+        | CreateIndex { .. }
+        | DropIndex { .. }
+        | CreateSync { .. }
+        | DropSync { .. }
+        | VerifyFilled { .. }
+        | VerifyEvaluates { .. } => false,
+        AlterColumn { from, to, .. } if from.ty == to.ty => false,
+        _ => reads.contains(a.table_name()),
+    }
 }
 
 /// Views the plan drops and creates whose new query reads a column the plan backfills or copies
@@ -1413,7 +1525,12 @@ fn late_view_edge(
             | ReplaceView { .. }
             | CreateIndex { .. }
             | DropIndex { .. } => None,
-            AddColumn { table, column } | DropColumn { table, column } => Some(reads(table, &column.name)),
+            // A column added isn't in the table yet: only a query naming it outright (one dropped
+            // and added back) can read it, not a `*` or a NATURAL JOIN, which stand for the
+            // columns the table had when the view was made (#85: that drop before the add, with
+            // the create after the fill, made a loop).
+            AddColumn { table, column } => Some(crate::views::names_column_of(&old.sql, table, &column.name)),
+            DropColumn { table, column } => Some(reads(table, &column.name)),
             // Only a type change needs the view gone (Postgres); nullability or a default doesn't.
             AlterColumn { table, from, to } => {
                 Some(from.ty != to.ty && (reads(table, &from.name) || reads(table, &to.name)))
@@ -1553,6 +1670,17 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
     | RecreateEnum { to: crate::schema::Enum { name, .. }, .. }
     | RenameEnumValue { name, .. } = a
         && b.enums_used().contains(&name.as_str())
+    {
+        return true;
+    }
+    // A transform (its check on every row, its sync trigger, its backfill) runs once the types it
+    // names are in place (#83: `level::tier` checked before `CREATE TYPE tier`): created, given
+    // the values it casts to, or recreated.
+    if let CreateEnum { r#enum: crate::schema::Enum { name, .. } }
+    | AddEnumValue { name, .. }
+    | RecreateEnum { to: crate::schema::Enum { name, .. }, .. }
+    | RenameEnumValue { name, .. } = a
+        && transforms(b).iter().any(|e| mentions_identifier(e, name))
     {
         return true;
     }
@@ -1936,5 +2064,175 @@ fn must_precede(a: &LogicalOp, b: &LogicalOp) -> bool {
         (SetPrimaryKey { .. }, DropColumn { column, .. }) => !column.is_generated(),
         (SetPrimaryKey { .. }, AddForeignKey { .. }) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialect::Capabilities;
+    use crate::lifecycle::BackfillSource;
+    use crate::schema::{Column, Enum, View};
+    use crate::sql::SqlWriter;
+    use crate::types::LogicalType;
+    use crate::version::Version;
+
+    /// Standard SQL, everything in place.
+    struct Plain;
+
+    impl SqlWriter for Plain {
+        fn render_type(&self, ty: &LogicalType) -> String {
+            ty.to_string()
+        }
+    }
+
+    impl Dialect for Plain {
+        fn name(&self) -> &'static str {
+            "plain"
+        }
+        fn version(&self) -> Version {
+            Version::new(1, 0, 0)
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                transactional_ddl: true,
+                concurrent_index: false,
+                native_enums: true,
+                rename_rewrites_checks: true,
+                rename_constraint: true,
+                validate_constraints_separately: false,
+                roles: false,
+                grants_follow_objects: true,
+                locks_up_front: false,
+            }
+        }
+        fn parse_native_type(&self, native: &str) -> LogicalType {
+            LogicalType::Native(native.into())
+        }
+        fn supports_in_place(&self, _: &LogicalOp, _: &Schema) -> bool {
+            true
+        }
+    }
+
+    /// The headlines of `ops` once ordered, against `desired`.
+    fn ordered(ops: Vec<LogicalOp>, desired: &Schema) -> Vec<String> {
+        let current = Schema::default();
+        let ctx = OptContext { current: &current, desired, dialect: &Plain };
+        let plan = DependencyOrder.apply(LogicalPlan::from_ops(ops), &ctx).unwrap();
+        plan.ops().map(LogicalOp::headline).collect()
+    }
+
+    fn at(order: &[String], headline: &str) -> usize {
+        order.iter().position(|h| h == headline).unwrap_or_else(|| panic!("{headline} not in {order:#?}"))
+    }
+
+    fn view(name: &str, sql: &str, reads: &[&str]) -> View {
+        View::new(name, sql, reads.iter().map(|r| r.to_string()).collect())
+    }
+
+    fn backfill(table: &str, column: &str, source: BackfillSource) -> LogicalOp {
+        LogicalOp::Backfill {
+            table: table.into(),
+            column: column.into(),
+            source,
+            key: Vec::new(),
+            batch_size: 1000,
+            group: Vec::new(),
+        }
+    }
+
+    /// #80: a view created on an unchanged view goes after the view under that one is replaced
+    /// (and so after the table rename that replacement follows).
+    #[test]
+    fn views_follow_their_whole_chain() {
+        let mut desired = Schema::default();
+        for v in [
+            view("vz", "SELECT id FROM t2", &["t2"]),
+            view("vm", "SELECT id FROM vz", &["vz"]),
+            view("va", "SELECT id FROM vm", &["vm"]),
+        ] {
+            desired.views.insert(v.name.clone(), v);
+        }
+        let ops = vec![
+            LogicalOp::RenameTable { from: "t1".into(), to: "t2".into() },
+            LogicalOp::CreateView { view: desired.views["va"].clone() },
+            LogicalOp::ReplaceView {
+                from: view("vz", "SELECT id FROM t1", &["t1"]),
+                to: desired.views["vz"].clone(),
+            },
+        ];
+        let order = ordered(ops, &desired);
+        assert!(at(&order, "replace view vz") < at(&order, "create view va"), "{order:#?}");
+        assert!(at(&order, "rename table t1 -> t2") < at(&order, "create view va"), "{order:#?}");
+    }
+
+    /// #83: a transform's check, sync trigger and backfill go after the type it casts to is
+    /// created, or given the value it casts to.
+    #[test]
+    fn transforms_follow_the_types_they_name() {
+        let cast = "(CASE WHEN level > 5 THEN 'high' ELSE 'low' END)::tier";
+        let sync = SyncTrigger {
+            column: "tier".into(),
+            source: Some(BackfillSource::Sql(cast.into())),
+            ..SyncTrigger::named("_ruin_sync_t_tier_0", "t")
+        };
+        let ops = vec![
+            LogicalOp::VerifyEvaluates {
+                table: "t".into(),
+                column: "tier".into(),
+                expr: cast.into(),
+                distinct: Vec::new(),
+            },
+            LogicalOp::CreateSync { sync },
+            backfill("t", "tier", BackfillSource::Sql(cast.into())),
+            LogicalOp::CreateEnum { r#enum: Enum::new("tier", vec!["low".into(), "high".into()]) },
+        ];
+        let order = ordered(ops, &Schema::default());
+        let created = at(&order, "create enum tier");
+        for h in &order {
+            if h.starts_with("verify") || h.starts_with("create sync") || h.starts_with("backfill") {
+                assert!(created < at(&order, h), "{h} before the type: {order:#?}");
+            }
+        }
+
+        let ops = vec![
+            backfill("t", "rank", BackfillSource::Sql("'top'::tier".into())),
+            LogicalOp::AddEnumValue { name: "tier".into(), value: "top".into(), after: None, before: None },
+        ];
+        let order = ordered(ops, &Schema::default());
+        assert!(order[0].contains("tier") && !order[0].starts_with("backfill"), "{order:#?}");
+    }
+
+    /// #85: a NATURAL JOIN view recreated around a column's fill doesn't have to go before the
+    /// column is added (its join stands for the columns there when it was made); with that loop
+    /// gone, it and the other views reading the column are switched after the backfill.
+    #[test]
+    fn natural_join_views_wait_for_fills() {
+        let natural_old =
+            view("v_nat", "SELECT u.id, o.total FROM users u NATURAL JOIN orders o", &["users", "orders"]);
+        let natural_new = view(
+            "v_nat",
+            "SELECT u.id, u.email_address, o.total FROM users u NATURAL JOIN orders o",
+            &["users", "orders"],
+        );
+        let plain_old =
+            view("v_new", "SELECT id, CAST(email AS varchar(255)) AS email_address FROM users", &["users"]);
+        let plain_new = view("v_new", "SELECT id, email_address FROM users", &["users"]);
+        let ops = vec![
+            LogicalOp::DropView { view: natural_old },
+            LogicalOp::DropView { view: plain_old },
+            LogicalOp::AddColumn {
+                table: "users".into(),
+                column: Column::new("email_address", LogicalType::Varchar { len: Some(255) }),
+            },
+            backfill("users", "email_address", BackfillSource::Column("email".into())),
+            LogicalOp::CreateView { view: natural_new },
+            LogicalOp::CreateView { view: plain_new },
+        ];
+        let order = ordered(ops, &Schema::default());
+        let filled = at(&order, "backfill users.email_address");
+        for h in ["drop view v_nat", "create view v_nat", "drop view v_new", "create view v_new"] {
+            assert!(filled < at(&order, h), "{h} before the backfill: {order:#?}");
+        }
     }
 }

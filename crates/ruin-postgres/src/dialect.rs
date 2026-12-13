@@ -111,14 +111,17 @@ impl PostgresDialect {
             return self.create_group_sync(sync, group);
         }
         let q = |c: &str| self.quote_ident(c);
+        // Parenthesized: the value lands inside plpgsql `IF ... THEN` conditions, which end at
+        // the first `THEN`, a bare `CASE`'s own included (#82); and next to `IS DISTINCT FROM`,
+        // which binds tighter than `OR`/`AND`.
         let on_new = |source: &BackfillSource| -> Result<String> {
             match source {
                 BackfillSource::Column(c) => Ok(format!("NEW.{}", q(c))),
-                BackfillSource::Sql(s) => {
-                    qualify_columns(s, &sync.table, "NEW", &sync.columns).ok_or_else(|| {
+                BackfillSource::Sql(s) => qualify_columns(s, &sync.table, "NEW", &sync.columns)
+                    .map(|e| format!("({e})"))
+                    .ok_or_else(|| {
                         Error::Schema(format!("{}: cannot parse backfill expression `{s}`", sync.name))
-                    })
-                }
+                    }),
             }
         };
         let Some(source) = &sync.source else {
@@ -2600,6 +2603,27 @@ mod tests {
         };
         assert!(sql(17).contains("EXECUTE FUNCTION"), "{}", sql(17));
         assert!(sql(10).contains("EXECUTE PROCEDURE"), "{}", sql(10));
+    }
+
+    /// #82: a bare `CASE` transform inside an `IF` condition ended it at the `CASE`'s own `THEN`.
+    #[test]
+    fn sql_transforms_are_parenthesized_in_trigger_conditions() {
+        let sync = SyncTrigger {
+            column: "big".into(),
+            source: Some(BackfillSource::Sql("CASE WHEN level > 5 THEN true ELSE false END".into())),
+            reverse: Some(ruin_core::schema::SyncReverse {
+                column: "level".into(),
+                value: BackfillSource::Sql("CASE WHEN big THEN 10 ELSE 1 END".into()),
+            }),
+            columns: vec!["id".into(), "level".into(), "big".into()],
+            ..SyncTrigger::named("_ruin_sync_t_big_0", "t")
+        };
+        let sql = PostgresDialect::default().create_sync(&sync).unwrap().join("\n");
+        assert!(
+            sql.contains("IS DISTINCT FROM (CASE WHEN NEW.level > 5 THEN true ELSE false END) THEN"),
+            "{sql}"
+        );
+        assert!(sql.contains(r#"NEW."level" := (CASE WHEN NEW.big THEN 10 ELSE 1 END);"#), "{sql}");
     }
 
     #[test]

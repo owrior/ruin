@@ -442,6 +442,20 @@ pub fn may_read_column_of(sql: &str, table: &str, column: &str) -> bool {
         })
 }
 
+/// Whether a view names `table`'s `column` outright (unqualified, qualified by `table` or an
+/// alias of it, or in a `USING` list), or cannot be parsed. Unlike [`may_read_column_of`], a `*`
+/// or a `NATURAL JOIN` doesn't count: those stand for the columns the table has when the view is
+/// created, so they never read a column added after it (#85).
+pub fn names_column_of(sql: &str, table: &str, column: &str) -> bool {
+    let Some(refs) = view_refs(sql) else { return true };
+    let table = table.to_lowercase();
+    refs.using.iter().any(|c| c.eq_ignore_ascii_case(column))
+        || refs.unqualified.iter().chain(&refs.quoted).any(|c| c.eq_ignore_ascii_case(column))
+        || refs.qualified.iter().any(|(q, c)| {
+            c.eq_ignore_ascii_case(column) && refs.aliases.get(q).is_none_or(|tables| tables.contains(&table))
+        })
+}
+
 /// Column references in a view that no table or view it reads has, as `relation.column` (or the
 /// bare name when unqualified). Conservative: only references that certainly resolve to tables
 /// of `schema`, or to views of it whose output columns can be told ([`output_names`]), are
@@ -1997,6 +2011,13 @@ mod tests {
         let natural = "SELECT o.id FROM users u NATURAL JOIN orders o";
         assert!(may_read_column_of(natural, "users", "email"));
         assert!(may_read_column_of(sql, "orders", "email"));
+        // Named outright: not through `*` or NATURAL, which stand for the columns there now (#85).
+        assert!(!names_column_of(natural, "users", "email"));
+        assert!(!names_column_of("SELECT * FROM users", "users", "email"));
+        assert!(names_column_of(using, "users", "email"));
+        assert!(names_column_of(sql, "orders", "email") && !names_column_of(sql, "users", "email"));
+        assert!(names_column_of("SELECT u.id, u.email FROM users u NATURAL JOIN orders o", "users", "email"));
+        assert!(names_column_of("not sql at all (", "users", "email"));
         // Unqualified, starred or unparseable: maybe.
         assert!(may_read_column_of(
             "SELECT email FROM users u JOIN orders o ON o.id = u.id",
