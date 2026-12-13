@@ -1158,4 +1158,24 @@ pub fn link_triggers_compare_by_their_types(db: &mut dyn Database) {
     );
     reset(db);
     drop_roles(db, &[&app]);
+
+    // The same for a same-table sync (a column `replaces`), whose function also compares as text.
+    let rename = crate::LIFECYCLE_RENAME.replace("varchar(255)", "native(\"float8\")").replace(
+        "      backfill = column.email\n",
+        "      backfill = column.email\n      sync     = \"bidirectional\"\n",
+    );
+    assert!(rename.contains("sync     = \"bidirectional\""), "{rename}");
+    apply_stage(db, &rename, "email_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, 0.1)").unwrap();
+    apply_stage(db, &rename, "email_rename", Stage::Expand).unwrap();
+    db.execute_script(
+        "SET extra_float_digits = 0; UPDATE users SET email = 0.1 + 3e-16 WHERE id = 1; RESET extra_float_digits",
+    )
+    .unwrap();
+    assert_eq!(
+        value(db, "SELECT (email_address = 0.1 + 3e-16)::text FROM users WHERE id = 1").as_deref(),
+        Some("true"),
+        "the float update reached the new column"
+    );
+    db.execute_script("DROP TABLE users").unwrap();
 }
