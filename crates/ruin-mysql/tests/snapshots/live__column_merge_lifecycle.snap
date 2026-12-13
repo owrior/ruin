@@ -1,5 +1,6 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
+assertion_line: 112
 expression: "$crate :: column_merge_lifecycle(& mut * db)"
 ---
 === off
@@ -9,7 +10,7 @@ expression: "$crate :: column_merge_lifecycle(& mut * db)"
       family varchar(50)
 #1 + create index users_family_idx on users (family)  (after #0)  [name_merge]
 #2 + create view v_new  (after #0)  [name_merge]
-      SELECT u.id, CAST((nullif(concat_ws(' ', u.given, u.family), '')) AS CHAR(100)) AS full_name FROM users u
+      SELECT u.id, (nullif(concat_ws(' ', u.given, u.family), '')) AS full_name FROM users u
 #3 + create view v_old  (after #0)
       SELECT id, given, family FROM users
 
@@ -31,7 +32,7 @@ CREATE TABLE `users` (
 CREATE INDEX `users_family_idx` ON `users` (`family`);
 
 -- #2
-CREATE VIEW `v_new` AS SELECT u.id, CAST((nullif(concat_ws(' ', u.given, u.family), '')) AS CHAR(100)) AS full_name FROM users u;
+CREATE VIEW `v_new` AS SELECT u.id, (nullif(concat_ws(' ', u.given, u.family), '')) AS full_name FROM users u;
 
 -- #3
 CREATE VIEW `v_old` AS SELECT id, given, family FROM users;
@@ -104,7 +105,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
       ! may fail: users.full_name: fails if any row is NULL
       lock: ALGORITHM=INPLACE, LOCK=NONE on users: reads and writes continue while it rewrites users (time grows with the table)
 #4 ~ replace view v_old  [name_merge]
-      SELECT id, CAST((substring_index(users.full_name, ' ', 1)) AS CHAR(50)) AS given, CAST((nullif(SUBSTR(users.full_name, char_length(substring_index(users.full_name, ' ', 1)) + 2), '')) AS CHAR(50)) AS family FROM users
+      SELECT id, (substring_index(users.full_name, ' ', 1)) AS given, (nullif(SUBSTR(users.full_name, char_length(substring_index(users.full_name, ' ', 1)) + 2), '')) AS family FROM users
       lock: metadata lock on v_old: reads and writes wait, briefly
 #5 - drop column users.given  (after #1, #2, #4, #0)  [name_merge]
       ! DATA LOSS: drops column users.given
@@ -134,7 +135,7 @@ DROP TRIGGER IF EXISTS `_ruin_sync_users_full_name_19df8411_upd`;
 ALTER TABLE `users` MODIFY COLUMN `full_name` VARCHAR(100) NOT NULL;
 
 -- #4
-CREATE OR REPLACE VIEW `v_old` AS SELECT id, CAST((substring_index(users.full_name, ' ', 1)) AS CHAR(50)) AS given, CAST((nullif(SUBSTR(users.full_name, char_length(substring_index(users.full_name, ' ', 1)) + 2), '')) AS CHAR(50)) AS family FROM users;
+CREATE OR REPLACE VIEW `v_old` AS SELECT id, (substring_index(users.full_name, ' ', 1)) AS given, (nullif(SUBSTR(users.full_name, char_length(substring_index(users.full_name, ' ', 1)) + 2), '')) AS family FROM users;
 
 -- #5
 ALTER TABLE `users` DROP COLUMN `given`;

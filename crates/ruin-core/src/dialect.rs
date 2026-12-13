@@ -114,6 +114,13 @@ pub trait Dialect: SqlWriter {
         None
     }
 
+    /// Whether this engine needs derived stand-ins cast to switch views at all (Postgres: in
+    /// place only if every column keeps its type), so they are cast even where a project's
+    /// engines differ (`PlanOptions::uncast_derived_views`).
+    fn view_cast_required(&self) -> bool {
+        false
+    }
+
     /// Canonical form of a view query: whitespace collapsed, trailing `;` removed.
     fn normalize_view(&self, sql: &str) -> String {
         sql.trim().trim_end_matches(';').split_whitespace().collect::<Vec<_>>().join(" ")

@@ -706,6 +706,7 @@ impl Sim<'_> {
             recorded_stages: recorded,
             existing_columns: loaded.existing_columns.clone(),
             flags: Default::default(),
+            uncast_derived_views: false,
         };
         let p = plan(&current, &loaded.schema, self.db.dialect(), &options).unwrap_or_else(|e| {
             fail(self.round, check, format!("{describe} -> {stage}: planning refused: {e}\n{}", m.src))

@@ -493,6 +493,11 @@ pub struct ViewAttributes {
     /// `user@host`, as `information_schema.VIEWS.DEFINER` has it (`None`: the connecting user).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definer: Option<String>,
+    /// Whether a replace can restate `definer`: the account exists, and the connecting user may
+    /// name another definer (`SET_ANY_DEFINER`, `SET_USER_ID` or `SUPER`). Otherwise the replace
+    /// leaves it out, so the connecting user becomes the definer, and the plan says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_definer: bool,
 }
 
 /// A derived expression's cast: to the declared type of the column it stands in for, so the

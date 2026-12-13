@@ -64,13 +64,22 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         .map_err(my_err)?;
     let me: Option<String> =
         if views.is_empty() { None } else { conn.query_first("SELECT CURRENT_USER()").map_err(my_err)? };
+    let mut may_set_definer = None;
     for (name, sql, security, definer) in views {
         let sql = strip_database_qualifier(&sql, &database);
         let mut view = View::new(name.clone(), sql, Vec::new());
+        let definer = Some(definer).filter(|d| me.as_ref() != Some(d));
+        let keep_definer = match &definer {
+            Some(d) => {
+                *may_set_definer.get_or_insert_with(|| can_set_definer(conn)) && account_exists(conn, d)
+            }
+            None => false,
+        };
         let attributes = ViewAttributes {
             algorithm: view_algorithm(conn, &name).filter(|a| !a.eq_ignore_ascii_case("UNDEFINED")),
             security: Some(security).filter(|s| !s.eq_ignore_ascii_case("DEFINER")),
-            definer: Some(definer).filter(|d| me.as_ref() != Some(d)),
+            definer,
+            keep_definer,
         };
         view.attributes = (attributes != ViewAttributes::default()).then_some(attributes);
         schema.views.insert(name, view);
@@ -110,6 +119,33 @@ fn view_algorithm(conn: &mut Conn, name: &str) -> Option<String> {
     let create: String = row.get_opt(1)?.ok()?;
     let rest = create.strip_prefix("CREATE ALGORITHM=")?;
     Some(rest.split_whitespace().next()?.to_string())
+}
+
+/// Whether the connecting user may name a definer other than itself: `SET_ANY_DEFINER` (8.2+),
+/// `SET_USER_ID` (before) or `SUPER`, granted globally (`SHOW GRANTS`: privileges that only a
+/// role gives aren't seen).
+fn can_set_definer(conn: &mut Conn) -> bool {
+    let Ok(grants) = conn.query::<String, _>("SHOW GRANTS") else { return false };
+    grants.iter().any(|g| {
+        let g = g.to_ascii_uppercase();
+        let Some((privileges, rest)) = g.strip_prefix("GRANT ").and_then(|g| g.split_once(" ON ")) else {
+            return false;
+        };
+        rest.trim_start().starts_with("*.*")
+            && privileges
+                .split(',')
+                .map(str::trim)
+                .any(|p| matches!(p, "SET_ANY_DEFINER" | "SET_USER_ID" | "SUPER" | "ALL" | "ALL PRIVILEGES"))
+    })
+}
+
+/// Whether the account `user@host` exists; false where `mysql.user` can't be read.
+fn account_exists(conn: &mut Conn, definer: &str) -> bool {
+    let Some((user, host)) = definer.rsplit_once('@') else { return false };
+    conn.exec_first::<i64, _, _>("SELECT count(*) FROM mysql.user WHERE User = ? AND Host = ?", (user, host))
+        .ok()
+        .flatten()
+        .is_some_and(|n| n > 0)
 }
 
 fn introspect_table(

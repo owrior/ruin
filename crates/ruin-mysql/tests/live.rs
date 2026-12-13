@@ -953,3 +953,210 @@ fn view_changes_keep_algorithm_security_and_definer() {
     assert_eq!(db.query_scalar("SELECT count(*) FROM v").unwrap().as_deref(), Some("0"));
     let _ = db.execute_script(&format!("DROP USER '{user}'@'%'"));
 }
+
+/// Every cast `MysqlDialect::view_cast` writes converts each value as assigning it to the column
+/// does (#76 review): for every value the column takes in strict mode, from integers, decimals,
+/// doubles (large ones losing precision too), strings and temporal values, the view shows what
+/// the column stores, and a strict write reading the view (`INSERT ... SELECT`) succeeds and
+/// stores the same. Types without such a cast are read bare.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn mysql_view_casts_match_assignment() {
+    use ruin_core::types::LogicalType;
+    let mut db = fresh_db();
+    db.execute_script(
+        "SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,\
+         ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'",
+    )
+    .unwrap();
+    let inputs = [
+        "7",
+        "-7",
+        "9007199254740993",
+        "2.5",
+        "-2.5",
+        "2.555",
+        "1234567.895",
+        "(7 / 2)",
+        "(1 / 3)",
+        "2.5e0",
+        "-2.5e0",
+        "3.5e0",
+        "2.555e0",
+        "1e20",
+        "(0.1e0 + 0.2e0)",
+        "9007199254740993e0",
+        "123456789.125e0",
+        "'1e3'",
+        "'2.5'",
+        "' 7 '",
+        "'7abc'",
+        "'0x10'",
+        "'2024-01-02'",
+        "'2024-01-02 10:30:00.6'",
+        "'10:30:00.6'",
+        "'{\"b\": 1, \"a\": [1, 2.50]}'",
+        "'abc'",
+        "'-0'",
+        "'12345678901234567890'",
+        "'9007199254740993'",
+        "'3.5'",
+        "'2.555'",
+        "DATE '2024-01-02'",
+        "TIMESTAMP '2024-01-02 10:30:00.6'",
+        "TIME '10:30:00.6'",
+        "NULL",
+        "CAST(2.5 AS DECIMAL(5,1))",
+        "CAST('[1, 2]' AS JSON)",
+    ];
+    let types = [
+        LogicalType::Int { bits: 32 },
+        LogicalType::Int { bits: 64 },
+        LogicalType::Bool,
+        LogicalType::Float { bits: 32 },
+        LogicalType::Float { bits: 64 },
+        LogicalType::Decimal { precision: Some(10), scale: Some(2) },
+        LogicalType::Decimal { precision: Some(12), scale: None },
+        LogicalType::Decimal { precision: None, scale: None },
+        LogicalType::Varchar { len: Some(20) },
+        LogicalType::Text,
+        LogicalType::Date,
+        LogicalType::Time,
+        LogicalType::Timestamp { tz: false },
+        LogicalType::Timestamp { tz: true },
+        LogicalType::Json,
+    ];
+    let mut cast = 0;
+    for ty in &types {
+        let column = db.dialect().render_type(ty);
+        for input in inputs {
+            let Some(expr) = db.dialect().view_cast(&format!("({input})"), ty, None) else { continue };
+            db.execute_script(&format!(
+                "DROP VIEW IF EXISTS v; DROP TABLE IF EXISTS a; DROP TABLE IF EXISTS b; \
+                 CREATE TABLE a (id INT PRIMARY KEY, c {column}); CREATE TABLE b (id INT PRIMARY KEY, c {column}); \
+                 CREATE VIEW v AS SELECT 1 AS id, {expr} AS c"
+            ))
+            .unwrap();
+            // A value the column doesn't take isn't one the view must show the same.
+            if db.execute_script(&format!("INSERT INTO a (id, c) SELECT 1, {input}")).is_err() {
+                continue;
+            }
+            cast += 1;
+            let stored = db.query_scalar("SELECT c FROM a").unwrap();
+            let read = db.query_scalar("SELECT c FROM v").unwrap();
+            assert_eq!(read, stored, "{column} from {input}: the view reads {expr}");
+            db.execute_script("INSERT INTO b (id, c) SELECT id, c FROM v")
+                .unwrap_or_else(|e| panic!("{column} from {input}: a strict write reading {expr}: {e}"));
+            assert_eq!(db.query_scalar("SELECT c FROM b").unwrap(), stored, "{column} from {input}");
+        }
+    }
+    assert!(cast > 100, "{cast}");
+}
+
+/// `url` with its credentials replaced by `user`'s (password `pw`).
+fn as_user(url: &str, user: &str, pw: &str) -> String {
+    let scheme = url.find("://").map_or(0, |i| i + 3);
+    let at = url[scheme..].find('@').map_or(scheme, |i| scheme + i);
+    format!("{}{user}:{pw}{}", &url[..scheme], &url[at..])
+}
+
+/// A two-view schema over `t`, each view's SQL given.
+fn two_views(definer_v: &str, invoker_v: &str) -> Schema {
+    ruin_hcl::parse_str(&format!(
+        "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"a\" {{ type = int }}\n  \
+         primary_key {{ columns = [column.id] }}\n}}\nview \"dv\" {{\n  sql = \"{definer_v}\"\n}}\n\
+         view \"iv\" {{\n  sql = \"{invoker_v}\"\n}}\n"
+    ))
+    .unwrap()
+}
+
+/// ruin connecting as a user that may not name another definer (all privileges on its database
+/// only) changes views another user defined (#92 review): the replace leaves `DEFINER` out
+/// rather than failing with 1227, keeps `ALGORITHM` and `SQL SECURITY`, and the plan says the
+/// definer changes, as a privilege change for the `SQL SECURITY DEFINER` view.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn view_changes_without_definer_privileges_warn() {
+    let (mut root, url) = fresh_db_and_url();
+    let n = NEXT_DB.fetch_add(1, Ordering::SeqCst);
+    let user = format!("ruinu_{}_{n}", std::process::id());
+    let database = url.rsplit('/').next().unwrap().split('?').next().unwrap().to_string();
+    apply_converged(
+        &mut *root,
+        &two_views("SELECT id, a FROM t", "SELECT id, a FROM t"),
+        &PlanOptions::default(),
+    );
+    root.execute_script(&format!(
+        "CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'; GRANT ALL ON `{database}`.* TO '{user}'@'%'; \
+         CREATE OR REPLACE ALGORITHM = MERGE SQL SECURITY DEFINER VIEW dv AS SELECT id, a FROM t; \
+         CREATE OR REPLACE ALGORITHM = MERGE SQL SECURITY INVOKER VIEW iv AS SELECT id, a FROM t"
+    ))
+    .unwrap();
+    let root_user = root.query_scalar("SELECT CURRENT_USER()").unwrap().unwrap();
+    let mut db = MysqlDatabase::connect(&as_user(&url, &user, "pw")).unwrap();
+    let desired = two_views("SELECT id, a, a + 1 AS b FROM t", "SELECT id, a, a + 2 AS c FROM t");
+    let plan =
+        ruin_core::plan(&current_state(&mut db).unwrap(), &desired, db.dialect(), &PlanOptions::default())
+            .unwrap();
+    let hazards: Vec<String> = plan.logical.hazards().iter().map(ToString::to_string).collect();
+    assert!(
+        hazards.iter().any(|h| h.starts_with("revokes access: view dv runs as ruin's user instead of")
+            && h.contains(&root_user)),
+        "{hazards:?}"
+    );
+    assert!(hazards.iter().any(|h| h.starts_with("view iv's definer becomes ruin's user")), "{hazards:?}");
+    let sql = plan.physical.to_sql();
+    assert!(!sql.contains("DEFINER ="), "{sql}");
+    assert!(sql.contains("CREATE OR REPLACE ALGORITHM = MERGE SQL SECURITY INVOKER VIEW `iv`"), "{sql}");
+    assert!(sql.contains("CREATE OR REPLACE ALGORITHM = MERGE VIEW `dv`"), "{sql}");
+    apply_converged(&mut db, &desired, &PlanOptions::default());
+    let attrs = root
+        .query_rows(
+            "SELECT TABLE_NAME, SECURITY_TYPE, DEFINER FROM information_schema.VIEWS \
+             WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME",
+        )
+        .unwrap();
+    let me = format!("{user}@%");
+    assert_eq!(
+        attrs,
+        [
+            [Some("dv".to_string()), Some("DEFINER".to_string()), Some(me.clone())],
+            [Some("iv".to_string()), Some("INVOKER".to_string()), Some(me)]
+        ]
+    );
+    for v in ["dv", "iv"] {
+        let create =
+            root.query_rows(&format!("SHOW CREATE VIEW {v}")).unwrap()[0][1].clone().unwrap_or_default();
+        assert!(create.starts_with("CREATE ALGORITHM=MERGE "), "{create}");
+    }
+    drop(db);
+    let _ = root.execute_script(&format!("DROP USER '{user}'@'%'"));
+}
+
+/// A view whose definer account was dropped can't be read (1449). Restating that definer would
+/// keep it so; a change instead leaves it out, which makes the view readable again, and says so.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn view_changes_drop_an_orphaned_definer() {
+    let mut db = fresh_db();
+    let user = format!("ruin_gone_{}_{}", std::process::id(), NEXT_DB.fetch_add(1, Ordering::SeqCst));
+    apply_converged(
+        &mut *db,
+        &two_views("SELECT id, a FROM t", "SELECT id, a FROM t"),
+        &PlanOptions::default(),
+    );
+    db.execute_script(&format!(
+        "CREATE USER '{user}'@'%'; \
+         CREATE OR REPLACE ALGORITHM = MERGE DEFINER = '{user}'@'%' SQL SECURITY DEFINER VIEW dv AS SELECT id, a FROM t; \
+         DROP USER '{user}'@'%'"
+    ))
+    .unwrap();
+    assert!(db.query_scalar("SELECT count(*) FROM dv").is_err(), "an orphaned definer's view reads");
+    let desired = two_views("SELECT id, a, a + 1 AS b FROM t", "SELECT id, a FROM t");
+    let plan = apply_converged(&mut *db, &desired, &PlanOptions::default());
+    let sql = plan.physical.to_sql();
+    assert!(sql.contains("CREATE OR REPLACE ALGORITHM = MERGE VIEW `dv`"), "{sql}");
+    let hazards: Vec<String> = plan.logical.hazards().iter().map(ToString::to_string).collect();
+    assert!(hazards.iter().any(|h| h.contains(&format!("instead of {user}@%"))), "{hazards:?}");
+    assert_eq!(db.query_scalar("SELECT count(*) FROM dv").unwrap().as_deref(), Some("0"));
+}

@@ -2813,6 +2813,51 @@ table "users" {
     ok(&dir, &["feature", "set", "f", "off", "--auto-approve", "--allow-destructive=f"]);
 }
 
+/// A project whose environments use different engines (SQLite dev, Postgres prod): SQLite reads
+/// derived views uncast throughout, as `feature finish` can only write them for both engines, so
+/// finishing changes nothing dev's readers see (#92 review): dev plans no changes after.
+#[test]
+fn mixed_engine_projects_read_derived_views_uncast() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+      reverse = sql("pct / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "new_v" {
+  sql = "SELECT id, pct FROM items"
+}
+view "old_v" {
+  sql = "SELECT id, ratio FROM items"
+}
+"#;
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n[env.dev.features]\nf = \"off\"\n\
+                [env.prod]\nurl = \"postgres://u:p@127.0.0.1:1/x\"\nschema = \"schema\"\n[env.prod.features]\nf = \"off\"\n";
+    let dir = project("mixed-uncast", toml, schema);
+    let out = ok(&dir, &["-e", "dev", "apply", "--auto-approve"]);
+    assert!(out.contains("(ROUND(items.ratio * 100)) AS pct") && !out.contains("typeof("), "{out}");
+    for _ in 0..3 {
+        let out =
+            ok(&dir, &["-e", "dev", "feature", "advance", "f", "--auto-approve", "--allow-destructive=f"]);
+        assert!(!out.contains("typeof("), "{out}");
+    }
+    ok(&dir, &["feature", "finish", "f", "--yes", "--force"]);
+    let finished = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    assert!(finished.contains("SELECT id, (items.pct / 100.0) AS ratio FROM items"), "{finished}");
+    let out = ok(&dir, &["-e", "dev", "plan"]);
+    assert!(out.contains("No changes"), "{out}\n{finished}");
+}
+
 /// Environments on different engines: `feature finish` writes derived views uncast (which every
 /// engine accepts) and says where the next apply replaces them; `--url` naming another engine
 /// than the environments is refused (#65 review).

@@ -1355,6 +1355,10 @@ impl Dialect for PostgresDialect {
         Some(ruin_core::views::collated_cast(expr, &self.render_type(ty), ty, collation))
     }
 
+    fn view_cast_required(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "postgres"
     }

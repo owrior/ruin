@@ -663,6 +663,7 @@ pub fn plan_stages(
         existing_columns: loaded.existing_columns.clone(),
         defer_destructive: defer,
         flags: loaded.flags(),
+        uncast_derived_views: false,
     };
     let plan = plan(&current, &loaded.schema, db.dialect(), &options)?;
     Ok((plan, loaded.schema))
@@ -2898,7 +2899,7 @@ table "m" {
       column  = column.cents
       feature = f
       using   = sql("cents / 100.0")
-      reverse = sql("price * 100")
+      reverse = sql("ROUND(price * 100)")
     }
   }
   column "ratio" { type = double }
@@ -2953,7 +2954,7 @@ fn view_values(db: &mut dyn Database, view: &str, columns: &[&str]) -> Vec<Vec<O
 /// Readers see the same values, in the same representation, before and after a derived view
 /// switches (#76): a final-shape view at expand (from the cast `using` to the new columns), an
 /// old-form one at contract (from the old columns to the cast `reverse`). MySQL would otherwise
-/// show `2.5000` before and `2.50` after, SQLite `250.0` before and `250` after. Row 2's `pct`
+/// show `2.5000` before and `2.50` after, SQLite `250.0` before and `250` after. Row 3's `pct`
 /// (12.5) is one an INTEGER column keeps on SQLite, which a plain `CAST` would truncate.
 pub fn derived_views_keep_their_values(db: &mut dyn Database) {
     let new_columns = ["id", "price", "pct", "label", "created_on"];
@@ -2961,9 +2962,16 @@ pub fn derived_views_keep_their_values(db: &mut dyn Database) {
     apply_stage(db, DERIVED_VALUES, "f", Stage::Off).unwrap();
     db.execute_script(
         "INSERT INTO m (id, cents, ratio, amount, created_at) VALUES (1, 250, 0.25, 2.5, '2024-01-02 10:30:00'); \
-         INSERT INTO m (id, cents, ratio, amount, created_at) VALUES (2, 1999, 0.125, 7, '2023-12-31 23:59:59')",
+         INSERT INTO m (id, cents, ratio, amount, created_at) VALUES (2, 1999, 0.5, 7, '2023-12-31 23:59:59')",
     )
     .unwrap();
+    // MySQL reads an integer stand-in bare (no `CAST` matches assignment for every source), so
+    // a stand-in the column would round (12.5) reads unrounded until the switch: only where the
+    // engine casts it.
+    if db.dialect().name() != "mysql" {
+        db.execute_script("INSERT INTO m (id, cents, ratio, amount, created_at) VALUES (3, 5, 0.125, 0, '2020-02-29 00:00:00')")
+            .unwrap();
+    }
     let at_off = view_values(db, "v_new", &new_columns);
     let (again, _) = apply_stage(db, DERIVED_VALUES, "f", Stage::Off).unwrap();
     assert!(again.is_empty(), "{}", again.logical.explain());
@@ -2971,13 +2979,13 @@ pub fn derived_views_keep_their_values(db: &mut dyn Database) {
     assert!(!view_ops(&plan, "v_new").is_empty(), "v_new not switched:\n{}", plan.logical.explain());
     assert_eq!(view_values(db, "v_new", &new_columns), at_off, "v_new from off to expand");
     if db.dialect().name() == "mysql" {
-        // As the columns show them.
+        // As the column shows it (bare, `cents / 100.0` shows 2.5000).
         assert_eq!(at_off[0][1].as_deref(), Some("2.50"));
-        assert_eq!(at_off[0][2].as_deref(), Some("25"));
     }
     if db.dialect().name() == "sqlite" {
         assert_eq!(at_off[0][2].as_deref(), Some("25:integer"));
-        assert_eq!(at_off[1][2].as_deref(), Some("12.5:real"));
+        assert_eq!(at_off[1][2].as_deref(), Some("50:integer"));
+        assert_eq!(at_off[2][2].as_deref(), Some("12.5:real"));
         assert_eq!(at_off[0][3].as_deref(), Some("'2.5':text"));
     }
     apply_stage(db, DERIVED_VALUES, "f", Stage::Migrate).unwrap();
