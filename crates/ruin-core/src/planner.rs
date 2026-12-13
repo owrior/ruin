@@ -116,6 +116,11 @@ pub struct PlanOptions {
     /// Value of each on/off feature, published to `_ruin_features` on apply with the lifecycle
     /// stages (see [`crate::features`]).
     pub flags: std::collections::BTreeMap<String, bool>,
+    /// Read derived view stand-ins bare on engines that don't need their casts
+    /// (`Dialect::view_cast_required`): for a project whose environments don't all say one
+    /// engine, where `feature finish` can only write the SQL uncast, so the finished files keep
+    /// what readers saw (see docs/design/view-switching.md).
+    pub uncast_derived_views: bool,
 }
 
 /// An old column a `replaces` derives without declaring it, which must already exist in the
@@ -238,8 +243,11 @@ pub fn plan(
     // Rebuilds' shadow tables, normalised as any table (see `table_copy`).
     crate::table_copy::add_shadows(&mut desired_n, dialect)?;
     // Derived view stand-ins are cast as this engine spells it (see docs/design/view-switching.md).
-    crate::views::render_casts(&mut desired_n, current, &|ty| dialect.view_cast_type(ty))
-        .map_err(Error::Schema)?;
+    let uncast = options.uncast_derived_views && !dialect.view_cast_required();
+    crate::views::render_casts(&mut desired_n, current, &|e, ty, c| {
+        if uncast { None } else { dialect.view_cast(e, ty, c) }
+    })
+    .map_err(Error::Schema)?;
     desired_n.normalize();
     dialect.normalize_schema(&mut current_n);
     dialect.normalize_schema(&mut desired_n);
@@ -250,6 +258,11 @@ pub fn plan(
     }
     crate::views::resolve_dependencies(&mut current_n);
     crate::views::resolve_dependencies(&mut desired_n);
+    // A view the database has keeps its attributes (MySQL's ALGORITHM, SQL SECURITY and DEFINER)
+    // when a change replaces or recreates it (#73).
+    for view in desired_n.views.values_mut().filter(|v| v.compat.is_none() && v.attributes.is_none()) {
+        view.attributes = current_n.views.get(&view.name).and_then(|v| v.attributes.clone());
+    }
     // Tables a table-level `replaces` renames, with their compatibility views (see
     // `table_replaces`), then `renamed_from`. From here on, "current" means current with renames
     // applied.

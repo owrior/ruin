@@ -18,7 +18,7 @@ use mysql::Conn;
 use mysql::prelude::Queryable;
 use ruin_core::schema::{
     Check, Column, ForeignKey, Generated, Index, IndexKey, IndexMethod, PrimaryKey, ReferentialAction,
-    Schema, SyncTrigger, Table, Unique, View,
+    Schema, SyncTrigger, Table, Unique, View, ViewAttributes,
 };
 use ruin_core::sql::strip_wrapping_parens;
 use ruin_core::{Dialect, Error, ObjectKind, Result, Unmanaged};
@@ -53,12 +53,40 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         schema.tables.insert(name, table);
     }
 
-    let views: Vec<(String, String)> = conn
-        .query("SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT LIKE '\\_ruin\\_%' ORDER BY TABLE_NAME")
+    // The attributes `CREATE OR REPLACE VIEW` would reset, kept across changes where they aren't
+    // its defaults (#73). The algorithm isn't in `information_schema.VIEWS`; `SHOW CREATE VIEW`
+    // has it.
+    let views: Vec<(String, String, String, String)> = conn
+        .query(
+            "SELECT TABLE_NAME, VIEW_DEFINITION, SECURITY_TYPE, DEFINER FROM information_schema.VIEWS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT LIKE '\\_ruin\\_%' ORDER BY TABLE_NAME",
+        )
         .map_err(my_err)?;
-    for (name, sql) in views {
+    let me: Option<String> =
+        if views.is_empty() { None } else { conn.query_first("SELECT CURRENT_USER()").map_err(my_err)? };
+    let mut may_set_definer = None;
+    for (name, sql, security, definer) in views {
         let sql = strip_database_qualifier(&sql, &database);
-        schema.views.insert(name.clone(), View::new(name, sql, Vec::new()));
+        let mut view = View::new(name.clone(), sql, Vec::new());
+        let definer = Some(definer).filter(|d| me.as_ref() != Some(d));
+        let keep_definer = match &definer {
+            Some(d) => {
+                let (any_definer, system_user) = *may_set_definer.get_or_insert_with(|| definer_grants(conn));
+                // A definer holding SYSTEM_USER may only be named by a user holding it too (1227).
+                any_definer
+                    && account_exists(conn, d)
+                    && (system_user || !holds_system_user(conn, d).unwrap_or(true))
+            }
+            None => false,
+        };
+        let attributes = ViewAttributes {
+            algorithm: view_algorithm(conn, &name).filter(|a| !a.eq_ignore_ascii_case("UNDEFINED")),
+            security: Some(security).filter(|s| !s.eq_ignore_ascii_case("DEFINER")),
+            definer,
+            keep_definer,
+        };
+        view.attributes = (attributes != ViewAttributes::default()).then_some(attributes);
+        schema.views.insert(name, view);
     }
 
     let triggers: Vec<(String, String)> = conn
@@ -85,6 +113,57 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
     schema.unmanaged = refused;
     schema.namespace = Some(database);
     Ok(schema)
+}
+
+/// A view's `ALGORITHM`, from `SHOW CREATE VIEW` (`information_schema.VIEWS` doesn't have it);
+/// `None` where it can't be read (`SHOW VIEW` not granted).
+fn view_algorithm(conn: &mut Conn, name: &str) -> Option<String> {
+    let quoted = format!("`{}`", name.replace('`', "``"));
+    let row = conn.query_first::<mysql::Row, _>(format!("SHOW CREATE VIEW {quoted}")).ok()??;
+    let create: String = row.get_opt(1)?.ok()?;
+    let rest = create.strip_prefix("CREATE ALGORITHM=")?;
+    Some(rest.split_whitespace().next()?.to_string())
+}
+
+/// Whether the connecting user may name a definer other than itself (`SET_ANY_DEFINER` (8.2+),
+/// `SET_USER_ID` (before) or `SUPER`), and whether it holds `SYSTEM_USER`, which naming a definer
+/// that holds it requires; granted globally (`SHOW GRANTS`: privileges that only a role gives
+/// aren't seen).
+fn definer_grants(conn: &mut Conn) -> (bool, bool) {
+    let Ok(grants) = conn.query::<String, _>("SHOW GRANTS") else { return (false, false) };
+    let global: Vec<String> = grants
+        .iter()
+        .filter_map(|g| {
+            let g = g.to_ascii_uppercase();
+            let (privileges, rest) = g.strip_prefix("GRANT ")?.split_once(" ON ")?;
+            rest.trim_start().starts_with("*.*").then(|| privileges.to_string())
+        })
+        .flat_map(|p| p.split(',').map(|p| p.trim().to_string()).collect::<Vec<_>>())
+        .collect();
+    let has = |names: &[&str]| global.iter().any(|p| names.contains(&p.as_str()));
+    (has(&["SET_ANY_DEFINER", "SET_USER_ID", "SUPER", "ALL", "ALL PRIVILEGES"]), has(&["SYSTEM_USER"]))
+}
+
+/// Whether the account `user@host` holds `SYSTEM_USER` (`mysql.global_grants`); `None` where
+/// that can't be read.
+fn holds_system_user(conn: &mut Conn, definer: &str) -> Option<bool> {
+    let (user, host) = definer.rsplit_once('@')?;
+    conn.exec_first::<i64, _, _>(
+        "SELECT count(*) FROM mysql.global_grants WHERE USER = ? AND HOST = ? AND PRIV = 'SYSTEM_USER'",
+        (user, host),
+    )
+    .ok()
+    .flatten()
+    .map(|n| n > 0)
+}
+
+/// Whether the account `user@host` exists; false where `mysql.user` can't be read.
+fn account_exists(conn: &mut Conn, definer: &str) -> bool {
+    let Some((user, host)) = definer.rsplit_once('@') else { return false };
+    conn.exec_first::<i64, _, _>("SELECT count(*) FROM mysql.user WHERE User = ? AND Host = ?", (user, host))
+        .ok()
+        .flatten()
+        .is_some_and(|n| n > 0)
 }
 
 fn introspect_table(

@@ -1028,19 +1028,17 @@ impl VisitorMut for Swapper<'_> {
     }
 }
 
+/// How an engine spells a derived stand-in's cast: the stand-in (in parentheses), the declared
+/// type of the column it stands in for and that column's collation (`None`: its type's default)
+/// give the expression to read, or `None` to read the stand-in bare (`Dialect::view_cast`).
+pub type CastStandIn<'a> = &'a dyn Fn(&str, &LogicalType, Option<&str>) -> Option<String>;
+
 /// Renders the casts of derived stand-ins ([`crate::schema::View::casts`]) for an engine and
-/// empties them. `cast_type` spells a type for a cast, or `None` where the engine needs none: the
-/// stand-in then goes in bare (in parentheses). Where it is cast, a stand-in of a string type
-/// gets an explicit `COLLATE`, the collation of the column it stands in for: a cast keeps its
-/// input's collation (which a lookup's columns can decide too), and Postgres refuses to change a
-/// view column's collation in place. Collations come from `current` ([`Schema::collations`]): a
+/// empties them. `cast` spells each (see [`CastStandIn`]); where it gives `None`, the stand-in
+/// goes in bare (in parentheses). Collations come from `current` ([`Schema::collations`]): a
 /// column it doesn't have (one not made yet) has its type's default. An error names a view whose
 /// casts can't be rendered.
-pub fn render_casts(
-    schema: &mut Schema,
-    current: &Schema,
-    cast_type: &dyn Fn(&LogicalType) -> Option<String>,
-) -> Result<(), String> {
+pub fn render_casts(schema: &mut Schema, current: &Schema, cast: CastStandIn) -> Result<(), String> {
     let collation =
         |table: &str, column: &str| current.collations.get(table).and_then(|cols| cols.get(column)).cloned();
     for view in schema.views.values_mut().filter(|v| !v.casts.is_empty()) {
@@ -1057,32 +1055,24 @@ pub fn render_casts(
         let _ = visit_expressions_mut(&mut statements, |e: &mut Expr| {
             let Expr::Cast { expr: inner, data_type, .. } = e else { return ControlFlow::Continue(()) };
             let Some(i) = placeholder_index(data_type) else { return ControlFlow::Continue(()) };
-            let Some(cast) = casts.get(i) else {
+            let Some(spec) = casts.get(i) else {
                 problem = Some(format!("no cast {i}"));
                 return ControlFlow::Break(());
             };
-            let inner = (**inner).clone();
-            *e = match cast_type(&cast.ty) {
+            let inner = match &**inner {
+                nested @ Expr::Nested(_) => nested.clone(),
+                other => Expr::Nested(Box::new(other.clone())),
+            };
+            let column_collation = collation(&spec.table, &spec.column);
+            *e = match cast(&inner.to_string(), &spec.ty, column_collation.as_deref()) {
                 None => inner,
-                Some(ty) => {
-                    let collatable = matches!(
-                        cast.ty,
-                        LogicalType::Text | LogicalType::Varchar { .. } | LogicalType::Char { .. }
-                    );
-                    let collate = match collation(&cast.table, &cast.column) {
-                        Some(c) if collatable => format!(" COLLATE \"{}\"", c.replace('"', "\"\"")),
-                        None if collatable => " COLLATE \"default\"".to_string(),
-                        _ => String::new(),
-                    };
-                    let text = format!("CAST({inner} AS {ty}){collate}");
-                    match parse_expr(&text) {
-                        Some(e) => e,
-                        None => {
-                            problem = Some(format!("`{text}` does not parse"));
-                            return ControlFlow::Break(());
-                        }
+                Some(text) => match parse_expr(&text) {
+                    Some(e) => e,
+                    None => {
+                        problem = Some(format!("`{text}` does not parse"));
+                        return ControlFlow::Break(());
                     }
-                }
+                },
             };
             ControlFlow::Continue(())
         });
@@ -1094,15 +1084,26 @@ pub fn render_casts(
     Ok(())
 }
 
+/// `CAST(expr AS rendered)`, where `rendered` spells `ty`; a string type also gets an explicit
+/// `COLLATE`, the collation of the column the stand-in stands in for (`None`: `"default"`): a
+/// cast keeps its input's collation (which a lookup's columns can decide too), and Postgres
+/// refuses to change a view column's collation in place. Postgres's [`CastStandIn`].
+pub fn collated_cast(expr: &str, rendered: &str, ty: &LogicalType, collation: Option<&str>) -> String {
+    let collatable = matches!(ty, LogicalType::Text | LogicalType::Varchar { .. } | LogicalType::Char { .. });
+    let collate = match collation {
+        _ if !collatable => String::new(),
+        Some(c) => format!(" COLLATE \"{}\"", c.replace('"', "\"\"")),
+        None => " COLLATE \"default\"".to_string(),
+    };
+    format!("CAST({expr} AS {rendered}){collate}")
+}
+
 /// A view's SQL with its derived casts rendered (see [`render_casts`]), collations taken as
 /// their types' defaults.
-pub fn rendered_sql(
-    view: &crate::schema::View,
-    cast_type: &dyn Fn(&LogicalType) -> Option<String>,
-) -> Result<String, String> {
+pub fn rendered_sql(view: &crate::schema::View, cast: CastStandIn) -> Result<String, String> {
     let mut schema = Schema::default();
     schema.views.insert(view.name.clone(), view.clone());
-    render_casts(&mut schema, &Schema::default(), cast_type)?;
+    render_casts(&mut schema, &Schema::default(), cast)?;
     Ok(schema.views.remove(&view.name).map(|v| v.sql).unwrap_or_default())
 }
 
@@ -1927,7 +1928,7 @@ mod tests {
         };
         let sql = "SELECT id, CAST((lower(items.name)) AS ruin_cast_0) AS label FROM items";
         let render = |schema: &mut Schema, current: &Schema, engine: Option<&str>| {
-            render_casts(schema, current, &|_| engine.map(str::to_string)).unwrap();
+            render_casts(schema, current, &|e, ty, c| engine.map(|r| collated_cast(e, r, ty, c))).unwrap();
             assert!(schema.views["v"].casts.is_empty());
             schema.views["v"].sql.clone()
         };
@@ -1961,7 +1962,7 @@ mod tests {
         let mut s = view("SELECT CAST(id AS text) AS y FROM items", vec![cast("label", &[])]);
         assert_eq!(render(&mut s, &current, Some("text")), "SELECT CAST(id AS TEXT) AS y FROM items");
         let mut s = view("SELECT CAST(id AS ruin_cast_7) AS x FROM items", vec![cast("label", &[])]);
-        let err = render_casts(&mut s, &current, &|_| Some("text".into())).unwrap_err();
+        let err = render_casts(&mut s, &current, &|e, _, _| Some(format!("CAST({e} AS text)"))).unwrap_err();
         assert!(err.contains("view v: cannot render its derived casts (no cast 7)"), "{err}");
     }
 

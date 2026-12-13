@@ -1349,9 +1349,14 @@ impl SqlWriter for PostgresDialect {
 
 impl Dialect for PostgresDialect {
     /// `CREATE OR REPLACE VIEW` refuses a column whose type, typmod or collation changes, so a
-    /// derived stand-in is cast to the declared type of the column it stands in for.
-    fn view_cast_type(&self, ty: &LogicalType) -> Option<String> {
-        Some(self.render_type(ty))
+    /// derived stand-in is cast to the declared type of the column it stands in for, with its
+    /// collation.
+    fn view_cast(&self, expr: &str, ty: &LogicalType, collation: Option<&str>) -> Option<String> {
+        Some(ruin_core::views::collated_cast(expr, &self.render_type(ty), ty, collation))
+    }
+
+    fn view_cast_required(&self) -> bool {
+        true
     }
 
     fn name(&self) -> &'static str {

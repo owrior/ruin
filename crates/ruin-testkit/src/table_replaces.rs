@@ -883,7 +883,7 @@ pub fn finish_rewrites_qualified_views(db: &mut dyn Database) {
     }
     let overrides = [(FEATURE.to_string(), "contract".to_string())].into_iter().collect();
     let at_contract = ruin_hcl::parse_str_with(&src, &overrides).unwrap();
-    let base = ruin_hcl::finish_inputs(&at_contract, FEATURE, &|_| None).unwrap();
+    let base = ruin_hcl::finish_inputs(&at_contract, FEATURE, &|_, _, _| None).unwrap();
 
     let mut unknown = base.clone();
     let err = ruin_hcl::finish_qualified_views(

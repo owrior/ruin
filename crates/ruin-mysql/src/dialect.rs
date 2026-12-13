@@ -195,6 +195,16 @@ fn strip_mysql_decoration(expr: &str) -> String {
 }
 
 impl SqlWriter for MysqlDialect {
+    fn create_view(&self, view: &ruin_core::View) -> String {
+        self.view_sql(view, false)
+    }
+
+    /// `CREATE OR REPLACE VIEW`, restating the view's `ALGORITHM`, `DEFINER` and `SQL SECURITY`
+    /// as the database had them, which a bare replace resets (#73).
+    fn replace_view(&self, view: &ruin_core::View) -> Vec<String> {
+        vec![self.view_sql(view, true)]
+    }
+
     fn null_safe_eq(&self, a: &str, b: &str) -> String {
         format!("{a} <=> {b}")
     }
@@ -454,6 +464,33 @@ impl Dialect for MysqlDialect {
     /// statements each committed on its own, and readers between them find no view (`ERROR 1146`).
     fn replaces_any_view(&self) -> bool {
         true
+    }
+
+    /// Cast to the target of `CAST` that converts every value as assigning it to the column
+    /// does, so the stand-in shows as the column does once the view reads it (`2.5000` from
+    /// `cents / 100.0` would show as `2.50` from a `DECIMAL(10, 2)` column). Only targets proven
+    /// to match assignment for every value the column takes, from any source type (integers,
+    /// decimals, doubles, strings, temporal values; `mysql_view_casts_match_assignment`):
+    /// `DECIMAL(p,s)`, `DOUBLE`, `FLOAT`, `DATE`, `DATETIME` and `JSON`. Everything else is read
+    /// bare, since no cast is exact: `SIGNED` truncates strings an integer column rounds (`'2.5'`
+    /// is stored as 3, cast as 2; `'1e3'` as 1000, cast as 1); `CHAR` spells decimals with fewer
+    /// digits than a string column stores (`7 / 2`: `3.5000` against `3.500000000`), takes the
+    /// connection's collation and, with a length, truncates; `TIME` differs on edge strings;
+    /// `TIMESTAMP` converts through the session time zone. See docs/design/view-switching.md.
+    fn view_cast(&self, expr: &str, ty: &LogicalType, _collation: Option<&str>) -> Option<String> {
+        let target = match ty {
+            LogicalType::Float { bits: 32 } => "FLOAT".to_string(),
+            LogicalType::Float { .. } => "DOUBLE".to_string(),
+            LogicalType::Decimal { precision: Some(p), scale } => {
+                format!("DECIMAL({p}, {})", scale.unwrap_or(0))
+            }
+            LogicalType::Decimal { precision: None, .. } => "DECIMAL".to_string(),
+            LogicalType::Date => "DATE".to_string(),
+            LogicalType::Timestamp { tz: false } => "DATETIME".to_string(),
+            LogicalType::Json => "JSON".to_string(),
+            _ => return None,
+        };
+        Some(format!("CAST({expr} AS {target})"))
     }
 
     fn name(&self) -> &'static str {
@@ -799,6 +836,28 @@ impl Dialect for MysqlDialect {
 
     fn hazards(&self, op: &LogicalOp) -> Vec<Hazard> {
         let mut hazards = op.hazards();
+        // A view replaced (or created again) without its definer: ruin's user becomes it (#73).
+        if let LogicalOp::CreateView { view } | LogicalOp::ReplaceView { to: view, .. } = op
+            && let Some(a) = &view.attributes
+            && let Some(definer) = a.definer.as_deref().filter(|_| !a.keep_definer)
+        {
+            let why = "ruin's user can't name it (that needs SET_ANY_DEFINER, SET_USER_ID or SUPER, and \
+                       SYSTEM_USER where the definer holds it), or that account no longer exists";
+            hazards.push(if a.security.is_some() {
+                Hazard::Note(format!(
+                    "view {}'s definer becomes ruin's user instead of {definer}: {why} (it is SQL SECURITY INVOKER, \
+                     so its readers' privileges are unchanged)",
+                    view.name
+                ))
+            } else {
+                Hazard::RevokesAccess(format!(
+                    "view {} runs as ruin's user instead of {definer} (SQL SECURITY DEFINER): {why}. Its readers \
+                     get ruin's user's privileges on what it reads; recreate it as {definer} after the apply to \
+                     keep them",
+                    view.name
+                ))
+            });
+        }
         if let LogicalOp::AlterColumn { table, from, to } = op
             && let CastSafety::MayFail(why) = self.classify_cast(&from.ty, &to.ty)
             && matches!(ruin_core::casts::classify_cast(&from.ty, &to.ty), CastSafety::Lossy(_))
@@ -1195,6 +1254,39 @@ const INSTANT_LIMIT: &str =
 const SWAP_LOCK_WAIT_SECONDS: u32 = 10;
 
 impl MysqlDialect {
+    /// `CREATE [OR REPLACE] VIEW`, with the attributes the database's view has where they aren't
+    /// the defaults ([`ruin_core::View::attributes`]). The `DEFINER` only where ruin may set it
+    /// and the account exists (`keep_definer`): otherwise MySQL would refuse the statement (1227)
+    /// or keep the view unreadable (1449), so the connecting user becomes the definer, as a plain
+    /// replace makes it, and the plan says so (see `hazards`).
+    fn view_sql(&self, view: &ruin_core::View, replace: bool) -> String {
+        let keyword = |k: &str| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic());
+        let mut attributes = String::new();
+        if let Some(a) = &view.attributes {
+            if let Some(algorithm) = a.algorithm.as_deref().filter(|k| keyword(k)) {
+                attributes.push_str(&format!("ALGORITHM = {algorithm} "));
+            }
+            if let Some((user, host)) =
+                a.definer.as_deref().filter(|_| a.keep_definer).and_then(|d| d.rsplit_once('@'))
+            {
+                attributes.push_str(&format!(
+                    "DEFINER = {}@{} ",
+                    self.quote_ident(user),
+                    self.quote_ident(host)
+                ));
+            }
+            if let Some(security) = a.security.as_deref().filter(|k| keyword(k)) {
+                attributes.push_str(&format!("SQL SECURITY {security} "));
+            }
+        }
+        format!(
+            "CREATE {}{attributes}VIEW {} AS {}",
+            if replace { "OR REPLACE " } else { "" },
+            self.quote_ident(&view.name),
+            view.sql.trim().trim_end_matches(';')
+        )
+    }
+
     fn compat_view_sql(&self, name: &str, view: &ruin_core::View, replace: bool) -> String {
         format!(
             "CREATE {}ALGORITHM = MERGE SQL SECURITY DEFINER VIEW {} AS {}",
@@ -2136,6 +2228,58 @@ mod tests {
             identity: false,
             renamed_from: Vec::new(),
             generated: None,
+        }
+    }
+
+    /// A derived stand-in is cast to the `CAST` target matching assignment to the column; read
+    /// bare where there is none. Through a view's rendering, so the spelling survives `render_casts`.
+    #[test]
+    fn view_casts_name_mysql_targets() {
+        let d = MysqlDialect::new(LATEST_VERSION).unwrap();
+        let render = |ty: LogicalType| {
+            let mut view = ruin_core::View::new(
+                "v",
+                "SELECT CAST((t.a / 100.0) AS ruin_cast_0) AS x FROM t",
+                Vec::new(),
+            );
+            view.casts = vec![ruin_core::schema::ViewCast {
+                ty,
+                table: "t".into(),
+                column: "x".into(),
+                reads: Vec::new(),
+            }];
+            ruin_core::views::rendered_sql(&view, &|e, ty, c| d.view_cast(e, ty, c)).unwrap()
+        };
+        let cases = [
+            (LogicalType::Float { bits: 32 }, "CAST((t.a / 100.0) AS FLOAT)"),
+            (LogicalType::Float { bits: 64 }, "CAST((t.a / 100.0) AS DOUBLE)"),
+            (
+                LogicalType::Decimal { precision: Some(10), scale: Some(2) },
+                "CAST((t.a / 100.0) AS DECIMAL(10,2))",
+            ),
+            (
+                LogicalType::Decimal { precision: Some(12), scale: None },
+                "CAST((t.a / 100.0) AS DECIMAL(12,0))",
+            ),
+            (LogicalType::Decimal { precision: None, scale: None }, "CAST((t.a / 100.0) AS DECIMAL)"),
+            (LogicalType::Date, "CAST((t.a / 100.0) AS DATE)"),
+            (LogicalType::Timestamp { tz: false }, "CAST((t.a / 100.0) AS DATETIME)"),
+            (LogicalType::Json, "CAST((t.a / 100.0) AS JSON)"),
+            // No exact cast: bare.
+            (LogicalType::Int { bits: 32 }, "(t.a / 100.0)"),
+            (LogicalType::Bool, "(t.a / 100.0)"),
+            (LogicalType::Varchar { len: Some(40) }, "(t.a / 100.0)"),
+            (LogicalType::Text, "(t.a / 100.0)"),
+            (LogicalType::Char { len: Some(3) }, "(t.a / 100.0)"),
+            (LogicalType::Uuid, "(t.a / 100.0)"),
+            (LogicalType::Enum { name: "e".into() }, "(t.a / 100.0)"),
+            (LogicalType::Time, "(t.a / 100.0)"),
+            (LogicalType::Timestamp { tz: true }, "(t.a / 100.0)"),
+            (LogicalType::Bytes, "(t.a / 100.0)"),
+            (LogicalType::Native("year".into()), "(t.a / 100.0)"),
+        ];
+        for (ty, want) in cases {
+            assert_eq!(render(ty.clone()), format!("SELECT {want} AS x FROM t"), "{ty:?}");
         }
     }
 

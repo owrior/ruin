@@ -225,7 +225,9 @@ So the subquery must be **provably single-row**:
 - one table in its `FROM`;
 - a `WHERE` that is a conjunction of equalities covering every column of a primary key, unique
   constraint or unique index of that table (`s.code = orders.status_code` needs `unique(code)`
-  on `statuses`).
+  on `statuses`);
+- or an aggregate with no `GROUP BY` (`SELECT max(s.id) FROM statuses s WHERE ...`), which is
+  one row whatever matches (owner decision, recorded in #76; built in `row_scope`).
 
 Anything else is refused at plan time, naming the missing key. This holds on every engine, with
 no override (owner decision):

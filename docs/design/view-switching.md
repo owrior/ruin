@@ -498,15 +498,14 @@ reader-during-switch test like the one in [Verification](#verification).
 - **Where the cast is spelled.** The schema files have no engine, so loading puts a placeholder
   in the derived SQL (`CAST((...) AS ruin_cast_0)`) and records the type on the view
   (`View::casts`). Planning renders it for the engine (`views::render_casts`,
-  `Dialect::view_cast_type`), and refuses SQL it can't render: Postgres casts to the declared
-  type; MySQL (which replaces any view in place) and SQLite (which always drops and creates)
-  read the bare expression, in parentheses, since MySQL's `CAST` takes only a few target types.
-  (Whether MySQL and SQLite should cast too, so values keep their form across a switch, is open
-  with the owner.) `feature finish` writes an old-form view's derived SQL as the project's engine
+  `Dialect::view_cast`, `view_cast_type` before #76), and refuses SQL it can't render: Postgres
+  casts to the declared type. MySQL and SQLite read the bare expression in parentheses until
+  #76, and cast since then (see [As built: casts on every engine](#as-built-casts-on-every-engine-76-73)).
+  `feature finish` writes an old-form view's derived SQL as the project's engine
   spells it (each environment's `dialect`, else its URL), so the finished files plan no changes.
   Where the environments use different engines, or don't all say one, it writes the SQL uncast
-  (which every engine accepts) and warns that an engine that casts (Postgres) drops and creates
-  the view on its next apply. A `--url` of another engine than the environments' is refused.
+  (which every engine accepts) and warns that the next apply in each environment changes the view
+  to match. A `--url` of another engine than the environments' is refused.
 - **`COLLATE`**: on Postgres every cast of a string type says the collation of the column it
   stands in for (as introspected, `Schema::collations`; a column not made yet has its type's
   default, `"default"`), since a cast keeps its input's collation, which the row's columns or a
@@ -597,7 +596,7 @@ reader-during-switch test like the one in [Verification](#verification).
   (the child's whole primary key), in whichever direction the row is. It goes through the same
   machinery as a `using` stand-in: the row's key column is qualified with the view's name for the
   table, a view reading the table as `_m` gets the lookup renamed (`_ruin__m`), and MySQL and
-  SQLite read it bare. The cast is to the copy's own type, never narrowed to the absent column's
+  SQLite read it bare (cast since #76). The cast is to the copy's own type, never narrowed to the absent column's
   (a `varchar(100)` view column over a `text` copy would truncate): where the two types are the
   same, Postgres replaces the view in place across the switch; where they differ, it drops and
   creates it, as for a plain copy of another type (#74). Directions: an old-form view over a split's parent from contract; a
@@ -638,6 +637,126 @@ reader-during-switch test like the one in [Verification](#verification).
   `finish` with mixed or unknown engines no longer ends by promising that every environment
   plans no changes.
 
+## As built: casts on every engine (#76, #73)
+
+The owner decided that derived columns are cast on MySQL and SQLite too, as on Postgres: a bare
+stand-in changed how values look at the switch (MySQL `2.5000` from `cents / 100.0`, then
+`2.50` from the `DECIMAL(10,2)` column; SQLite `250.0` from `price * 100`, then `250` from the
+INTEGER column). The governing rule: **never narrow; where a cast can't be proven to give
+exactly what the column stores, leave the stand-in bare.** So a stand-in is cast to the declared
+type of the column it stands in for (the type the view's column has at the other stage) only
+with a conversion proven to match the column's own, for every value the column takes and from
+any source type, since ruin doesn't know the stand-in's type. `Dialect::view_cast` spells it;
+plain copies stay uncast, as before.
+
+- **MySQL** casts to `DECIMAL(p,s)`, `DOUBLE`, `FLOAT`, `DATE`, `DATETIME` (for `timestamp`
+  without time zone) and `JSON`. For these, `CAST` was checked on 8.4 against assignment in
+  strict mode from integers, decimals (`7 / 2`), doubles (halves, `1e20`, integers past 2^53),
+  strings (`'1e3'`, `'2.5'`, `' 7 '`, dates, JSON text) and temporal values: wherever the column
+  takes the value, the view shows what the column stores, and a strict write reading the view
+  (`INSERT ... SELECT`) succeeds and stores the same (`mysql_view_casts_match_assignment`, a live
+  test that renders each cast through the dialect). Everything else stays bare:
+  - integers and `bool`: `CAST(... AS SIGNED)` truncates strings an integer column rounds (`'2.5'`
+    is stored as 3 and cast as 2, `'1e3'` stored as 1000 and cast as 1; a strict write from the
+    view then fails with 1292), and a decimal-then-integer cast rounds doubles the wrong way
+    (`2.5e0` is stored as 2). So an integer stand-in that isn't whole reads unrounded until the
+    switch;
+  - strings (`varchar`, `char`, `text`, `uuid`, enums): `CAST(... AS CHAR)` writes decimals with
+    fewer digits than a string column stores (`7 / 2`: `3.5000` against `3.500000000`), takes the
+    connection's character set and collation (a `utf8mb4_bin` column's comparisons would turn
+    case-insensitive), and with a length truncates;
+  - `time` (edge strings: `'-0'` casts to `-00:00:00`, is stored as `00:00:00`), `timestamp with
+    time zone` (`TIMESTAMP` converts through the session time zone), binary strings and
+    `native(...)` types.
+
+  A cast fails where the value isn't one the column takes, as assignment does. Mostly that
+  can't happen, since the stand-in reads values the other column holds. `JSON` is the exception
+  to keep in mind: in the contract direction (an old-form view reading `CAST((<reverse>) AS
+  JSON)`), one row whose new column holds text that isn't JSON, written by the new app, makes
+  every read of the view that reaches that row fail (MySQL 3141; Postgres casts to `json` too and
+  fails the same way). The old app reading that view would have failed to store such a value in
+  its JSON column anyway; validate the value in the new app, or write the view in final shape.
+
+  Integers being bare is a visible trade-off: a decimal stand-in for an `int` column shows its
+  scale until the switch (`units * 100` reads `250.00`, then `250` from the column); a stand-in
+  the column would round reads unrounded until then. `derived_views_keep_their_values` pins this,
+  so changing it is deliberate.
+- **SQLite** has no cast that matches storage: a column's type is an affinity, and `CAST` to
+  INTEGER truncates `2.5` (which an INTEGER column keeps as a real) and turns `'abc'` into 0. So
+  the stand-in reads through a `CASE` that converts what the column's affinity converts and
+  nothing else:
+  - INTEGER and NUMERIC affinity (`int`, `bigint`, `decimal`, `bool`, `date`, `timestamp`, `json`):
+    integers, numeric text and whole reals become integers, other numeric values reals, anything
+    else stays as it is. `CASE WHEN v = CAST(v AS INTEGER) THEN CAST(v AS INTEGER) WHEN v =
+    CAST(v AS REAL) THEN <the real, as an integer where it is whole> ELSE v END`: a comparison
+    with a cast applies the same numeric conversion to text that storing does, so `'250'` and
+    `' 250 '` match and `'12abc'` doesn't.
+  - REAL affinity (`double`, `float`): numbers and numeric text become reals.
+  - TEXT affinity (`text`, `varchar`, `char`): numbers become text; blobs stay blobs.
+  - BLOB affinity (`bytes`, no type): nothing converts, so bare.
+
+  `view_casts_follow_affinity` checks every value class against what the column stores. The
+  stand-in appears several times in the `CASE`, so it is evaluated more than once per row (a
+  cross-table lookup too). The derived SQL is long; `feature finish` writes it as it is, so the
+  finished files plan no changes.
+
+  **The values are the same, not every comparison.** A `CASE` has no affinity, while the column
+  has. So a comparison with a literal of another class can differ at the switch: `WHERE pct =
+  '25'` matches the INTEGER column (the literal takes its affinity) but not the derived `CASE`
+  (an integer never equals text). This was already so with the bare stand-in, so it isn't a
+  regression. What readers *get* is the same before and after; a filter on the view should
+  compare with a literal of the column's own class.
+- **Postgres** is unchanged (`CAST(... AS <type>)`, with `COLLATE` for strings). It has to cast,
+  to replace views in place (`Dialect::view_cast_required`).
+- **Projects on more than one engine.** `feature finish` writes one SQL for every environment,
+  and only uncast SQL is accepted everywhere. So where the environments don't all say one engine
+  (different engines, or a URL that is all `${VAR}`, without `dialect`, whose variable isn't
+  set), planning reads derived stand-ins bare on MySQL and SQLite
+  (`PlanOptions::uncast_derived_views`, set by the CLI from `ruin.toml`), as before #76: finishing
+  then changes nothing those environments' readers see. A URL that is all `${VAR}` takes the
+  engine of the variable's value where it is set; where it isn't, the plan prints a note that
+  derived views are uncast because the environments don't all name one engine, and to set
+  `dialect`.
+  Postgres still casts; there `finish`'s uncast SQL drops and creates the view once and values
+  lose the cast's form (a `numeric(10,2)` column read as `2.5000`), which `finish` warns about,
+  naming the change and this section.
+- **Upgrading.** A view a ruin before #76 derived on MySQL or SQLite (in a single-engine project)
+  has the bare stand-in, so where a cast now applies, the first plan after upgrading changes it
+  once: MySQL replaces it in place, SQLite drops and creates it in the plan's transaction. After
+  that it plans no changes (`derived_views_recast_once`, on MySQL and SQLite). The values the
+  switch then shows are the same before and after (`derived_views_keep_their_values`, on every
+  engine: a decimal, an integer from a real, text from a number, a date; on MySQL, where integers
+  and text read bare, with values whose bare form is the column's).
+- **View attributes (#73).** On MySQL, `CREATE OR REPLACE VIEW` resets a view's `ALGORITHM` to
+  `UNDEFINED`, its `SQL SECURITY` to `DEFINER` and its definer to ruin's user. Introspection now
+  reads `SECURITY_TYPE` and `DEFINER` from `information_schema.VIEWS` and the algorithm from
+  `SHOW CREATE VIEW`, and keeps those that aren't what a plain `CREATE VIEW` by ruin's user gives
+  (`View::attributes`: an algorithm other than `UNDEFINED`, `INVOKER`, a definer other than
+  `CURRENT_USER()`; the algorithm is left out if `SHOW VIEW` isn't granted). Planning carries
+  them from the database's view to the desired one, so every `CREATE OR REPLACE VIEW` and `CREATE
+  VIEW` of a view the database has restates them; a view with the defaults gets the plain
+  statement, as before. The schema files don't model them, so a dump plans clean.
+  - `ALGORITHM` and `SQL SECURITY` are always restated.
+  - `DEFINER` is restated only where ruin can: its user holds `SET_ANY_DEFINER` (8.2+),
+    `SET_USER_ID` (before 8.2) or `SUPER` globally (read from `SHOW GRANTS`; privileges that come
+    only through a role aren't seen), the account still exists (`mysql.user`), and, where the
+    definer holds `SYSTEM_USER` (`mysql.global_grants`; assumed where that can't be read), ruin's
+    user holds it too. Otherwise
+    restating it would fail the apply with 1227, or, for a dropped account, keep the view
+    unreadable (1449). So the statement leaves it out, ruin's user becomes the definer (which
+    also makes an orphaned view readable again), and the plan says so on the view: a
+    `revokes access` hazard for a `SQL SECURITY DEFINER` view, whose readers then get ruin's
+    user's privileges on what it reads, and a note for an `INVOKER` view, whose readers' privileges
+    don't change (`view_changes_without_definer_privileges_warn`,
+    `view_changes_drop_an_orphaned_definer`, `view_changes_leave_out_a_system_user_definer`,
+    `view_changes_keep_algorithm_security_and_definer`).
+    Refusing such a change instead (or gating it like a destructive one) was considered: it would
+    also stop the view switches of lifecycle features, and before #73 the same replace silently
+    made ruin's user the definer, so a hazard that names it is the smaller change. Recreate the
+    view as its definer after the apply to restore it.
+
+  Compatibility views keep their fixed `ALGORITHM = MERGE SQL SECURITY DEFINER`.
+
 ## Decisions
 
 Decided by the owner in review:
@@ -664,3 +783,10 @@ Decided by the owner in review:
    contract.
 7. **Wording:** "derived" means anything ruin generates (derived views, #41's compatibility
    view); `before` means only a block the user writes.
+8. **Derived columns are cast on every engine** (#76), so readers see the same representation
+   before and after a switch. Casts never narrow; plain copies stay uncast; where a cast can't
+   be proven exact, the stand-in stays bare ([As built: casts on every
+   engine](#as-built-casts-on-every-engine-76-73)). This closes the question slice 1b left open.
+9. **A single-row lookup may be an aggregate with no `GROUP BY`** (`(SELECT max(s.id) FROM s
+   WHERE ...)`): it returns one row whatever matches, so it passes the single-row rule. This was
+   already allowed (`row_scope::aggregates_only`).

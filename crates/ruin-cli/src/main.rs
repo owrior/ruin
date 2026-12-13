@@ -1343,6 +1343,7 @@ fn plan_options(
         recorded_stages: recorded,
         existing_columns: desired.existing_columns.clone(),
         flags: desired.flags(),
+        uncast_derived_views: false,
     })
 }
 
@@ -1848,7 +1849,8 @@ fn main() -> Result<()> {
                 _ => desired,
             };
             let moves = StageMoves { skip: *allow_skip, backward: *allow_backward };
-            let options = plan_options(db.as_mut(), &current, &first, *non_destructive, moves)?;
+            let mut options = plan_options(db.as_mut(), &current, &first, *non_destructive, moves)?;
+            set_uncast_derived_views(&cli, &mut options, &first.schema, db.dialect());
             let mut plan = ruin_core::plan(&current, &first.schema, db.dialect(), &options)?;
             plan.identity = identity.plan_identity();
             if let Some(note) = missing {
@@ -2296,7 +2298,8 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
             w.print_header(i);
         }
         let moves = StageMoves { skip: flags.allow_skip, backward: flags.allow_backward };
-        let options = plan_options(db.as_mut(), &current, &step, flags.apply_non_destructive, moves)?;
+        let mut options = plan_options(db.as_mut(), &current, &step, flags.apply_non_destructive, moves)?;
+        set_uncast_derived_views(cli, &mut options, &step.schema, db.dialect());
         print_carried(&step, &options.recorded_stages);
         let mut plan = ruin_core::plan(&current, &step.schema, db.dialect(), &options)?;
         plan.identity = identity.plan_identity();
@@ -3459,7 +3462,10 @@ fn project_engines(cli: &Cli, config: &Config) -> Result<Vec<Option<Box<dyn ruin
         let engine = match (&env.dialect, env.url.starts_with("${")) {
             (Some(spec), _) => Some(registry::dialect(spec)?),
             (None, false) => Some(registry::dialect_for_url(&env.url)?),
-            (None, true) => None,
+            // A URL that is all `${VAR}`: the engine of the variable's value, where it is set.
+            (None, true) => expand_env_vars(&env.url, &|name| std::env::var(name).ok())
+                .ok()
+                .and_then(|url| registry::dialect_for_url(&url).ok()),
         };
         if let (Some(url), Some(engine)) = (&cli.url, &engine) {
             let given = registry::dialect_for_url(url)?;
@@ -3480,6 +3486,53 @@ fn project_engines(cli: &Cli, config: &Config) -> Result<Vec<Option<Box<dyn ruin
         engines.push(Some(registry::dialect_for_url(url)?));
     }
     Ok(engines)
+}
+
+/// The one engine every environment says, if they all say the same one.
+fn single_engine(engines: &[Option<Box<dyn ruin_core::Dialect>>]) -> Option<&dyn ruin_core::Dialect> {
+    match engines {
+        [Some(first), rest @ ..]
+            if rest.iter().all(|e| e.as_ref().is_some_and(|e| e.name() == first.name())) =>
+        {
+            Some(first.as_ref())
+        }
+        _ => None,
+    }
+}
+
+/// Whether the project's environments don't all say one engine (`Some`), and if so whether
+/// because one's engine isn't known (`Some(true)`): `feature finish` then writes derived views
+/// uncast, so planning reads them uncast wherever the engine allows
+/// (`PlanOptions::uncast_derived_views`), and finishing changes nothing readers see. A project
+/// without a config, or one `--url` alone, has one engine.
+fn mixed_engines(cli: &Cli) -> Option<bool> {
+    if !cli.config.exists() {
+        return None;
+    }
+    let config = cli.config().ok()?;
+    let engines = project_engines(cli, &config).ok()?;
+    (!engines.is_empty() && single_engine(&engines).is_none()).then(|| engines.iter().any(Option::is_none))
+}
+
+/// Sets `options.uncast_derived_views` for the project (see [`mixed_engines`]), saying so where
+/// it is only because an environment's engine isn't known and it changes this plan's views.
+fn set_uncast_derived_views(
+    cli: &Cli,
+    options: &mut PlanOptions,
+    desired: &Schema,
+    dialect: &dyn ruin_core::Dialect,
+) {
+    let mixed = mixed_engines(cli);
+    options.uncast_derived_views = mixed.is_some();
+    if mixed == Some(true)
+        && !dialect.view_cast_required()
+        && desired.views.values().any(|v| !v.casts.is_empty())
+    {
+        println!(
+            "Note: derived views uncast: environments don't all name one engine; set `dialect` on each in \
+             ruin.toml (see \"As built: casts on every engine\" in docs/design/view-switching.md).\n"
+        );
+    }
 }
 
 /// The schema every environment's database is in (SQLite `main`, the MySQL database its url
@@ -3557,17 +3610,10 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     // environment says the same engine. Otherwise uncast, which every engine accepts: an engine
     // that casts then replaces the view on its next apply.
     let engines = project_engines(cli, &config)?;
-    let one = match engines.as_slice() {
-        [Some(first), rest @ ..]
-            if rest.iter().all(|e| e.as_ref().is_some_and(|e| e.name() == first.name())) =>
-        {
-            Some(first)
-        }
-        _ => None,
-    };
+    let one = single_engine(&engines);
     let inputs = match one {
-        Some(d) => ruin_hcl::finish_inputs(&at_contract, name, &|ty| d.view_cast_type(ty)),
-        None => ruin_hcl::finish_inputs(&at_contract, name, &|_| None),
+        Some(d) => ruin_hcl::finish_inputs(&at_contract, name, &|e, ty, c| d.view_cast(e, ty, c)),
+        None => ruin_hcl::finish_inputs(&at_contract, name, &|_, _, _| None),
     }
     .map_err(anyhow::Error::msg)?;
     let mut inputs = inputs;
@@ -3579,9 +3625,12 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     };
     ruin_hcl::finish_qualified_views(&at_contract, name, &mut inputs, in_schema)
         .map_err(anyhow::Error::msg)?;
+    // In such a project MySQL and SQLite read derived views uncast all along
+    // (`PlanOptions::uncast_derived_views`), so only an engine that must cast them (postgres), or
+    // one not known, sees the uncast SQL as a change, and values read through the view may then
+    // show differently.
     let recast = one.is_none() && !inputs.cast_views.is_empty();
-    // Whether any environment may be on an engine that casts derived views (postgres).
-    let casting = engines.iter().any(|e| e.as_ref().is_none_or(|e| e.name() == "postgres"));
+    let casting = engines.iter().any(|e| e.as_ref().is_none_or(|e| e.view_cast_required()));
     if recast && casting {
         let mut named: Vec<&str> = engines.iter().flatten().map(|e| e.name()).collect();
         named.sort_unstable();
@@ -3592,9 +3641,12 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
             format!("the environments use different engines ({})", named.join(", "))
         };
         println!(
-            "Warning: {} written without casts, since {why}; on an engine that casts derived views \
-             (postgres), the next apply drops and creates {}.\n",
+            "Warning: {} written without casts, since {why}; on postgres the next apply drops and creates {}, \
+             and values read through {} lose the derived cast's form (a numeric(10,2) column derived from \
+             `cents / 100.0` shows 2.5000 instead of 2.50). Write the cast into the view to keep it; see \
+             \"As built: casts on every engine\" in docs/design/view-switching.md.\n",
             inputs.cast_views.iter().map(|v| format!("view {v}")).collect::<Vec<_>>().join(", "),
+            if inputs.cast_views.len() == 1 { "it" } else { "them" },
             if inputs.cast_views.len() == 1 { "it" } else { "them" }
         );
     }

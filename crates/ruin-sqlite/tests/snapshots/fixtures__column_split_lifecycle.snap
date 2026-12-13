@@ -8,7 +8,7 @@ expression: "$crate :: column_split_lifecycle(& mut * db)"
       name varchar(100)
 #1 + create index people_name_idx on people (name)  (after #0)  [name_split]
 #2 + create view v_new  (after #0)  [name_split]
-      SELECT p.id, (CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END) AS first, (CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END) AS last FROM people p
+      SELECT p.id, CASE WHEN typeof((CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END)) IN ('integer', 'real') THEN CAST((CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END) AS TEXT) ELSE (CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END) END AS first, CASE WHEN typeof((CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END)) IN ('integer', 'real') THEN CAST((CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END) AS TEXT) ELSE (CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END) END AS last FROM people p
 #3 + create view v_old  (after #0)
       SELECT id, name FROM people
 
@@ -29,7 +29,7 @@ CREATE TABLE "people" (
 CREATE INDEX "people_name_idx" ON "people" ("name");
 
 -- #2
-CREATE VIEW "v_new" AS SELECT p.id, (CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END) AS first, (CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END) AS last FROM people p;
+CREATE VIEW "v_new" AS SELECT p.id, CASE WHEN typeof((CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END)) IN ('integer', 'real') THEN CAST((CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END) AS TEXT) ELSE (CASE WHEN instr(p.name, ' ') > 0 THEN SUBSTR(p.name, 1, instr(p.name, ' ') - 1) ELSE p.name END) END AS first, CASE WHEN typeof((CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END)) IN ('integer', 'real') THEN CAST((CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END) AS TEXT) ELSE (CASE WHEN instr(p.name, ' ') > 0 THEN nullif(SUBSTR(p.name, instr(p.name, ' ') + 1), '') END) END AS last FROM people p;
 
 -- #3
 CREATE VIEW "v_old" AS SELECT id, name FROM people;
@@ -120,7 +120,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
       ! DATA LOSS: drops column people.name
       lock: write lock on the database: writes wait while it rewrites people (time grows with the table)
 #4 + create view v_old  (after #3, #2, #0)  [name_split]
-      SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people
+      SELECT id, CASE WHEN typeof((nullif(concat_ws(' ', people.first, people.last), ''))) IN ('integer', 'real') THEN CAST((nullif(concat_ws(' ', people.first, people.last), '')) AS TEXT) ELSE (nullif(concat_ws(' ', people.first, people.last), '')) END AS name FROM people
 #5 + create view v_new  (after #3, #2, #1)
       SELECT p.id, p.first, p.last FROM people p
 
@@ -155,7 +155,7 @@ DROP TABLE "people";
 ALTER TABLE "_ruin_new_people" RENAME TO "people";
 
 -- #4
-CREATE VIEW "v_old" AS SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people;
+CREATE VIEW "v_old" AS SELECT id, CASE WHEN typeof((nullif(concat_ws(' ', people.first, people.last), ''))) IN ('integer', 'real') THEN CAST((nullif(concat_ws(' ', people.first, people.last), '')) AS TEXT) ELSE (nullif(concat_ws(' ', people.first, people.last), '')) END AS name FROM people;
 
 -- #5
 CREATE VIEW "v_new" AS SELECT p.id, p.first, p.last FROM people p;

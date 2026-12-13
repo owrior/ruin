@@ -69,7 +69,7 @@ pub fn validate_for(schema: &Schema, dialect: &dyn crate::Dialect) -> crate::Res
     }
     check_rules(schema, dialect)?;
     let mut normalized = schema.clone();
-    crate::views::render_casts(&mut normalized, &Schema::default(), &|ty| dialect.view_cast_type(ty))
+    crate::views::render_casts(&mut normalized, &Schema::default(), &|e, ty, c| dialect.view_cast(e, ty, c))
         .map_err(crate::Error::Schema)?;
     normalized.normalize();
     dialect.normalize_schema(&mut normalized);

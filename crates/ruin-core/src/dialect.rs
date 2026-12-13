@@ -98,14 +98,27 @@ pub trait Dialect: SqlWriter {
         false
     }
 
-    /// How a derived view stand-in (a `using` or `reverse` expression read in place of a column a
-    /// lifecycle stage leaves out) is cast to the declared type of that column, or `None` where it
-    /// needs no cast (see `views::render_casts`). Postgres needs one: it replaces a view in place
-    /// only if every column keeps its type, typmod and collation. MySQL replaces any view in place,
-    /// and SQLite always drops and creates it, so they read the expression as it is. See
-    /// docs/design/view-switching.md.
-    fn view_cast_type(&self, _ty: &crate::types::LogicalType) -> Option<String> {
+    /// How a derived view stand-in (a `using` or `reverse` expression, or a cross-table lookup,
+    /// read in place of a column a lifecycle stage leaves out) is cast to the declared type `ty`
+    /// of the column it stands in for, so readers see the same type and representation before and
+    /// after the view switches to the column (see `views::render_casts`). `expr` is the stand-in,
+    /// in parentheses; `collation` is the column's (`None`: its type's default). `None` reads the
+    /// stand-in bare: where the engine has no cast that keeps every value the column could hold
+    /// exactly as the column would store it. See docs/design/view-switching.md.
+    fn view_cast(
+        &self,
+        _expr: &str,
+        _ty: &crate::types::LogicalType,
+        _collation: Option<&str>,
+    ) -> Option<String> {
         None
+    }
+
+    /// Whether this engine needs derived stand-ins cast to switch views at all (Postgres: in
+    /// place only if every column keeps its type), so they are cast even where a project's
+    /// engines differ (`PlanOptions::uncast_derived_views`).
+    fn view_cast_required(&self) -> bool {
+        false
     }
 
     /// Canonical form of a view query: whitespace collapsed, trailing `;` removed.

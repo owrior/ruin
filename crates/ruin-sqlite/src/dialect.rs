@@ -352,6 +352,36 @@ impl SqlWriter for SqliteDialect {
 }
 
 impl Dialect for SqliteDialect {
+    /// The conversion the column's affinity makes when it stores a value, written as an
+    /// expression, so the stand-in shows as the column does once the view reads it (`250.0` from
+    /// `price * 100` would show as `250` from an INTEGER column). A plain `CAST` would narrow: to
+    /// INTEGER it truncates `2.5`, which an INTEGER column keeps, and to REAL or INTEGER it turns
+    /// `'abc'` into 0. So each step converts only what the affinity converts: a comparison with
+    /// a cast applies the same numeric conversion to text (`v = CAST(v AS INTEGER)` holds for
+    /// `250.0`, `'250'` and `' 250 '`, not `2.5` or `'12abc'`). INTEGER and NUMERIC affinity keep
+    /// integers and turn numeric text and whole reals into integers, other numbers into reals;
+    /// REAL turns numbers and numeric text into reals; TEXT turns numbers into text. BLOB (none)
+    /// converts nothing: bare. The stand-in is evaluated more than once. See
+    /// docs/design/view-switching.md.
+    fn view_cast(&self, expr: &str, ty: &LogicalType, _collation: Option<&str>) -> Option<String> {
+        let v = expr;
+        Some(match affinity(&self.render_type(ty)) {
+            Affinity::Integer | Affinity::Numeric => format!(
+                "CASE WHEN {v} = CAST({v} AS INTEGER) THEN CAST({v} AS INTEGER) \
+                 WHEN {v} = CAST({v} AS REAL) THEN CASE WHEN CAST({v} AS REAL) = CAST(CAST({v} AS REAL) AS INTEGER) \
+                 THEN CAST(CAST({v} AS REAL) AS INTEGER) ELSE CAST({v} AS REAL) END ELSE {v} END"
+            ),
+            Affinity::Real => format!(
+                "CASE WHEN typeof({v}) IN ('integer', 'real') OR {v} = CAST({v} AS NUMERIC) THEN CAST({v} AS REAL) \
+                 ELSE {v} END"
+            ),
+            Affinity::Text => {
+                format!("CASE WHEN typeof({v}) IN ('integer', 'real') THEN CAST({v} AS TEXT) ELSE {v} END")
+            }
+            Affinity::Blob => return None,
+        })
+    }
+
     fn supports_virtual_tables(&self) -> bool {
         true
     }
@@ -1227,6 +1257,109 @@ fn is_string_literal(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A derived stand-in's cast converts each value as the column's affinity would store it:
+    /// the view reads the same value, of the same storage class, before and after it switches to
+    /// the column. Through a view's rendering, so the SQL also survives `render_casts`.
+    #[test]
+    fn view_casts_follow_affinity() {
+        let d = SqliteDialect::default();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let values = [
+            "250.0",
+            "250.7",
+            "'250'",
+            "'250.0'",
+            "' 250 '",
+            "'250.5'",
+            "'abc'",
+            "'12abc'",
+            "1e20",
+            "'1e20'",
+            "'1e16'",
+            "1e16",
+            "3",
+            "-0.0",
+            "NULL",
+            "x'3132'",
+            "'2024-01-02'",
+            "9007199254740993",
+            "9.3e18",
+            "'0x10'",
+            "'9223372036854775807'",
+            "'9223372036854775808'",
+            "'+5'",
+            "'-5.'",
+            "'.5'",
+            "'5e-1'",
+            "1e300",
+            "'4503599627370497.0'",
+        ];
+        let types = [
+            LogicalType::Int { bits: 32 },
+            LogicalType::Int { bits: 64 },
+            LogicalType::Decimal { precision: Some(10), scale: Some(2) },
+            LogicalType::Date,
+            LogicalType::Bool,
+            LogicalType::Float { bits: 64 },
+            LogicalType::Float { bits: 32 },
+            LogicalType::Text,
+            LogicalType::Varchar { len: Some(5) },
+        ];
+        // Read from a column without affinity and from expressions: a stand-in is either.
+        let sources = ["src", "coalesce(src, NULL)", "(src || '')", "icol", "rcol", "tcol"];
+        for ty in &types {
+            conn.execute_batch(&format!(
+                "DROP TABLE IF EXISTS t; CREATE TABLE t (src, icol INTEGER, rcol REAL, tcol TEXT, col {});",
+                d.render_type(ty)
+            ))
+            .unwrap();
+            for v in values {
+                conn.execute(
+                    &format!("INSERT INTO t (src, icol, rcol, tcol) VALUES ({v}, {v}, {v}, {v})"),
+                    [],
+                )
+                .unwrap();
+            }
+            for source in sources {
+                let mut view = ruin_core::View::new(
+                    "v",
+                    format!("SELECT CAST(({source}) AS ruin_cast_0) AS x FROM t"),
+                    Vec::new(),
+                );
+                view.casts = vec![ruin_core::schema::ViewCast {
+                    ty: ty.clone(),
+                    table: "t".into(),
+                    column: "col".into(),
+                    reads: Vec::new(),
+                }];
+                let rendered =
+                    ruin_core::views::rendered_sql(&view, &|e, ty, c| d.view_cast(e, ty, c)).unwrap();
+                let derived = rendered.strip_prefix("SELECT ").unwrap().strip_suffix(" AS x FROM t").unwrap();
+                conn.execute(&format!("UPDATE t SET col = {source}"), []).unwrap();
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {source}, quote(col), typeof(col), quote({derived}), typeof({derived}) FROM t"
+                    ))
+                    .unwrap();
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, rusqlite::types::Value>(0)?,
+                            (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                            (r.get::<_, String>(3)?, r.get::<_, String>(4)?),
+                        ))
+                    })
+                    .unwrap();
+                for row in rows {
+                    let (value, stored, read) = row.unwrap();
+                    assert_eq!(read, stored, "{ty:?} from {source} = {value:?}: {derived}");
+                }
+            }
+        }
+        // BLOB affinity converts nothing: read bare.
+        assert_eq!(d.view_cast("(x)", &LogicalType::Bytes, None), None);
+    }
 
     /// The uniqueness pre-check's key for an integer column converts only what the column's
     /// affinity would: text that is one optional sign and up to 18 digits.

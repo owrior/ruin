@@ -2766,8 +2766,10 @@ view "old_v" {
     }
     ok(&dir, &["feature", "finish", "f", "--yes"]);
     let finished = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    // Cast as the column's REAL affinity stores it (see `SqliteDialect::view_cast`).
     assert!(
-        finished.contains("(items.pct / 100.0) AS ratio") && !finished.contains("ruin_cast"),
+        finished.contains("THEN CAST((items.pct / 100.0) AS REAL) ELSE (items.pct / 100.0) END AS ratio")
+            && !finished.contains("ruin_cast"),
         "{finished}"
     );
     let out = ok(&dir, &["plan"]);
@@ -2809,6 +2811,104 @@ table "users" {
     std::fs::write(dir.join("schema/s.hcl"), &star).unwrap();
     ok(&dir, &["feature", "advance", "f", "--auto-approve"]);
     ok(&dir, &["feature", "set", "f", "off", "--auto-approve", "--allow-destructive=f"]);
+}
+
+/// A project whose environments use different engines (SQLite dev, Postgres prod): SQLite reads
+/// derived views uncast throughout, as `feature finish` can only write them for both engines, so
+/// finishing changes nothing dev's readers see (#92 review): dev plans no changes after.
+#[test]
+fn mixed_engine_projects_read_derived_views_uncast() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+      reverse = sql("pct / 100.0")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "new_v" {
+  sql = "SELECT id, pct FROM items"
+}
+view "old_v" {
+  sql = "SELECT id, ratio FROM items"
+}
+"#;
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n[env.dev.features]\nf = \"off\"\n\
+                [env.prod]\nurl = \"postgres://u:p@127.0.0.1:1/x\"\nschema = \"schema\"\n[env.prod.features]\nf = \"off\"\n";
+    let dir = project("mixed-uncast", toml, schema);
+    let out = ok(&dir, &["-e", "dev", "apply", "--auto-approve"]);
+    assert!(out.contains("(ROUND(items.ratio * 100)) AS pct") && !out.contains("typeof("), "{out}");
+    for _ in 0..3 {
+        let out =
+            ok(&dir, &["-e", "dev", "feature", "advance", "f", "--auto-approve", "--allow-destructive=f"]);
+        assert!(!out.contains("typeof("), "{out}");
+    }
+    ok(&dir, &["feature", "finish", "f", "--yes", "--force"]);
+    let finished = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    assert!(finished.contains("SELECT id, (items.pct / 100.0) AS ratio FROM items"), "{finished}");
+    let out = ok(&dir, &["-e", "dev", "plan"]);
+    assert!(out.contains("No changes"), "{out}\n{finished}");
+}
+
+/// An environment whose URL is all `${VAR}` and names no `dialect` takes the engine of the
+/// variable's value where it is set, so a one-engine project keeps casting derived views; where
+/// it isn't set, they are read uncast and the plan says why (#92 re-review).
+#[test]
+fn whole_variable_urls_name_their_engine() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "new_v" {
+  sql = "SELECT id, pct FROM items"
+}
+"#;
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n[env.dev.features]\nf = \"off\"\n\
+                [env.prod]\nurl = \"${RUIN_TEST_PROD_URL}\"\nschema = \"schema\"\n[env.prod.features]\nf = \"off\"\n";
+    let dir = project("whole-var-url", toml, schema);
+    let plan = |set: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ruin"));
+        cmd.args(["-e", "dev", "plan"]).current_dir(&dir);
+        if set {
+            cmd.env("RUIN_TEST_PROD_URL", "sqlite://prod.db");
+        } else {
+            cmd.env_remove("RUIN_TEST_PROD_URL");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let known = plan(true);
+    assert!(
+        known.contains("CASE WHEN (ROUND(items.ratio * 100))") && !known.contains("derived views uncast"),
+        "{known}"
+    );
+    let unknown = plan(false);
+    assert!(
+        unknown.contains("Note: derived views uncast: environments don't all name one engine; set `dialect`")
+            && unknown.contains("SELECT id, (ROUND(items.ratio * 100)) AS pct")
+            && !unknown.contains("CASE WHEN"),
+        "{unknown}"
+    );
 }
 
 /// Environments on different engines: `feature finish` writes derived views uncast (which every

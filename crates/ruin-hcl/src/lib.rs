@@ -5758,7 +5758,13 @@ table "items" {
         );
         assert_eq!(view.casts[1].reads, ["status_id"]);
         assert_eq!(
-            ruin_core::views::rendered_sql(view, &|ty| Some(ty.to_string())).unwrap(),
+            ruin_core::views::rendered_sql(view, &|e, ty, c| Some(ruin_core::views::collated_cast(
+                e,
+                &ty.to_string(),
+                ty,
+                c
+            )))
+            .unwrap(),
             "SELECT i.id, CAST((i.cents / 100.0) AS DECIMAL(10,2)) AS price, \
              CAST(((SELECT s.code FROM statuses s WHERE s.id = i.status_id)) AS TEXT) COLLATE \"default\" AS status FROM items i \
              WHERE CAST((i.cents / 100.0) AS DECIMAL(10,2)) > 1 ORDER BY CAST(((SELECT s.code FROM statuses s \
@@ -5800,7 +5806,13 @@ table "items" {
         let contract = at(&src, "contract").unwrap();
         let view = &contract.schema.views["v"];
         assert_eq!(
-            ruin_core::views::rendered_sql(view, &|ty| Some(ty.to_string())).unwrap(),
+            ruin_core::views::rendered_sql(view, &|e, ty, c| Some(ruin_core::views::collated_cast(
+                e,
+                &ty.to_string(),
+                ty,
+                c
+            )))
+            .unwrap(),
             "SELECT id, CAST((CAST(items.price * 100 AS INTEGER)) AS INT) AS cents FROM items"
         );
         let w =
