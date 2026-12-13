@@ -42,11 +42,15 @@ fn transient(e: &mysql::Error) -> Option<Transient> {
 /// procedure (`CALL`, or `EXECUTE` of a prepared statement, which may be one) can commit or run
 /// DDL inside, so a deadlock after that would, on a retry, repeat what it committed. Any other
 /// statement that fails changed nothing: DDL is atomic (8.0), and DML, triggers and functions
-/// can't commit.
+/// can't commit. An executable comment (`/*!80000 CALL p() */`) is content, not a comment: one
+/// at the start counts as possibly committing, whatever it holds.
 fn may_commit_inside(sql: &str) -> bool {
     let mut rest = sql;
     loop {
         rest = rest.trim_start();
+        if rest.starts_with("/*!") {
+            return true;
+        }
         if let Some(r) = rest.strip_prefix("--").or_else(|| rest.strip_prefix('#')) {
             rest = r.split_once('\n').map_or("", |(_, r)| r);
         } else if let Some(r) = rest.strip_prefix("/*") {
@@ -432,6 +436,8 @@ mod tests {
             "-- note\nCALL p()",
             "# note\n/* more */ Call p()",
             "EXECUTE stmt",
+            "/*!80000 CALL p() */",
+            "/* note */ /*! CALL p() */",
         ] {
             assert!(may_commit_inside(sql), "{sql}");
         }

@@ -224,10 +224,10 @@ impl<C: GenericClient> Batches<'_, C> {
             }
             None => run(client).map_err(|e| (transient(&e), e)),
         };
-        result.map_err(|(cause, e)| {
-            self.transient = cause;
-            batch_fail(self.node, sql)(e)
-        })
+        // Only the last statement's cause counts: a transient failure swallowed by the caller
+        // (an estimate read for show) must not make a later, other error look transient.
+        self.transient = result.as_ref().err().and_then(|(cause, _)| *cause);
+        result.map_err(|(_, e)| batch_fail(self.node, sql)(e))
     }
 }
 
