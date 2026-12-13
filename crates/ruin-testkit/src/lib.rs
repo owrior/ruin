@@ -687,6 +687,10 @@ pub fn apply_stage_forced(
     force: bool,
 ) -> ruin_core::Result<(Plan, ExecReport)> {
     let (plan, desired) = plan_stage_forced(db, schema, feature, stage, false, force)?;
+    // On servers fills run outside the plan's transaction (SQLite keeps them in it).
+    if db.dialect().name() != "sqlite" {
+        views_never_missing_across_fills(&plan);
+    }
     let report = apply(db, &plan)?;
 
     // Converged: replanning at the same stage (no transition, no backfill) is empty.
@@ -3263,6 +3267,31 @@ fn view_ops(plan: &Plan, view: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Asserts no view of the plan is dropped before a fill (a backfill or copy, which may run
+/// outside the plan's transaction) and created only after it: it would be missing for both app
+/// versions for as long as the fill runs.
+fn views_never_missing_across_fills(plan: &Plan) {
+    let ops: Vec<&LogicalOp> = plan.logical.ops().collect();
+    let fills: Vec<usize> = (0..ops.len())
+        .filter(|&i| matches!(ops[i], LogicalOp::Backfill { .. } | LogicalOp::CopyAcross { .. }))
+        .collect();
+    for (d, op) in ops.iter().enumerate() {
+        let LogicalOp::DropView { view } = op else { continue };
+        let Some(c) = (d..ops.len())
+            .find(|&i| matches!(ops[i], LogicalOp::CreateView { view: v } if v.name == view.name))
+        else {
+            continue;
+        };
+        assert!(
+            !fills.iter().any(|&f| d < f && f < c),
+            "{} is missing while #{} fills:\n{}",
+            view.name,
+            fills.iter().find(|&&f| d < f && f < c).expect("checked"),
+            plan.logical.explain()
+        );
+    }
+}
+
 /// A view switched to a new column of another type (`varchar(100)` copied to `varchar(255)`)
 /// can't be replaced in place on Postgres: it is dropped and created, with the view reading it.
 /// Both stay as they were until the backfill has filled the new column, and are dropped and
@@ -3363,6 +3392,7 @@ view "v_nat" {
             assert!(ops.iter().all(|&i| i > backfill), "{view} switched before the backfill:\n{explain}");
         }
     }
+    views_never_missing_across_fills(&plan);
     assert_eq!(db.query_scalar("SELECT email_address FROM v_new").unwrap().as_deref(), Some("a@x"));
     assert_eq!(db.query_scalar("SELECT email_address FROM v_nat").unwrap().as_deref(), Some("a@x"));
     for s in [Stage::Migrate, Stage::Contract] {
@@ -3376,11 +3406,14 @@ view "v_nat" {
     finish_plans_nothing(db, schema, "f");
 }
 
-/// A view whose drop has to go before the fill (`vb`: dropped before the enum recreation
-/// converting `kind`, which the new column's transform waits for) is still created after it, and
-/// so is `vb2`, which only waited behind that loop: neither reads the new column half filled
-/// (#85 review). Postgres: the only engine here recreating a type around its columns.
-pub fn only_looped_views_skip_the_fill(db: &mut dyn Database) {
+/// Views whose drop has to go before the fill can't wait for it: `vb` reads `kind`, which the
+/// enum recreation converts, `vb2`'s derived old-form query casts to the enum (`'high'::tier`),
+/// and the new column's transform needs the recreated type first. They go back before the fill,
+/// drop and create, so they read the new column while it fills but are never missing meanwhile:
+/// the backfill runs outside the plan's transaction, and a view dropped before it and created
+/// after would be gone for both app versions (#85 review). Postgres: the only engine here
+/// recreating a type around its columns.
+pub fn looped_views_stay_present_through_fills(db: &mut dyn Database) {
     if db.dialect().name() != "postgres" {
         return;
     }
@@ -3422,17 +3455,58 @@ view "vb2" {{
     let (plan, _) = apply_stage(db, &schema(r#""low", "high", "top""#), "f", Stage::Expand).unwrap();
     let explain = plan.logical.explain();
     let backfill = position(&plan, |op| matches!(op, LogicalOp::Backfill { .. }));
-    // Both old queries name the type (vb2's derived `'high'::tier`), so both go before it is
-    // recreated; both new ones are created only once the backfill is done.
+    views_never_missing_across_fills(&plan);
     let recreated = position(&plan, |op| matches!(op, LogicalOp::RecreateEnum { .. }));
     for v in ["vb", "vb2"] {
         let dropped = position(&plan, |op| matches!(op, LogicalOp::DropView { view } if view.name == v));
         let created = position(&plan, |op| matches!(op, LogicalOp::CreateView { view } if view.name == v));
         assert!(dropped < recreated, "{v} dropped after the type changed:\n{explain}");
-        assert!(created > backfill, "{v} created before the backfill:\n{explain}");
+        assert!(created < backfill, "{v} missing while the column fills:\n{explain}");
     }
     assert_eq!(db.query_scalar("SELECT rank::text FROM vb2").unwrap().as_deref(), Some("high"));
     assert_eq!(db.query_scalar("SELECT rank::text FROM vb").unwrap().as_deref(), Some("high"));
+}
+
+/// A view that casts to an enum (`CAST(label AS tier)`) over a table with no column of it is
+/// recreated around the type's recreation: Postgres won't drop the old type while a view casts to
+/// it (#83 review). A column or alias merely named like the type is no cast.
+pub fn views_casting_to_a_recreated_enum_follow_it(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    let schema = |values: &str| {
+        format!(
+            r#"
+enum "tier" {{
+  values = [{values}]
+}}
+table "t" {{
+  column "id" {{ type = int }}
+  column "kind" {{ type = enum.tier }}
+  primary_key {{ columns = [column.id] }}
+}}
+table "t2" {{
+  column "id" {{ type = int }}
+  column "label" {{ type = text }}
+  column "tier" {{ type = text }}
+  primary_key {{ columns = [column.id] }}
+}}
+view "vc" {{
+  sql = "SELECT id, CAST(label AS tier) AS k FROM t2"
+}}
+view "vt" {{
+  sql = "SELECT id, tier FROM t2"
+}}
+"#
+        )
+    };
+    apply_converged(db, &load_str(&schema(r#""low", "high", "legacy""#)), &PlanOptions::default());
+    db.execute_script("INSERT INTO t2 (id, label, tier) VALUES (1, 'high', 'x')").unwrap();
+    let plan = apply_converged(db, &load_str(&schema(r#""low", "high""#)), &PlanOptions::default());
+    let explain = plan.logical.explain();
+    assert!(!view_ops(&plan, "vc").is_empty(), "vc not recreated:\n{explain}");
+    assert!(view_ops(&plan, "vt").is_empty(), "vt recreated:\n{explain}");
+    assert_eq!(db.query_scalar("SELECT k::text FROM vc").unwrap().as_deref(), Some("high"));
 }
 
 /// A view created on top of a chain of views goes after every view down the chain is in place,
@@ -6717,9 +6791,16 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
-        fn only_looped_views_skip_the_fill() {
+        fn looped_views_stay_present_through_fills() {
             let mut db = $db;
-            $crate::only_looped_views_skip_the_fill(&mut *db);
+            $crate::looped_views_stay_present_through_fills(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn views_casting_to_a_recreated_enum_follow_it() {
+            let mut db = $db;
+            $crate::views_casting_to_a_recreated_enum_follow_it(&mut *db);
         }
 
         #[test]
