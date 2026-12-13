@@ -1080,6 +1080,233 @@ fn lock_timeout_retries_then_succeeds() {
     ruin_testkit::apply_converged(&mut *db, &desired, &PlanOptions::default());
 }
 
+/// Issue #87: a plan's transaction that deadlocks with an application transaction is rolled back
+/// and tried again, instead of failing the apply. The plan renames `p.x` (`ACCESS EXCLUSIVE` on
+/// `p`), then sets a default on `q.x` (waiting for the application, which has written `q`); the
+/// application then inserts into `c`, whose foreign key check waits for `p`: a deadlock, which
+/// Postgres breaks by rolling back ruin's transaction (it has waited longer). With no retries the
+/// apply fails saying so; with retries it succeeds once the application has committed, and the
+/// application's transaction goes through either way.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn deadlock_with_an_app_transaction_is_retried() {
+    use ruin_core::locks::LockTimeout;
+    use ruin_core::{PlanOptions, plan};
+    use std::time::Duration;
+    let (mut db, url) = fresh_db_and_url();
+    let tables = |p_column: &str, q_default: &str| {
+        format!(
+            "table \"p\" {{\n  column \"id\" {{ type = int }}\n  {p_column}\n  primary_key {{ columns = [column.id] }}\n}}\n\
+             table \"c\" {{\n  column \"id\" {{ type = int }}\n  column \"p_id\" {{ type = int }}\n  \
+             primary_key {{ columns = [column.id] }}\n  foreign_key \"c_p_fk\" {{\n    columns = [column.p_id]\n    \
+             references = [table.p.column.id]\n  }}\n}}\n\
+             table \"q\" {{\n  column \"id\" {{ type = int }}\n  column \"x\" {{\n    type = int{q_default}\n  }}\n  \
+             primary_key {{ columns = [column.id] }}\n}}\n"
+        )
+    };
+    let from = ruin_hcl::parse_str(&tables("column \"x\" { type = int }", "")).unwrap();
+    let to = ruin_hcl::parse_str(&tables(
+        "column \"y\" {\n    type = int\n    renamed_from = \"x\"\n  }",
+        "\n    default = 0",
+    ))
+    .unwrap();
+    ruin_testkit::apply_converged(&mut *db, &from, &PlanOptions::default());
+    db.execute_script("INSERT INTO p VALUES (1, 1)").unwrap();
+    let current = ruin_core::state::current_state(&mut *db).unwrap();
+    let p = plan(&current, &to, db.dialect(), &PlanOptions::default()).unwrap();
+    // The repro needs `p` locked before `q`, in one transaction.
+    let sql: Vec<&str> = p.physical.steps.iter().map(|s| s.sql.as_str()).collect();
+    assert!(sql.len() == 2 && sql[0].contains("RENAME COLUMN") && sql[1].contains("SET DEFAULT"), "{sql:?}");
+    assert!(p.physical.steps.iter().all(|s| s.transactional), "{sql:?}");
+
+    // `begin; insert into q; pg_sleep(1); insert into c; commit`, started 0.3s before the apply.
+    let app = |id: i32| {
+        let url = url.clone();
+        let (started, ready) = std::sync::mpsc::channel();
+        let app = std::thread::spawn(move || {
+            let mut app = PostgresDatabase::connect(&url).unwrap();
+            app.execute_script(&format!("BEGIN; INSERT INTO q VALUES ({id}, 1)")).unwrap();
+            started.send(()).unwrap();
+            app.execute_script(&format!("SELECT pg_sleep(1); INSERT INTO c VALUES ({id}, 1); COMMIT"))
+        });
+        ready.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        app
+    };
+
+    let policy = |retries| LockTimeout { timeout: Duration::from_secs(5), retries };
+    db.set_lock_timeout(policy(0));
+    let running = app(1);
+    let err = ruin_core::state::apply(&mut *db, &p).unwrap_err().to_string();
+    running.join().unwrap().unwrap();
+    assert!(err.contains("deadlock detected") && err.contains("gave up after 1 attempt"), "{err}");
+    // Rolled back whole: `p.x` is still there.
+    assert_eq!(db.query_scalar("SELECT x FROM p").unwrap().as_deref(), Some("1"));
+
+    db.set_lock_timeout(policy(5));
+    let running = app(2);
+    let report = ruin_core::state::apply(&mut *db, &p).unwrap();
+    running.join().unwrap().unwrap();
+    assert!(report.deadlock_retries >= 1, "{report:?}");
+    assert_eq!(report.lock_retries, 0, "{report:?}");
+    assert_eq!(db.query_scalar("SELECT count(*) FROM c").unwrap().as_deref(), Some("2"));
+    assert_eq!(db.query_scalar("SELECT y FROM p").unwrap().as_deref(), Some("1"));
+    ruin_testkit::apply_converged(&mut *db, &to, &PlanOptions::default());
+}
+
+/// Polls `sql` (a count) on `conn` until it is not 0: another session is waiting for a lock.
+/// Deadlock tests use it so that the application takes its second lock only once ruin waits.
+fn wait_for_lock_wait(conn: &mut dyn Database, sql: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while conn.query_scalar(sql).unwrap().as_deref() == Some("0") {
+        assert!(std::time::Instant::now() < deadline, "nothing waited for a lock: {sql}");
+        // Not faster: MySQL refreshes `innodb_trx` only when it was last read 0.1s ago or more.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// A table `dl (id, n, m)` of 50 rows, and an application transaction that has updated rows
+/// 3.. and, once ruin's statement starting with `waiter` waits for one of them (holding rows 1
+/// and 2, locked in key order), updates row 1 and commits: a deadlock, whose victim is ruin's
+/// statement (it has waited longer, so its `deadlock_timeout` runs out first). Returns the application's thread.
+fn deadlock_dl(db: &mut dyn Database, url: &str, waiter: &str) -> std::thread::JoinHandle<Result<()>> {
+    let values: Vec<String> = (1..=50).map(|i| format!("({i}, NULL, 0)")).collect();
+    db.execute_script(&format!(
+        "CREATE TABLE dl (id int PRIMARY KEY, n int, m int); INSERT INTO dl VALUES {}",
+        values.join(", ")
+    ))
+    .unwrap();
+    let (url, waiting) = (
+        url.to_string(),
+        format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = \
+             'Lock' AND query = '{}'",
+            waiter.replace('\'', "''")
+        ),
+    );
+    let (started, ready) = std::sync::mpsc::channel();
+    let app = std::thread::spawn(move || {
+        let mut app = PostgresDatabase::connect(&url).unwrap();
+        let mut watch = PostgresDatabase::connect(&url).unwrap();
+        app.execute_script("BEGIN; UPDATE dl SET m = m + 1 WHERE id >= 3").unwrap();
+        started.send(()).unwrap();
+        wait_for_lock_wait(&mut watch, &waiting);
+        app.execute_script("UPDATE dl SET m = m + 10 WHERE id = 1; COMMIT")
+    });
+    ready.recv().unwrap();
+    app
+}
+
+fn count(db: &mut dyn Database, sql: &str) -> String {
+    db.query_scalar(sql).unwrap().unwrap_or_default()
+}
+
+/// Issue #87: outside a transaction, a backfill's batch chosen as a deadlock's victim (by an
+/// application transaction locking the same rows in another order) is rolled back alone and run
+/// again in place, after a pause: the batches before it stay committed, nothing runs twice, and
+/// the application's transaction goes through.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn batched_step_deadlock_is_retried_in_place() {
+    use ruin_core::physical::{Step, StepKind};
+    let (mut db, url) = fresh_db_and_url();
+    let sql = "UPDATE dl SET n = id WHERE id IN (SELECT id FROM dl WHERE n IS NULL ORDER BY id LIMIT 100)";
+    let app = deadlock_dl(&mut *db, &url, sql);
+    let plan = PhysicalPlan {
+        dialect: db.dialect().name().into(),
+        steps: vec![Step {
+            node: 0,
+            sql: sql.into(),
+            transactional: false,
+            kind: StepKind::Batched { label: "backfill dl.n".into(), pending: None },
+            locks: Vec::new(),
+        }],
+    };
+    let report = db.execute(&plan).unwrap();
+    app.join().unwrap().unwrap();
+    assert_eq!(report.deadlock_retries, 1, "{report:?}");
+    assert_eq!(report.rows, 50, "{report:?}");
+    assert_eq!(count(&mut *db, "SELECT count(*) FROM dl WHERE n = id"), "50");
+    assert_eq!(count(&mut *db, "SELECT m FROM dl WHERE id = 1"), "10");
+    assert_eq!(count(&mut *db, "SELECT count(*) FROM dl WHERE m = 1"), "48");
+}
+
+/// Issue #87: a data step's unit (its SQL and its `_ruin_meta` record, one transaction) chosen
+/// as a deadlock's victim is rolled back whole and run again, and the retry is counted: the rows
+/// change once and the record is written once, with the second attempt's count.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn data_step_unit_deadlock_is_retried() {
+    let (mut db, url) = fresh_db_and_url();
+    let sql = "UPDATE dl SET n = 1";
+    let app = deadlock_dl(&mut *db, &url, sql);
+    let record = |rows: u64| format!("done {rows}");
+    let unit = ruin_core::steps::StepUnit {
+        sql: Some(sql),
+        single: true,
+        check: None,
+        key: "step:dl",
+        record: &record,
+        retried: Default::default(),
+    };
+    let rows = db.run_step_unit(&unit).unwrap();
+    app.join().unwrap().unwrap();
+    assert_eq!(unit.retried.get().deadlocks, 1);
+    assert_eq!(rows, 50);
+    assert_eq!(db.read_meta("step:dl").unwrap().as_deref(), Some("done 50"));
+    // Every row got the step's change once, and the application's.
+    assert_eq!(count(&mut *db, "SELECT count(*) FROM dl WHERE n = 1"), "50");
+    assert_eq!(count(&mut *db, "SELECT m FROM dl WHERE id = 1"), "10");
+}
+
+/// Issue #87: a concurrent index build chosen as a deadlock's victim leaves an INVALID index of
+/// its name behind; its retry starts at the drop of that leftover, so the build goes through. The
+/// build waits for an application transaction that has written the table; the application then
+/// asks for `SHARE UPDATE EXCLUSIVE` on it (as `ANALYZE` or another schema change would), which
+/// the build holds.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn concurrent_index_build_deadlock_is_retried_from_its_leftover_drop() {
+    use ruin_core::logical::LogicalOp;
+    use ruin_core::physical::Step;
+    let (mut db, url) = fresh_db_and_url();
+    db.execute_script("CREATE TABLE t (id int PRIMARY KEY, a int); INSERT INTO t VALUES (1, 1)").unwrap();
+    let index = ruin_core::schema::Index::on_columns("t_a_idx", vec!["a".into()], false);
+    let steps: Vec<Step> = db
+        .dialect()
+        .lower_op(&LogicalOp::CreateIndex { table: "t".into(), index, concurrently: true })
+        .unwrap()
+        .into_iter()
+        .map(|s| Step { node: 0, sql: s.sql, transactional: s.transactional, kind: s.kind, locks: s.locks })
+        .collect();
+    assert!(steps.len() == 2 && steps[1].sql.starts_with("CREATE INDEX CONCURRENTLY"), "{steps:?}");
+    let plan = PhysicalPlan { dialect: "postgres".into(), steps };
+    let (started, ready) = std::sync::mpsc::channel();
+    let app = std::thread::spawn(move || {
+        let mut app = PostgresDatabase::connect(&url).unwrap();
+        let mut watch = PostgresDatabase::connect(&url).unwrap();
+        app.execute_script("BEGIN; INSERT INTO t VALUES (2, 2)").unwrap();
+        started.send(()).unwrap();
+        wait_for_lock_wait(
+            &mut watch,
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = \
+             'Lock' AND query LIKE 'CREATE INDEX CONCURRENTLY%'",
+        );
+        app.execute_script("LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE; COMMIT")
+    });
+    ready.recv().unwrap();
+    let report = db.execute(&plan).unwrap();
+    app.join().unwrap().unwrap();
+    assert_eq!(report.deadlock_retries, 1, "{report:?}");
+    assert_eq!(
+        count(
+            &mut *db,
+            "SELECT count(*) FROM pg_index WHERE indexrelid = 't_a_idx'::regclass AND indisvalid AND indisready"
+        ),
+        "1"
+    );
+}
+
 /// Two applies never interleave: one waits for the other's advisory lock.
 #[test]
 #[ignore = "needs a Postgres server: set RUIN_PG_URL"]

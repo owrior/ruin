@@ -313,8 +313,10 @@ pub trait Database {
     /// change no rows; checks abort if their query returns something unexpected).
     fn execute(&mut self, plan: &PhysicalPlan) -> Result<ExecReport>;
 
-    /// How [`Database::execute`] bounds lock waits from now on, where the engine queues other
-    /// sessions behind a waiting lock request (Postgres). Elsewhere it does nothing.
+    /// The lock policy for [`Database::execute`] and [`Database::run_step_unit`] from now on: how
+    /// long a lock wait may last, where the engine queues other sessions behind a waiting lock
+    /// request (Postgres), and how often a unit rolled back by a lock timeout or a deadlock runs
+    /// again (Postgres, MySQL; see `locks::Retries`). Drivers that do neither (SQLite) ignore it.
     fn set_lock_timeout(&mut self, _policy: crate::locks::LockTimeout) {}
 
     /// Takes the apply lock (see [`Dialect::apply_lock`]), waiting while another apply holds it

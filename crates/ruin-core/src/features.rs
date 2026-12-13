@@ -205,6 +205,7 @@ pub fn write(db: &mut dyn Database, changes: &[&Change], stages: &str) -> Result
         check: None,
         key: crate::state::FEATURES_KEY,
         record: &record,
+        retried: Default::default(),
     })?;
     Ok(())
 }

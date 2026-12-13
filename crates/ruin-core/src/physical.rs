@@ -214,6 +214,10 @@ pub struct ExecReport {
     /// Statements or transactions run again after waiting longer than the lock timeout for a
     /// lock (see `locks::LockTimeout`).
     pub lock_retries: u64,
+    /// Statements or transactions run again after being rolled back as the victim of a deadlock
+    /// with another transaction (Postgres `40P01`, MySQL `1213`). They share the lock retries'
+    /// budget.
+    pub deadlock_retries: u64,
 }
 
 impl PhysicalPlan {
