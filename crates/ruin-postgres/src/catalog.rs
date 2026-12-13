@@ -111,16 +111,31 @@ pub(crate) fn qualify(sql: &str) -> String {
 /// [`untrusted`]); `trigger` names a trigger ruin didn't make, which an `ignore` rule may allow.
 pub(crate) use ruin_core::Untrusted;
 
-/// `role` (an `oid` expression) can act as ruin's role: it is ruin's role, a superuser, or a role
-/// that can `SET ROLE` to ruin's (Postgres 16 separates that from membership: a member with
-/// `SET FALSE` can't). `pg_database_owner` stands for the database's owner. `PUBLIC` (0) never.
-fn trusted(role: &str, version: ruin_core::Version) -> String {
+/// `role` (an `oid` expression) is one ruin's role can trust with code it runs (see
+/// `docs/design/security.md`): ruin's role itself, a role named in `extra` (an SQL `text[]`,
+/// `trusted_roles`), or one that only roles able to act as ruin's role can act as. Those that can
+/// act as it are the roles that can log in and are members of it (it too, where it can log in),
+/// however indirectly; one of them can act as ruin's role when it is a superuser or can `SET ROLE`
+/// to ruin's role or to a superuser (Postgres 16 separates that from membership: a member with
+/// `SET FALSE` can't). So a group role owning the tables (`NOLOGIN`, with ruin's role its only
+/// member) is trusted, and one the app's role is a member of too is not: the app's role could
+/// attach code to its tables that ruin would run. `pg_database_owner` stands for the database's
+/// owner. `PUBLIC` (0) never.
+fn trusted(role: &str, version: ruin_core::Version, extra: &str) -> String {
     let how = if version >= ruin_core::Version::new(16, 0, 0) { "SET" } else { "MEMBER" };
+    let eq = "OPERATOR(pg_catalog.=)";
+    let x = format!(
+        "(CASE WHEN {role} {eq} 'pg_database_owner'::pg_catalog.regrole::pg_catalog.oid THEN (SELECT _td.datdba FROM \
+         pg_catalog.pg_database _td WHERE _td.datname {eq} pg_catalog.current_database()) ELSE {role} END)"
+    );
+    let me = format!("(SELECT _tm.oid FROM pg_catalog.pg_roles _tm WHERE _tm.rolname {eq} CURRENT_USER)");
     format!(
-        "({role} OPERATOR(pg_catalog.<>) 0::pg_catalog.oid AND pg_catalog.pg_has_role(CASE WHEN {role} \
-         OPERATOR(pg_catalog.=) 'pg_database_owner'::pg_catalog.regrole::pg_catalog.oid THEN (SELECT d.datdba FROM \
-         pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) ELSE {role} END, \
-         (SELECT m.oid FROM pg_catalog.pg_roles m WHERE m.rolname OPERATOR(pg_catalog.=) CURRENT_USER), '{how}'::pg_catalog.text))"
+        "({role} OPERATOR(pg_catalog.<>) 0::pg_catalog.oid AND ({x} {eq} {me} OR \
+         pg_catalog.pg_get_userbyid({x})::pg_catalog.text {eq} ANY ({extra}) OR NOT EXISTS (SELECT 1 FROM \
+         pg_catalog.pg_roles _ta WHERE _ta.rolcanlogin AND pg_catalog.pg_has_role(_ta.oid, {x}, \
+         'MEMBER'::pg_catalog.text) AND NOT (_ta.rolsuper OR pg_catalog.pg_has_role(_ta.oid, {me}, '{how}'::pg_catalog.text) \
+         OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles _ts WHERE _ts.rolsuper AND pg_catalog.pg_has_role(_ta.oid, _ts.oid, \
+         '{how}'::pg_catalog.text))))))"
     )
 }
 
@@ -145,9 +160,9 @@ const RELATIONS: &str = "SELECT c.oid, c.relname, c.relowner, c.relacl FROM pg_c
 
 /// Every role that can create in a schema on ruin's search path: its owner and the roles granted
 /// `CREATE` on it. The schema, the role, whether it is the owner, and whether the role is trusted.
-fn creators(version: ruin_core::Version) -> String {
+fn creators(version: ruin_core::Version, extra: &str) -> String {
     format!(
-        "SELECT h.nspname::pg_catalog.text, {name}, h.owner, {ok} FROM (
+        "SELECT h.nspname::pg_catalog.text, {name}, h.owner, {kept} FROM (
            SELECT n.nspname, n.nspowner AS who, true AS owner FROM pg_catalog.pg_namespace n
              WHERE n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(false))
            UNION SELECT n.nspname, a.grantee, false FROM pg_catalog.pg_namespace n
@@ -156,36 +171,49 @@ fn creators(version: ruin_core::Version) -> String {
                AND a.privilege_type OPERATOR(pg_catalog.=) 'CREATE'::pg_catalog.text
          ) h WHERE NOT {ok} ORDER BY 1, 2",
         name = role_name("h.who"),
-        ok = trusted("h.who", version)
+        ok = trusted("h.who", version, extra),
+        kept = kept()
+    )
+}
+
+/// Whether ruin's role can create in schema `h.nspname` other than through `PUBLIC`: it owns it,
+/// or holds `CREATE` itself or through a role whose privileges it has.
+fn kept() -> String {
+    let eq = "OPERATOR(pg_catalog.=)";
+    format!(
+        "(SELECT pg_catalog.pg_has_role(n.nspowner, 'USAGE'::pg_catalog.text) OR EXISTS (SELECT 1 FROM \
+         pg_catalog.aclexplode(n.nspacl) b WHERE b.privilege_type {eq} 'CREATE'::pg_catalog.text AND b.grantee \
+         OPERATOR(pg_catalog.<>) 0::pg_catalog.oid AND pg_catalog.pg_has_role(b.grantee, 'USAGE'::pg_catalog.text)) FROM \
+         pg_catalog.pg_namespace n WHERE n.nspname {eq} h.nspname)"
     )
 }
 
 /// Relations owned by an untrusted role: the relation, its kind, its owner.
-fn owners(version: ruin_core::Version) -> String {
+fn owners(version: ruin_core::Version, extra: &str) -> String {
     format!(
         "WITH rel AS ({RELATIONS}) SELECT r.relname::pg_catalog.text, CASE WHEN c.relkind OPERATOR(pg_catalog.=) ANY \
          ('{{v,m}}'::\"char\"[]) THEN 'view'::pg_catalog.text ELSE 'table'::pg_catalog.text END, {name}
          FROM rel r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid WHERE NOT {ok} ORDER BY 1",
         name = role_name("r.relowner"),
-        ok = trusted("r.relowner", version)
+        ok = trusted("r.relowner", version, extra)
     )
 }
 
 /// Untrusted roles holding `TRIGGER` on the relations: the relation and the role.
-fn trigger_holders(version: ruin_core::Version) -> String {
+fn trigger_holders(version: ruin_core::Version, extra: &str) -> String {
     format!(
         "WITH rel AS ({RELATIONS}) SELECT DISTINCT r.relname::pg_catalog.text, {name} FROM rel r
          CROSS JOIN LATERAL pg_catalog.aclexplode(r.relacl) a
          WHERE a.privilege_type OPERATOR(pg_catalog.=) 'TRIGGER'::pg_catalog.text AND NOT {ok} ORDER BY 1, 2",
         name = role_name("a.grantee"),
-        ok = trusted("a.grantee", version)
+        ok = trusted("a.grantee", version, extra)
     )
 }
 
 /// Triggers on the relations that ruin didn't make. Ruin's are named `_ruin_sync_*` after their
 /// function, which is in the same schema and owned by a trusted role, and have no `WHEN` clause
 /// and no arguments. The relation, the trigger, its function and the function's owner.
-fn triggers(version: ruin_core::Version) -> String {
+fn triggers(version: ruin_core::Version, extra: &str) -> String {
     format!(
         "WITH rel AS ({RELATIONS}) SELECT r.relname::pg_catalog.text, t.tgname::pg_catalog.text,
            p.oid::pg_catalog.regprocedure::pg_catalog.text, {name}
@@ -198,7 +226,7 @@ fn triggers(version: ruin_core::Version) -> String {
            AND t.tgqual IS NULL AND t.tgnargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND {ok})
          ORDER BY 1, 2",
         name = role_name("p.proowner"),
-        ok = trusted("p.proowner", version)
+        ok = trusted("p.proowner", version, extra)
     )
 }
 
@@ -208,7 +236,7 @@ fn triggers(version: ruin_core::Version) -> String {
 /// rule (a view's query) depends on, and the types of their columns (a domain's checks run on
 /// every write) with what the domain's constraints depend on. The relation, what runs it, the
 /// object and its owner.
-fn code(version: ruin_core::Version) -> String {
+fn code(version: ruin_core::Version, extra: &str) -> String {
     format!(
         "WITH RECURSIVE rel AS ({RELATIONS}),
          obj AS (
@@ -230,6 +258,10 @@ fn code(version: ruin_core::Version) -> String {
            UNION ALL SELECT r.relname, 'policy '::pg_catalog.text || p.polname::pg_catalog.text,
                   'pg_policy'::pg_catalog.regclass::pg_catalog.oid, p.oid
              FROM pg_catalog.pg_policy p JOIN rel r ON p.polrelid OPERATOR(pg_catalog.=) r.oid
+             JOIN pg_catalog.pg_class pc ON pc.oid OPERATOR(pg_catalog.=) r.oid
+             WHERE pc.relrowsecurity AND NOT (SELECT m.rolsuper OR m.rolbypassrls FROM pg_catalog.pg_roles m
+                 WHERE m.rolname OPERATOR(pg_catalog.=) CURRENT_USER)
+               AND (pc.relforcerowsecurity OR NOT pg_catalog.pg_has_role(pc.relowner, 'USAGE'::pg_catalog.text))
            UNION ALL SELECT r.relname, 'rule '::pg_catalog.text || w.rulename::pg_catalog.text,
                   'pg_rewrite'::pg_catalog.regclass::pg_catalog.oid, w.oid
              FROM pg_catalog.pg_rewrite w JOIN rel r ON w.ev_class OPERATOR(pg_catalog.=) r.oid
@@ -266,7 +298,7 @@ fn code(version: ruin_core::Version) -> String {
          )
          SELECT DISTINCT o.relname::pg_catalog.text, o.what, o.object, {name} FROM owned o WHERE NOT {ok} ORDER BY 1, 2, 3",
         name = role_name("o.owner"),
-        ok = trusted("o.owner", version)
+        ok = trusted("o.owner", version, extra)
     )
 }
 
@@ -289,16 +321,26 @@ pub(crate) fn untrusted(
     client: &mut impl postgres::GenericClient,
     version: ruin_core::Version,
     relations: Option<&[String]>,
+    trusted_roles: &[String],
 ) -> ruin_core::Result<Vec<Untrusted>> {
     use crate::database::pg_err;
     let me: String = client.query_one("SELECT CURRENT_USER::pg_catalog.text", &[]).map_err(pg_err)?.get(0);
     let path: String =
         client.query_one("SELECT pg_catalog.current_setting('search_path')", &[]).map_err(pg_err)?.get(0);
     let rels: Option<Vec<String>> = relations.map(<[String]>::to_vec);
+    let extra = if trusted_roles.is_empty() {
+        "'{}'::pg_catalog.text[]".to_string()
+    } else {
+        let names: Vec<String> =
+            trusted_roles.iter().map(|r| format!("'{}'", r.replace('\'', "''"))).collect();
+        format!("ARRAY[{}]::pg_catalog.text[]", names.join(", "))
+    };
+    let extra = extra.as_str();
     let mut out = Vec::new();
     let mut say = |message: String| out.push(Untrusted { message, trigger: None });
-    for row in client.query(&creators(version), &[]).map_err(pg_err)? {
-        let (schema, role, owner): (String, String, bool) = (row.get(0), row.get(1), row.get(2));
+    for row in client.query(&creators(version, extra), &[]).map_err(pg_err)? {
+        let (schema, role, owner, kept): (String, String, bool, bool) =
+            (row.get(0), row.get(1), row.get(2), row.get(3));
         let user = if path.contains("$user") && schema == me {
             " (it is on the path through \"$user\", which names it after ruin's role)"
         } else {
@@ -308,7 +350,18 @@ pub(crate) fn untrusted(
             "make ruin's role (or one it trusts) the schema's owner, or manage another schema".to_string()
         } else {
             let revoke = if role == "PUBLIC" { role.clone() } else { format!("\"{role}\"") };
-            format!("REVOKE CREATE ON SCHEMA \"{schema}\" FROM {revoke}")
+            let revoke = format!("REVOKE CREATE ON SCHEMA \"{schema}\" FROM {revoke}");
+            if kept {
+                revoke
+            } else {
+                // Ruin's role creates its tables there through this very grant (`public` before
+                // Postgres 15): it needs its own first.
+                format!(
+                    "first let ruin's role create there itself (GRANT CREATE ON SCHEMA \"{schema}\" TO \"{me}\", or \
+                     ALTER SCHEMA \"{schema}\" OWNER TO \"{me}\", as the schema's owner or a superuser), since it \
+                     creates its tables there through this grant now; then {revoke}"
+                )
+            }
         };
         let how = if owner { "owns schema" } else { "can create objects in schema" };
         say(format!(
@@ -317,7 +370,7 @@ pub(crate) fn untrusted(
              ruin's role ({me}). Fix: {fix}"
         ));
     }
-    for row in client.query(&owners(version), &[&rels]).map_err(pg_err)? {
+    for row in client.query(&owners(version, extra), &[&rels]).map_err(pg_err)? {
         let (name, kind, owner): (String, String, String) = (row.get(0), row.get(1), row.get(2));
         let what = if kind == "view" {
             "a function its query calls runs as whoever reads it, ruin's role included"
@@ -326,25 +379,30 @@ pub(crate) fn untrusted(
              role whenever ruin writes it"
         };
         say(format!(
-            "{kind} {name} is owned by role {owner}, which can't act as ruin's role ({me}): {what}. Fix: make \
-             ruin's role the owner (ALTER {} \"{name}\" OWNER TO \"{me}\"), or run ruin as {owner}",
+            "{kind} {name} is owned by role {owner}, which ruin's role ({me}) can't trust: {owner}, or a role that \
+             can log in and act as it, can't act as ruin's role, and {what}. Fix: run ruin as {owner} (add \
+             `options=-c%20role%3D{owner}` to the database URL, or SET ROLE in the role's settings), with every role \
+             that can act as {owner} able to act as ruin's; or make ruin's role the owner (ALTER {} \"{name}\" OWNER \
+             TO \"{me}\"); or, if {owner} is yours, trust it (trusted_roles in ruin.toml, or --trust-role {owner})",
             kind.to_uppercase()
         ));
     }
-    for row in client.query(&trigger_holders(version), &[&rels]).map_err(pg_err)? {
+    for row in client.query(&trigger_holders(version, extra), &[&rels]).map_err(pg_err)? {
         let (name, role): (String, String) = (row.get(0), row.get(1));
         say(format!(
             "role {role} holds TRIGGER on {name} (GRANT ALL includes it): it can add a trigger at any moment, \
              which runs as ruin's role when ruin writes {name}. Fix: REVOKE TRIGGER ON \"{name}\" FROM {role}"
         ));
     }
-    for row in client.query(&code(version), &[&rels]).map_err(pg_err)? {
+    for row in client.query(&code(version, extra), &[&rels]).map_err(pg_err)? {
         let (name, what, object, owner): (String, String, String, String) =
             (row.get(0), row.get(1), row.get(2), row.get(3));
         say(format!(
-            "{what} on {name} uses {object}, owned by role {owner}, which can't act as ruin's role ({me}): {owner} \
-             can change what it does, and it runs as ruin's role when ruin writes (or reads) {name}. Fix: give \
-             it to ruin's role (ALTER ... OWNER TO \"{me}\")"
+            "{what} on {name} uses {object}, owned by role {owner}, which ruin's role ({me}) can't trust (it, or a \
+             role that can log in and act as it, can't act as ruin's role): {owner} can change what it does, and \
+             it runs as ruin's role when ruin writes (or reads) {name}. Fix: give it to ruin's role (ALTER ... \
+             OWNER TO \"{me}\"), or, if {owner} is yours, trust it (trusted_roles in ruin.toml, or --trust-role \
+             {owner})"
         ));
     }
     for row in client.query(EXECUTABLE, &[]).map_err(pg_err)? {
@@ -354,7 +412,7 @@ pub(crate) fn untrusted(
              FUNCTIONS): it runs as a fixed role. Fix: REVOKE EXECUTE ON FUNCTION {function} FROM {role}"
         ));
     }
-    for row in client.query(&triggers(version), &[&rels]).map_err(pg_err)? {
+    for row in client.query(&triggers(version, extra), &[&rels]).map_err(pg_err)? {
         let (name, trigger, function, owner): (String, String, String, String) =
             (row.get(0), row.get(1), row.get(2), row.get(3));
         out.push(Untrusted {

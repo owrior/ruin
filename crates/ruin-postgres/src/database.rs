@@ -22,6 +22,8 @@ pub struct PostgresDatabase {
     /// Checked again inside each transaction of a plan (see [`guard`]); `None` when nobody asked
     /// (`Database::set_trust`) or untrusted roles are allowed.
     trust: Option<ruin_core::Trust>,
+    /// Roles trusted by name (see `ruin_core::Trust::roles`).
+    trusted_roles: Vec<String>,
 }
 
 /// Re-checks `tables` (`None`: every table in the managed schema) for what lets an untrusted role
@@ -56,7 +58,7 @@ fn guard(
     client
         .batch_execute(&lock)
         .map_err(|e| step_error(e, node, "LOCK TABLE ... IN ROW EXCLUSIVE MODE (to check it)"))?;
-    let findings = crate::catalog::untrusted(client, version, tables)?;
+    let findings = crate::catalog::untrusted(client, version, tables, &trust.roles)?;
     let open = trust.unresolved(&findings);
     if open.is_empty() {
         return Ok(());
@@ -465,6 +467,7 @@ impl PostgresDatabase {
             schema,
             path,
             trust: None,
+            trusted_roles: Vec::new(),
         })
     }
 
@@ -615,10 +618,11 @@ impl Database for PostgresDatabase {
     }
 
     fn untrusted_roles(&mut self, relations: Option<&[String]>) -> Result<Vec<ruin_core::Untrusted>> {
-        crate::catalog::untrusted(&mut self.client, self.dialect.version(), relations)
+        crate::catalog::untrusted(&mut self.client, self.dialect.version(), relations, &self.trusted_roles)
     }
 
     fn set_trust(&mut self, trust: ruin_core::Trust) {
+        self.trusted_roles = trust.roles.clone();
         self.trust = (!trust.allowed).then_some(trust);
     }
 

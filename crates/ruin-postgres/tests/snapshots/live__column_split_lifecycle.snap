@@ -84,7 +84,7 @@ ALTER TABLE "people" ADD COLUMN "first" varchar(50);
 ALTER TABLE "people" ADD COLUMN "last" varchar(50);
 
 -- #4
-CREATE OR REPLACE FUNCTION "_ruin_sync_people_first_c0996f59"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_people_first_c0996f59"() RETURNS trigger LANGUAGE plpgsql SET extra_float_digits = 3 AS $ruin$
 BEGIN
   IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
     IF NEW."first" IS NOT NULL OR NEW."last" IS NOT NULL THEN NEW."name" := (nullif(concat_ws(' ', NEW.first, NEW.last), ''));

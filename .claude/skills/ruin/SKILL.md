@@ -132,7 +132,8 @@ Postgres URLs follow libpq `sslmode` (`disable`, `prefer` (default), `require`, 
 - Postgres: `plan`, `apply`, `dump` and `init` refuse where a role ruin's role doesn't trust
   could run code as it (it owns or can create in a schema on the search path, owns a managed
   table or code one runs, holds `TRIGGER`, or a trigger ruin didn't make is on a managed table);
-  `--allow-untrusted-roles` (or `allow_untrusted_roles = true` under `[env.x]`) warns instead.
+  `--trust-role R` (or `trusted_roles = ["R"]` under `[env.x]`) trusts a role that is yours;
+  `--allow-untrusted-roles` (or `allow_untrusted_roles = true`) warns instead, as a last resort.
   See "Postgres: roles ruin doesn't trust".
 - On a new SQLite project, `plan` plans from empty without creating the file (a note says
   `apply` will create it). `dump` and other read-only commands error on a missing file.
@@ -386,16 +387,22 @@ grant {
 
 ruin runs as a privileged role. Before reading anything, Postgres `plan`, `apply`, `feature
 set/advance`, `dump` and `init --from-db` refuse (listing each finding with its fix) where a role
-that can't already act as ruin's role could make ruin run its code:
+ruin's role can't trust could make ruin run its code. Trusted: ruin's role, roles named in
+`trusted_roles`/`--trust-role`, and any role whose every login-capable member (itself included,
+if it can log in) can act as ruin's role (superuser, or `SET ROLE` to ruin's role or a
+superuser): so a `NOLOGIN` owner group with only ruin's role in it is fine, one the app's role
+is also in is not. Findings:
 
 - it owns, or can `CREATE` in, a schema on ruin's search path (`public` before Postgres 15; a
   database it owns, whose `public` it then owns; a `$user` schema it made). Fix: `REVOKE CREATE ON
-  SCHEMA public FROM PUBLIC`, change the owner;
+  SCHEMA public FROM PUBLIC` (before 15, after `GRANT CREATE ON SCHEMA public TO` ruin's role, if
+  that was its only way to create there), change the owner;
 - it owns a declared table or view (or a `_ruin_*` table), or holds `TRIGGER` on one (`GRANT ALL`
-  includes it). Fix: `ALTER TABLE ... OWNER TO` ruin's role (or run ruin as that role), `REVOKE
-  TRIGGER`;
+  includes it). Fix: `ALTER TABLE ... OWNER TO` ruin's role, or run ruin as that role
+  (`?options=-c%20role%3Dapp_owner` in the URL), `REVOKE TRIGGER`;
 - it owns a function, operator or type a declared table runs (trigger, check, index, default,
-  policy, view, domain). Fix: give it to ruin's role;
+  policy, view, domain; a policy only where ruin's role doesn't bypass RLS). Fix: give it to
+  ruin's role;
 - a trigger ruin didn't make is on a declared table. Fix: drop it, or allow it (if a trusted role
   made it, e.g. an audit trigger) with `ignore { triggers = ["table.trigger"] }`;
 - it may execute ruin's trigger functions. Fix: `REVOKE EXECUTE`.
@@ -406,8 +413,10 @@ instead: ruin's own statements still resolve only to `pg_catalog` and its trigge
 down, but the schema files' own SQL and code on the tables are then the user's risk.
 `features --live` only warns. Splits' and merges' triggers run as the tables' owner
 (`SECURITY DEFINER`, pinned search path), so app roles with DML on only one side can write. A
-`NOT VALID` check plans as a difference (dropped, or validated if declared); `dump`/`init` declare
-it. Details: `docs/design/security.md`.
+`NOT VALID` check plans as a difference (dropped, or validated if declared; keep an undeclared
+one with `ignore { constraints = ["t.check"] }`); `dump`/`init` declare it. Link triggers compare
+keys with the key type's own btree equality (an extension's, like `citext`'s), refusing one a
+role but a superuser or ruin's owns. Details: `docs/design/security.md`.
 
 ## Reference data (`data` blocks)
 

@@ -50,6 +50,13 @@ struct Cli {
     #[arg(long, global = true)]
     allow_untrusted_roles: bool,
 
+    /// Trust this role with code ruin runs (Postgres): what it owns, holds or can create isn't
+    /// refused. For a role that is yours (an owner group role, a platform's admin role), where
+    /// --allow-untrusted-roles would let everything through. Repeatable; adds to the
+    /// environment's `trusted_roles`.
+    #[arg(long = "trust-role", global = true, value_name = "ROLE")]
+    trust_roles: Vec<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -423,6 +430,9 @@ struct EnvConfig {
     /// `--allow-untrusted-roles` does (see docs/design/security.md).
     #[serde(default)]
     allow_untrusted_roles: bool,
+    /// Roles trusted with code ruin runs, as `--trust-role` (see docs/design/security.md).
+    #[serde(default)]
+    trusted_roles: Vec<String>,
     /// This environment's section of `ruin.local.toml`, if any.
     #[serde(skip)]
     local: Option<LocalEnv>,
@@ -617,6 +627,26 @@ impl Cli {
         Ok(env
             .allow_untrusted_roles
             .then(|| format!("[env.{}] allow_untrusted_roles ({})", self.env_name(), self.config.display())))
+    }
+
+    /// The roles trusted by name: `--trust-role`, then the environment's `trusted_roles`.
+    fn trusted_roles(&self) -> Result<Vec<String>> {
+        let mut roles = self.trust_roles.clone();
+        if self.uses_env()
+            && let Some(env) = self.env_config()?
+        {
+            roles.extend(env.trusted_roles.iter().cloned());
+        }
+        Ok(roles)
+    }
+
+    /// How [`Database::untrusted_roles`] judges roles here, before any `ignore` rules.
+    fn trust(&self) -> Result<ruin_core::Trust> {
+        Ok(ruin_core::Trust {
+            allowed: self.allows_untrusted_roles()?.is_some(),
+            roles: self.trusted_roles()?,
+            ignore: Default::default(),
+        })
     }
 
     fn disposable(&self) -> Result<Option<String>> {
@@ -2043,6 +2073,7 @@ fn main() -> Result<()> {
                     split: *split,
                     force: *force,
                     allow_untrusted_roles: cli.allow_untrusted_roles,
+                    trusted_roles: cli.trust_roles.clone(),
                 },
             )?;
         }
@@ -2559,7 +2590,8 @@ fn trust_relations(desired: &Schema) -> Vec<String> {
 
 /// For read-only commands that run only ruin's own statements on a database (`features --live`,
 /// reading a recorded stage): says on stderr what `plan` and `apply` would refuse there.
-fn warn_untrusted(db: &mut dyn Database, env: &str) -> Result<()> {
+fn warn_untrusted(db: &mut dyn Database, env: &str, roles: Vec<String>) -> Result<()> {
+    db.set_trust(ruin_core::Trust { allowed: false, roles, ignore: Default::default() });
     let findings = db.untrusted_roles(None)?;
     if !findings.is_empty() {
         eprintln!(
@@ -2588,13 +2620,11 @@ fn check_trust(
     what: &str,
 ) -> Result<()> {
     let allowed = cli.allows_untrusted_roles()?;
-    let trust = ruin_core::Trust {
-        allowed: allowed.is_some(),
-        ignore: desired.map(|d| d.ignore.clone()).unwrap_or_default(),
-    };
+    let trust =
+        ruin_core::Trust { ignore: desired.map(|d| d.ignore.clone()).unwrap_or_default(), ..cli.trust()? };
+    db.set_trust(trust.clone());
     let findings = db.untrusted_roles(relations)?;
     let open = trust.unresolved(&findings);
-    db.set_trust(trust);
     if open.is_empty() {
         return Ok(());
     }
@@ -2602,12 +2632,18 @@ fn check_trust(
     match allowed {
         None => bail!(
             "refusing to {what}: roles ruin's role doesn't trust could run code as it here:\n{list}\nFix these (see \
-             docs/design/security.md), or pass --allow-untrusted-roles (or set allow_untrusted_roles = true for the \
-             environment in ruin.toml) to go ahead anyway"
+             docs/design/security.md); trust roles that are yours by name with --trust-role (or trusted_roles = [...] \
+             for the environment in ruin.toml); or, as a last resort, pass --allow-untrusted-roles (or set \
+             allow_untrusted_roles = true) to go ahead anyway"
         ),
         Some(source) => {
             eprintln!(
-                "Warning: roles ruin's role doesn't trust could run code as it here ({source}):\n{list}\n"
+                "Warning: roles ruin's role doesn't trust could run code as it here, and {source} lets ruin go on \
+                 anyway:\n{list}\nruin's own statements stay hardened (its search path holds only pg_catalog and \
+                 the managed schema, and it names every catalog function and operator it uses), but the code these \
+                 roles control (triggers, checks, defaults, policies, their functions) runs as ruin's role when ruin \
+                 writes their tables. Prefer fixing these, or trusting roles that are yours by name (--trust-role, \
+                 trusted_roles), to this override.\n"
             );
             Ok(())
         }
@@ -2867,7 +2903,7 @@ impl FeatureTable {
             }
             let cells = if let Some(recorded) = &mut recorded {
                 let read = env.resolved_url(env_name).and_then(|url| connect(&url)).and_then(|mut db| {
-                    warn_untrusted(db.as_mut(), env_name)?;
+                    warn_untrusted(db.as_mut(), env_name, env.trusted_roles.clone())?;
                     let stages = state::read_feature_stages(db.as_mut())?;
                     let claim = identity::read(db.as_mut())?;
                     let rows = ruin_core::features::read(db.as_mut())?;
@@ -3204,7 +3240,11 @@ impl FeatureReport {
                 ruin_hcl::load(&env.schema, &overrides).with_context(|| format!("environment {env_name}"))?;
             let (rows, database_error) = if live {
                 let read = env.resolved_url(env_name).and_then(|url| connect(&url)).and_then(|mut db| {
-                    warn_untrusted(db.as_mut(), env_name)?;
+                    warn_untrusted(
+                        db.as_mut(),
+                        env_name,
+                        cli.trust_roles.iter().chain(&env.trusted_roles).cloned().collect(),
+                    )?;
                     Ok(ruin_core::features::read(db.as_mut())?)
                 });
                 match read {
@@ -3401,7 +3441,7 @@ fn set_features(cli: &Cli, moves: &[(&str, Option<&str>)], local: bool, flags: &
                 }
                 let mut db = connect(&cli.url()?)
                     .with_context(|| format!("reading the stage {env}'s database has recorded for {name}"))?;
-                warn_untrusted(db.as_mut(), &env)?;
+                warn_untrusted(db.as_mut(), &env, cli.trusted_roles()?)?;
                 let recorded =
                     state::read_feature_stages(db.as_mut())?.get(name).copied().unwrap_or(Stage::Off);
                 let Some(next) = recorded.next() else {

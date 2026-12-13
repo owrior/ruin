@@ -25,6 +25,10 @@ use crate::logical::LogicalOp;
 /// dump leaves it to an `ignore` rule instead ([`crate::state::dump_state`]).
 pub const NOT_VALID: &str = " NOT VALID";
 
+/// The name suffix of the check ruin adds to make a column `NOT NULL` without a long lock
+/// (Postgres), and drops once it has: one in the database was left by an apply stopped midway.
+pub const NOT_NULL_SUFFIX: &str = "__ruin_not_null";
+
 /// Whether every row `from` admits is admitted by `to`: both test the same column against
 /// literal lists and `to`'s list contains `from`'s. Compared as written first; then, if the
 /// dialect's normalised check form keeps literals' case (MySQL's lowercases everything, so

@@ -315,12 +315,13 @@ impl PostgresDialect {
     /// It writes a table the app's role writing this one may have no privileges on (#88), so it
     /// runs as a fixed role (`SECURITY DEFINER`, see [`Self::definer_function`]), and like the
     /// copy triggers nothing in it may resolve through a schema another role can create in
-    /// (#89): every relation is qualified, keys are compared with `pg_catalog`'s `=`, and
-    /// values are compared as text (every type has a text form, while an extension's type may
-    /// have no `=` in `pg_catalog`; equal text is the same value, and a value that reads
-    /// differently is at worst written again). A moved column's declared default is SQL from
-    /// the schema files, which may call the schema's own functions: then the schema is on the
-    /// function's search path too, after `pg_catalog`.
+    /// (#89): every relation is qualified, and values are compared as text (see [`differs`]).
+    /// Keys are compared with their type's own equality (so an index on them serves the lookup,
+    /// and a `citext` key matches as it does in the app), named with its schema: the operator
+    /// of the type's default btree class, looked up when the function is created
+    /// ([`Self::definer_function`]), and only one a superuser or ruin's role owns. A moved
+    /// column's declared default is SQL from the schema files, which may call the schema's own
+    /// functions: then the schema is on the function's search path too, after `pg_catalog`.
     fn create_link_sync(&self, sync: &SyncTrigger, link: &TableLink) -> Vec<String> {
         let q = |c: &str| self.quote_ident(c);
         let eq = "OPERATOR(pg_catalog.=)";
@@ -328,10 +329,28 @@ impl PostgresDialect {
         let own = format!("{SCHEMA}.{}", q(&sync.table));
         let apart = differs;
         let op = |name: &str| format!("TG_OP {eq} '{name}'");
+        // Key `i` of the other table against this one's (`__ruin_key_i__`), and this one's
+        // against itself (`__ruin_own_i__`).
+        let mut keys = Vec::new();
+        for (i, (f, t)) in link.key.iter().enumerate() {
+            keys.push(KeyOperator {
+                placeholder: format!("__ruin_key_{i}__"),
+                left: (link.to.clone(), t.clone()),
+                right: (sync.table.clone(), f.clone()),
+            });
+            keys.push(KeyOperator {
+                placeholder: format!("__ruin_own_{i}__"),
+                left: (sync.table.clone(), f.clone()),
+                right: (sync.table.clone(), f.clone()),
+            });
+        }
+        let key_op = |i: usize| format!("OPERATOR(__ruin_key_{i}__)");
+        let own_op = |i: usize| format!("OPERATOR(__ruin_own_{i}__)");
         let row = |rec: &str| {
             link.key
                 .iter()
-                .map(|(f, t)| format!("{} {eq} {rec}.{}", q(t), q(f)))
+                .enumerate()
+                .map(|(i, (f, t))| format!("{} {} {rec}.{}", q(t), key_op(i), q(f)))
                 .collect::<Vec<_>>()
                 .join(" AND ")
         };
@@ -408,8 +427,12 @@ impl PostgresDialect {
             on_update.push(insert);
         }
         if link.both_ways {
-            let matched: Vec<String> =
-                link.key.iter().map(|(f, t)| format!("_o.{} {eq} {own}.{}", q(t), q(f))).collect();
+            let matched: Vec<String> = link
+                .key
+                .iter()
+                .enumerate()
+                .map(|(i, (f, t))| format!("_o.{} {} {own}.{}", q(t), key_op(i), q(f)))
+                .collect();
             let pulled: Vec<String> =
                 link.columns.iter().map(|(f, t)| format!("{} = _o.{}", q(f), q(t))).collect();
             let differs: Vec<String> = link
@@ -417,8 +440,12 @@ impl PostgresDialect {
                 .iter()
                 .map(|(f, t)| apart(&format!("{own}.{}", q(f)), &format!("_o.{}", q(t))))
                 .collect();
-            let this_row: Vec<String> =
-                link.key.iter().map(|(f, _)| format!("{own}.{0} {eq} NEW.{0}", q(f))).collect();
+            let this_row: Vec<String> = link
+                .key
+                .iter()
+                .enumerate()
+                .map(|(i, (f, _))| format!("{own}.{1} {0} NEW.{1}", own_op(i), q(f)))
+                .collect();
             on_insert.push(format!(
                 "UPDATE {own} SET {} FROM {to} AS _o WHERE {} AND {} AND ({});",
                 pulled.join(", "),
@@ -437,8 +464,14 @@ impl PostgresDialect {
         let body = format!("BEGIN\n  {}\nEND", body.join("\n  "));
         let events = if link.to_child { "INSERT OR UPDATE" } else { "INSERT OR UPDATE OR DELETE" };
         let defaults = link.defaults.iter().any(Option::is_some);
-        let mut out =
-            self.definer_function(&sync.name, &body, defaults, &sync.table, Some(&[&link.to, &sync.table]));
+        let mut out = self.definer_function(
+            &sync.name,
+            &body,
+            defaults,
+            &sync.table,
+            Some(&[&link.to, &sync.table]),
+            &keys,
+        );
         let f = q(&sync.name);
         let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
         out.push(format!(
@@ -446,6 +479,46 @@ impl PostgresDialect {
             q(&sync.table)
         ));
         out
+    }
+
+    /// The SQL giving `key`'s operator (`schema.=`), or NULL (see [`Self::definer_function`]).
+    /// `reg` gives a table's oid.
+    fn key_operator(&self, key: &KeyOperator, reg: &dyn Fn(&str) -> String) -> String {
+        let eq = "OPERATOR(pg_catalog.=)";
+        let base = |(table, column): &(String, String)| {
+            format!(
+                "(SELECT CASE WHEN ty.typtype {eq} 'd' THEN ty.typbasetype ELSE ty.oid END FROM \
+                 pg_catalog.pg_attribute a JOIN pg_catalog.pg_type ty ON ty.oid {eq} a.atttypid WHERE a.attrelid {eq} \
+                 {} AND a.attname {eq} {}::pg_catalog.name)",
+                reg(table),
+                self.quote_literal(column)
+            )
+        };
+        let catalog = |t: &str| {
+            format!(
+                "({t}.typnamespace {eq} 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid OR {t}.typtype {eq} 'e')"
+            )
+        };
+        let trusted = |owner: &str| {
+            format!(
+                "(SELECT r.rolsuper OR r.rolname {eq} CURRENT_USER FROM pg_catalog.pg_roles r WHERE r.oid {eq} {owner})"
+            )
+        };
+        format!(
+            "(SELECT CASE WHEN {} AND {} THEN 'pg_catalog.=' ELSE (SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text) \
+             OPERATOR(pg_catalog.||) '.=' FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_am am ON am.oid {eq} oc.opcmethod \
+             JOIN pg_catalog.pg_amop ao ON ao.amopfamily {eq} oc.opcfamily AND ao.amopstrategy {eq} 3 AND ao.amoplefttype \
+             {eq} lb.oid AND ao.amoprighttype {eq} rb.oid JOIN pg_catalog.pg_operator o ON o.oid {eq} ao.amopopr JOIN \
+             pg_catalog.pg_namespace n ON n.oid {eq} o.oprnamespace JOIN pg_catalog.pg_proc p ON p.oid {eq} o.oprcode \
+             WHERE am.amname {eq} 'btree' AND oc.opcdefault AND oc.opcintype {eq} lb.oid AND {} AND {} LIMIT 1) END FROM \
+             pg_catalog.pg_type lb, pg_catalog.pg_type rb WHERE lb.oid {eq} {} AND rb.oid {eq} {})",
+            catalog("lb"),
+            catalog("rb"),
+            trusted("o.oprowner"),
+            trusted("p.proowner"),
+            base(&key.left),
+            base(&key.right)
+        )
     }
 
     /// Creates trigger function `name` running `body` (PL/pgSQL, its relations qualified with
@@ -466,6 +539,15 @@ impl PostgresDialect {
     /// its function) runs as the owner, who could run it anyway, not as ruin. Where ruin's role
     /// can't hand the function to that owner (not a superuser, and the owner can't create in the
     /// schema), it stays ruin's.
+    ///
+    /// Each of `keys` names a placeholder in `body` (as `OPERATOR(placeholder)`) replaced with
+    /// the equality operator of the default btree class of its left column's type (by base type,
+    /// for a domain) against its right one's, schema and all: `pg_catalog.=` for the catalog's
+    /// own types and enums, else the class's (an extension's, `citext`'s), refused when a role but
+    /// a superuser or ruin's own owns that operator or its function, or there is none.
+    ///
+    /// Values compared as text read the same under every setting a session can change but
+    /// `extra_float_digits`, which below 1 rounds floats: it is pinned to 3 (see [`differs`]).
     fn definer_function(
         &self,
         name: &str,
@@ -473,6 +555,7 @@ impl PostgresDialect {
         user_sql: bool,
         on: &str,
         hand_over: Option<&[&str]>,
+        keys: &[KeyOperator],
     ) -> Vec<String> {
         let f = self.quote_ident(name);
         let relid = "__ruin_relid__";
@@ -488,7 +571,7 @@ impl PostgresDialect {
         let path = if user_sql { "pg_catalog, __ruin_path__" } else { "pg_catalog, pg_temp" };
         let create = format!(
             "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = \
-             {path} AS {tag}\n{body}\n{tag}"
+             {path} SET extra_float_digits = 3 AS {tag}\n{body}\n{tag}"
         );
         let text = dollar_tag_after(&create, 1000);
         let outer = dollar_tag_after(&format!("{create}{text}"), 2000);
@@ -527,11 +610,27 @@ impl PostgresDialect {
             ));
         }
         lock_down.push_str(" END");
+        let mut resolve = String::new();
+        for k in keys {
+            let refusal = format!(
+                "ruin: no equality operator to match {}.{} with {}.{} by: the default btree operator class of the \
+                 key's type has none, or a role but a superuser or ruin's own owns it (it would run as the trigger's \
+                 role, #89). Nothing in the trigger was created",
+                k.left.0, k.left.1, k.right.0, k.right.1
+            );
+            resolve.push_str(&format!(
+                " op := {}; IF op IS NULL THEN RAISE EXCEPTION '%', {}; END IF; s := pg_catalog.replace(s, {}, op);",
+                self.key_operator(k, &reg),
+                self.quote_literal(&refusal),
+                self.quote_literal(&k.placeholder)
+            ));
+        }
         vec![
             format!(
-                "DO {outer} BEGIN EXECUTE pg_catalog.replace(pg_catalog.replace(pg_catalog.replace({text}{create}{text}, \
-                 {}, pg_catalog.quote_ident(pg_catalog.current_schema())), {}, ({})::pg_catalog.text), {}, \
-                 pg_catalog.current_setting('search_path')); END {outer}",
+                "DO {outer} DECLARE s pg_catalog.text := pg_catalog.replace(pg_catalog.replace(pg_catalog.replace(\
+                 {text}{create}{text}, {}, pg_catalog.quote_ident(pg_catalog.current_schema())), {}, \
+                 ({})::pg_catalog.text), {}, pg_catalog.current_setting('search_path')); op pg_catalog.text; BEGIN{resolve} \
+                 EXECUTE s; END {outer}",
                 self.quote_literal(SCHEMA),
                 self.quote_literal(relid),
                 reg(on),
@@ -614,7 +713,7 @@ impl PostgresDialect {
         let body = format!("BEGIN\n  {body}\n  RETURN NULL;\nEND");
         let f = q(&sync.name);
         let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
-        let mut out = self.definer_function(&sync.name, &body, false, &sync.table, None);
+        let mut out = self.definer_function(&sync.name, &body, false, &sync.table, None, &[]);
         out.extend([
             self.only_ruin(&link.to),
             format!(
@@ -1068,7 +1167,8 @@ impl PostgresDialect {
         let tag = dollar_tag(body);
         vec![
             format!(
-                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS {tag}\n{body}\n{tag}"
+                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql SET extra_float_digits = 3 AS \
+                 {tag}\n{body}\n{tag}"
             ),
             format!(
                 "CREATE TRIGGER {f} BEFORE INSERT OR UPDATE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
@@ -2186,7 +2286,7 @@ impl Dialect for PostgresDialect {
 const SHARE_ROW_EXCLUSIVE: &str = "SHARE ROW EXCLUSIVE";
 /// Ends the name of the check that makes a column NOT NULL without a scan (see
 /// `PostgresDialect::set_not_null_via_check`).
-const NOT_NULL_CHECK_SUFFIX: &str = "__ruin_not_null";
+const NOT_NULL_CHECK_SUFFIX: &str = ruin_core::checks::NOT_NULL_SUFFIX;
 /// Ends the name of the index a new primary key is built as before it becomes the key.
 const PKEY_INDEX_SUFFIX: &str = "__ruin_pkey";
 const SHARE_UPDATE_EXCLUSIVE: &str = "SHARE UPDATE EXCLUSIVE";
@@ -2441,8 +2541,13 @@ impl PostgresDialect {
 /// as text (every type has a text form) with `pg_catalog`'s `=`, not `IS DISTINCT FROM` on their
 /// own types, which looks `=` up by name, so a role that can create in a schema on the path could
 /// plant one that a backfill (run as ruin's role) firing the trigger would run (#89); and an
-/// extension's type may have no `=` in `pg_catalog`. Equal text is the same value; a value that
-/// reads differently (`1.0`, `1.00`) is at worst written again.
+/// extension's type may have no `=` in `pg_catalog` (`json` has none at all). Text tells apart
+/// whatever the app could see as different (`citext`'s `Foo` and `foo`, `1.0` and `1.00`, which are
+/// then written again): every type's text form keeps the whole value under any setting a session
+/// can change (`DateStyle`, `IntervalStyle`, `TimeZone`, where `timestamptz` carries its offset or
+/// zone, `bytea_output`, `lc_monetary`) but `extra_float_digits`, which below 1 rounds `float4` and
+/// `float8` (and what is built on them), so the functions pin it to 3 (on Postgres 12 and later,
+/// the same as any setting above 0, the default).
 fn differs(a: &str, b: &str) -> String {
     format!("({a})::pg_catalog.text IS DISTINCT FROM ({b})::pg_catalog.text")
 }
@@ -2450,6 +2555,14 @@ fn differs(a: &str, b: &str) -> String {
 /// The opposite of [`differs`].
 fn same(a: &str, b: &str) -> String {
     format!("({a})::pg_catalog.text IS NOT DISTINCT FROM ({b})::pg_catalog.text")
+}
+
+/// A key comparison in a trigger function, by an operator looked up when the function is created
+/// (see [`PostgresDialect::definer_function`]): `left` and `right` are `(table, column)`.
+struct KeyOperator {
+    placeholder: String,
+    left: (String, String),
+    right: (String, String),
 }
 
 /// The PL/pgSQL statement putting back a privilege held in record `r` (`p`: the privilege, `g`:
@@ -2781,7 +2894,9 @@ mod tests {
         };
         let sql = PostgresDialect::default().create_sync(&sync).unwrap().join("\n");
         assert!(
-            sql.contains("IS DISTINCT FROM (CASE WHEN NEW.level > 5 THEN true ELSE false END) THEN"),
+            sql.contains(
+                "IS DISTINCT FROM ((CASE WHEN NEW.level > 5 THEN true ELSE false END))::pg_catalog.text THEN"
+            ),
             "{sql}"
         );
         assert!(sql.contains(r#"NEW."level" := (CASE WHEN NEW.big THEN 10 ELSE 1 END);"#), "{sql}");

@@ -218,7 +218,7 @@ pub fn search_path_attacks_before_plan_and_apply(db: &mut dyn Database) {
     )
     .unwrap();
     db.execute_script(&format!(
-        "CREATE ROLE \"{app}\"; GRANT USAGE, CREATE ON SCHEMA public TO \"{app}\"; \
+        "CREATE ROLE \"{app}\" LOGIN; GRANT USAGE, CREATE ON SCHEMA public TO \"{app}\"; \
          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO \"{app}\""
     ))
     .unwrap();
@@ -297,7 +297,7 @@ pub fn table_moves_work_for_dml_only_roles(db: &mut dyn Database) {
     let t = tag();
     let (old, new) = (format!("ruin_dml_old_{t}"), format!("ruin_dml_new_{t}"));
     drop_roles(db, &[&old, &new]);
-    db.execute_script(&format!("CREATE ROLE \"{old}\"; CREATE ROLE \"{new}\"")).unwrap();
+    db.execute_script(&format!("CREATE ROLE \"{old}\" LOGIN; CREATE ROLE \"{new}\" LOGIN")).unwrap();
     let grant = |db: &mut dyn Database, role: &str, table: &str| {
         db.execute_script(&format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO \"{role}\"")).unwrap()
     };
@@ -380,7 +380,7 @@ pub fn cross_table_trigger_functions_are_locked_down(db: &mut dyn Database) {
     // Default privileges hand EXECUTE on every new function to the app's role (as many setups
     // do): ruin's revokes it too.
     db.execute_script(&format!(
-        "CREATE ROLE \"{app}\"; GRANT USAGE ON SCHEMA public TO \"{app}\"; ALTER DEFAULT PRIVILEGES IN SCHEMA \
+        "CREATE ROLE \"{app}\" LOGIN; GRANT USAGE ON SCHEMA public TO \"{app}\"; ALTER DEFAULT PRIVILEGES IN SCHEMA \
          public GRANT EXECUTE ON FUNCTIONS TO \"{app}\""
     ))
     .unwrap();
@@ -400,7 +400,7 @@ pub fn cross_table_trigger_functions_are_locked_down(db: &mut dyn Database) {
     for row in &rows {
         let cell = |i: usize| row[i].clone().unwrap_or_default();
         assert_eq!(cell(1), "true", "{} is SECURITY DEFINER", cell(0));
-        assert_eq!(cell(2), "search_path=pg_catalog, pg_temp", "{}", cell(0));
+        assert_eq!(cell(2), "search_path=pg_catalog, pg_temp;extra_float_digits=3", "{}", cell(0));
         assert_eq!(cell(3), "false", "{}: PUBLIC may not execute it", cell(0));
         assert_eq!(cell(4), "false", "{}: the app's role may not execute it (default privileges)", cell(0));
     }
@@ -483,7 +483,8 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     drop_roles(db, &[&app]);
     let users_only = ORDERS.split("table \"orders\"").next().unwrap().to_string();
     crate::apply_converged(db, &ruin_hcl::parse_str(&users_only).unwrap(), &Default::default());
-    db.execute_script(&format!("CREATE ROLE \"{app}\"; GRANT USAGE ON SCHEMA public TO \"{app}\"")).unwrap();
+    db.execute_script(&format!("CREATE ROLE \"{app}\" LOGIN; GRANT USAGE ON SCHEMA public TO \"{app}\""))
+        .unwrap();
     assert_eq!(untrusted(db, &["users", "orders"]), Vec::<String>::new());
 
     // CREATE on the schema (the default for PUBLIC on `public` before Postgres 15).
@@ -554,7 +555,7 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     );
     let mut ignore = ruin_core::ignore::Ignore::default();
     ignore.patterns_mut(ruin_core::ignore::ObjectKind::Trigger).push("orders.sneaky".into());
-    let trust = ruin_core::Trust { allowed: false, ignore };
+    let trust = ruin_core::Trust { allowed: false, roles: Vec::new(), ignore };
     assert!(
         trust.unresolved(&found).iter().all(|f| !f.message.contains("trigger sneaky")),
         "an ignore rule allows the trigger"
@@ -620,7 +621,61 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     assert_reported(&untrusted(db, &["users"]), &format!("role {app} may execute ruin's trigger function"));
     db.execute_script("DROP FUNCTION public._ruin_sync_x_00000000()").unwrap();
     assert_eq!(untrusted(db, &["users", "orders"]), Vec::<String>::new());
-    drop_roles(db, &[&app]);
+
+    // A group role owning the tables (round 3 of the #95 review): trusted while only roles that
+    // can act as ruin's role can act as it (here ruin's role, a superuser), not once the app's
+    // login role is a member too.
+    let group = format!("ruin_owners_{}", tag());
+    let deployer = format!("ruin_deployer_{}", tag());
+    drop_roles(db, &[&group, &deployer]);
+    db.execute_script(&format!("CREATE ROLE \"{group}\" NOLOGIN; ALTER TABLE orders OWNER TO \"{group}\""))
+        .unwrap();
+    assert_eq!(untrusted(db, &["orders"]), Vec::<String>::new(), "a group only ruin's role acts as");
+    db.execute_script(&format!("GRANT \"{group}\" TO \"{app}\"")).unwrap();
+    assert_reported(&untrusted(db, &["orders"]), &format!("table orders is owned by role {group}"));
+    assert_reported(&untrusted(db, &["orders"]), "options=-c%20role%3D");
+    db.execute_script(&format!(
+        "REVOKE \"{group}\" FROM \"{app}\"; ALTER TABLE orders OWNER TO CURRENT_USER"
+    ))
+    .unwrap();
+
+    // Roles trusted by name (`trusted_roles`, `--trust-role`) aren't findings.
+    db.execute_script(&format!("ALTER TABLE orders OWNER TO \"{app}\"")).unwrap();
+    assert_reported(&untrusted(db, &["orders"]), &format!("table orders is owned by role {app}"));
+    db.set_trust(ruin_core::Trust { allowed: false, roles: vec![app.clone()], ignore: Default::default() });
+    assert_eq!(untrusted(db, &["orders"]), Vec::<String>::new(), "trusted by name");
+    db.set_trust(ruin_core::Trust::default());
+    db.execute_script("ALTER TABLE orders OWNER TO CURRENT_USER").unwrap();
+
+    // Policies run only where ruin's role doesn't bypass row-level security: a superuser does,
+    // and so does the table's owner unless it is forced.
+    db.execute_script(&format!(
+        "CREATE FUNCTION public.pol() RETURNS boolean LANGUAGE sql AS $f$ SELECT true $f$; ALTER FUNCTION public.pol() \
+         OWNER TO \"{app}\"; ALTER TABLE orders ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON orders USING \
+         (public.pol()); CREATE ROLE \"{deployer}\" LOGIN; ALTER TABLE orders OWNER TO \"{deployer}\""
+    ))
+    .unwrap();
+    let as_deployer = |db: &mut dyn Database| {
+        db.execute_script(&format!("SET ROLE \"{deployer}\"")).unwrap();
+        let issues = untrusted(db, &["orders"]);
+        db.execute_script("RESET ROLE").unwrap();
+        issues
+    };
+    let no_policy = |issues: Vec<String>| issues.iter().all(|i| !i.contains("policy p"));
+    assert!(no_policy(untrusted(db, &["orders"])), "a superuser bypasses policies");
+    assert_eq!(as_deployer(db), Vec::<String>::new(), "the owner bypasses policies");
+    db.execute_script("ALTER TABLE orders FORCE ROW LEVEL SECURITY").unwrap();
+    assert_reported(
+        &as_deployer(db),
+        &format!("policy p on orders uses function pol(), owned by role {app}"),
+    );
+    db.execute_script(
+        "DROP POLICY p ON orders; ALTER TABLE orders NO FORCE ROW LEVEL SECURITY, DISABLE ROW LEVEL SECURITY; \
+         ALTER TABLE orders OWNER TO CURRENT_USER; DROP FUNCTION public.pol()",
+    )
+    .unwrap();
+    assert_eq!(untrusted(db, &["users", "orders"]), Vec::<String>::new());
+    drop_roles(db, &[&app, &group, &deployer]);
 }
 
 /// #89, app-owned tables: the owner of a table (here an app role, ruin running as superuser)
@@ -650,7 +705,7 @@ table "users" {
     apply_stage(db, base, "email_rename", Stage::Off).unwrap();
     db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a'), (2, 'b')").unwrap();
     db.execute_script(&format!(
-        "CREATE ROLE \"{app}\"; GRANT USAGE ON SCHEMA public TO \"{app}\"; ALTER TABLE users OWNER TO \"{app}\""
+        "CREATE ROLE \"{app}\" LOGIN; GRANT USAGE ON SCHEMA public TO \"{app}\"; ALTER TABLE users OWNER TO \"{app}\""
     ))
     .unwrap();
     // The function is the app's (made for it here: it has no CREATE on the schema), and so is
@@ -722,7 +777,7 @@ pub fn link_triggers_run_as_the_tables_owner(db: &mut dyn Database) {
     )
     .unwrap();
     db.execute_script(&format!(
-        "CREATE ROLE \"{owner}\"; CREATE ROLE \"{writer}\"; ALTER TABLE users OWNER TO \"{owner}\"; ALTER TABLE \
+        "CREATE ROLE \"{owner}\" LOGIN; CREATE ROLE \"{writer}\" LOGIN; ALTER TABLE users OWNER TO \"{owner}\"; ALTER TABLE \
          user_profiles OWNER TO \"{owner}\"; GRANT SELECT, INSERT, UPDATE, DELETE ON user_profiles TO \"{writer}\""
     ))
     .unwrap();
@@ -988,7 +1043,7 @@ table "users" {
     );
     apply_stage(db, base, "email_rename", Stage::Off).unwrap();
     db.execute_script("INSERT INTO users (id, email) VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
-    db.execute_script(&format!("CREATE ROLE \"{app}\"")).unwrap();
+    db.execute_script(&format!("CREATE ROLE \"{app}\" LOGIN")).unwrap();
     // Checked clean (as the CLI does before planning), then planned.
     assert_eq!(untrusted(db, &["users"]), Vec::<String>::new());
     db.set_trust(ruin_core::Trust::default());
@@ -1008,10 +1063,99 @@ table "users" {
     let mut ignore = ruin_core::ignore::Ignore::default();
     ignore.patterns_mut(ruin_core::ignore::ObjectKind::Trigger).push("users.planted".into());
     db.execute_script("ALTER FUNCTION public.escalate() OWNER TO CURRENT_USER").unwrap();
-    db.set_trust(ruin_core::Trust { allowed: false, ignore });
+    db.set_trust(ruin_core::Trust { allowed: false, roles: Vec::new(), ignore });
     let (plan, _) = plan_stage(db, &renamed, "email_rename", Stage::Expand).unwrap();
     ruin_core::state::apply(db, &plan).unwrap();
     db.execute_script("DROP TRIGGER planted ON users; DROP FUNCTION public.escalate()").unwrap();
-    db.set_trust(ruin_core::Trust { allowed: true, ignore: Default::default() });
+    db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
+    drop_roles(db, &[&app]);
+}
+
+/// A move's link triggers match keys by their type's own equality, schema and all (round 3 of
+/// the #95 review): a key of an extension's type (`ltree`) works, a `citext` key matches as
+/// `citext` does, and an operator owned by a role ruin doesn't trust is refused rather than run.
+/// Values compare as text with `extra_float_digits` pinned, so a session rounding floats doesn't
+/// hide an update from the other copy.
+pub fn link_triggers_compare_by_their_types(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    db.execute_script("CREATE EXTENSION IF NOT EXISTS ltree; CREATE EXTENSION IF NOT EXISTS citext").unwrap();
+    let split = |key: &str, feature: &str| {
+        crate::TABLE_SPLIT
+            .replace("profile_split", feature)
+            .replace("\"SYNC\"", "\"bidirectional\"")
+            .replace("column \"id\" { type = int }", &format!("column \"id\" {{ type = native(\"{key}\") }}"))
+            .replace(
+                "column \"user_id\" { type = int }",
+                &format!("column \"user_id\" {{ type = native(\"{key}\") }}"),
+            )
+            .replace(
+                "column \"avatar\" {\n    type = text",
+                "column \"avatar\" {\n    type = native(\"float8\")",
+            )
+    };
+    let reset = |db: &mut dyn Database| {
+        db.execute_script("DROP TABLE IF EXISTS user_profiles; DROP TABLE IF EXISTS users").unwrap()
+    };
+
+    // ltree: no `=` in pg_catalog; every write used to fail once the triggers existed.
+    reset(db);
+    let schema = split("ltree", "split_ltree");
+    assert!(schema.contains("native(\"ltree\")") && schema.contains("native(\"float8\")"), "{schema}");
+    apply_stage(db, &schema, "split_ltree", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES ('a.b', 'e', 'x')").unwrap();
+    apply_stage(db, &schema, "split_ltree", Stage::Expand).unwrap_or_else(|e| panic!("ltree expand: {e}"));
+    db.execute_script("INSERT INTO users (id, email, bio) VALUES ('a.c', 'e', 'y')").unwrap();
+    db.execute_script("UPDATE users SET bio = 'x2' WHERE id = 'a.b'").unwrap();
+    db.execute_script("UPDATE user_profiles SET bio = 'y2' WHERE user_id = 'a.c'").unwrap();
+    assert_eq!(value(db, "SELECT bio FROM user_profiles WHERE user_id = 'a.b'").as_deref(), Some("x2"));
+    assert_eq!(value(db, "SELECT bio FROM users WHERE id = 'a.c'").as_deref(), Some("y2"));
+
+    // A float update a rounding session prints the same as the old value still reaches the
+    // other copy (it compared as text before, rounded to 15 digits).
+    db.execute_script("UPDATE users SET avatar = 0.1 WHERE id = 'a.b'").unwrap();
+    db.execute_script("SET extra_float_digits = 0; UPDATE users SET avatar = 0.1 + 3e-16 WHERE id = 'a.b'; RESET extra_float_digits")
+        .unwrap();
+    assert_eq!(
+        value(db, "SELECT (avatar = 0.1 + 3e-16)::text FROM user_profiles WHERE user_id = 'a.b'").as_deref(),
+        Some("true"),
+        "the float update reached user_profiles"
+    );
+    apply_stage(db, &schema, "split_ltree", Stage::Migrate).unwrap();
+    apply_stage(db, &schema, "split_ltree", Stage::Contract).unwrap();
+
+    // citext: the new version inserting the profile row of `Ab` as `ab` still finds its user.
+    reset(db);
+    let schema = split("citext", "split_citext");
+    apply_stage(db, &schema, "split_citext", Stage::Off).unwrap();
+    apply_stage(db, &schema, "split_citext", Stage::Expand).unwrap_or_else(|e| panic!("citext expand: {e}"));
+    db.execute_script("INSERT INTO users (id, email) VALUES ('Ab', 'e')").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id, bio) VALUES ('ab', 'z')").unwrap();
+    assert_eq!(value(db, "SELECT bio FROM users WHERE id = 'Ab'").as_deref(), Some("z"), "matched as citext");
+    // And a change of case alone is a change: it reaches the other copy.
+    db.execute_script("UPDATE users SET bio = 'Z' WHERE id = 'Ab'").unwrap();
+    assert_eq!(value(db, "SELECT bio FROM user_profiles WHERE user_id = 'ab'").as_deref(), Some("Z"));
+
+    // An equality operator a role ruin doesn't trust owns would run as the trigger's role:
+    // refused, and no trigger is left behind.
+    reset(db);
+    let app = format!("ruin_opowner_{}", tag());
+    drop_roles(db, &[&app]);
+    db.execute_script(&format!(
+        "CREATE ROLE \"{app}\" LOGIN; ALTER OPERATOR public.= (ltree, ltree) OWNER TO \"{app}\""
+    ))
+    .unwrap();
+    let schema = split("ltree", "split_owned");
+    apply_stage(db, &schema, "split_owned", Stage::Off).unwrap();
+    let err = apply_stage(db, &schema, "split_owned", Stage::Expand);
+    db.execute_script("ALTER OPERATOR public.= (ltree, ltree) OWNER TO CURRENT_USER").unwrap();
+    let err = err.expect_err("refused").to_string();
+    assert!(err.contains("no equality operator to match"), "{err}");
+    assert_eq!(
+        value(db, "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'users'::regclass AND NOT tgisinternal"),
+        Some("0".into())
+    );
+    reset(db);
     drop_roles(db, &[&app]);
 }

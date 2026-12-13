@@ -26,7 +26,7 @@ Linked steps:
 Plan: 1 to add, 1 to change, 0 to destroy.
 
 -- #0
-CREATE OR REPLACE FUNCTION "_ruin_sync_accounts_status_290c90e1"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_accounts_status_290c90e1"() RETURNS trigger LANGUAGE plpgsql SET extra_float_digits = 3 AS $ruin$
 BEGIN
   IF NEW."status"::text = 'active' THEN NEW."status" := 'enabled';
   END IF;

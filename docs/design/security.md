@@ -1,8 +1,9 @@
 # Security: code other roles can make ruin run (Postgres)
 
-Issues #89 and #88, after PR #86 hardened the table rebuild. Built in two rounds; the second
-answers an adversarial review of the first (its findings are numbered as the review numbered
-them, in [Review findings](#review-findings)). This note records the threat, the guarantees,
+Issues #89 and #88, after PR #86 hardened the table rebuild. Built in three rounds; the second
+answers an adversarial review of the first, the third a review of regressions, upgrades and
+usability (their findings are numbered as the reviews numbered them, in
+[Review findings](#review-findings)). This note records the threat, the guarantees,
 the decisions and what is left open.
 
 ## The threat
@@ -36,8 +37,8 @@ Apps and people run as other roles. Any of these lets such a role run code **as 
 
 **By default** (no `--allow-untrusted-roles`), Postgres `plan`, `apply`, `feature set/advance`,
 `dump` and `init --from-db` refuse before reading anything but the catalog, and with ruin's own
-catalog statements resolving only to `pg_catalog`, whenever a role that can't already act as
-ruin's role:
+catalog statements resolving only to `pg_catalog`, whenever a role ruin's role can't trust
+(decision 1):
 
 - owns, or can create in, a schema on ruin's search path (vectors 1, 2; `$user` included);
 - owns a table or view the schema files declare (or a former name, or one of ruin's `_ruin_*`
@@ -55,8 +56,13 @@ the start can change before ruin's statements run. Under these conditions **no r
 doesn't trust can make ruin run its code**: nothing on ruin's path is theirs, nothing on the
 tables is theirs, and nothing can be added.
 
-**With `--allow-untrusted-roles`** (or `allow_untrusted_roles = true` for an environment) the
-refusals become warnings, and the guarantee narrows to **ruin's own statements**: they still
+**Roles trusted by name** (`--trust-role`, or `trusted_roles = [...]` for an environment) are no
+finding: for a role that is yours but the model can't see as safe (a platform's admin role, an
+owner role some app role is also a member of, on purpose). The guarantee then holds for every
+other role.
+
+**With `--allow-untrusted-roles`** (or `allow_untrusted_roles = true` for an environment), the
+last resort, the refusals become warnings (loudly, saying what still holds), and the guarantee narrows to **ruin's own statements**: they still
 resolve only to `pg_catalog`, the trigger functions that write another table still run pinned
 and locked down, and ruin's temporary tables can't be shadowed. What it does *not* cover then:
 
@@ -73,17 +79,49 @@ statements there.
 
 ### 1. Refuse by default, with an override
 
-"Can act as ruin's role" is `pg_has_role(role, current_user, 'SET')` on Postgres 16 and later
-(where a member granted with `SET FALSE` can't `SET ROLE`, and may also lack `INHERIT`), and
-`'MEMBER'` before (where membership always allows `SET ROLE`); `pg_database_owner` stands for
-the database's owner; `PUBLIC` never. Such a role gains nothing by making ruin run its code.
+**Who is trusted** (third round, finding 4; the first two had the direction wrong for owner
+roles). A role X is trusted with code ruin runs when it is ruin's role, is named in
+`trusted_roles`, or **every role that can log in and act as X can also act as ruin's role**. The
+roles that can act as X are its members, however indirectly (`pg_has_role(r, X, 'MEMBER')`,
+INHERIT and SET options aside: being able to use X's privileges at all is enough to attach code
+to X's tables), with X itself where it can log in. One of them can act as ruin's role when it is
+a superuser, or can `SET ROLE` to ruin's role or to a superuser (`pg_has_role(..., 'SET')` from
+Postgres 16, where a member granted with `SET FALSE` can't, and `'MEMBER'` before, where
+membership always allows it). `pg_database_owner` stands for the database's owner; `PUBLIC`
+never. So:
+
+- a group role owning the tables (`NOLOGIN`, ruin's role `deploy` its only member) is trusted:
+  whoever can act as it can act as `deploy` anyway. The refusal's fix for an owner names this
+  setup: run ruin as the owner (`options=-c role=app_owner` in the URL, or `SET ROLE` in the
+  role's settings), or trust it by name;
+- the same group with the app's login role also a member is not: the app could attach a trigger
+  to the group's tables that ruin's writes would run;
+- a role that can act as ruin's role (ruin's role is a member of nothing it needs) is trusted, as
+  before: it gains nothing by making ruin run its code;
+- a `NOLOGIN` role nobody can act as (no members) is trusted: no one but a superuser can use it.
 
 Refusing rather than warning: the attack needs nothing but `CREATE` on `public` (every role had
 it before Postgres 15) or owning the database (common: `CREATE DATABASE app OWNER app`), and
 `plan` already evaluates the schema's own SQL (prechecks, data reads, verify queries), so a
 warning would come too late. Each finding comes with its fix (`REVOKE CREATE ON SCHEMA ...`,
-`ALTER TABLE ... OWNER TO`, `REVOKE TRIGGER`, dropping or allowing the trigger, `ALTER FUNCTION
-... OWNER TO`, `REVOKE EXECUTE`).
+`ALTER TABLE ... OWNER TO`, running ruin as the owner, `REVOKE TRIGGER`, dropping or allowing the
+trigger, `ALTER FUNCTION ... OWNER TO`, `REVOKE EXECUTE`, trusting a role by name).
+
+**Default installs before Postgres 15** (finding 3): `public` belongs to the bootstrap superuser
+and `PUBLIC` holds `CREATE`, through which alone a non-superuser ruin role creates its tables.
+Revoking first would leave ruin unable to create anything, so where ruin's role has no `CREATE`
+there of its own (owner, or a grant to it or a role whose privileges it has), the fix says to
+grant it (`GRANT CREATE ON SCHEMA public TO <ruin's role>`, or `ALTER SCHEMA public OWNER TO`)
+first, then revoke `PUBLIC`'s (`default_public_schema_setups_get_a_working_fix` follows it on
+14, and finds 15's default clean).
+
+**Policies** (finding 5) run only where ruin's role doesn't bypass row-level security: a
+superuser or `BYPASSRLS` role does, and so does the table's owner (or a role with its
+privileges) unless the table forces RLS; and only on tables with RLS enabled. Their functions
+are reported only where policies would run (a Supabase project's `auth.uid()` policies don't run
+for its superuser). Platforms that grant `CREATE` on `public` to their app roles (Supabase's
+`anon`, `authenticated`, `service_role`) are still reported: those roles really can plant
+operators there; revoke it, or trust them by name if that is the platform's design you accept.
 
 **Schema owners count** (first round left them out, review finding 1): an operator in a schema
 on the path needs no table to hijack ruin's statements, so an untrusted owner of such a schema
@@ -167,8 +205,20 @@ policy and checks nothing.
 
 - **Writing another table** (split/merge links, #88; the rebuild's copies, #86): `SECURITY
   DEFINER`, `SET search_path = pg_catalog, pg_temp`, every relation qualified with the managed
-  schema (substituted at creation), keys and `TG_OP` compared with `OPERATOR(pg_catalog.=)`,
-  values as text. Where a moved column has a declared default (schema-file SQL), the path is
+  schema (substituted at creation), `TG_OP` compared with `OPERATOR(pg_catalog.=)`, values as
+  text. A link's **keys** (third round, finding 1) are compared with their type's own equality,
+  named with its schema: the operator of the default btree class of the key's type (by base
+  type, for a domain) against the other side's, looked up when the function is created:
+  `pg_catalog.=` for the catalog's types and enums, else the class's (`ltree`'s `public.=`,
+  `citext`'s, which matches case-insensitively as the app's lookups do), and only one a superuser
+  or ruin's role owns, with its function (an operator class takes a superuser to create, so
+  that is the extension's). Anything else is refused when the trigger would be created, before
+  it exists (`link_triggers_compare_by_their_types`). An index serves the lookup, which a text
+  comparison wouldn't. The rebuild's copy triggers still refuse a key the catalog doesn't order
+  (`RebuildCheck::OrderedKey`), as before. Where a moved column has a declared default
+  (schema-file SQL; a merge whose old column is declared without one,
+  `table_merges_fill_declared_defaults`: the third review thought this path dead, since
+  `table_moves::link` leaves `defaults` empty, but the HCL loader fills them in), the path is
   `pg_catalog` then the session's (every configured schema, not only the managed one: a default
   may call a function in `public`). Each starts by checking `TG_RELID` against the table it was
   made for (by oid, substituted at creation, so renames don't matter) and raises otherwise
@@ -182,11 +232,21 @@ policy and checks nothing.
   (`link_triggers_run_as_the_tables_owner`). The copy triggers stay ruin's: the tables they write
   are the shadow and the old table, which `only_ruin` hands to ruin's role alone. In the default
   configuration the owner is trusted either way; an untrusted one is refused.
-- **Same-table** (column `replaces`, column groups): `SECURITY INVOKER`, unpinned (they run the
-  schema files' transforms, and write only their own table), but their own comparisons are text
-  comparisons and `TG_OP` uses `pg_catalog`'s `=`, so a ruin backfill firing them resolves none of
-  ruin's operators through the path (the first round left these as a gap). The enum rename
-  trigger compares as text already.
+- **Same-table** (column `replaces`, column groups): `SECURITY INVOKER`, path unpinned (they run
+  the schema files' transforms, and write only their own table), but their own comparisons are
+  text comparisons and `TG_OP` uses `pg_catalog`'s `=`, so a ruin backfill firing them resolves
+  none of ruin's operators through the path (the first round left these as a gap). The enum
+  rename trigger compares as text already.
+- **Values compared as text** (finding 2): text tells apart what the app could see as different
+  (`citext`'s `Foo` and `foo`, `1.0` and `1.00`, which are then just written again), works for
+  types with no equality at all (`json`, `point`), and resolves nothing by name. Every type's
+  output keeps the whole value under the settings a session can change (`DateStyle`,
+  `IntervalStyle`, `TimeZone`, where `timestamptz` prints its offset or zone, `bytea_output`,
+  `lc_monetary`, which formats `money`'s stored digits), except `extra_float_digits`: at 0 or
+  below (the default before Postgres 12) floats print rounded, so an update of `0.1` to
+  `0.1 + 3e-16` read as no change and never reached the other copy. Every trigger function now
+  pins `extra_float_digits = 3` (from 12, the same output as any setting above 0, so a transform
+  that prints a float reads as it does elsewhere; on 10 and 11, with 17 digits).
 - **Temporary tables** (finding 7): the swap's `_ruin_view_acl` and `_ruin_view_owner` are created
   and read as `pg_temp.` (with `pg_temp` last on the path, a table of that name in `public` was
   read instead); the grants it, `carry_over` and the compatibility views put back are built with
@@ -201,6 +261,14 @@ equals: an undeclared one is dropped by the next plan, a declared one added agai
 validated. `ruin dump` and `init` now write it as a declared check, and say so: the first apply
 validates it (or fails on the rows that break it), so it can't stay unseen (the first round put
 it in `ignore`).
+
+Upgrading (third round, finding 6): a `NOT VALID` check made outside ruin that earlier versions
+didn't see is dropped by the first apply after upgrading. The plan's drop line says why and how
+to keep it (declare it, or `ignore { constraints = ["table.check"] }`). Dropping a constraint
+loses no rows, so it doesn't take `--allow-destructive`, which guards data. Ruin's own
+`<table>_<column>__ruin_not_null` check, left by an apply stopped midway through making a column
+`NOT NULL`, is named as ruin's own in the plan and counts as the database being behind, not as
+an object made outside the files (finding 7).
 
 ### 6. Upgrades
 
@@ -232,6 +300,27 @@ with databases built by the previous `main`, see the PR).
 8. Definer functions callable through default privileges and attachable elsewhere: every
    `EXECUTE` grant revoked, `TG_RELID` checked.
 
+Third round (regressions, upgrades, usability):
+
+1. Extension key types broke link triggers (`ltree`: every write failed; `citext`: case-sensitive):
+   keys use the type's default btree equality, schema-qualified, trusted owner, else refused.
+2. Text comparison lost float updates under `extra_float_digits <= 0`: pinned to 3; other
+   settings audited (decision 4).
+3. Every default install before 15 refused, and the suggested REVOKE broke ruin: the fix grants
+   ruin's role `CREATE` first; a live test on a default 14 setup.
+4. Membership direction wrong for owner group roles: trust by who can act as the owner
+   (decision 1); the fix mentions running ruin as the owner.
+5. RLS policies flagged although ruin bypasses them; all-or-nothing override: policies skipped
+   where bypassed; `--trust-role` / `trusted_roles`; the override warns loudly.
+6. Hand-added `NOT VALID` checks dropped after upgrading: the plan says why and how to keep them;
+   also in the PR's upgrade notes.
+7. Ruin's own `__ruin_not_null` check called "made by hand"; `init` saying "should say No changes"
+   after warning that plan will refuse: both fixed.
+
+The review's note that the link-default path is dead code did not hold: a merge whose old column
+is declared without a default fills them (`table_merges_fill_declared_defaults`), so the path and
+its search-path note stay.
+
 Unqualified statements the review listed (introspection's `LIKE`/`!~` on `name`, `conrelid =
 '...'::regclass`, `setval(pg_get_serial_sequence(...))`, the rebuild's pkey rename, sequence
 carry-over, `only_ruin`, `carry_over`, `rebuild_checks`, the same-table syncs' `IS DISTINCT
@@ -243,8 +332,8 @@ repro before it is filed.
 
 ## Left open
 
-- **Schema-file SQL** resolves through the path by design; with `--allow-untrusted-roles` and an
-  untrusted role able to create on the path, a declared check, default, view, transform or step
+- **Schema-file SQL** resolves through the path by design; with `--allow-untrusted-roles` (or a
+  role wrongly trusted by name) and an untrusted role able to create on the path, a declared check, default, view, transform or step
   comparing `varchar` with `=` can be hijacked. The default refusal is the defence.
 - **A function a trusted function calls** is not followed: only direct dependencies. Its owner is
   trusted; what it calls dynamically is its business.
@@ -254,5 +343,8 @@ repro before it is filed.
   itself, as before.
 - The check covers the connection's schema; objects in schemas off the path matter only through
   dependencies, which are followed.
+- **Operators of column types' default classes** aren't followed by the plan-time check (a
+  backfill's plain `=` on an extension's key resolves to it); creating or re-owning one takes a
+  superuser, and the link triggers check its owner when created.
 - MySQL and SQLite have no search path; MySQL triggers run as their definer (ruin) already and
   MySQL has no operator overloading; SQLite has no roles.

@@ -72,7 +72,7 @@ SELECT count((nullif(concat_ws(' ', given, family), ''))) * 0 FROM "users";
 ALTER TABLE "users" ADD COLUMN "full_name" varchar(100);
 
 -- #2
-CREATE OR REPLACE FUNCTION "_ruin_sync_users_full_name_f8bbf6a3"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_users_full_name_f8bbf6a3"() RETURNS trigger LANGUAGE plpgsql SET extra_float_digits = 3 AS $ruin$
 BEGIN
   IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
     IF NEW."full_name" IS NOT NULL THEN NEW."given" := (split_part(NEW.full_name, ' ', 1)); NEW."family" := (nullif(SUBSTR(NEW.full_name, length(split_part(NEW.full_name, ' ', 1)) + 2), ''));

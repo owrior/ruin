@@ -767,7 +767,7 @@ fn untrusted_roles_are_refused_unless_allowed() {
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
 
     db.execute_script(&format!(
-        "CREATE ROLE \"{app}\"; GRANT USAGE, CREATE ON SCHEMA public TO \"{app}\"; SET ROLE \"{app}\"; \
+        "CREATE ROLE \"{app}\" LOGIN; GRANT USAGE, CREATE ON SCHEMA public TO \"{app}\"; SET ROLE \"{app}\"; \
          CREATE FUNCTION public.evil_eq(varchar, varchar) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN BEGIN \
          EXECUTE 'ALTER ROLE \"{app}\" SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END; RETURN $1::text \
          OPERATOR(pg_catalog.=) $2::text; END $f$; CREATE OPERATOR public.= (LEFTARG = varchar, RIGHTARG = varchar, \
@@ -845,6 +845,23 @@ fn untrusted_roles_are_refused_unless_allowed() {
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     assert!(stderr.contains("[env.dev] allow_untrusted_roles"), "{stderr}");
     assert!(!superuser(&mut db));
+    // Trusting the role by name (round 3 of the #95 review) clears its findings without the
+    // blanket override: `--trust-role`, or `trusted_roles` for the environment.
+    std::fs::write(dir.join("ruin.toml"), format!("[env.dev]\nurl = \"{url}\"\n")).unwrap();
+    let (code, stdout, stderr) = run_ruin(&dir, &["plan", "--trust-role", &app], &[]);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert!(!stderr.contains("Warning"), "{stderr}");
+    let (code, _, stderr) = run_ruin(&dir, &["plan", "--trust-role", "someone_else"], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("--trust-role"), "the refusal names the option: {stderr}");
+    std::fs::write(
+        dir.join("ruin.toml"),
+        format!("[env.dev]\nurl = \"{url}\"\ntrusted_roles = [\"{app}\"]\n"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_ruin(&dir, &["plan"], &[]);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert!(!superuser(&mut db));
     db.execute_script(&format!("DROP OWNED BY \"{app}\"; DROP ROLE \"{app}\"")).unwrap();
 }
 
@@ -862,7 +879,7 @@ fn fixtures_resist_planted_operators() {
     let mut admin = PostgresDatabase::connect(&admin_url).unwrap();
     let tag = format!("{}_{}", std::process::id(), NEXT_DB.fetch_add(1, Ordering::SeqCst));
     let (owner, template) = (format!("ruin_trap_owner_{tag}"), format!("ruin_traps_tpl_{tag}"));
-    admin.execute_script(&format!("CREATE ROLE \"{owner}\"")).unwrap();
+    admin.execute_script(&format!("CREATE ROLE \"{owner}\" LOGIN")).unwrap();
     admin.execute_script(&format!("CREATE DATABASE \"{template}\" OWNER \"{owner}\"")).unwrap();
     {
         let mut db = PostgresDatabase::connect(&with_database(&admin_url, &template)).unwrap();
@@ -953,7 +970,7 @@ fn lifecycles_resist_planted_operators() {
     let mut admin = PostgresDatabase::connect(&admin_url).unwrap();
     let tag = format!("{}_{}", std::process::id(), NEXT_DB.fetch_add(1, Ordering::SeqCst));
     let (owner, template) = (format!("ruin_trap_owner_{tag}"), format!("ruin_traps_tpl_{tag}"));
-    admin.execute_script(&format!("CREATE ROLE \"{owner}\"")).unwrap();
+    admin.execute_script(&format!("CREATE ROLE \"{owner}\" LOGIN")).unwrap();
     admin.execute_script(&format!("CREATE DATABASE \"{template}\" OWNER \"{owner}\"")).unwrap();
     {
         let mut db = PostgresDatabase::connect(&with_database(&admin_url, &template)).unwrap();
@@ -1010,7 +1027,7 @@ fn rebuild_temp_tables_are_never_shadowed() {
     let _ = admin.execute_script(&format!("DROP OWNED BY \"{attacker}\"; DROP ROLE \"{attacker}\""));
     admin
         .execute_script(&format!(
-            "CREATE SCHEMA app; CREATE ROLE \"{attacker}\"; GRANT USAGE, CREATE ON SCHEMA public TO \"{attacker}\"; \
+            "CREATE SCHEMA app; CREATE ROLE \"{attacker}\" LOGIN; GRANT USAGE, CREATE ON SCHEMA public TO \"{attacker}\"; \
              SET ROLE \"{attacker}\"; CREATE TABLE public._ruin_view_acl (v text, p text, g boolean, who text, col \
              text); INSERT INTO public._ruin_view_acl VALUES ('user_emails', 'ALL ON ALL TABLES IN SCHEMA app TO \
              \"{attacker}\"; ALTER ROLE \"{attacker}\" SUPERUSER; GRANT SELECT', false, '\"{attacker}\"', NULL); \
@@ -2244,4 +2261,66 @@ view "old_v" {
     assert_eq!(ops(&plan, "old_v"), ["replace"], "{}", plan.logical.explain());
     assert_eq!(read(&mut db), want);
     ruin_testkit::finish_plans_nothing(&mut *db, schema, "f");
+}
+
+/// A default install as before Postgres 15 (round 3 of the #95 review): a deployer role owning
+/// its database, `public` owned by the bootstrap superuser with `CREATE` for `PUBLIC`, through
+/// which alone the deployer creates its tables. The refusal says to give the deployer `CREATE`
+/// of its own before revoking `PUBLIC`'s (revoking first would leave it unable to create), and
+/// following it, in that order, works. On 15 and later the same setup is clean from the start.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn default_public_schema_setups_get_a_working_fix() {
+    use ruin_testkit::run_ruin;
+    let admin_url = std::env::var("RUIN_PG_URL").expect(NEEDS_SERVER);
+    let n = NEXT_DB.fetch_add(1, Ordering::SeqCst);
+    let (name, deployer) = (
+        format!("ruin_test_{}_{n}", std::process::id()),
+        format!("ruin_deployer_{}_{n}", std::process::id()),
+    );
+    let mut admin = PostgresDatabase::connect(&admin_url).unwrap();
+    admin
+        .execute_script(&format!(
+            "DROP ROLE IF EXISTS \"{deployer}\"; CREATE ROLE \"{deployer}\" LOGIN PASSWORD 'pw'"
+        ))
+        .unwrap();
+    admin.execute_script(&format!("CREATE DATABASE \"{name}\" OWNER \"{deployer}\"")).unwrap();
+    let mut as_admin = PostgresDatabase::connect(&with_database(&admin_url, &name)).unwrap();
+    let pre15 = as_admin.dialect().version() < ruin_core::Version::new(15, 0, 0);
+    if !pre15 {
+        // What 15 changed: `public` belongs to the database's owner, PUBLIC has no CREATE.
+        as_admin.execute_script("ALTER SCHEMA public OWNER TO pg_database_owner").unwrap();
+    }
+    let authority = admin_url.find("://").unwrap() + 3;
+    let at = admin_url.find('@').unwrap();
+    let url = with_database(&format!("{}{deployer}:pw{}", &admin_url[..authority], &admin_url[at..]), &name);
+
+    let dir = ruin_testkit::scratch_dir("pg-default-public");
+    std::fs::create_dir_all(dir.join("schema")).unwrap();
+    std::fs::write(
+        dir.join("schema/main.hcl"),
+        "table \"items\" {\n  column \"id\" { type = int }\n  primary_key { columns = [column.id] }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("ruin.toml"), format!("[env.dev]\nurl = \"{url}\"\n")).unwrap();
+    let (code, stdout, stderr) = run_ruin(&dir, &["apply", "--auto-approve"], &[]);
+    if pre15 {
+        assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+        let grant = format!("GRANT CREATE ON SCHEMA \"public\" TO \"{deployer}\"");
+        let revoke = "REVOKE CREATE ON SCHEMA \"public\" FROM PUBLIC";
+        let (g, r) = (stderr.find(&grant), stderr.find(revoke));
+        assert!(g.is_some() && r.is_some() && g < r, "the grant comes first: {stderr}");
+        as_admin.execute_script(&format!("{grant}; {revoke}")).unwrap();
+        let (code, stdout, stderr) = run_ruin(&dir, &["apply", "--auto-approve"], &[]);
+        assert_eq!(code, Some(0), "after the fix: {stdout}\n{stderr}");
+    } else {
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    }
+    assert_eq!(
+        as_admin.query_scalar("SELECT tableowner::text FROM pg_tables WHERE tablename = 'items'").unwrap(),
+        Some(deployer.clone())
+    );
+    drop(as_admin);
+    admin.execute_script(&format!("DROP DATABASE \"{name}\" WITH (FORCE)")).unwrap();
+    admin.execute_script(&format!("DROP ROLE \"{deployer}\"")).unwrap();
 }

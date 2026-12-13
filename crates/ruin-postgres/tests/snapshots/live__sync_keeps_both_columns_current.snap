@@ -47,7 +47,7 @@ CREATE UNIQUE INDEX CONCURRENTLY "users_email_address_key" ON "users" ("email_ad
 ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE USING INDEX "users_email_address_key";
 
 -- #3
-CREATE OR REPLACE FUNCTION "_ruin_sync_users_email_address_c9d09401"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_users_email_address_c9d09401"() RETURNS trigger LANGUAGE plpgsql SET extra_float_digits = 3 AS $ruin$
 BEGIN
   IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
     IF NEW."email_address" IS NOT NULL THEN NEW."email" := NEW."email_address"; ELSE

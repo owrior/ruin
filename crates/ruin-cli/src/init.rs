@@ -75,6 +75,8 @@ pub struct InitArgs<'a> {
     pub force: bool,
     /// `--allow-untrusted-roles`: warn instead of refusing (see docs/design/security.md).
     pub allow_untrusted_roles: bool,
+    /// `--trust-role`: roles trusted by name.
+    pub trusted_roles: Vec<String>,
 }
 
 /// What [`adopt`] decided: the schema to write (adopted objects, the ignore rules and why).
@@ -604,8 +606,15 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
     // Before reading anything: adopting a table trusts what is on it. Refused like `plan` (unless
     // allowed); a trigger ruin didn't make is only warned about, as adopting it is the user's call
     // (an `ignore` rule for it keeps `plan` from refusing it).
+    db.set_trust(ruin_core::Trust {
+        allowed: args.allow_untrusted_roles,
+        roles: args.trusted_roles.clone(),
+        ignore: Default::default(),
+    });
     let findings = db.untrusted_roles(None)?;
     let (triggers, others): (Vec<_>, Vec<_>) = findings.iter().partition(|f| f.trigger.is_some());
+    // `ruin plan` will refuse what was only warned about here.
+    let plan_refuses = !findings.is_empty();
     if !others.is_empty() {
         let list = others.iter().map(|f| format!("  - {}", f.message)).collect::<Vec<_>>().join("\n");
         if args.allow_untrusted_roles {
@@ -785,7 +794,14 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
         );
     }
     let e = if env == "dev" { String::new() } else { format!(" -e {env}") };
-    println!("  {cd}ruin plan{e}                # should say \"No changes\"");
+    if plan_refuses {
+        println!(
+            "  {cd}ruin plan{e}                # refuses until the findings warned about above are fixed (or the \
+             roles trusted with --trust-role, the triggers allowed with an ignore rule); then says \"No changes\""
+        );
+    } else {
+        println!("  {cd}ruin plan{e}                # should say \"No changes\"");
+    }
     if project.is_none() {
         match &suggestion {
             Some(s) => println!(

@@ -503,7 +503,7 @@ pub fn table_rebuild_keeps_privileges(db: &mut dyn Database) {
     // the view, and (Postgres) the table owned by another role, with a comment.
     let setup = if pg {
         format!(
-            "CREATE ROLE \"{hand}\"; CREATE ROLE \"{owner}\"; GRANT SELECT ON users TO \"{hand}\"; GRANT UPDATE (email) \
+            "CREATE ROLE \"{hand}\" LOGIN; CREATE ROLE \"{owner}\" LOGIN; GRANT SELECT ON users TO \"{hand}\"; GRANT UPDATE (email) \
              ON users TO \"{hand}\"; GRANT SELECT ON user_emails TO \"{hand}\"; ALTER TABLE users OWNER TO \"{owner}\"; \
              COMMENT ON TABLE users IS 'the users'"
         )
@@ -899,7 +899,7 @@ pub fn table_rebuild_as_app_role(db: &mut dyn Database) {
     crate::drop_roles(db, &[&app]);
     apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Off).unwrap();
     db.execute_script(&format!(
-        "CREATE ROLE \"{app}\"; GRANT SELECT, INSERT, UPDATE, DELETE ON users, orders TO \"{app}\"; \
+        "CREATE ROLE \"{app}\" LOGIN; GRANT SELECT, INSERT, UPDATE, DELETE ON users, orders TO \"{app}\"; \
          GRANT SELECT ON user_emails TO \"{app}\""
     ))
     .unwrap();
@@ -1265,7 +1265,7 @@ table "items" {
     apply_stage(db, schema, "widen_code", Stage::Off).unwrap();
     db.execute_script("INSERT INTO items (code, label) VALUES ('a', 'x'), ('b', 'y')").unwrap();
     db.execute_script(&format!(
-        "CREATE ROLE \"{app}\"; GRANT SELECT, INSERT, UPDATE, DELETE ON items TO \"{app}\"; \
+        "CREATE ROLE \"{app}\" LOGIN; GRANT SELECT, INSERT, UPDATE, DELETE ON items TO \"{app}\"; \
          GRANT USAGE, CREATE ON SCHEMA public TO \"{app}\""
     ))
     .unwrap();
@@ -1456,7 +1456,7 @@ pub fn table_rebuild_refuses_tables_it_didnt_make(db: &mut dyn Database) {
         let other = format!("ruin_rb_other_{}", std::process::id());
         crate::drop_roles(db, &[&other]);
         db.execute_script(&format!(
-            "CREATE ROLE \"{other}\"; ALTER TABLE _ruin_copy_users OWNER TO \"{other}\""
+            "CREATE ROLE \"{other}\" LOGIN; ALTER TABLE _ruin_copy_users OWNER TO \"{other}\""
         ))
         .unwrap();
         let err = apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Expand).unwrap_err().to_string();
@@ -1544,7 +1544,7 @@ pub fn table_rebuild_leaves_its_tables_to_ruin(db: &mut dyn Database) {
     crate::drop_roles(db, &[&app]);
     apply_stage(db, TABLE_REBUILD, REBUILD_FEATURE, Stage::Off).unwrap();
     db.execute_script(&format!(
-        "CREATE ROLE \"{app}\"; GRANT ALL ON users, orders TO \"{app}\"; GRANT USAGE, CREATE ON SCHEMA public TO \
+        "CREATE ROLE \"{app}\" LOGIN; GRANT ALL ON users, orders TO \"{app}\"; GRANT USAGE, CREATE ON SCHEMA public TO \
          \"{app}\"; ALTER TABLE users OWNER TO \"{app}\""
     ))
     .unwrap();

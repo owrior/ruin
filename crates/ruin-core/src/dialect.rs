@@ -397,8 +397,9 @@ pub trait Database {
         Ok(Vec::new())
     }
 
-    /// What the plan's statements check again inside each of their transactions, once they hold
-    /// locks that keep new triggers off their tables (see [`Trust`]); none by default.
+    /// How [`Self::untrusted_roles`] judges roles (its `roles`), and what the plan's statements
+    /// check again inside each of their transactions, once they hold locks that keep new triggers
+    /// off their tables (see [`Trust`]); none by default. Set before asking.
     fn set_trust(&mut self, _trust: Trust) {}
 }
 
@@ -415,6 +416,9 @@ pub struct Untrusted {
 pub struct Trust {
     /// `--allow-untrusted-roles`: warn instead of refusing.
     pub allowed: bool,
+    /// Roles trusted by name (`trusted_roles` in ruin.toml, `--trust-role`): what they own, hold
+    /// or can create is no finding.
+    pub roles: Vec<String>,
     /// The schema files' `ignore` rules: a trigger ruin didn't make that one covers (`table.name`)
     /// is the user's, and allowed.
     pub ignore: crate::ignore::Ignore,

@@ -6615,6 +6615,20 @@ macro_rules! fixture_tests {
 
         #[test]
         $(#[$attr])*
+        fn table_merges_fill_declared_defaults() {
+            let mut db = $db;
+            $crate::table_merges_fill_declared_defaults(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn link_triggers_compare_by_their_types() {
+            let mut db = $db;
+            $crate::link_triggers_compare_by_their_types(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
         fn cross_table_trigger_functions_are_locked_down() {
             let mut db = $db;
             $crate::cross_table_trigger_functions_are_locked_down(&mut *db);
@@ -7325,4 +7339,39 @@ pub fn scratch_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// A merge whose old column is declared without a default: an old-version insert of the child
+/// row leaving both copies unset gives the parent's copy its declared default (rule 3 of #27),
+/// through the link trigger (on Postgres, a `SECURITY DEFINER` function whose search path then
+/// takes the schema after `pg_catalog`).
+pub fn table_merges_fill_declared_defaults(db: &mut dyn Database) {
+    enforce_foreign_keys(db);
+    let (schema, _) = move_sync(db, TABLE_MERGE);
+    let schema = schema
+        .replace("  column \"bio\" {\n    type = text\n", "  column \"bio\" {\n    type    = text\n    default = \"none\"\n")
+        .replace(
+            "  column \"user_id\" { type = int }\n",
+            "  column \"user_id\" { type = int }\n  column \"bio\" {\n    type  = text\n    null  = true\n    until = profile_merge\n  }\n",
+        );
+    assert!(
+        schema.contains("default = \"none\"") && schema.contains("until = profile_merge\n  }\n"),
+        "{schema}"
+    );
+    let stage = |db: &mut dyn Database, s| apply_stage(db, &schema, "profile_merge", s).unwrap().0;
+    stage(db, Stage::Off);
+    db.execute_script("INSERT INTO users (id) VALUES (1)").unwrap();
+    stage(db, Stage::Expand);
+    db.execute_script("INSERT INTO users (id) VALUES (2)").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id) VALUES (1)").unwrap();
+    db.execute_script("INSERT INTO user_profiles (user_id) VALUES (2)").unwrap();
+    for id in [1, 2] {
+        assert_eq!(
+            db.query_scalar(&format!("SELECT bio FROM users WHERE id = {id}")).unwrap().as_deref(),
+            Some("none"),
+            "user {id}"
+        );
+    }
+    stage(db, Stage::Migrate);
+    stage(db, Stage::Contract);
 }
