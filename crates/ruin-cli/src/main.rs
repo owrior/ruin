@@ -1850,7 +1850,7 @@ fn main() -> Result<()> {
             };
             let moves = StageMoves { skip: *allow_skip, backward: *allow_backward };
             let mut options = plan_options(db.as_mut(), &current, &first, *non_destructive, moves)?;
-            options.uncast_derived_views = mixed_engines(&cli);
+            set_uncast_derived_views(&cli, &mut options, &first.schema, db.dialect());
             let mut plan = ruin_core::plan(&current, &first.schema, db.dialect(), &options)?;
             plan.identity = identity.plan_identity();
             if let Some(note) = missing {
@@ -2299,7 +2299,7 @@ fn run_apply(cli: &Cli, plan_file: Option<&Path>, flags: &ApplyFlags, rerun: &st
         }
         let moves = StageMoves { skip: flags.allow_skip, backward: flags.allow_backward };
         let mut options = plan_options(db.as_mut(), &current, &step, flags.apply_non_destructive, moves)?;
-        options.uncast_derived_views = mixed_engines(cli);
+        set_uncast_derived_views(cli, &mut options, &step.schema, db.dialect());
         print_carried(&step, &options.recorded_stages);
         let mut plan = ruin_core::plan(&current, &step.schema, db.dialect(), &options)?;
         plan.identity = identity.plan_identity();
@@ -3462,7 +3462,10 @@ fn project_engines(cli: &Cli, config: &Config) -> Result<Vec<Option<Box<dyn ruin
         let engine = match (&env.dialect, env.url.starts_with("${")) {
             (Some(spec), _) => Some(registry::dialect(spec)?),
             (None, false) => Some(registry::dialect_for_url(&env.url)?),
-            (None, true) => None,
+            // A URL that is all `${VAR}`: the engine of the variable's value, where it is set.
+            (None, true) => expand_env_vars(&env.url, &|name| std::env::var(name).ok())
+                .ok()
+                .and_then(|url| registry::dialect_for_url(&url).ok()),
         };
         if let (Some(url), Some(engine)) = (&cli.url, &engine) {
             let given = registry::dialect_for_url(url)?;
@@ -3497,18 +3500,38 @@ fn single_engine(engines: &[Option<Box<dyn ruin_core::Dialect>>]) -> Option<&dyn
     }
 }
 
-/// Whether the project's environments don't all say one engine: `feature finish` then writes
-/// derived views uncast, so planning reads them uncast wherever the engine allows
+/// Whether the project's environments don't all say one engine (`Some`), and if so whether
+/// because one's engine isn't known (`Some(true)`): `feature finish` then writes derived views
+/// uncast, so planning reads them uncast wherever the engine allows
 /// (`PlanOptions::uncast_derived_views`), and finishing changes nothing readers see. A project
 /// without a config, or one `--url` alone, has one engine.
-fn mixed_engines(cli: &Cli) -> bool {
+fn mixed_engines(cli: &Cli) -> Option<bool> {
     if !cli.config.exists() {
-        return false;
+        return None;
     }
-    let Ok(config) = cli.config() else { return false };
-    match project_engines(cli, &config) {
-        Ok(engines) => !engines.is_empty() && single_engine(&engines).is_none(),
-        Err(_) => false,
+    let config = cli.config().ok()?;
+    let engines = project_engines(cli, &config).ok()?;
+    (!engines.is_empty() && single_engine(&engines).is_none()).then(|| engines.iter().any(Option::is_none))
+}
+
+/// Sets `options.uncast_derived_views` for the project (see [`mixed_engines`]), saying so where
+/// it is only because an environment's engine isn't known and it changes this plan's views.
+fn set_uncast_derived_views(
+    cli: &Cli,
+    options: &mut PlanOptions,
+    desired: &Schema,
+    dialect: &dyn ruin_core::Dialect,
+) {
+    let mixed = mixed_engines(cli);
+    options.uncast_derived_views = mixed.is_some();
+    if mixed == Some(true)
+        && !dialect.view_cast_required()
+        && desired.views.values().any(|v| !v.casts.is_empty())
+    {
+        println!(
+            "Note: derived views uncast: environments don't all name one engine; set `dialect` on each in \
+             ruin.toml (see \"As built: casts on every engine\" in docs/design/view-switching.md).\n"
+        );
     }
 }
 

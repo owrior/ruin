@@ -668,6 +668,19 @@ plain copies stay uncast, as before.
   - `time` (edge strings: `'-0'` casts to `-00:00:00`, is stored as `00:00:00`), `timestamp with
     time zone` (`TIMESTAMP` converts through the session time zone), binary strings and
     `native(...)` types.
+
+  A cast fails where the value isn't one the column takes, as assignment does. Mostly that
+  can't happen, since the stand-in reads values the other column holds. `JSON` is the exception
+  to keep in mind: in the contract direction (an old-form view reading `CAST((<reverse>) AS
+  JSON)`), one row whose new column holds text that isn't JSON, written by the new app, makes
+  every read of the view that reaches that row fail (MySQL 3141; Postgres casts to `json` too and
+  fails the same way). The old app reading that view would have failed to store such a value in
+  its JSON column anyway; validate the value in the new app, or write the view in final shape.
+
+  Integers being bare is a visible trade-off: a decimal stand-in for an `int` column shows its
+  scale until the switch (`units * 100` reads `250.00`, then `250` from the column); a stand-in
+  the column would round reads unrounded until then. `derived_views_keep_their_values` pins this,
+  so changing it is deliberate.
 - **SQLite** has no cast that matches storage: a column's type is an affinity, and `CAST` to
   INTEGER truncates `2.5` (which an INTEGER column keeps as a real) and turns `'abc'` into 0. So
   the stand-in reads through a `CASE` that converts what the column's affinity converts and
@@ -697,9 +710,13 @@ plain copies stay uncast, as before.
   to replace views in place (`Dialect::view_cast_required`).
 - **Projects on more than one engine.** `feature finish` writes one SQL for every environment,
   and only uncast SQL is accepted everywhere. So where the environments don't all say one engine
-  (different engines, or a URL that is all `${VAR}` without `dialect`), planning reads derived
-  stand-ins bare on MySQL and SQLite (`PlanOptions::uncast_derived_views`, set by the CLI from
-  `ruin.toml`), as before #76: finishing then changes nothing those environments' readers see.
+  (different engines, or a URL that is all `${VAR}`, without `dialect`, whose variable isn't
+  set), planning reads derived stand-ins bare on MySQL and SQLite
+  (`PlanOptions::uncast_derived_views`, set by the CLI from `ruin.toml`), as before #76: finishing
+  then changes nothing those environments' readers see. A URL that is all `${VAR}` takes the
+  engine of the variable's value where it is set; where it isn't, the plan prints a note that
+  derived views are uncast because the environments don't all name one engine, and to set
+  `dialect`.
   Postgres still casts; there `finish`'s uncast SQL drops and creates the view once and values
   lose the cast's form (a `numeric(10,2)` column read as `2.5000`), which `finish` warns about,
   naming the change and this section.
@@ -722,14 +739,17 @@ plain copies stay uncast, as before.
   - `ALGORITHM` and `SQL SECURITY` are always restated.
   - `DEFINER` is restated only where ruin can: its user holds `SET_ANY_DEFINER` (8.2+),
     `SET_USER_ID` (before 8.2) or `SUPER` globally (read from `SHOW GRANTS`; privileges that come
-    only through a role aren't seen), and the account still exists (`mysql.user`). Otherwise
+    only through a role aren't seen), the account still exists (`mysql.user`), and, where the
+    definer holds `SYSTEM_USER` (`mysql.global_grants`; assumed where that can't be read), ruin's
+    user holds it too. Otherwise
     restating it would fail the apply with 1227, or, for a dropped account, keep the view
     unreadable (1449). So the statement leaves it out, ruin's user becomes the definer (which
     also makes an orphaned view readable again), and the plan says so on the view: a
     `revokes access` hazard for a `SQL SECURITY DEFINER` view, whose readers then get ruin's
     user's privileges on what it reads, and a note for an `INVOKER` view, whose readers' privileges
     don't change (`view_changes_without_definer_privileges_warn`,
-    `view_changes_drop_an_orphaned_definer`, `view_changes_keep_algorithm_security_and_definer`).
+    `view_changes_drop_an_orphaned_definer`, `view_changes_leave_out_a_system_user_definer`,
+    `view_changes_keep_algorithm_security_and_definer`).
     Refusing such a change instead (or gating it like a destructive one) was considered: it would
     also stop the view switches of lifecycle features, and before #73 the same replace silently
     made ruin's user the definer, so a hazard that names it is the smaller change. Recreate the

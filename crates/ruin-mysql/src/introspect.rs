@@ -71,7 +71,11 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         let definer = Some(definer).filter(|d| me.as_ref() != Some(d));
         let keep_definer = match &definer {
             Some(d) => {
-                *may_set_definer.get_or_insert_with(|| can_set_definer(conn)) && account_exists(conn, d)
+                let (any_definer, system_user) = *may_set_definer.get_or_insert_with(|| definer_grants(conn));
+                // A definer holding SYSTEM_USER may only be named by a user holding it too (1227).
+                any_definer
+                    && account_exists(conn, d)
+                    && (system_user || !holds_system_user(conn, d).unwrap_or(true))
             }
             None => false,
         };
@@ -121,22 +125,36 @@ fn view_algorithm(conn: &mut Conn, name: &str) -> Option<String> {
     Some(rest.split_whitespace().next()?.to_string())
 }
 
-/// Whether the connecting user may name a definer other than itself: `SET_ANY_DEFINER` (8.2+),
-/// `SET_USER_ID` (before) or `SUPER`, granted globally (`SHOW GRANTS`: privileges that only a
-/// role gives aren't seen).
-fn can_set_definer(conn: &mut Conn) -> bool {
-    let Ok(grants) = conn.query::<String, _>("SHOW GRANTS") else { return false };
-    grants.iter().any(|g| {
-        let g = g.to_ascii_uppercase();
-        let Some((privileges, rest)) = g.strip_prefix("GRANT ").and_then(|g| g.split_once(" ON ")) else {
-            return false;
-        };
-        rest.trim_start().starts_with("*.*")
-            && privileges
-                .split(',')
-                .map(str::trim)
-                .any(|p| matches!(p, "SET_ANY_DEFINER" | "SET_USER_ID" | "SUPER" | "ALL" | "ALL PRIVILEGES"))
-    })
+/// Whether the connecting user may name a definer other than itself (`SET_ANY_DEFINER` (8.2+),
+/// `SET_USER_ID` (before) or `SUPER`), and whether it holds `SYSTEM_USER`, which naming a definer
+/// that holds it requires; granted globally (`SHOW GRANTS`: privileges that only a role gives
+/// aren't seen).
+fn definer_grants(conn: &mut Conn) -> (bool, bool) {
+    let Ok(grants) = conn.query::<String, _>("SHOW GRANTS") else { return (false, false) };
+    let global: Vec<String> = grants
+        .iter()
+        .filter_map(|g| {
+            let g = g.to_ascii_uppercase();
+            let (privileges, rest) = g.strip_prefix("GRANT ")?.split_once(" ON ")?;
+            rest.trim_start().starts_with("*.*").then(|| privileges.to_string())
+        })
+        .flat_map(|p| p.split(',').map(|p| p.trim().to_string()).collect::<Vec<_>>())
+        .collect();
+    let has = |names: &[&str]| global.iter().any(|p| names.contains(&p.as_str()));
+    (has(&["SET_ANY_DEFINER", "SET_USER_ID", "SUPER", "ALL", "ALL PRIVILEGES"]), has(&["SYSTEM_USER"]))
+}
+
+/// Whether the account `user@host` holds `SYSTEM_USER` (`mysql.global_grants`); `None` where
+/// that can't be read.
+fn holds_system_user(conn: &mut Conn, definer: &str) -> Option<bool> {
+    let (user, host) = definer.rsplit_once('@')?;
+    conn.exec_first::<i64, _, _>(
+        "SELECT count(*) FROM mysql.global_grants WHERE USER = ? AND HOST = ? AND PRIV = 'SYSTEM_USER'",
+        (user, host),
+    )
+    .ok()
+    .flatten()
+    .map(|n| n > 0)
 }
 
 /// Whether the account `user@host` exists; false where `mysql.user` can't be read.

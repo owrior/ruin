@@ -2921,6 +2921,15 @@ table "m" {
       using   = sql("amount * 1")
     }
   }
+  column "units" { type = decimal(8,2) }
+  column "qty" {
+    type = int
+    replaces {
+      column  = column.units
+      feature = f
+      using   = sql("units * 100")
+    }
+  }
   column "created_at" { type = timestamp }
   column "created_on" {
     type = date
@@ -2937,6 +2946,9 @@ view "v_new" {
 }
 view "v_old" {
   sql = "SELECT id, cents, ratio FROM m WHERE id = 1"
+}
+view "v_int" {
+  sql = "SELECT id, qty FROM m"
 }
 "#;
 
@@ -2961,8 +2973,8 @@ pub fn derived_views_keep_their_values(db: &mut dyn Database) {
     let old_columns = ["id", "cents", "ratio"];
     apply_stage(db, DERIVED_VALUES, "f", Stage::Off).unwrap();
     db.execute_script(
-        "INSERT INTO m (id, cents, ratio, amount, created_at) VALUES (1, 250, 0.25, 2.5, '2024-01-02 10:30:00'); \
-         INSERT INTO m (id, cents, ratio, amount, created_at) VALUES (2, 1999, 0.5, 7, '2023-12-31 23:59:59')",
+        "INSERT INTO m (id, cents, ratio, amount, units, created_at) VALUES (1, 250, 0.25, 2.5, 2.5, '2024-01-02 10:30:00'); \
+         INSERT INTO m (id, cents, ratio, amount, units, created_at) VALUES (2, 1999, 0.5, 7, 0.07, '2023-12-31 23:59:59')",
     )
     .unwrap();
     // MySQL reads an integer stand-in bare (no `CAST` matches assignment for every source), so
@@ -2973,11 +2985,21 @@ pub fn derived_views_keep_their_values(db: &mut dyn Database) {
             .unwrap();
     }
     let at_off = view_values(db, "v_new", &new_columns);
+    let int_at_off = view_values(db, "v_int", &["id", "qty"]);
     let (again, _) = apply_stage(db, DERIVED_VALUES, "f", Stage::Off).unwrap();
     assert!(again.is_empty(), "{}", again.logical.explain());
     let (plan, _) = apply_stage(db, DERIVED_VALUES, "f", Stage::Expand).unwrap();
     assert!(!view_ops(&plan, "v_new").is_empty(), "v_new not switched:\n{}", plan.logical.explain());
     assert_eq!(view_values(db, "v_new", &new_columns), at_off, "v_new from off to expand");
+    let int_at_expand = view_values(db, "v_int", &["id", "qty"]);
+    if db.dialect().name() == "mysql" {
+        // The documented trade-off: MySQL reads an integer stand-in bare (no `CAST` matches
+        // assignment from every source), so a decimal stand-in shows its scale until the switch.
+        assert_eq!(int_at_off[0][1].as_deref(), Some("250.00"), "v_int at off");
+        assert_eq!(int_at_expand[0][1].as_deref(), Some("250"), "v_int at expand");
+    } else {
+        assert_eq!(int_at_expand, int_at_off, "v_int from off to expand");
+    }
     if db.dialect().name() == "mysql" {
         // As the column shows it (bare, `cents / 100.0` shows 2.5000).
         assert_eq!(at_off[0][1].as_deref(), Some("2.50"));

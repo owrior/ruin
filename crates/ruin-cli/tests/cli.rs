@@ -2858,6 +2858,59 @@ view "old_v" {
     assert!(out.contains("No changes"), "{out}\n{finished}");
 }
 
+/// An environment whose URL is all `${VAR}` and names no `dialect` takes the engine of the
+/// variable's value where it is set, so a one-engine project keeps casting derived views; where
+/// it isn't set, they are read uncast and the plan says why (#92 re-review).
+#[test]
+fn whole_variable_urls_name_their_engine() {
+    let schema = r#"
+feature "f" { lifecycle = true }
+table "items" {
+  column "id" { type = int }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ROUND(ratio * 100)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "new_v" {
+  sql = "SELECT id, pct FROM items"
+}
+"#;
+    let toml = "[env.dev]\nurl = \"sqlite://dev.db\"\nschema = \"schema\"\n[env.dev.features]\nf = \"off\"\n\
+                [env.prod]\nurl = \"${RUIN_TEST_PROD_URL}\"\nschema = \"schema\"\n[env.prod.features]\nf = \"off\"\n";
+    let dir = project("whole-var-url", toml, schema);
+    let plan = |set: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ruin"));
+        cmd.args(["-e", "dev", "plan"]).current_dir(&dir);
+        if set {
+            cmd.env("RUIN_TEST_PROD_URL", "sqlite://prod.db");
+        } else {
+            cmd.env_remove("RUIN_TEST_PROD_URL");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let known = plan(true);
+    assert!(
+        known.contains("CASE WHEN (ROUND(items.ratio * 100))") && !known.contains("derived views uncast"),
+        "{known}"
+    );
+    let unknown = plan(false);
+    assert!(
+        unknown.contains("Note: derived views uncast: environments don't all name one engine; set `dialect`")
+            && unknown.contains("SELECT id, (ROUND(items.ratio * 100)) AS pct")
+            && !unknown.contains("CASE WHEN"),
+        "{unknown}"
+    );
+}
+
 /// Environments on different engines: `feature finish` writes derived views uncast (which every
 /// engine accepts) and says where the next apply replaces them; `--url` naming another engine
 /// than the environments is refused (#65 review).

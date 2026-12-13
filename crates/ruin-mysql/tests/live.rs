@@ -1160,3 +1160,55 @@ fn view_changes_drop_an_orphaned_definer() {
     assert!(hazards.iter().any(|h| h.contains(&format!("instead of {user}@%"))), "{hazards:?}");
     assert_eq!(db.query_scalar("SELECT count(*) FROM dv").unwrap().as_deref(), Some("0"));
 }
+
+/// ruin's user may name other definers (SET_ANY_DEFINER) but doesn't hold SYSTEM_USER, and the
+/// view's definer does: naming it would fail with 1227, so the replace leaves `DEFINER` out and
+/// the plan says so (#92 re-review).
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn view_changes_leave_out_a_system_user_definer() {
+    let (mut root, url) = fresh_db_and_url();
+    let n = NEXT_DB.fetch_add(1, Ordering::SeqCst);
+    let user = format!("ruins_{}_{n}", std::process::id());
+    let database = url.rsplit('/').next().unwrap().split('?').next().unwrap().to_string();
+    apply_converged(
+        &mut *root,
+        &two_views("SELECT id, a FROM t", "SELECT id, a FROM t"),
+        &PlanOptions::default(),
+    );
+    let root_user = root.query_scalar("SELECT CURRENT_USER()").unwrap().unwrap();
+    let (root_name, root_host) = root_user.rsplit_once('@').unwrap();
+    let system = root
+        .query_scalar(&format!(
+            "SELECT count(*) FROM mysql.global_grants WHERE USER = '{root_name}' AND HOST = '{root_host}' \
+             AND PRIV = 'SYSTEM_USER'"
+        ))
+        .unwrap();
+    assert_eq!(system.as_deref(), Some("1"), "{root_user} holds SYSTEM_USER");
+    let set_definer = if root.dialect().version() >= ruin_core::version::Version::new(8, 2, 0) {
+        "SET_ANY_DEFINER"
+    } else {
+        "SET_USER_ID"
+    };
+    root.execute_script(&format!(
+        "CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'; GRANT ALL ON `{database}`.* TO '{user}'@'%'; \
+         GRANT {set_definer} ON *.* TO '{user}'@'%'; \
+         CREATE OR REPLACE ALGORITHM = MERGE SQL SECURITY DEFINER VIEW dv AS SELECT id, a FROM t"
+    ))
+    .unwrap();
+    let mut db = MysqlDatabase::connect(&as_user(&url, &user, "pw")).unwrap();
+    let desired = two_views("SELECT id, a, a + 1 AS b FROM t", "SELECT id, a FROM t");
+    let plan = apply_converged(&mut db, &desired, &PlanOptions::default());
+    let sql = plan.physical.to_sql();
+    assert!(
+        sql.contains("CREATE OR REPLACE ALGORITHM = MERGE VIEW `dv`") && !sql.contains("DEFINER ="),
+        "{sql}"
+    );
+    let hazards: Vec<String> = plan.logical.hazards().iter().map(ToString::to_string).collect();
+    assert!(
+        hazards.iter().any(|h| h.starts_with("revokes access: view dv") && h.contains("SYSTEM_USER")),
+        "{hazards:?}"
+    );
+    drop(db);
+    let _ = root.execute_script(&format!("DROP USER '{user}'@'%'"));
+}

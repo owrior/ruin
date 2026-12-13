@@ -841,8 +841,8 @@ impl Dialect for MysqlDialect {
             && let Some(a) = &view.attributes
             && let Some(definer) = a.definer.as_deref().filter(|_| !a.keep_definer)
         {
-            let why = "ruin's user can't name another definer (it needs SET_ANY_DEFINER, SET_USER_ID or SUPER), \
-                       or that account no longer exists";
+            let why = "ruin's user can't name it (that needs SET_ANY_DEFINER, SET_USER_ID or SUPER, and \
+                       SYSTEM_USER where the definer holds it), or that account no longer exists";
             hazards.push(if a.security.is_some() {
                 Hazard::Note(format!(
                     "view {}'s definer becomes ruin's user instead of {definer}: {why} (it is SQL SECURITY INVOKER, \
