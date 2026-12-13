@@ -3566,8 +3566,8 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
         _ => None,
     };
     let inputs = match one {
-        Some(d) => ruin_hcl::finish_inputs(&at_contract, name, &|ty| d.view_cast_type(ty)),
-        None => ruin_hcl::finish_inputs(&at_contract, name, &|_| None),
+        Some(d) => ruin_hcl::finish_inputs(&at_contract, name, &|e, ty, c| d.view_cast(e, ty, c)),
+        None => ruin_hcl::finish_inputs(&at_contract, name, &|_, _, _| None),
     }
     .map_err(anyhow::Error::msg)?;
     let mut inputs = inputs;
@@ -3579,10 +3579,10 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     };
     ruin_hcl::finish_qualified_views(&at_contract, name, &mut inputs, in_schema)
         .map_err(anyhow::Error::msg)?;
+    // Every engine casts derived views, so an environment whose engine isn't known for certain
+    // has the view written as it doesn't have it.
     let recast = one.is_none() && !inputs.cast_views.is_empty();
-    // Whether any environment may be on an engine that casts derived views (postgres).
-    let casting = engines.iter().any(|e| e.as_ref().is_none_or(|e| e.name() == "postgres"));
-    if recast && casting {
+    if recast {
         let mut named: Vec<&str> = engines.iter().flatten().map(|e| e.name()).collect();
         named.sort_unstable();
         named.dedup();
@@ -3592,8 +3592,8 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
             format!("the environments use different engines ({})", named.join(", "))
         };
         println!(
-            "Warning: {} written without casts, since {why}; on an engine that casts derived views \
-             (postgres), the next apply drops and creates {}.\n",
+            "Warning: {} written without casts, since {why}; the next apply in each environment \
+             changes {} to match (mysql replaces in place; postgres and sqlite drop and create).\n",
             inputs.cast_views.iter().map(|v| format!("view {v}")).collect::<Vec<_>>().join(", "),
             if inputs.cast_views.len() == 1 { "it" } else { "them" }
         );
@@ -3689,10 +3689,10 @@ fn finish_feature(cli: &Cli, name: &str, yes: bool, force: bool, check_db: bool)
     for (path, _, new) in &edits {
         std::fs::write(path, new)?;
     }
-    if recast && casting {
+    if recast {
         println!(
-            "Done. `ruin plan` in each environment should now show no changes, except on postgres, where it drops \
-             and creates {} once (see the warning above).",
+            "Done. `ruin plan` in each environment should now show no changes, except that it changes {} once \
+             (see the warning above).",
             inputs.cast_views.iter().map(|v| format!("view {v}")).collect::<Vec<_>>().join(", ")
         );
     } else {

@@ -871,8 +871,13 @@ Views over a column a feature changes: write them in their final shape (reading 
 column); ruin derives them at earlier stages, keeping their output names, types and order.
 Before expand they read the stand-in: the old column (`email AS email_address`) for a plain
 copy, or `CAST((<using>) AS <new type>)` for `replaces { using }` / `from { backfill = sql() }`
-(Postgres gets the cast, with the replaced column's `COLLATE` for strings; MySQL and SQLite read
-the bare expression; a plain copy reads the bare other column, never cast). They switch in place (`CREATE OR REPLACE VIEW`; SQLite drops and creates) after
+(each engine casts so values look the same before and after the switch: Postgres to the type,
+with the replaced column's `COLLATE` for strings; MySQL to the matching `CAST` target, `SIGNED`,
+`DECIMAL(p,s)`, `CHAR(n)`, `DATE`, ...; SQLite through a `CASE` converting as the column's affinity
+does; never narrowing, and bare where no exact cast exists, e.g. MySQL binary and `native` types;
+a plain copy reads the bare other column, never cast). Upgrading from a ruin before #76 replaces
+such views once on MySQL and SQLite; MySQL views keep a non-default `ALGORITHM`, `SQL SECURITY`
+and `DEFINER` through any replace. They switch in place (`CREATE OR REPLACE VIEW`; SQLite drops and creates) after
 expand's backfill. Views written against the old column are derived from contract with the old
 column (plain copy) or `CAST((<reverse>) AS <old type>)`; without `reverse` that is an error
 (write the view in final shape, or add `reverse`). A derived cast column can't be written
@@ -882,7 +887,7 @@ adds or removes warns, and stops the feature leaving off (moves of a feature alr
 and rollbacks, go on); the message lists the final-shape columns to write instead. A view reading a table or view a stage leaves out is an
 error at that stage. `feature finish` writes derived views as the environments' engine spells
 the casts; with mixed or unknown engines (set `dialect` on environments whose URL is all
-`${VAR}`) it writes them uncast and warns that Postgres will drop and create them once. `ruin validate` loads and
+`${VAR}`) it writes them uncast and warns that each environment's next apply changes them once. `ruin validate` loads and
 checks every stage of each feature (others held at the environment's stages), including views
 reading other views' columns.
 

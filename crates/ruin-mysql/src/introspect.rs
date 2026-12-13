@@ -18,7 +18,7 @@ use mysql::Conn;
 use mysql::prelude::Queryable;
 use ruin_core::schema::{
     Check, Column, ForeignKey, Generated, Index, IndexKey, IndexMethod, PrimaryKey, ReferentialAction,
-    Schema, SyncTrigger, Table, Unique, View,
+    Schema, SyncTrigger, Table, Unique, View, ViewAttributes,
 };
 use ruin_core::sql::strip_wrapping_parens;
 use ruin_core::{Dialect, Error, ObjectKind, Result, Unmanaged};
@@ -53,12 +53,27 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
         schema.tables.insert(name, table);
     }
 
-    let views: Vec<(String, String)> = conn
-        .query("SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT LIKE '\\_ruin\\_%' ORDER BY TABLE_NAME")
+    // The attributes `CREATE OR REPLACE VIEW` would reset, kept across changes where they aren't
+    // its defaults (#73). The algorithm isn't in `information_schema.VIEWS`; `SHOW CREATE VIEW`
+    // has it.
+    let views: Vec<(String, String, String, String)> = conn
+        .query(
+            "SELECT TABLE_NAME, VIEW_DEFINITION, SECURITY_TYPE, DEFINER FROM information_schema.VIEWS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT LIKE '\\_ruin\\_%' ORDER BY TABLE_NAME",
+        )
         .map_err(my_err)?;
-    for (name, sql) in views {
+    let me: Option<String> =
+        if views.is_empty() { None } else { conn.query_first("SELECT CURRENT_USER()").map_err(my_err)? };
+    for (name, sql, security, definer) in views {
         let sql = strip_database_qualifier(&sql, &database);
-        schema.views.insert(name.clone(), View::new(name, sql, Vec::new()));
+        let mut view = View::new(name.clone(), sql, Vec::new());
+        let attributes = ViewAttributes {
+            algorithm: view_algorithm(conn, &name).filter(|a| !a.eq_ignore_ascii_case("UNDEFINED")),
+            security: Some(security).filter(|s| !s.eq_ignore_ascii_case("DEFINER")),
+            definer: Some(definer).filter(|d| me.as_ref() != Some(d)),
+        };
+        view.attributes = (attributes != ViewAttributes::default()).then_some(attributes);
+        schema.views.insert(name, view);
     }
 
     let triggers: Vec<(String, String)> = conn
@@ -85,6 +100,16 @@ pub fn introspect(conn: &mut Conn, dialect: &MysqlDialect) -> Result<Schema> {
     schema.unmanaged = refused;
     schema.namespace = Some(database);
     Ok(schema)
+}
+
+/// A view's `ALGORITHM`, from `SHOW CREATE VIEW` (`information_schema.VIEWS` doesn't have it);
+/// `None` where it can't be read (`SHOW VIEW` not granted).
+fn view_algorithm(conn: &mut Conn, name: &str) -> Option<String> {
+    let quoted = format!("`{}`", name.replace('`', "``"));
+    let row = conn.query_first::<mysql::Row, _>(format!("SHOW CREATE VIEW {quoted}")).ok()??;
+    let create: String = row.get_opt(1)?.ok()?;
+    let rest = create.strip_prefix("CREATE ALGORITHM=")?;
+    Some(rest.split_whitespace().next()?.to_string())
 }
 
 fn introspect_table(

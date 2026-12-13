@@ -195,6 +195,16 @@ fn strip_mysql_decoration(expr: &str) -> String {
 }
 
 impl SqlWriter for MysqlDialect {
+    fn create_view(&self, view: &ruin_core::View) -> String {
+        self.view_sql(view, false)
+    }
+
+    /// `CREATE OR REPLACE VIEW`, restating the view's `ALGORITHM`, `DEFINER` and `SQL SECURITY`
+    /// as the database had them, which a bare replace resets (#73).
+    fn replace_view(&self, view: &ruin_core::View) -> Vec<String> {
+        vec![self.view_sql(view, true)]
+    }
+
     fn null_safe_eq(&self, a: &str, b: &str) -> String {
         format!("{a} <=> {b}")
     }
@@ -454,6 +464,37 @@ impl Dialect for MysqlDialect {
     /// statements each committed on its own, and readers between them find no view (`ERROR 1146`).
     fn replaces_any_view(&self) -> bool {
         true
+    }
+
+    /// Cast to the target of `CAST` that holds the column's type exactly, so the stand-in shows
+    /// as the column does once the view reads it (`2.5000` from `cents / 100.0` would show as
+    /// `2.50` from a `DECIMAL(10, 2)` column). `CAST` rounds as assignment does (to `SIGNED`, a
+    /// `DECIMAL`'s scale, a `DATETIME`'s seconds), so a value the column holds reads unchanged.
+    /// Integers go to `SIGNED` (`BIGINT`, wider than any of them), strings to `CHAR(n)` (`CHAR`,
+    /// unbounded, for `TEXT`). Read bare where `CAST` has no such target: binary strings,
+    /// `Native` types (`YEAR`, `BIT`, unsigned and spatial types). See
+    /// docs/design/view-switching.md.
+    fn view_cast(&self, expr: &str, ty: &LogicalType, _collation: Option<&str>) -> Option<String> {
+        let target = match ty {
+            LogicalType::Int { .. } | LogicalType::Bool => "SIGNED".to_string(),
+            LogicalType::Float { bits: 32 } => "FLOAT".to_string(),
+            LogicalType::Float { .. } => "DOUBLE".to_string(),
+            LogicalType::Decimal { precision: Some(p), scale } => {
+                format!("DECIMAL({p}, {})", scale.unwrap_or(0))
+            }
+            LogicalType::Decimal { precision: None, .. } => "DECIMAL".to_string(),
+            LogicalType::Varchar { len } => format!("CHAR({})", len.unwrap_or(DEFAULT_VARCHAR)),
+            LogicalType::Enum { .. } => format!("CHAR({DEFAULT_VARCHAR})"),
+            LogicalType::Char { len } => format!("CHAR({})", len.unwrap_or(1)),
+            LogicalType::Uuid => "CHAR(36)".to_string(),
+            LogicalType::Text => "CHAR".to_string(),
+            LogicalType::Date => "DATE".to_string(),
+            LogicalType::Time => "TIME".to_string(),
+            LogicalType::Timestamp { .. } => "DATETIME".to_string(),
+            LogicalType::Json => "JSON".to_string(),
+            LogicalType::Bytes | LogicalType::Native(_) => return None,
+        };
+        Some(format!("CAST({expr} AS {target})"))
     }
 
     fn name(&self) -> &'static str {
@@ -1195,6 +1236,36 @@ const INSTANT_LIMIT: &str =
 const SWAP_LOCK_WAIT_SECONDS: u32 = 10;
 
 impl MysqlDialect {
+    /// `CREATE [OR REPLACE] VIEW`, with the attributes the database's view has where they aren't
+    /// the defaults ([`ruin_core::View::attributes`]). A `DEFINER` other than the connecting user needs
+    /// `SET_USER_ID` (or `SUPER`); without it MySQL refuses the statement rather than silently
+    /// making ruin's user the definer.
+    fn view_sql(&self, view: &ruin_core::View, replace: bool) -> String {
+        let keyword = |k: &str| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic());
+        let mut attributes = String::new();
+        if let Some(a) = &view.attributes {
+            if let Some(algorithm) = a.algorithm.as_deref().filter(|k| keyword(k)) {
+                attributes.push_str(&format!("ALGORITHM = {algorithm} "));
+            }
+            if let Some((user, host)) = a.definer.as_deref().and_then(|d| d.rsplit_once('@')) {
+                attributes.push_str(&format!(
+                    "DEFINER = {}@{} ",
+                    self.quote_ident(user),
+                    self.quote_ident(host)
+                ));
+            }
+            if let Some(security) = a.security.as_deref().filter(|k| keyword(k)) {
+                attributes.push_str(&format!("SQL SECURITY {security} "));
+            }
+        }
+        format!(
+            "CREATE {}{attributes}VIEW {} AS {}",
+            if replace { "OR REPLACE " } else { "" },
+            self.quote_ident(&view.name),
+            view.sql.trim().trim_end_matches(';')
+        )
+    }
+
     fn compat_view_sql(&self, name: &str, view: &ruin_core::View, replace: bool) -> String {
         format!(
             "CREATE {}ALGORITHM = MERGE SQL SECURITY DEFINER VIEW {} AS {}",
@@ -2136,6 +2207,58 @@ mod tests {
             identity: false,
             renamed_from: Vec::new(),
             generated: None,
+        }
+    }
+
+    /// A derived stand-in is cast to the `CAST` target holding the column's type; read bare
+    /// where there is none. Through a view's rendering, so the spelling survives `render_casts`.
+    #[test]
+    fn view_casts_name_mysql_targets() {
+        let d = MysqlDialect::new(LATEST_VERSION).unwrap();
+        let render = |ty: LogicalType| {
+            let mut view = ruin_core::View::new(
+                "v",
+                "SELECT CAST((t.a / 100.0) AS ruin_cast_0) AS x FROM t",
+                Vec::new(),
+            );
+            view.casts = vec![ruin_core::schema::ViewCast {
+                ty,
+                table: "t".into(),
+                column: "x".into(),
+                reads: Vec::new(),
+            }];
+            ruin_core::views::rendered_sql(&view, &|e, ty, c| d.view_cast(e, ty, c)).unwrap()
+        };
+        let cases = [
+            (LogicalType::Int { bits: 16 }, "CAST((t.a / 100.0) AS SIGNED)"),
+            (LogicalType::Int { bits: 64 }, "CAST((t.a / 100.0) AS SIGNED)"),
+            (LogicalType::Bool, "CAST((t.a / 100.0) AS SIGNED)"),
+            (LogicalType::Float { bits: 32 }, "CAST((t.a / 100.0) AS FLOAT)"),
+            (LogicalType::Float { bits: 64 }, "CAST((t.a / 100.0) AS DOUBLE)"),
+            (
+                LogicalType::Decimal { precision: Some(10), scale: Some(2) },
+                "CAST((t.a / 100.0) AS DECIMAL(10,2))",
+            ),
+            (
+                LogicalType::Decimal { precision: Some(12), scale: None },
+                "CAST((t.a / 100.0) AS DECIMAL(12,0))",
+            ),
+            (LogicalType::Decimal { precision: None, scale: None }, "CAST((t.a / 100.0) AS DECIMAL)"),
+            (LogicalType::Varchar { len: Some(40) }, "CAST((t.a / 100.0) AS CHAR(40))"),
+            (LogicalType::Varchar { len: None }, "CAST((t.a / 100.0) AS CHAR(255))"),
+            (LogicalType::Char { len: Some(3) }, "CAST((t.a / 100.0) AS CHAR(3))"),
+            (LogicalType::Text, "CAST((t.a / 100.0) AS CHAR)"),
+            (LogicalType::Uuid, "CAST((t.a / 100.0) AS CHAR(36))"),
+            (LogicalType::Date, "CAST((t.a / 100.0) AS DATE)"),
+            (LogicalType::Time, "CAST((t.a / 100.0) AS TIME)"),
+            (LogicalType::Timestamp { tz: false }, "CAST((t.a / 100.0) AS DATETIME)"),
+            (LogicalType::Timestamp { tz: true }, "CAST((t.a / 100.0) AS DATETIME)"),
+            (LogicalType::Json, "CAST((t.a / 100.0) AS JSON)"),
+            (LogicalType::Bytes, "(t.a / 100.0)"),
+            (LogicalType::Native("year".into()), "(t.a / 100.0)"),
+        ];
+        for (ty, want) in cases {
+            assert_eq!(render(ty.clone()), format!("SELECT {want} AS x FROM t"), "{ty:?}");
         }
     }
 

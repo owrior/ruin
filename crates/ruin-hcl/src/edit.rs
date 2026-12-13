@@ -38,12 +38,12 @@ pub struct FinishInputs {
     pub cross_table_views: BTreeSet<String>,
 }
 
-/// How `feature finish` spells a derived view's casts: the engine's
-/// (`Dialect::view_cast_type`), so the SQL it writes is the SQL the database has.
-pub type CastType<'a> = &'a dyn Fn(&ruin_core::types::LogicalType) -> Option<String>;
+/// How `feature finish` spells a derived view's casts: the engine's (`Dialect::view_cast`), so
+/// the SQL it writes is the SQL the database has.
+pub type CastType<'a> = ruin_core::views::CastStandIn<'a>;
 
 /// [`FinishInputs`] for `feature`, from the schema files loaded with it at contract. Derived
-/// views are written with their casts as `cast_type` spells them (`|_| None`: uncast, which
+/// views are written with their casts as `cast_type` spells them (`|_, _, _| None`: uncast, which
 /// every engine accepts); [`FinishInputs::cast_views`] lists the views that had casts.
 pub fn finish_inputs(
     at_contract: &Loaded,
@@ -718,7 +718,7 @@ step "other" {
 }
 "#;
         let loaded = crate::parse_str_with(src, &[("owners".into(), "contract".into())].into()).unwrap();
-        let inputs = finish_inputs(&loaded, "owners", &|_| None).unwrap();
+        let inputs = finish_inputs(&loaded, "owners", &|_, _, _| None).unwrap();
         assert_eq!(inputs.steps, BTreeSet::from(["fill".to_string()]));
         let (out, report) = finish_feature(src, "owners", &inputs).unwrap();
         assert_eq!(report.removed_steps, ["fill"]);
@@ -817,7 +817,7 @@ view "old_form" {
 "#;
         let overrides = [("rename_users".to_string(), "contract".to_string())].into_iter().collect();
         let loaded = crate::parse_str_with(src, &overrides).unwrap();
-        let inputs = finish_inputs(&loaded, "rename_users", &|_| None).unwrap();
+        let inputs = finish_inputs(&loaded, "rename_users", &|_, _, _| None).unwrap();
         let (out, report) = finish_feature(src, "rename_users", &inputs).unwrap();
         assert!(!out.contains("replaces") && !out.contains("feature \"rename_users\""), "{out}");
         assert!(out.contains("FROM accounts AS users"), "{out}");
@@ -844,7 +844,7 @@ table "users" {
 "#;
         let overrides = [("widen".to_string(), "contract".to_string())].into_iter().collect();
         let loaded = crate::parse_str_with(src, &overrides).unwrap();
-        let inputs = finish_inputs(&loaded, "widen", &|_| None).unwrap();
+        let inputs = finish_inputs(&loaded, "widen", &|_, _, _| None).unwrap();
         let (out, report) = finish_feature(src, "widen", &inputs).unwrap();
         assert!(!out.contains("rebuild") && !out.contains("feature \"widen\""), "{out}");
         assert!(report.made_permanent.contains(&"table users".to_string()), "{report:?}");
@@ -923,7 +923,7 @@ view "bios" {
 "#;
         let loaded =
             crate::parse_str_with(src, &[("profile_split".into(), "contract".into())].into()).unwrap();
-        let inputs = finish_inputs(&loaded, "profile_split", &|_| None).unwrap();
+        let inputs = finish_inputs(&loaded, "profile_split", &|_, _, _| None).unwrap();
         assert_eq!(inputs.befores, BTreeSet::from(["user_bios".to_string()]));
         assert!(!inputs.view_sql.contains_key("user_bios"), "{:?}", inputs.view_sql);
         assert_eq!(inputs.cross_table_views, BTreeSet::from(["bios".to_string()]));
@@ -952,7 +952,7 @@ view "bios" {
         );
         let loaded =
             crate::parse_str_with(&gone, &[("profile_split".into(), "contract".into())].into()).unwrap();
-        let inputs = finish_inputs(&loaded, "profile_split", &|_| None).unwrap();
+        let inputs = finish_inputs(&loaded, "profile_split", &|_, _, _| None).unwrap();
         let (out, report) = finish_feature(&gone, "profile_split", &inputs).unwrap();
         assert!(report.removed_befores.is_empty(), "{report:?}");
         assert!(report.removed.contains(&"view user_bios".to_string()), "{report:?}");

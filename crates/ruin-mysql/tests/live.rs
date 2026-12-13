@@ -898,3 +898,58 @@ fn readers_never_miss_a_switched_view() {
         &errors[..errors.len().min(5)]
     );
 }
+
+/// A view's `ALGORITHM`, `SQL SECURITY` and `DEFINER` survive a change ruin makes to it (#73):
+/// `CREATE OR REPLACE VIEW` alone would reset them to `UNDEFINED`, `DEFINER` and ruin's user,
+/// turning an `INVOKER` view into one that runs with ruin's privileges.
+#[test]
+#[ignore = "needs a MySQL server: set RUIN_MYSQL_URL"]
+fn view_changes_keep_algorithm_security_and_definer() {
+    let mut db = fresh_db();
+    let view = |sql: &str| {
+        format!(
+            "table \"t\" {{\n  column \"id\" {{ type = int }}\n  column \"a\" {{ type = int }}\n  \
+             primary_key {{ columns = [column.id] }}\n}}\nview \"v\" {{\n  sql = \"{sql}\"\n}}\n"
+        )
+    };
+    let apply = |db: &mut dyn Database, src: &str| {
+        let desired = ruin_hcl::parse_str(src).unwrap();
+        apply_converged(db, &desired, &PlanOptions::default())
+    };
+    apply(&mut *db, &view("SELECT id, a FROM t"));
+    // A definer other than ruin's user (root may set it: SET_USER_ID).
+    let user = format!("ruin_definer_{}_{}", std::process::id(), NEXT_DB.fetch_add(1, Ordering::SeqCst));
+    db.execute_script(&format!(
+        "CREATE USER '{user}'@'%'; \
+         CREATE OR REPLACE ALGORITHM = MERGE DEFINER = '{user}'@'%' SQL SECURITY INVOKER VIEW v AS SELECT id, a FROM t"
+    ))
+    .unwrap();
+    let attributes = |db: &mut dyn Database| {
+        let row = db
+            .query_rows(
+                "SELECT SECURITY_TYPE, DEFINER FROM information_schema.VIEWS \
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'v'",
+            )
+            .unwrap();
+        let create = db.query_rows("SHOW CREATE VIEW v").unwrap()[0][1].clone().unwrap_or_default();
+        (row[0][0].clone(), row[0][1].clone(), create)
+    };
+    // Introspected as they are; planning the same view changes nothing.
+    let plan = apply(&mut *db, &view("SELECT id, a FROM t"));
+    assert!(plan.is_empty(), "{}", plan.logical.explain());
+
+    let plan = apply(&mut *db, &view("SELECT id, a, a + 1 AS b FROM t"));
+    let sql = plan.physical.to_sql();
+    assert!(
+        sql.contains(&format!(
+            "CREATE OR REPLACE ALGORITHM = MERGE DEFINER = `{user}`@`%` SQL SECURITY INVOKER VIEW `v`"
+        )),
+        "{sql}"
+    );
+    let (security, definer, create) = attributes(&mut *db);
+    assert_eq!(security.as_deref(), Some("INVOKER"));
+    assert_eq!(definer, Some(format!("{user}@%")));
+    assert!(create.starts_with("CREATE ALGORITHM=MERGE "), "{create}");
+    assert_eq!(db.query_scalar("SELECT count(*) FROM v").unwrap().as_deref(), Some("0"));
+    let _ = db.execute_script(&format!("DROP USER '{user}'@'%'"));
+}

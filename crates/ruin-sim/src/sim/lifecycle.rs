@@ -1120,7 +1120,7 @@ impl Sim<'_> {
         let check = "a finished feature plans no changes";
         let at_contract = self.load_at(&m.src, &self.stages_at(Stage::Contract), &m.change);
         let dialect = self.db.dialect();
-        let cast_type = |ty: &LogicalType| dialect.view_cast_type(ty);
+        let cast_type = |e: &str, ty: &LogicalType, c: Option<&str>| dialect.view_cast(e, ty, c);
         let mut inputs = ruin_hcl::finish_inputs(&at_contract, feature, &cast_type)
             .unwrap_or_else(|e| fail(self.round, check, format!("{describe}\nfinish: {e}\n{}", m.src)));
         let namespace = current_state(self.db).ok().and_then(|s| s.namespace);

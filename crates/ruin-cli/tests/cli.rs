@@ -2766,8 +2766,10 @@ view "old_v" {
     }
     ok(&dir, &["feature", "finish", "f", "--yes"]);
     let finished = std::fs::read_to_string(dir.join("schema/s.hcl")).unwrap();
+    // Cast as the column's REAL affinity stores it (see `SqliteDialect::view_cast`).
     assert!(
-        finished.contains("(items.pct / 100.0) AS ratio") && !finished.contains("ruin_cast"),
+        finished.contains("THEN CAST((items.pct / 100.0) AS REAL) ELSE (items.pct / 100.0) END AS ratio")
+            && !finished.contains("ruin_cast"),
         "{finished}"
     );
     let out = ok(&dir, &["plan"]);

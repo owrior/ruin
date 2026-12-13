@@ -148,6 +148,7 @@ pub fn derive_view(dialect: &dyn Dialect, table: &Table, old: &str, feature: &st
         sql: format!("SELECT {} FROM {}", columns.join(", "), dialect.quote_ident(&table.name)),
         depends_on: vec![table.name.clone()],
         casts: Vec::new(),
+        attributes: None,
         compat: Some(Compat {
             table: table.name.clone(),
             feature: feature.to_string(),

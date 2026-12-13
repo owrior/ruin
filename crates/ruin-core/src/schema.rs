@@ -472,6 +472,27 @@ pub struct View {
     /// in the schema files (see [`crate::table_replaces`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<crate::table_replaces::Compat>,
+    /// MySQL: the view's `ALGORITHM`, `SQL SECURITY` and `DEFINER`, as introspected. The schema
+    /// files don't declare them; planning carries them from the database's view to the one it
+    /// creates or replaces, so a change keeps them (#73, docs/design/view-switching.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<ViewAttributes>,
+}
+
+/// A MySQL view's attributes (`information_schema.VIEWS`, `SHOW CREATE VIEW`) where they aren't
+/// what a plain `CREATE VIEW` by ruin's user gives, kept across a replace: `CREATE OR REPLACE
+/// VIEW` would otherwise reset them to `UNDEFINED`, `DEFINER` and the connecting user.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewAttributes {
+    /// `MERGE` or `TEMPTABLE` (`None`: `UNDEFINED`, or not known, as without `SHOW VIEW`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    /// `INVOKER` (`None`: `DEFINER`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<String>,
+    /// `user@host`, as `information_schema.VIEWS.DEFINER` has it (`None`: the connecting user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definer: Option<String>,
 }
 
 /// A derived expression's cast: to the declared type of the column it stands in for, so the
@@ -489,7 +510,14 @@ pub struct ViewCast {
 
 impl View {
     pub fn new(name: impl Into<String>, sql: impl Into<String>, depends_on: Vec<String>) -> Self {
-        View { name: name.into(), sql: sql.into(), depends_on, casts: Vec::new(), compat: None }
+        View {
+            name: name.into(),
+            sql: sql.into(),
+            depends_on,
+            casts: Vec::new(),
+            compat: None,
+            attributes: None,
+        }
     }
 }
 

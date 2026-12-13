@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
-assertion_line: 112
 expression: "$crate :: column_split_lifecycle(& mut * db)"
 ---
 === off
@@ -9,7 +8,7 @@ expression: "$crate :: column_split_lifecycle(& mut * db)"
       name varchar(100)
 #1 + create index people_name_idx on people (name)  (after #0)  [name_split]
 #2 + create view v_new  (after #0)  [name_split]
-      SELECT p.id, (substring_index(p.name, ' ', 1)) AS first, (nullif(SUBSTR(p.name, char_length(substring_index(p.name, ' ', 1)) + 2), '')) AS last FROM people p
+      SELECT p.id, CAST((substring_index(p.name, ' ', 1)) AS CHAR(50)) AS first, CAST((nullif(SUBSTR(p.name, char_length(substring_index(p.name, ' ', 1)) + 2), '')) AS CHAR(50)) AS last FROM people p
 #3 + create view v_old  (after #0)
       SELECT id, name FROM people
 
@@ -30,7 +29,7 @@ CREATE TABLE `people` (
 CREATE INDEX `people_name_idx` ON `people` (`name`);
 
 -- #2
-CREATE VIEW `v_new` AS SELECT p.id, (substring_index(p.name, ' ', 1)) AS first, (nullif(SUBSTR(p.name, char_length(substring_index(p.name, ' ', 1)) + 2), '')) AS last FROM people p;
+CREATE VIEW `v_new` AS SELECT p.id, CAST((substring_index(p.name, ' ', 1)) AS CHAR(50)) AS first, CAST((nullif(SUBSTR(p.name, char_length(substring_index(p.name, ' ', 1)) + 2), '')) AS CHAR(50)) AS last FROM people p;
 
 -- #3
 CREATE VIEW `v_old` AS SELECT id, name FROM people;
@@ -115,7 +114,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 #1 - drop sync trigger _ruin_sync_people_first_ff9350c2 on people  [name_split]
       lock: metadata lock on people: reads and writes wait, briefly
 #2 ~ replace view v_old  [name_split]
-      SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people
+      SELECT id, CAST((nullif(concat_ws(' ', people.first, people.last), '')) AS CHAR(100)) AS name FROM people
       lock: metadata lock on v_old: reads and writes wait, briefly
 #3 - drop column people.name  (after #0, #1, #2)  [name_split]
       ! DATA LOSS: drops column people.name
@@ -135,7 +134,7 @@ DROP TRIGGER IF EXISTS `_ruin_sync_people_first_ff9350c2_ins`;
 DROP TRIGGER IF EXISTS `_ruin_sync_people_first_ff9350c2_upd`;
 
 -- #2
-CREATE OR REPLACE VIEW `v_old` AS SELECT id, (nullif(concat_ws(' ', people.first, people.last), '')) AS name FROM people;
+CREATE OR REPLACE VIEW `v_old` AS SELECT id, CAST((nullif(concat_ws(' ', people.first, people.last), '')) AS CHAR(100)) AS name FROM people;
 
 -- #3
 ALTER TABLE `people` DROP COLUMN `name`;

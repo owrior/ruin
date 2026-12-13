@@ -2884,6 +2884,160 @@ pub fn views_derive_using_and_reverse(db: &mut dyn Database) {
     check(db, "after finish");
 }
 
+/// A final-shape view and an old-form one over `replaces` with `using` (and `reverse`), one per
+/// kind of value whose representation a bare stand-in can change: a decimal, an integer from a
+/// real, text from a number, a date.
+pub const DERIVED_VALUES: &str = r#"
+feature "f" { lifecycle = true }
+table "m" {
+  column "id" { type = int }
+  column "cents" { type = int }
+  column "price" {
+    type = decimal(10,2)
+    replaces {
+      column  = column.cents
+      feature = f
+      using   = sql("cents / 100.0")
+      reverse = sql("price * 100")
+    }
+  }
+  column "ratio" { type = double }
+  column "pct" {
+    type = int
+    replaces {
+      column  = column.ratio
+      feature = f
+      using   = sql("ratio * 100")
+      reverse = sql("pct / 100.0")
+    }
+  }
+  column "amount" { type = decimal(6,2) }
+  column "label" {
+    type = varchar(20)
+    replaces {
+      column  = column.amount
+      feature = f
+      using   = sql("amount * 1")
+    }
+  }
+  column "created_at" { type = timestamp }
+  column "created_on" {
+    type = date
+    replaces {
+      column  = column.created_at
+      feature = f
+      using   = sql("date(created_at)")
+    }
+  }
+  primary_key { columns = [column.id] }
+}
+view "v_new" {
+  sql = "SELECT id, price, pct, label, created_on FROM m"
+}
+view "v_old" {
+  sql = "SELECT id, cents, ratio FROM m WHERE id = 1"
+}
+"#;
+
+/// Every value of `view`, as the engine returns it: its text (MySQL and Postgres send values as
+/// text), and on SQLite its storage class too, which tells `250` from `250.0`.
+fn view_values(db: &mut dyn Database, view: &str, columns: &[&str]) -> Vec<Vec<Option<String>>> {
+    let select: Vec<String> = if db.dialect().name() == "sqlite" {
+        columns.iter().map(|c| format!("quote({c}) || ':' || typeof({c})")).collect()
+    } else {
+        columns.iter().map(|c| c.to_string()).collect()
+    };
+    db.query_rows(&format!("SELECT {} FROM {view} ORDER BY id", select.join(", "))).unwrap()
+}
+
+/// Readers see the same values, in the same representation, before and after a derived view
+/// switches (#76): a final-shape view at expand (from the cast `using` to the new columns), an
+/// old-form one at contract (from the old columns to the cast `reverse`). MySQL would otherwise
+/// show `2.5000` before and `2.50` after, SQLite `250.0` before and `250` after. Row 2's `pct`
+/// (12.5) is one an INTEGER column keeps on SQLite, which a plain `CAST` would truncate.
+pub fn derived_views_keep_their_values(db: &mut dyn Database) {
+    let new_columns = ["id", "price", "pct", "label", "created_on"];
+    let old_columns = ["id", "cents", "ratio"];
+    apply_stage(db, DERIVED_VALUES, "f", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO m (id, cents, ratio, amount, created_at) VALUES (1, 250, 0.25, 2.5, '2024-01-02 10:30:00'); \
+         INSERT INTO m (id, cents, ratio, amount, created_at) VALUES (2, 1999, 0.125, 7, '2023-12-31 23:59:59')",
+    )
+    .unwrap();
+    let at_off = view_values(db, "v_new", &new_columns);
+    let (again, _) = apply_stage(db, DERIVED_VALUES, "f", Stage::Off).unwrap();
+    assert!(again.is_empty(), "{}", again.logical.explain());
+    let (plan, _) = apply_stage(db, DERIVED_VALUES, "f", Stage::Expand).unwrap();
+    assert!(!view_ops(&plan, "v_new").is_empty(), "v_new not switched:\n{}", plan.logical.explain());
+    assert_eq!(view_values(db, "v_new", &new_columns), at_off, "v_new from off to expand");
+    if db.dialect().name() == "mysql" {
+        // As the columns show them.
+        assert_eq!(at_off[0][1].as_deref(), Some("2.50"));
+        assert_eq!(at_off[0][2].as_deref(), Some("25"));
+    }
+    if db.dialect().name() == "sqlite" {
+        assert_eq!(at_off[0][2].as_deref(), Some("25:integer"));
+        assert_eq!(at_off[1][2].as_deref(), Some("12.5:real"));
+        assert_eq!(at_off[0][3].as_deref(), Some("'2.5':text"));
+    }
+    apply_stage(db, DERIVED_VALUES, "f", Stage::Migrate).unwrap();
+    assert_eq!(view_values(db, "v_new", &new_columns), at_off, "v_new at migrate");
+    let at_migrate = view_values(db, "v_old", &old_columns);
+    let (plan, _) = apply_stage(db, DERIVED_VALUES, "f", Stage::Contract).unwrap();
+    assert!(!view_ops(&plan, "v_old").is_empty(), "v_old not switched:\n{}", plan.logical.explain());
+    assert_eq!(view_values(db, "v_old", &old_columns), at_migrate, "v_old from migrate to contract");
+    let (again, _) = apply_stage(db, DERIVED_VALUES, "f", Stage::Contract).unwrap();
+    assert!(again.is_empty(), "{}", again.logical.explain());
+    finish_plans_nothing(db, DERIVED_VALUES, "f");
+    assert_eq!(view_values(db, "v_old", &old_columns), at_migrate, "v_old after finish");
+}
+
+/// A database whose derived views a ruin before #76 made on MySQL or SQLite (the stand-ins
+/// bare) has each replaced once (SQLite: dropped and created), then plans no changes; MySQL keeps
+/// the view's `ALGORITHM`, `SQL SECURITY` and `DEFINER` through it (#73). Postgres cast them
+/// already.
+pub fn derived_views_recast_once(db: &mut dyn Database) {
+    let engine = db.dialect().name();
+    if engine == "postgres" {
+        return;
+    }
+    // v_new at off as an earlier ruin derived it.
+    let bare = "SELECT id, (m.cents / 100.0) AS price, (m.ratio * 100) AS pct, (m.amount * 1) AS label, \
+                (date(m.created_at)) AS created_on FROM m";
+    let older = DERIVED_VALUES.replace("SELECT id, price, pct, label, created_on FROM m", bare);
+    apply_stage(db, &older, "f", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO m (id, cents, ratio, amount, created_at) VALUES (1, 250, 0.25, 2.5, '2024-01-02 10:30:00')")
+        .unwrap();
+    if engine == "mysql" {
+        db.execute_script(&format!(
+            "CREATE OR REPLACE ALGORITHM = MERGE SQL SECURITY INVOKER VIEW v_new AS {bare}"
+        ))
+        .unwrap();
+    }
+    let (plan, _) = apply_stage(db, DERIVED_VALUES, "f", Stage::Off).unwrap();
+    let explain = plan.logical.explain();
+    let ops = view_ops(&plan, "v_new");
+    match engine {
+        "mysql" => assert!(replaced_view(&plan, "v_new").is_some() && ops.len() == 1, "{explain}"),
+        _ => assert!(drops_view(&plan, "v_new") && ops.len() == 2, "{explain}"),
+    }
+    assert!(view_ops(&plan, "v_old").is_empty(), "{explain}");
+    let (again, _) = apply_stage(db, DERIVED_VALUES, "f", Stage::Off).unwrap();
+    assert!(again.is_empty(), "{}", again.logical.explain());
+    if engine == "mysql" {
+        let security = db
+            .query_scalar("SELECT SECURITY_TYPE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'v_new'")
+            .unwrap();
+        assert_eq!(security.as_deref(), Some("INVOKER"));
+        let create = db.query_rows("SHOW CREATE VIEW v_new").unwrap();
+        let create = create[0][1].clone().unwrap_or_default();
+        assert!(
+            create.starts_with("CREATE ALGORITHM=MERGE ") && create.contains("as decimal(10,2))"),
+            "{create}"
+        );
+    }
+}
+
 /// The rows of `view`, as `id, bio` by id.
 fn bios(db: &mut dyn Database, view: &str) -> Vec<(String, Option<String>)> {
     db.query_rows(&format!("SELECT id, bio FROM {view} ORDER BY id"))
@@ -3234,7 +3388,8 @@ pub fn finish_plans_nothing(db: &mut dyn Database, schema: &str, feature: &str) 
     let overrides = [(feature.to_string(), "contract".to_string())].into();
     let at_contract = ruin_hcl::parse_str_with(schema, &overrides).unwrap();
     let dialect = db.dialect();
-    let cast_type = |ty: &ruin_core::types::LogicalType| dialect.view_cast_type(ty);
+    let cast_type =
+        |e: &str, ty: &ruin_core::types::LogicalType, c: Option<&str>| dialect.view_cast(e, ty, c);
     let inputs = ruin_hcl::finish_inputs(&at_contract, feature, &cast_type).unwrap();
     let (out, _) = ruin_hcl::finish_feature(schema, feature, &inputs).unwrap();
     let desired = load_str(&out);
@@ -6325,6 +6480,20 @@ macro_rules! fixture_tests {
         fn views_derive_using_and_reverse() {
             let mut db = $db;
             $crate::views_derive_using_and_reverse(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn derived_views_keep_their_values() {
+            let mut db = $db;
+            $crate::derived_views_keep_their_values(&mut *db);
+        }
+
+        #[test]
+        $(#[$attr])*
+        fn derived_views_recast_once() {
+            let mut db = $db;
+            $crate::derived_views_recast_once(&mut *db);
         }
 
         #[test]
