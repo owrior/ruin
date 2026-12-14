@@ -381,24 +381,41 @@ fn code(version: ruin_core::Version, extra: &str) -> String {
 /// as SQL's do, or the user can't change them). The function, its owner, and who may call it.
 fn pivots(version: ruin_core::Version, extra: &str) -> String {
     let eq = "OPERATOR(pg_catalog.=)";
+    // The path the function pins, as names (quotes stripped): NULL where it pins none.
+    let path = "(SELECT pg_catalog.array_agg(pg_catalog.btrim(pg_catalog.btrim(e.x), '\"'::pg_catalog.text) ORDER BY e.n)
+           FROM pg_catalog.unnest(f.proconfig) c(setting)
+           CROSS JOIN LATERAL pg_catalog.unnest(pg_catalog.string_to_array(pg_catalog.substr(c.setting, 13),
+             ','::pg_catalog.text)) WITH ORDINALITY e(x, n)
+           WHERE c.setting OPERATOR(pg_catalog.~~) 'search\\_path=%'::pg_catalog.text)";
+    // A schema on it is safe when it exists, a trusted role owns it, and no untrusted role may
+    // create in it (as for ruin's own path); `pg_catalog` always, and `pg_temp` only last.
+    let safe = format!(
+        "(p.path IS NOT NULL AND p.path[pg_catalog.array_length(p.path, 1)] {eq} 'pg_temp'::pg_catalog.text
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(p.path) WITH ORDINALITY q(name, n)
+            WHERE NOT (q.name {eq} 'pg_catalog'::pg_catalog.text
+              OR (q.name {eq} 'pg_temp'::pg_catalog.text AND q.n {eq} pg_catalog.array_length(p.path, 1))
+              OR EXISTS (SELECT 1 FROM pg_catalog.pg_namespace s WHERE s.nspname::pg_catalog.text {eq} q.name
+                AND {owner_trusted} AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(s.nspacl) g
+                  WHERE g.privilege_type {eq} 'CREATE'::pg_catalog.text AND NOT {grantee_trusted})))))",
+        owner_trusted = trusted("s.nspowner", version, extra),
+        grantee_trusted = trusted("g.grantee", version, extra)
+    );
     // The cheap conditions first, fenced (`OFFSET 0`) so the trust checks run only on what they
     // leave (a handful of functions, where the whole catalog took a second).
     format!(
         "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text, {owner}, pg_catalog.string_agg(DISTINCT {who}, \
-           ', '::pg_catalog.text)
-         FROM (SELECT f.oid, f.proowner, f.proacl FROM pg_catalog.pg_proc f
+           ', '::pg_catalog.text), pg_catalog.array_to_string(p.path, ', '::pg_catalog.text)
+         FROM (SELECT f.oid, f.proowner, f.proacl, {path} AS path FROM pg_catalog.pg_proc f
                JOIN pg_catalog.pg_language l ON l.oid {eq} f.prolang
                WHERE f.prosecdef AND NOT (l.lanname OPERATOR(pg_catalog.=) ANY ('{{c,internal}}'::pg_catalog.name[]))
                  AND f.pronamespace OPERATOR(pg_catalog.<>) ALL (ARRAY['pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid,
                      'information_schema'::pg_catalog.regnamespace::pg_catalog.oid])
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(f.proconfig) c(setting)
-                     WHERE c.setting OPERATOR(pg_catalog.~~) 'search\\_path=%'::pg_catalog.text)
                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid {eq} \
                      'pg_proc'::pg_catalog.regclass::pg_catalog.oid AND d.objid {eq} f.oid AND d.deptype {eq} 'e'::\"char\")
                OFFSET 0) p
          CROSS JOIN LATERAL pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f'::\"char\", p.proowner))) a
-         WHERE a.privilege_type {eq} 'EXECUTE'::pg_catalog.text AND {owner_ok} AND NOT {who_ok}
-         GROUP BY 1, 2 ORDER BY 1",
+         WHERE a.privilege_type {eq} 'EXECUTE'::pg_catalog.text AND NOT {safe} AND {owner_ok} AND NOT {who_ok}
+         GROUP BY 1, 2, 4 ORDER BY 1",
         owner = role_name("p.proowner"),
         who = role_name("a.grantee"),
         owner_ok = trusted("p.proowner", version, extra),
@@ -631,13 +648,20 @@ pub(crate) fn untrusted(
         ));
     }
     for row in client.query(&pivots(version, extra), &[]).map_err(pg_err)? {
-        let (function, owner, who): (String, String, String) = (row.get(0), row.get(1), row.get(2));
+        let (function, owner, who, path): (String, String, String, Option<String>) =
+            (row.get(0), row.get(1), row.get(2), row.get(3));
+        let how = match path {
+            None => "with no search path of its own (a caller picks it)".to_string(),
+            Some(p) => format!(
+                "with search path `{p}`, which doesn't end in pg_temp (where a caller's temporary tables are found \
+                 first) or names a schema a role ruin's role doesn't trust owns or can create in"
+            ),
+        };
         say(format!(
-            "function {function} is SECURITY DEFINER, owned by {owner} (which ruin's role trusts), with no search \
-             path of its own, and {who} may execute it: a caller picks the search path, so a name in it can \
-             resolve to the caller's own function or operator, which then runs as {owner}, who can change code \
-             ruin runs. Fix: ALTER FUNCTION {function} SET search_path = pg_catalog, <the schemas it uses>; or \
-             REVOKE EXECUTE ON FUNCTION {function} FROM {who}"
+            "function {function} is SECURITY DEFINER, owned by {owner} (which ruin's role trusts), {how}, and {who} \
+             may execute it: a name in it can resolve to the caller's own function, operator or table, which then \
+             runs as {owner}, who can change code ruin runs. Fix: ALTER FUNCTION {function} SET search_path = \
+             pg_catalog, <trusted schemas it uses>, pg_temp; or REVOKE EXECUTE ON FUNCTION {function} FROM {who}"
         ));
     }
     for row in client.query(EXECUTABLE, &[]).map_err(pg_err)? {

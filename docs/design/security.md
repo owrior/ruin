@@ -47,8 +47,9 @@ catalog statements resolving only to `pg_catalog`, whenever a role ruin's role c
 - owns code one of them runs, directly or through an operator or a column's (domain) type,
   `SECURITY DEFINER` or not (vector 5);
 - may execute one of ruin's trigger functions;
-- may execute a `SECURITY DEFINER` function a trusted role owns that has no search path of its own
-  (round 4, below);
+- may execute a `SECURITY DEFINER` function a trusted role owns whose search path isn't safe
+  (none of its own, or one not ending in `pg_temp` or naming a schema an untrusted role owns or
+  can create in; round 4, below);
 - is named in `trusted_roles` but doesn't exist (a role allowed to create roles could make it);
 - would get `TRIGGER` on the tables ruin creates through default privileges (round 5);
 
@@ -135,8 +136,13 @@ such function in the database (not only those the managed tables use: any one is
 the schema it lives in needn't be on ruin's path), owned by ruin's role or a role it trusts,
 written in a language that resolves names (not C), that an untrusted role or `PUBLIC` may
 execute. Extensions' own functions are left out: the user can't change them, and they are the
-extension's (and superuser's) to get right. Fix: `ALTER FUNCTION ... SET search_path =
-pg_catalog, <schemas>`, or revoke `EXECUTE`.
+extension's (and superuser's) to get right. A pinned path counts only when it ends in `pg_temp`
+(listed earlier, or left out, a caller's temporary table is found before the function's own,
+`search_path = ''` included) and every other schema on it is `pg_catalog` or one that exists, a
+trusted role owns, and no untrusted role can create in (`$user` never counts): round 4's
+verification reached superuser through `SET search_path = util, pg_catalog` with `util`
+writable, and through `SET search_path = logs` with a temporary `audit_log`. Fix: `ALTER
+FUNCTION ... SET search_path = pg_catalog, <trusted schemas>, pg_temp`, or revoke `EXECUTE`.
 
 **Policies** (finding 5) run only where ruin's role doesn't bypass row-level security: a
 superuser or `BYPASSRLS` role does, and so does the table's owner (or a role with its
@@ -241,8 +247,9 @@ policy and checks nothing.
     keys ruin generates comparisons on (round 4, finding C: a foreign key's orphan pre-check, a
     move's backfill joining on the link key, the batches walking a key with `>` and `<=`, the
     rebuild's copy) through `pg_catalog`'s operators (`SqlWriter::key_op`), unless the key's type
-    is one only the engine knows (`native(...)`, an extension's, `KeyColumn::foreign`), whose
-    operator is found by name;
+    is one only the engine knows (an extension's, `KeyColumn::foreign`; a `native(...)` name of
+    Postgres's own types, `varchar(20)` or `uuid`, is the catalog's), whose operator is found by
+    name;
   - compare the app's values in triggers as text (below).
 - **The proof is the trap test** (`fixtures_resist_planted_operators`,
   `lifecycles_resist_planted_operators`, `ruin_testkit::trap_set_sql`): before ruin first
@@ -373,6 +380,13 @@ with databases built by the previous `main`, see the PR).
 8. Definer functions callable through default privileges and attachable elsewhere: every
    `EXECUTE` grant revoked, `TG_RELID` checked.
 
+Fourth round's verification:
+
+B'. A pinned path was enough, whatever it held: it must end in `pg_temp` and name only trusted
+    schemas.
+- `native(...)` keys named Postgres's own types (`varchar(20)`) took bare operators: the
+  catalog's now; extension types remain (left open).
+
 Fifth round (second regression review):
 
 1. The per-batch recheck made backfills ten times slower: a fingerprint per batch, in one round
@@ -441,5 +455,17 @@ schemas).
 - **Operators of column types' default classes** aren't followed by the plan-time check (a
   backfill's plain `=` on an extension's key resolves to it); creating or re-owning one takes a
   superuser, and the link triggers check its owner when created.
+- **Extension members** are left out of the `SECURITY DEFINER` check: an extension's definer
+  function without a pinned path is a known class of hole (CVE-2022-2625 and its family), but
+  the user can't fix it short of the extension's own update.
+- **C functions** are left out of it too (only a superuser can create one), but C code running
+  SQL through SPI resolves names through the caller's path.
+- **Other databases** in the cluster aren't checked: a definer function there can still take
+  role-level actions (`ALTER ROLE`, `GRANT` of a role) for whoever may call it.
+- **Keys of an extension's type** (`citext`) are compared with the operator their name resolves
+  to in ruin's generated joins and walks (under `--allow-untrusted-roles` only: by default no
+  untrusted role can create on the path), and a composite key with one such column compares all
+  its columns that way; the link triggers resolve theirs to a trusted owner's operator when
+  created.
 - MySQL and SQLite have no search path; MySQL triggers run as their definer (ruin) already and
   MySQL has no operator overloading; SQLite has no roles.

@@ -164,7 +164,107 @@ pub struct KeyColumn {
 /// Whether `ty` is a type only the engine knows (an extension's), compared by name (see
 /// [`KeyColumn::foreign`]).
 pub fn foreign_type(ty: &LogicalType) -> bool {
-    matches!(ty, LogicalType::Native(_))
+    match ty {
+        LogicalType::Native(name) => !catalog_type(name),
+        _ => false,
+    }
+}
+
+/// Whether a native type name (`varchar(20)`, `timestamp with time zone`, `int4[]`) names one of
+/// Postgres's own types, whose operators `pg_catalog` has (round 4 verification: such keys went
+/// through bare operators). Anything else (an extension's `citext`, a domain) is foreign.
+fn catalog_type(name: &str) -> bool {
+    const BUILTIN: &[&str] = &[
+        "bigint",
+        "bigserial",
+        "bit",
+        "bit varying",
+        "bool",
+        "boolean",
+        "bpchar",
+        "bytea",
+        "char",
+        "character",
+        "character varying",
+        "cidr",
+        "date",
+        "decimal",
+        "double precision",
+        "float4",
+        "float8",
+        "inet",
+        "int",
+        "int2",
+        "int4",
+        "int8",
+        "integer",
+        "interval",
+        "json",
+        "jsonb",
+        "macaddr",
+        "macaddr8",
+        "money",
+        "name",
+        "numeric",
+        "oid",
+        "real",
+        "serial",
+        "smallint",
+        "smallserial",
+        "text",
+        "time",
+        "time with time zone",
+        "time without time zone",
+        "timestamp",
+        "timestamp with time zone",
+        "timestamp without time zone",
+        "timestamptz",
+        "timetz",
+        "tsquery",
+        "tsvector",
+        "uuid",
+        "varbit",
+        "varchar",
+        "xml",
+    ];
+    let name = name.trim().to_ascii_lowercase();
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+    let name = name.trim_end_matches("[]").trim();
+    // The type modifier goes, wherever it sits (`varchar(20)`, `timestamp(3) with time zone`).
+    let base: String = {
+        let mut out = String::new();
+        let mut depth = 0;
+        for c in name.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ if depth == 0 => out.push(c),
+                _ => {}
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    BUILTIN.contains(&base.as_str())
+}
+
+#[cfg(test)]
+mod catalog_type_tests {
+    #[test]
+    fn natively_named_builtins_are_the_catalogs() {
+        for name in [
+            "varchar(20)",
+            "VARCHAR(20)",
+            "timestamp(3) with time zone",
+            "int4[]",
+            "pg_catalog.uuid",
+            "numeric(10, 2)",
+        ] {
+            assert!(super::catalog_type(name), "{name}");
+        }
+        for name in ["citext", "ltree", "public.email", "hstore"] {
+            assert!(!super::catalog_type(name), "{name}");
+        }
+    }
 }
 
 /// Operator `op` for comparing `key` (see [`SqlWriter::key_op`]).

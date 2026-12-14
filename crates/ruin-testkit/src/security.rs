@@ -683,9 +683,21 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     ))
     .unwrap();
     assert_reported(&untrusted(db, &["orders"]), "function elsewhere.normalise(text) is SECURITY DEFINER");
-    db.execute_script("ALTER FUNCTION elsewhere.normalise(text) SET search_path = pg_catalog, elsewhere")
-        .unwrap();
-    assert_eq!(untrusted(db, &["orders"]), Vec::<String>::new(), "its path pinned");
+    // A pinned path is safe only ending in pg_temp (else a caller's temporary table is found
+    // first), naming schemas only trusted roles own and create in (round 4 verification).
+    let pinned = |db: &mut dyn Database, path: &str| {
+        db.execute_script(&format!("ALTER FUNCTION elsewhere.normalise(text) SET search_path = {path}"))
+            .unwrap();
+        untrusted(db, &["orders"])
+    };
+    for unsafe_path in ["pg_catalog, elsewhere", "elsewhere", "''", "\"$user\", pg_catalog, pg_temp"] {
+        assert_reported(&pinned(db, unsafe_path), "function elsewhere.normalise(text) is SECURITY DEFINER");
+    }
+    db.execute_script(&format!("CREATE SCHEMA util; GRANT CREATE ON SCHEMA util TO \"{app}\"")).unwrap();
+    let found = pinned(db, "util, pg_catalog, pg_temp");
+    assert_reported(&found, "with search path `util, pg_catalog, pg_temp`");
+    db.execute_script("DROP SCHEMA util").unwrap();
+    assert_eq!(pinned(db, "pg_catalog, elsewhere, pg_temp"), Vec::<String>::new(), "its path pinned");
     db.execute_script(
         "ALTER FUNCTION elsewhere.normalise(text) RESET search_path; REVOKE EXECUTE ON FUNCTION \
          elsewhere.normalise(text) FROM PUBLIC",
@@ -1309,9 +1321,12 @@ pub fn keyed_walks(db: &mut dyn Database) {
     if db.dialect().name() != "postgres" {
         return;
     }
-    for (ty, keys) in [
-        ("varchar(40)", ["a", "b", "c"]),
+    for (tag, ty, keys) in [
+        ("v", "varchar(40)", ["a", "b", "c"]),
+        // Named natively, still the catalog's type (round 4 verification).
+        ("n", "native(\"varchar(20)\")", ["a", "b", "c"]),
         (
+            "u",
             "native(\"uuid\")",
             [
                 "00000000-0000-0000-0000-000000000001",
@@ -1320,7 +1335,6 @@ pub fn keyed_walks(db: &mut dyn Database) {
             ],
         ),
     ] {
-        let tag = if ty.starts_with("varchar") { "v" } else { "u" };
         // A foreign key over existing rows.
         let parents = format!(
             "table \"parents_{tag}\" {{\n  column \"code\" {{ type = {ty} }}\n  primary_key {{ columns = [column.code] }}\n}}\n\
