@@ -565,6 +565,22 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     ))
     .unwrap();
 
+    // A trigger only trusted roles could have made (the table's owner, the function's and every
+    // TRIGGER holder trusted; no WHEN clause or arguments) isn't reported (round 5): an
+    // `updated_at` trigger ruin's own role added. Once the role holds TRIGGER, it is.
+    db.execute_script(
+        "CREATE FUNCTION public.touch() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NEW; END $f$; CREATE \
+         TRIGGER touch BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION public.touch()",
+    )
+    .unwrap();
+    assert_eq!(untrusted(db, &["orders"]), Vec::<String>::new(), "only trusted roles could have made it");
+    db.execute_script(&format!("GRANT TRIGGER ON orders TO \"{app}\"")).unwrap();
+    assert_reported(&untrusted(db, &["orders"]), "trigger touch on orders (function touch()");
+    db.execute_script(&format!(
+        "REVOKE TRIGGER ON orders FROM \"{app}\"; DROP TRIGGER touch ON orders; DROP FUNCTION public.touch()"
+    ))
+    .unwrap();
+
     // An index the files declare over the role's function, which it can redefine at will.
     db.execute_script(&format!(
         "CREATE FUNCTION public.norm(text) RETURNS text LANGUAGE sql IMMUTABLE AS $f$ SELECT lower($1) $f$; \
@@ -597,8 +613,14 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
         db.execute_script(&format!("ALTER DATABASE \"{database}\" OWNER TO \"{app}\"")).unwrap();
         assert_reported(
             &untrusted(db, &["users"]),
-            &format!("role {app} (pg_database_owner) owns schema public"),
+            &format!("role {app} owns schema public (as the database's owner, through pg_database_owner)"),
         );
+        // One finding for the one cause (it owns the schema and holds its CREATE, through
+        // pg_database_owner), with a fix naming no role that doesn't exist.
+        let about_public: Vec<String> =
+            untrusted(db, &["users"]).into_iter().filter(|i| i.contains("schema public")).collect();
+        assert_eq!(about_public.len(), 1, "{about_public:?}");
+        assert!(!about_public[0].contains("(pg_database_owner)\""), "{about_public:?}");
         db.execute_script(&format!("ALTER DATABASE \"{database}\" OWNER TO CURRENT_USER")).unwrap();
     }
     // `$user`: a schema named after ruin's role, which the role made, would be the one ruin
@@ -1253,6 +1275,26 @@ pub fn link_triggers_compare_by_their_types(db: &mut dyn Database) {
         value(db, "SELECT (email_address = 0.1 + 3e-16)::text FROM users WHERE id = 1").as_deref(),
         Some("true"),
         "the float update reached the new column"
+    );
+    db.execute_script("DROP TABLE users").unwrap();
+
+    // A timestamptz moved an hour across Moscow's 2014 offset change prints the same under a
+    // non-ISO DateStyle (`SQL` prints the zone's abbreviation): compared as JSON, it still differs
+    // (round 5).
+    let ts =
+        rename.replace("native(\"float8\")", "native(\"timestamptz\")").replace("email_rename", "ts_rename");
+    apply_stage(db, &ts, "ts_rename", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email) VALUES (1, '2014-10-25 22:30:00+00')").unwrap();
+    apply_stage(db, &ts, "ts_rename", Stage::Expand).unwrap();
+    db.execute_script(
+        "SET TimeZone = 'Europe/Moscow'; SET DateStyle = 'SQL, DMY'; UPDATE users SET email = '2014-10-25 \
+         21:30:00+00' WHERE id = 1; RESET TimeZone; RESET DateStyle",
+    )
+    .unwrap();
+    assert_eq!(
+        value(db, "SELECT (email_address = email)::text FROM users WHERE id = 1").as_deref(),
+        Some("true"),
+        "the change reached the new column"
     );
     db.execute_script("DROP TABLE users").unwrap();
 }

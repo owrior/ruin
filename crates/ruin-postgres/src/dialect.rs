@@ -175,7 +175,7 @@ impl PostgresDialect {
                 "{keyword} {} AND {} AND {} THEN {target} := {rev_value};",
                 differs(&new, &old_new),
                 same(&target, &old_target),
-                differs(&new, &value)
+                differs_text(&new, &value)
             ));
         }
         if !update.is_empty() {
@@ -265,7 +265,7 @@ impl PostgresDialect {
             let computed: Vec<String> = group
                 .forward
                 .iter()
-                .map(|(c, v)| Ok(differs(&format!("NEW.{}", q(c)), &on_new(v)?)))
+                .map(|(c, v)| Ok(differs_text(&format!("NEW.{}", q(c)), &on_new(v)?)))
                 .collect::<Result<Vec<_>>>()?;
             update.push(format!(
                 "ELSIF ({}) AND {} AND ({}) THEN {reverse}",
@@ -2548,13 +2548,28 @@ impl PostgresDialect {
 /// zone, `bytea_output`, `lc_monetary`) but `extra_float_digits`, which below 1 rounds `float4` and
 /// `float8` (and what is built on them), so the functions pin it to 3 (on Postgres 12 and later,
 /// the same as any setting above 0, the default).
+///
+/// As JSON (`pg_catalog.to_json`), not plain text, where both sides are typed (columns): JSON
+/// prints dates and times in ISO form whatever `DateStyle` says, where `SQL` or `Postgres` style
+/// print a zone's abbreviation, which two instants an hour apart can share (round 5 of the #95
+/// review: `Europe/Moscow` across its 2014 change). A transform's value may be an untyped literal,
+/// which `to_json` can't take: compared with it, [`differs_text`].
 fn differs(a: &str, b: &str) -> String {
+    format!(
+        "pg_catalog.to_json({a})::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json({b})::pg_catalog.text"
+    )
+}
+
+/// [`differs`] with one side a transform's value: as text.
+fn differs_text(a: &str, b: &str) -> String {
     format!("({a})::pg_catalog.text IS DISTINCT FROM ({b})::pg_catalog.text")
 }
 
 /// The opposite of [`differs`].
 fn same(a: &str, b: &str) -> String {
-    format!("({a})::pg_catalog.text IS NOT DISTINCT FROM ({b})::pg_catalog.text")
+    format!(
+        "pg_catalog.to_json({a})::pg_catalog.text IS NOT DISTINCT FROM pg_catalog.to_json({b})::pg_catalog.text"
+    )
 }
 
 /// A key comparison in a trigger function, by an operator looked up when the function is created

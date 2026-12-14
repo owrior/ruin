@@ -613,8 +613,8 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
     });
     let findings = db.untrusted_roles(None)?;
     let (triggers, others): (Vec<_>, Vec<_>) = findings.iter().partition(|f| f.trigger.is_some());
-    // `ruin plan` will refuse what was only warned about here.
-    let plan_refuses = !findings.is_empty();
+    // `ruin plan` will refuse what was only warned about here (triggers get `ignore` rules below).
+    let plan_refuses = !others.is_empty();
     if !others.is_empty() {
         let list = others.iter().map(|f| format!("  - {}", f.message)).collect::<Vec<_>>().join("\n");
         if args.allow_untrusted_roles {
@@ -628,8 +628,9 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
     }
     if !triggers.is_empty() {
         eprintln!(
-            "Warning: triggers ruin didn't make run as ruin's role when it writes their tables; `ruin plan` refuses \
-             them unless an `ignore` rule covers them:"
+            "Warning: triggers ruin didn't make run as ruin's role when it writes their tables. The schema files \
+             get an `ignore` rule for each (in the ignore block), so `ruin plan` accepts them; drop the rule for \
+             any you don't trust, and `ruin plan` refuses it:"
         );
         for f in &triggers {
             eprintln!("  - {}", f.message);
@@ -639,7 +640,16 @@ pub fn run(cli: &Cli, args: &InitArgs) -> Result<()> {
     for note in &notes {
         eprintln!("Note: {note}");
     }
-    let adoption = adopt(dumped, args.tables, args.exclude);
+    let mut adoption = adopt(dumped, args.tables, args.exclude);
+    // The triggers warned about above get `ignore` rules, so the adopted files plan without hand
+    // edits; each is listed in the files, for the user to drop if they don't trust it.
+    for (table, trigger) in triggers.iter().filter_map(|f| f.trigger.as_ref()) {
+        let rule = format!("{table}.{trigger}");
+        let rules = adoption.schema.ignore.patterns_mut(ruin_core::ignore::ObjectKind::Trigger);
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
     let hand_made = hand_made_roles(db.as_mut(), &adoption.schema)?;
     let files = split_files(&adoption.schema, args.split);
 

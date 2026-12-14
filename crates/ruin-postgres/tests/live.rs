@@ -2362,3 +2362,88 @@ fn batch_rechecks_stay_cheap() {
         "with the policy {checked:?}, without {plain:?}"
     );
 }
+
+/// Default privileges handing an app role every privilege on new tables (as platforms set up,
+/// `ALTER DEFAULT PRIVILEGES ... GRANT ALL ON TABLES TO ...`) include TRIGGER: refused before
+/// anything is created (round 5 of the #95 review: the tables ruin created got the grant, and the
+/// next transaction refused halfway through), with the fix that works. With TRIGGER revoked from
+/// the defaults, the apply goes through and the role keeps the rest.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn default_privileges_are_checked_up_front() {
+    use ruin_testkit::run_ruin;
+    let (mut db, url) = fresh_db_and_url();
+    let app = format!("ruin_defacl_app_{}_{}", std::process::id(), NEXT_DB.fetch_add(1, Ordering::SeqCst));
+    db.execute_script(&format!(
+        "CREATE ROLE \"{app}\" LOGIN; GRANT USAGE ON SCHEMA public TO \"{app}\"; ALTER DEFAULT PRIVILEGES IN SCHEMA \
+         public GRANT ALL ON TABLES TO \"{app}\""
+    ))
+    .unwrap();
+    let dir = ruin_testkit::scratch_dir("pg-default-acl");
+    std::fs::create_dir_all(dir.join("schema")).unwrap();
+    std::fs::write(
+        dir.join("schema/main.hcl"),
+        "table \"todos\" {\n  column \"id\" { type = int }\n  primary_key { columns = [column.id] }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("ruin.toml"), format!("[env.dev]\nurl = \"{url}\"\n")).unwrap();
+    let (code, stdout, stderr) = run_ruin(&dir, &["apply", "--auto-approve"], &[]);
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    let me = db.query_scalar("SELECT current_user").unwrap().unwrap();
+    let fix = format!(
+        "ALTER DEFAULT PRIVILEGES FOR ROLE \"{me}\" IN SCHEMA \"public\" REVOKE TRIGGER ON TABLES FROM \"{app}\""
+    );
+    assert!(
+        stderr.contains(&format!("default privileges give role {app} TRIGGER")) && stderr.contains(&fix),
+        "{stderr}"
+    );
+    assert_eq!(
+        db.query_scalar("SELECT count(*) FROM pg_class WHERE relname IN ('todos', '_ruin_meta')")
+            .unwrap()
+            .as_deref(),
+        Some("0"),
+        "nothing created"
+    );
+    db.execute_script(&fix).unwrap();
+    let (code, stdout, stderr) = run_ruin(&dir, &["apply", "--auto-approve"], &[]);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(
+        db.query_scalar(&format!("SELECT has_table_privilege('{app}', 'todos', 'SELECT')::text"))
+            .unwrap()
+            .as_deref(),
+        Some("true")
+    );
+    db.execute_script(&format!(
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM \"{app}\"; DROP OWNED BY \"{app}\"; DROP ROLE \"{app}\""
+    ))
+    .unwrap();
+}
+
+/// `ruin init` writes an `ignore` rule for each trigger ruin didn't make that it warns about
+/// (round 5 of the #95 review), so the adopted files plan without hand edits.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn init_writes_ignore_rules_for_foreign_triggers() {
+    use ruin_testkit::run_ruin;
+    let (mut db, url) = fresh_db_and_url();
+    db.execute_script(
+        "CREATE TABLE items (id int PRIMARY KEY, n int); CREATE FUNCTION public.audit() RETURNS trigger LANGUAGE \
+         plpgsql AS $f$ BEGIN RETURN NEW; END $f$; CREATE TRIGGER audit BEFORE UPDATE ON items FOR EACH ROW WHEN \
+         (OLD.n IS DISTINCT FROM NEW.n) EXECUTE FUNCTION public.audit()",
+    )
+    .unwrap();
+    let dir = ruin_testkit::scratch_dir("pg-init-triggers");
+    let (code, stdout, stderr) =
+        run_ruin(&dir, &["init", "--from-db", &url, "--dir", dir.to_str().unwrap(), "--force"], &[]);
+    assert!(code == Some(0), "{stdout}\n{stderr}");
+    assert!(stderr.contains("trigger audit on items"), "warned: {stderr}");
+    let files: String = std::fs::read_dir(dir.join("schema"))
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(files.contains("items.audit"), "{files}");
+    assert!(!stdout.contains("refuses until"), "{stdout}");
+    std::fs::write(dir.join("ruin.toml"), format!("[env.dev]\nurl = \"{url}\"\n")).unwrap();
+    let (code, stdout, stderr) = run_ruin(&dir, &["plan", "--detailed-exitcode"], &[]);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+}

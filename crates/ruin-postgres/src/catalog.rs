@@ -185,16 +185,31 @@ const RELATIONS: &str = "SELECT c.oid, c.relname, c.relowner, c.relacl FROM pg_c
 /// Every role that can create in a schema on ruin's search path: its owner and the roles granted
 /// `CREATE` on it. The schema, the role, whether it is the owner, and whether the role is trusted.
 fn creators(version: ruin_core::Version, extra: &str) -> String {
+    let eq = "OPERATOR(pg_catalog.=)";
+    // One row per schema and role, `pg_database_owner` resolved to the database's owner (who
+    // owns `public` from Postgres 15 through it, and holds its CREATE): the role by name, whether
+    // it owns the schema (itself or through `pg_database_owner`), the grantees as `REVOKE` takes
+    // them, and whether that was through `pg_database_owner` (round 5 of the #95 review: the
+    // display name went into the fix, and one cause made three findings).
+    let dbo = "'pg_database_owner'::pg_catalog.regrole::pg_catalog.oid";
+    let resolved = format!(
+        "CASE WHEN h.who {eq} {dbo} THEN (SELECT d.datdba FROM pg_catalog.pg_database d WHERE d.datname {eq} \
+         pg_catalog.current_database()) ELSE h.who END"
+    );
     format!(
-        "SELECT h.nspname::pg_catalog.text, {name}, h.owner, {kept} FROM (
+        "SELECT h.nspname::pg_catalog.text, CASE WHEN {resolved} {eq} 0::pg_catalog.oid THEN 'PUBLIC'::pg_catalog.text \
+           ELSE pg_catalog.pg_get_userbyid({resolved})::pg_catalog.text END, pg_catalog.bool_or(h.owner), {kept},
+           pg_catalog.array_agg(DISTINCT CASE WHEN h.who {eq} 0::pg_catalog.oid THEN 'PUBLIC'::pg_catalog.text ELSE \
+             pg_catalog.pg_get_userbyid(h.who)::pg_catalog.text END) FILTER (WHERE NOT h.owner),
+           pg_catalog.bool_or(h.who {eq} {dbo})
+         FROM (
            SELECT n.nspname, n.nspowner AS who, true AS owner FROM pg_catalog.pg_namespace n
              WHERE n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(false))
            UNION SELECT n.nspname, a.grantee, false FROM pg_catalog.pg_namespace n
              CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a
              WHERE n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(false))
                AND a.privilege_type OPERATOR(pg_catalog.=) 'CREATE'::pg_catalog.text
-         ) h WHERE NOT {ok} ORDER BY 1, 2",
-        name = role_name("h.who"),
+         ) h WHERE NOT {ok} GROUP BY h.nspname, {resolved} ORDER BY 1, 2",
         ok = trusted("h.who", version, extra),
         kept = kept()
     )
@@ -223,6 +238,29 @@ fn owners(version: ruin_core::Version, extra: &str) -> String {
     )
 }
 
+/// Default privileges that would give an untrusted role `TRIGGER` on the tables ruin's role
+/// creates (`ALTER DEFAULT PRIVILEGES [IN SCHEMA s] GRANT ALL ON TABLES TO r`, as platforms set
+/// up): everywhere, or in the managed schema. Found before ruin creates anything (round 5 of the
+/// #95 review: ruin's own `CREATE TABLE` handed the grant out, and the next transaction's check
+/// refused, halfway through an apply). The schema (NULL: everywhere), the role by name, and the
+/// role as `REVOKE` takes it.
+fn default_triggers(version: ruin_core::Version, extra: &str) -> String {
+    let eq = "OPERATOR(pg_catalog.=)";
+    format!(
+        "SELECT n.nspname::pg_catalog.text, {name}, CASE WHEN a.grantee {eq} 0::pg_catalog.oid THEN \
+           NULL ELSE pg_catalog.pg_get_userbyid(a.grantee)::pg_catalog.text END
+         FROM pg_catalog.pg_default_acl d CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) a
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid {eq} d.defaclnamespace
+         WHERE d.defaclrole {eq} (SELECT m.oid FROM pg_catalog.pg_roles m WHERE m.rolname {eq} CURRENT_USER)
+           AND d.defaclobjtype {eq} 'r'::\"char\" AND a.privilege_type {eq} 'TRIGGER'::pg_catalog.text
+           AND (d.defaclnamespace {eq} 0::pg_catalog.oid OR d.defaclnamespace {eq} \
+               pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid)
+           AND NOT {ok} ORDER BY 1, 2",
+        name = role_name("a.grantee"),
+        ok = trusted("a.grantee", version, extra)
+    )
+}
+
 /// Untrusted roles holding `TRIGGER` on the relations: the relation and the role.
 fn trigger_holders(version: ruin_core::Version, extra: &str) -> String {
     format!(
@@ -236,7 +274,10 @@ fn trigger_holders(version: ruin_core::Version, extra: &str) -> String {
 
 /// Triggers on the relations that ruin didn't make. Ruin's are named `_ruin_sync_*` after their
 /// function, which is in the same schema and owned by a trusted role, and have no `WHEN` clause
-/// and no arguments. The relation, the trigger, its function and the function's owner.
+/// and no arguments. Another trigger is left out too where only trusted roles could have made it
+/// (round 5 of the #95 review: an `updated_at` trigger ruin's own superuser added was refused):
+/// the table's owner, the function's and every role holding `TRIGGER` on the table trusted, and
+/// no `WHEN` clause or arguments (where a payload could sit for a trusted function to run). The relation, the trigger, its function and the function's owner.
 fn triggers(version: ruin_core::Version, extra: &str) -> String {
     format!(
         "WITH rel AS ({RELATIONS}) SELECT r.relname::pg_catalog.text, t.tgname::pg_catalog.text,
@@ -248,9 +289,14 @@ fn triggers(version: ruin_core::Version, extra: &str) -> String {
            t.tgname::pg_catalog.text OPERATOR(pg_catalog.~~) '\\_ruin\\_sync\\_%'::pg_catalog.text
            AND p.proname OPERATOR(pg_catalog.=) t.tgname AND p.pronamespace OPERATOR(pg_catalog.=) c.relnamespace
            AND t.tgqual IS NULL AND t.tgnargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND {ok})
+         AND NOT (t.tgqual IS NULL AND t.tgnargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND {ok} AND {table_ok}
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) g
+               WHERE g.privilege_type OPERATOR(pg_catalog.=) 'TRIGGER'::pg_catalog.text AND NOT {holder_ok}))
          ORDER BY 1, 2",
         name = role_name("p.proowner"),
-        ok = trusted("p.proowner", version, extra)
+        ok = trusted("p.proowner", version, extra),
+        table_ok = trusted("c.relowner", version, extra),
+        holder_ok = trusted("g.grantee", version, extra)
     )
 }
 
@@ -484,18 +530,36 @@ pub(crate) fn untrusted(
         }
     }
     for row in client.query(&creators(version, extra), &[]).map_err(pg_err)? {
-        let (schema, role, owner, kept): (String, String, bool, bool) =
-            (row.get(0), row.get(1), row.get(2), row.get(3));
+        let (schema, role, owner, kept, grantees, via_dbo): (
+            String,
+            String,
+            bool,
+            bool,
+            Option<Vec<String>>,
+            bool,
+        ) = (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4), row.get(5));
+        let grantees = grantees.unwrap_or_default();
         let user = if (configured_path.contains("$user") || path.contains("$user")) && schema == me {
             " (it is on the path through \"$user\", which names it after ruin's role)"
         } else {
             ""
         };
-        let fix = if owner {
-            "make ruin's role (or one it trusts) the schema's owner, or manage another schema".to_string()
+        let trust = if role == "PUBLIC" {
+            String::new()
         } else {
-            let revoke = if role == "PUBLIC" { role.clone() } else { format!("\"{role}\"") };
-            let revoke = format!("REVOKE CREATE ON SCHEMA \"{schema}\" FROM {revoke}");
+            format!("; or, if {role} is yours, trust it (trusted_roles in ruin.toml, or --trust-role {role})")
+        };
+        let fix = if owner {
+            format!(
+                "make ruin's role the schema's owner (ALTER SCHEMA \"{schema}\" OWNER TO \"{me}\"), or manage another \
+                 schema{trust}"
+            )
+        } else {
+            let from: Vec<String> = grantees
+                .iter()
+                .map(|g| if g == "PUBLIC" { g.clone() } else { format!("\"{}\"", g.replace('"', "\"\"")) })
+                .collect();
+            let revoke = format!("REVOKE CREATE ON SCHEMA \"{schema}\" FROM {}", from.join(", "));
             if kept {
                 revoke
             } else {
@@ -508,9 +572,11 @@ pub(crate) fn untrusted(
                 )
             }
         };
+        let fix = if owner { fix } else { format!("{fix}{trust}") };
+        let via = if via_dbo { " (as the database's owner, through pg_database_owner)" } else { "" };
         let how = if owner { "owns schema" } else { "can create objects in schema" };
         say(format!(
-            "role {role} {how} {schema}, which is on ruin's search path{user}: an operator, function or table it \
+            "role {role} {how} {schema}{via}, which is on ruin's search path{user}: an operator, function or table it \
              makes there can take the place of what ruin's statements and the schema's own SQL mean, and run as \
              ruin's role ({me}). Fix: {fix}"
         ));
@@ -530,6 +596,20 @@ pub(crate) fn untrusted(
              that can act as {owner} able to act as ruin's; or make ruin's role the owner (ALTER {} \"{name}\" OWNER \
              TO \"{me}\"); or, if {owner} is yours, trust it (trusted_roles in ruin.toml, or --trust-role {owner})",
             kind.to_uppercase()
+        ));
+    }
+    for row in client.query(&default_triggers(version, extra), &[]).map_err(pg_err)? {
+        let (schema, role, grantee): (Option<String>, String, Option<String>) =
+            (row.get(0), row.get(1), row.get(2));
+        let grantee = grantee.map_or("PUBLIC".to_string(), |g| format!("\"{}\"", g.replace('"', "\"\"")));
+        let (where_, in_schema) = match &schema {
+            Some(s) => (format!("in schema {s}"), format!(" IN SCHEMA \"{s}\"")),
+            None => ("anywhere".to_string(), String::new()),
+        };
+        say(format!(
+            "default privileges give role {role} TRIGGER on every table ruin's role ({me}) creates {where_}: \
+             the tables ruin creates would let {role} add a trigger that runs as ruin's role when ruin writes them. \
+             Fix: ALTER DEFAULT PRIVILEGES FOR ROLE \"{me}\"{in_schema} REVOKE TRIGGER ON TABLES FROM {grantee}"
         ));
     }
     for row in client.query(&trigger_holders(version, extra), &[&rels]).map_err(pg_err)? {

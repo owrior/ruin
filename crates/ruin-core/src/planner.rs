@@ -719,6 +719,29 @@ pub fn plan(
             node.feature = renamed_by.get(object).cloned();
         }
     }
+    // A sync trigger replaced under another name (its definition's rules changed, as an upgrade
+    // does) was read back by name alone: its drop goes with the feature of the trigger that takes
+    // its place on the table, where there is one (round 5 of the #95 review: the copy triggers'
+    // drop lines carried no feature).
+    let replacing: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = logical
+        .nodes
+        .iter()
+        .filter_map(|n| match (&n.op, &n.feature) {
+            (LogicalOp::CreateSync { sync }, Some(f)) => Some((sync.table.clone(), f.clone())),
+            _ => None,
+        })
+        .fold(Default::default(), |mut m, (t, f)| {
+            m.entry(t).or_default().insert(f);
+            m
+        });
+    for node in logical.nodes.iter_mut().filter(|n| n.feature.is_none()) {
+        if let LogicalOp::DropSync { sync } = &node.op
+            && let Some(features) = replacing.get(&sync.table)
+            && features.len() == 1
+        {
+            node.feature = features.iter().next().cloned();
+        }
+    }
     // A compatibility view dropped and created again (its columns changed) breaks nobody.
     let recreated: std::collections::BTreeSet<String> = logical
         .ops()
