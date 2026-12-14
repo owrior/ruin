@@ -91,8 +91,8 @@ CREATE TRIGGER "_ruin_sync_users_full_name_f8bbf6a3" BEFORE INSERT OR UPDATE ON 
 -- #3
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
-UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) AND "id" > :after AND "id" <= :last;
+SELECT "id" FROM "users" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" LIMIT 1000;
+UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) AND "id" OPERATOR(pg_catalog.>) :after AND "id" OPERATOR(pg_catalog.<=) :last;
 -- (then, if rows are still pending: repeated until no rows change)
 UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE ctid IN (SELECT ctid FROM "users" WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) LIMIT 1000);
 

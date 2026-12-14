@@ -103,8 +103,8 @@ CREATE TRIGGER "_ruin_sync_people_first_c0996f59" BEFORE INSERT OR UPDATE ON "pe
 -- #5
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-SELECT "id" FROM "people" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
-UPDATE "people" SET "first" = (split_part(name, ' ', 1)), "last" = (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) WHERE "first" IS NULL AND "last" IS NULL AND ((split_part(name, ' ', 1)) IS NOT NULL OR (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) IS NOT NULL) AND "id" > :after AND "id" <= :last;
+SELECT "id" FROM "people" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" LIMIT 1000;
+UPDATE "people" SET "first" = (split_part(name, ' ', 1)), "last" = (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) WHERE "first" IS NULL AND "last" IS NULL AND ((split_part(name, ' ', 1)) IS NOT NULL OR (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) IS NOT NULL) AND "id" OPERATOR(pg_catalog.>) :after AND "id" OPERATOR(pg_catalog.<=) :last;
 -- (then, if rows are still pending: repeated until no rows change)
 UPDATE "people" SET "first" = (split_part(name, ' ', 1)), "last" = (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) WHERE ctid IN (SELECT ctid FROM "people" WHERE "first" IS NULL AND "last" IS NULL AND ((split_part(name, ' ', 1)) IS NOT NULL OR (nullif(substr(name, length(split_part(name, ' ', 1)) + 2), '')) IS NOT NULL) LIMIT 1000);
 

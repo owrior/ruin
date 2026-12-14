@@ -60,8 +60,8 @@ ALTER TABLE "users" ADD CONSTRAINT "users_email_address_key" UNIQUE USING INDEX 
 -- #3
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
-UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" > :after AND "id" <= :last;
+SELECT "id" FROM "users" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" LIMIT 1000;
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" OPERATOR(pg_catalog.>) :after AND "id" OPERATOR(pg_catalog.<=) :last;
 -- (then, if rows are still pending: repeated until no rows change)
 UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 
@@ -75,8 +75,8 @@ Plan: 0 to add, 1 to change, 0 to destroy.
 -- #0
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
-UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" > :after AND "id" <= :last;
+SELECT "id" FROM "users" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" LIMIT 1000;
+UPDATE "users" SET "email_address" = "email" WHERE "email_address" IS NULL AND "email" IS NOT NULL AND "id" OPERATOR(pg_catalog.>) :after AND "id" OPERATOR(pg_catalog.<=) :last;
 -- (then, if rows are still pending: repeated until no rows change)
 UPDATE "users" SET "email_address" = "email" WHERE ctid IN (SELECT ctid FROM "users" WHERE "email_address" IS NULL AND "email" IS NOT NULL LIMIT 1000);
 

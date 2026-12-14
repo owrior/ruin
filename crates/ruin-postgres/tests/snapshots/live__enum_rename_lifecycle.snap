@@ -38,8 +38,8 @@ CREATE TRIGGER "_ruin_sync_accounts_status_290c90e1" BEFORE INSERT OR UPDATE ON 
 -- #1
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-SELECT "id" FROM "accounts" WHERE "id" > :after ORDER BY "id" LIMIT 2;
-UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND "id" > :after AND "id" <= :last;
+SELECT "id" FROM "accounts" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" LIMIT 2;
+UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND "id" OPERATOR(pg_catalog.>) :after AND "id" OPERATOR(pg_catalog.<=) :last;
 -- (then, if rows are still pending: repeated until no rows change)
 UPDATE "accounts" SET "status" = 'enabled' WHERE ctid IN (SELECT ctid FROM "accounts" WHERE "status" = 'active' LIMIT 2);
 
@@ -67,8 +67,8 @@ Plan: 0 to add, 3 to change, 1 to destroy.
 -- #0
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-SELECT "id" FROM "accounts" WHERE "id" > :after ORDER BY "id" LIMIT 2;
-UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND "id" > :after AND "id" <= :last;
+SELECT "id" FROM "accounts" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" LIMIT 2;
+UPDATE "accounts" SET "status" = 'enabled' WHERE "status" = 'active' AND "id" OPERATOR(pg_catalog.>) :after AND "id" OPERATOR(pg_catalog.<=) :last;
 -- (then, if rows are still pending: repeated until no rows change)
 UPDATE "accounts" SET "status" = 'enabled' WHERE ctid IN (SELECT ctid FROM "accounts" WHERE "status" = 'active' LIMIT 2);
 

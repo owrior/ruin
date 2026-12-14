@@ -640,16 +640,15 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     let creator = format!("ruin_creator_{}", tag());
     drop_roles(db, &[&creator]);
     db.execute_script(&format!("CREATE ROLE \"{creator}\" LOGIN CREATEROLE")).unwrap();
-    if db.dialect().version() < ruin_core::Version::new(16, 0, 0) {
-        assert_reported(&untrusted(db, &["orders"]), &format!("table orders is owned by role {group}"));
-    } else {
-        assert_eq!(
-            untrusted(db, &["orders"]),
-            Vec::<String>::new(),
-            "16+: CREATEROLE needs ADMIN on the group"
-        );
-    }
+    // Dropped before asserting: a CREATEROLE login role left behind would make every group in
+    // the cluster untrusted (before 16) for every other test.
+    let issues = untrusted(db, &["orders"]);
     drop_roles(db, &[&creator]);
+    if db.dialect().version() < ruin_core::Version::new(16, 0, 0) {
+        assert_reported(&issues, &format!("table orders is owned by role {group}"));
+    } else {
+        assert_eq!(issues, Vec::<String>::new(), "16+: CREATEROLE needs ADMIN on the group");
+    }
     db.execute_script("ALTER TABLE orders OWNER TO CURRENT_USER").unwrap();
 
     // A SECURITY DEFINER function of a trusted role with no search path of its own, which any

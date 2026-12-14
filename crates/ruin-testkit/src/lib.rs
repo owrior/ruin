@@ -894,7 +894,9 @@ pub fn backfill_walks_any_key(db: &mut dyn Database) {
         "mysql" => {
             assert!(sql.contains("(`tenant` > :after1 OR (`tenant` = :after1 AND `id` > :after2))"), "{sql}")
         }
-        "postgres" => assert!(sql.contains("(\"tenant\", \"id\") > (:after1, :after2)"), "{sql}"),
+        "postgres" => {
+            assert!(sql.contains("(\"tenant\", \"id\") OPERATOR(pg_catalog.>) (:after1, :after2)"), "{sql}")
+        }
         _ => assert!(sql.contains("rowid > :after"), "{sql}"),
     }
     assert_eq!(report, ExecReport { rows: 4, batches: 3, ..ExecReport::default() });
