@@ -155,6 +155,21 @@ pub struct KeyColumn {
     /// The engine's row id (`rowid`), not a declared column: written unquoted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locator: bool,
+    /// Of a type the schema files name natively (an extension's, like `citext`): compared with
+    /// the operator its name resolves to, not the catalog's (`SqlWriter::key_op`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
+}
+
+/// Whether `ty` is a type only the engine knows (an extension's), compared by name (see
+/// [`KeyColumn::foreign`]).
+pub fn foreign_type(ty: &LogicalType) -> bool {
+    matches!(ty, LogicalType::Native(_))
+}
+
+/// Operator `op` for comparing `key` (see [`SqlWriter::key_op`]).
+fn key_cmp<D: SqlWriter + ?Sized>(d: &D, key: &[KeyColumn], op: &str) -> String {
+    d.key_op(op, key.iter().any(|k| k.foreign))
 }
 
 /// How a key column's values read back are written into the next batch's SQL (see
@@ -638,7 +653,13 @@ fn batching(
         return Ok((key_columns(t, &pk.columns), Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
     }
     if let Some(locator) = dialect.stable_row_id() {
-        let key = vec![KeyColumn { name: locator.into(), numeric: true, hex: false, locator: true }];
+        let key = vec![KeyColumn {
+            name: locator.into(),
+            numeric: true,
+            hex: false,
+            locator: true,
+            foreign: false,
+        }];
         return Ok((key, Some(batch_size.unwrap_or(DEFAULT_BATCH_SIZE))));
     }
     if batch_size.is_some() {
@@ -660,6 +681,7 @@ pub fn key_columns(table: &crate::schema::Table, columns: &[String]) -> Vec<KeyC
             numeric: table.columns.get(c).is_some_and(|col| is_integer(&col.ty)),
             hex: false,
             locator: false,
+            foreign: table.columns.get(c).is_some_and(|col| foreign_type(&col.ty)),
         })
         .collect()
 }
@@ -698,12 +720,14 @@ pub fn walk_key<D: SqlWriter + ?Sized>(
     names
         .iter()
         .map(|c| {
-            let repr = dialect.key_repr(typed(c)?)?;
+            let ty = typed(c)?;
+            let repr = dialect.key_repr(ty)?;
             Some(KeyColumn {
                 name: c.clone(),
                 numeric: repr == KeyRepr::Number,
                 hex: repr == KeyRepr::Hex,
                 locator: false,
+                foreign: foreign_type(ty),
             })
         })
         .collect::<Option<Vec<_>>>()
@@ -771,7 +795,8 @@ pub fn batch_select<D: SqlWriter + ?Sized>(
     let k = key_expr(d, key);
     let cols: Vec<String> =
         key.iter().map(|c| if c.locator { c.name.clone() } else { d.quote_ident(&c.name) }).collect();
-    let mut parts: Vec<String> = after.map(|a| format!("{k} > {a}")).into_iter().collect();
+    let gt = key_cmp(d, key, ">");
+    let mut parts: Vec<String> = after.map(|a| format!("{k} {gt} {a}")).into_iter().collect();
     parts.extend(filter_part(filter));
     format!(
         "SELECT {} FROM {}{} ORDER BY {} LIMIT {limit}",
@@ -797,8 +822,9 @@ pub fn batch_update<D: SqlWriter + ?Sized>(
     upto: &str,
 ) -> String {
     let k = key_expr(d, key);
-    let mut parts: Vec<String> = after.map(|a| format!("{k} > {a}")).into_iter().collect();
-    parts.push(format!("{k} <= {upto}"));
+    let (gt, le) = (key_cmp(d, key, ">"), key_cmp(d, key, "<="));
+    let mut parts: Vec<String> = after.map(|a| format!("{k} {gt} {a}")).into_iter().collect();
+    parts.push(format!("{k} {le} {upto}"));
     parts.extend(filter_part(filter));
     format!("UPDATE {} SET {}{}", d.quote_ident(table), set_clause(d, set), conditions(parts))
 }
@@ -1183,9 +1209,9 @@ mod tests {
     #[test]
     fn key_literals_by_kind() {
         let key = [
-            KeyColumn { name: "a".into(), numeric: true, hex: false, locator: false },
-            KeyColumn { name: "b".into(), numeric: false, hex: true, locator: false },
-            KeyColumn { name: "c".into(), numeric: false, hex: false, locator: false },
+            KeyColumn { name: "a".into(), numeric: true, hex: false, locator: false, foreign: false },
+            KeyColumn { name: "b".into(), numeric: false, hex: true, locator: false, foreign: false },
+            KeyColumn { name: "c".into(), numeric: false, hex: false, locator: false, foreign: false },
         ];
         let values = ["-12".to_string(), "F7FF".to_string(), "o'b".to_string()];
         assert_eq!(key_literals(&Plain, &key, &values), ["-12", "X'F7FF'", "'o''b'"]);

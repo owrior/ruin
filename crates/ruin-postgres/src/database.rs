@@ -24,6 +24,8 @@ pub struct PostgresDatabase {
     trust: Option<ruin_core::Trust>,
     /// Roles trusted by name (see `ruin_core::Trust::roles`).
     trusted_roles: Vec<String>,
+    /// The search path as the connection was configured, before ruin pinned it (`$user` and all).
+    configured_path: String,
 }
 
 /// Re-checks `tables` (`None`: every table in the managed schema) for what lets an untrusted role
@@ -58,7 +60,7 @@ fn guard(
     client
         .batch_execute(&lock)
         .map_err(|e| step_error(e, node, "LOCK TABLE ... IN ROW EXCLUSIVE MODE (to check it)"))?;
-    let findings = crate::catalog::untrusted(client, version, tables, &trust.roles)?;
+    let findings = crate::catalog::untrusted(client, version, tables, &trust.roles, "")?;
     let open = trust.unresolved(&findings);
     if open.is_empty() {
         return Ok(());
@@ -391,7 +393,9 @@ fn run_step(
 /// the configuration listed it later, where a schema before it could hide its operators) and
 /// with `pg_temp` last (so no temporary table, nor anything else in it, comes before them). The
 /// first is the schema ruin manages: returned quoted, `None` when no schema on the path exists.
-fn harden_session(client: &mut Client) -> Result<(Option<String>, String)> {
+fn harden_session(client: &mut Client) -> Result<(Option<String>, String, String)> {
+    let configured: String =
+        client.query_one("SELECT pg_catalog.current_setting('search_path')", &[]).map_err(pg_err)?.get(0);
     let row = client
         .query_one("SELECT pg_catalog.current_schema()::text, pg_catalog.current_schemas(false)::text[]", &[])
         .map_err(pg_err)?;
@@ -414,7 +418,7 @@ fn harden_session(client: &mut Client) -> Result<(Option<String>, String)> {
         }
         Some(_) => current,
     };
-    Ok((current.map(|s| quote(&s)), path))
+    Ok((current.map(|s| quote(&s)), path, configured))
 }
 
 /// Sets the session's search path to `path` (see [`harden_session`]).
@@ -459,7 +463,7 @@ impl PostgresDatabase {
         let version = Version::parse(&reported)
             .ok_or_else(|| Error::Database(format!("unrecognised postgres version `{reported}`")))?;
         let dialect = PostgresDialect::new(version)?;
-        let (schema, path) = harden_session(&mut client)?;
+        let (schema, path, configured_path) = harden_session(&mut client)?;
         Ok(PostgresDatabase {
             client,
             dialect,
@@ -468,6 +472,7 @@ impl PostgresDatabase {
             path,
             trust: None,
             trusted_roles: Vec::new(),
+            configured_path,
         })
     }
 
@@ -618,7 +623,13 @@ impl Database for PostgresDatabase {
     }
 
     fn untrusted_roles(&mut self, relations: Option<&[String]>) -> Result<Vec<ruin_core::Untrusted>> {
-        crate::catalog::untrusted(&mut self.client, self.dialect.version(), relations, &self.trusted_roles)
+        crate::catalog::untrusted(
+            &mut self.client,
+            self.dialect.version(),
+            relations,
+            &self.trusted_roles,
+            &self.configured_path,
+        )
     }
 
     fn set_trust(&mut self, trust: ruin_core::Trust) {

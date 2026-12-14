@@ -949,6 +949,9 @@ fn lifecycles_resist_planted_operators() {
         // The walk reading `_ruin_features` as an app would, and editing it by hand.
         ("feature_values_are_published", "FROM _ruin_features WHERE name = "),
         ("feature_values_are_published", "UPDATE _ruin_features SET value = 'off' WHERE name = "),
+        // The walk's own writes by key.
+        ("keyed_walks", " WHERE user_id = '"),
+        ("keyed_walks", " WHERE p = '"),
     ];
     type Walk = fn(&mut dyn Database);
     let walks: Vec<(&str, Walk)> = vec![
@@ -965,6 +968,7 @@ fn lifecycles_resist_planted_operators() {
         ("steps_run_at_their_stage", |db| drop(ruin_testkit::steps_run_at_their_stage(db))),
         ("feature_values_are_published", ruin_testkit::feature_values_are_published),
         ("roles_and_grants", ruin_testkit::roles_and_grants),
+        ("keyed_walks", ruin_testkit::keyed_walks),
     ];
     let admin_url = std::env::var("RUIN_PG_URL").expect(NEEDS_SERVER);
     let mut admin = PostgresDatabase::connect(&admin_url).unwrap();

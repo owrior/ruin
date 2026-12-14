@@ -506,7 +506,7 @@ impl PostgresDialect {
         };
         format!(
             "(SELECT CASE WHEN {} AND {} THEN 'pg_catalog.=' ELSE (SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text) \
-             OPERATOR(pg_catalog.||) '.=' FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_am am ON am.oid {eq} oc.opcmethod \
+             OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) o.oprname::pg_catalog.text FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_am am ON am.oid {eq} oc.opcmethod \
              JOIN pg_catalog.pg_amop ao ON ao.amopfamily {eq} oc.opcfamily AND ao.amopstrategy {eq} 3 AND ao.amoplefttype \
              {eq} lb.oid AND ao.amoprighttype {eq} rb.oid JOIN pg_catalog.pg_operator o ON o.oid {eq} ao.amopopr JOIN \
              pg_catalog.pg_namespace n ON n.oid {eq} o.oprnamespace JOIN pg_catalog.pg_proc p ON p.oid {eq} o.oprcode \
@@ -2042,7 +2042,7 @@ impl Dialect for PostgresDialect {
             return None;
         }
         Some(format!(
-            "NOT pg_input_is_valid(CAST({column} AS text), {})",
+            "NOT pg_catalog.pg_input_is_valid(CAST({column} AS pg_catalog.text), {})",
             self.quote_literal(&self.render_type(to))
         ))
     }

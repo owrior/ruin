@@ -133,7 +133,7 @@ fn cast_prechecks_need_16_and_a_reparsing_cast() {
     let at = |major| PostgresDialect::new(Version::new(major, 0, 0)).unwrap();
     assert_eq!(
         at(16).cast_fails("\"n\"", &T::Text, &T::Int { bits: 32 }).as_deref(),
-        Some("NOT pg_input_is_valid(CAST(\"n\" AS text), 'integer')")
+        Some("NOT pg_catalog.pg_input_is_valid(CAST(\"n\" AS pg_catalog.text), 'integer')")
     );
     assert_eq!(at(15).cast_fails("\"n\"", &T::Text, &T::Int { bits: 32 }), None);
     assert!(at(16).cast_fails("\"n\"", &T::Int { bits: 64 }, &T::Int { bits: 16 }).is_some());

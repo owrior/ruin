@@ -122,20 +122,44 @@ pub(crate) use ruin_core::Untrusted;
 /// attach code to its tables that ruin would run. `pg_database_owner` stands for the database's
 /// owner. `PUBLIC` (0) never.
 fn trusted(role: &str, version: ruin_core::Version, extra: &str) -> String {
-    let how = if version >= ruin_core::Version::new(16, 0, 0) { "SET" } else { "MEMBER" };
     let eq = "OPERATOR(pg_catalog.=)";
     let x = format!(
         "(CASE WHEN {role} {eq} 'pg_database_owner'::pg_catalog.regrole::pg_catalog.oid THEN (SELECT _td.datdba FROM \
          pg_catalog.pg_database _td WHERE _td.datname {eq} pg_catalog.current_database()) ELSE {role} END)"
     );
     let me = format!("(SELECT _tm.oid FROM pg_catalog.pg_roles _tm WHERE _tm.rolname {eq} CURRENT_USER)");
+    let reaches = |target: &str, how: &str| acts_as("_ta", target, how, version);
+    let to_me = reaches(&me, if version >= ruin_core::Version::new(16, 0, 0) { "SET" } else { "MEMBER" });
+    let to_super = format!(
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_roles _ts WHERE _ts.rolsuper AND {})",
+        reaches("_ts.oid", if version >= ruin_core::Version::new(16, 0, 0) { "SET" } else { "MEMBER" })
+    );
     format!(
         "({role} OPERATOR(pg_catalog.<>) 0::pg_catalog.oid AND ({x} {eq} {me} OR \
          pg_catalog.pg_get_userbyid({x})::pg_catalog.text {eq} ANY ({extra}) OR NOT EXISTS (SELECT 1 FROM \
-         pg_catalog.pg_roles _ta WHERE _ta.rolcanlogin AND pg_catalog.pg_has_role(_ta.oid, {x}, \
-         'MEMBER'::pg_catalog.text) AND NOT (_ta.rolsuper OR pg_catalog.pg_has_role(_ta.oid, {me}, '{how}'::pg_catalog.text) \
-         OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles _ts WHERE _ts.rolsuper AND pg_catalog.pg_has_role(_ta.oid, _ts.oid, \
-         '{how}'::pg_catalog.text))))))"
+         pg_catalog.pg_roles _ta WHERE _ta.rolcanlogin AND {} AND NOT (_ta.rolsuper OR {to_me} OR {to_super}))))",
+        reaches(&x, "MEMBER")
+    )
+}
+
+/// Login role `a` (a `pg_roles` alias) can come to act as `target` (an `oid` expression): it is a
+/// member as `pg_has_role(.., how)` says, or it can make itself one: it holds `ADMIN OPTION` on
+/// `target` (itself or through a role it is a member of), or, before Postgres 16, it has
+/// `CREATEROLE`, which could grant any role but a superuser one (round 4 of the #95 review).
+fn acts_as(a: &str, target: &str, how: &str, version: ruin_core::Version) -> String {
+    let eq = "OPERATOR(pg_catalog.=)";
+    let createrole = if version < ruin_core::Version::new(16, 0, 0) {
+        format!(
+            " OR ({a}.rolcreaterole AND NOT coalesce((SELECT _tr.rolsuper FROM pg_catalog.pg_roles _tr WHERE _tr.oid \
+             {eq} {target}), false))"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "(pg_catalog.pg_has_role({a}.oid, {target}, '{how}'::pg_catalog.text) OR EXISTS (SELECT 1 FROM \
+         pg_catalog.pg_auth_members _tam WHERE _tam.roleid {eq} {target} AND _tam.admin_option AND \
+         pg_catalog.pg_has_role({a}.oid, _tam.member, 'MEMBER'::pg_catalog.text)){createrole})"
     )
 }
 
@@ -302,6 +326,36 @@ fn code(version: ruin_core::Version, extra: &str) -> String {
     )
 }
 
+/// `SECURITY DEFINER` functions of a trusted role (ruin's included) with no search path of their
+/// own that an untrusted role (or `PUBLIC`, as by default) may execute: the caller picks the path,
+/// so a name in the function can resolve to the caller's object, which then runs as the owner,
+/// who can change code ruin runs (round 4 of the #95 review). Every such function in the
+/// database, not only those the managed tables use: any one is a way in. An extension's own
+/// functions, and those in C, are left out (their names don't resolve through the caller's path
+/// as SQL's do, or the user can't change them). The function, its owner, and who may call it.
+fn pivots(version: ruin_core::Version, extra: &str) -> String {
+    let eq = "OPERATOR(pg_catalog.=)";
+    format!(
+        "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text, {owner}, pg_catalog.string_agg(DISTINCT {who}, \
+           ', '::pg_catalog.text)
+         FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid {eq} p.prolang
+         CROSS JOIN LATERAL pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f'::\"char\", p.proowner))) a
+         WHERE p.prosecdef AND NOT (l.lanname OPERATOR(pg_catalog.=) ANY ('{{c,internal}}'::pg_catalog.name[]))
+           AND p.pronamespace OPERATOR(pg_catalog.<>) ALL (ARRAY['pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid,
+               'information_schema'::pg_catalog.regnamespace::pg_catalog.oid])
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(p.proconfig) c(setting)
+               WHERE c.setting OPERATOR(pg_catalog.~~) 'search\\_path=%'::pg_catalog.text)
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid {eq} \
+               'pg_proc'::pg_catalog.regclass::pg_catalog.oid AND d.objid {eq} p.oid AND d.deptype {eq} 'e'::\"char\")
+           AND a.privilege_type {eq} 'EXECUTE'::pg_catalog.text AND {owner_ok} AND NOT {who_ok}
+         GROUP BY 1, 2 ORDER BY 1",
+        owner = role_name("p.proowner"),
+        who = role_name("a.grantee"),
+        owner_ok = trusted("p.proowner", version, extra),
+        who_ok = trusted("a.grantee", version, extra)
+    )
+}
+
 /// ruin's trigger functions in the managed schema that a role but their owner may execute.
 const EXECUTABLE: &str = "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text,
        CASE WHEN a.grantee OPERATOR(pg_catalog.=) 0::pg_catalog.oid THEN 'PUBLIC'::pg_catalog.text
@@ -322,9 +376,11 @@ pub(crate) fn untrusted(
     version: ruin_core::Version,
     relations: Option<&[String]>,
     trusted_roles: &[String],
+    configured_path: &str,
 ) -> ruin_core::Result<Vec<Untrusted>> {
     use crate::database::pg_err;
     let me: String = client.query_one("SELECT CURRENT_USER::pg_catalog.text", &[]).map_err(pg_err)?.get(0);
+    // The path as configured (before ruin pinned it, which resolves `$user`), or as set since.
     let path: String =
         client.query_one("SELECT pg_catalog.current_setting('search_path')", &[]).map_err(pg_err)?.get(0);
     let rels: Option<Vec<String>> = relations.map(<[String]>::to_vec);
@@ -338,10 +394,26 @@ pub(crate) fn untrusted(
     let extra = extra.as_str();
     let mut out = Vec::new();
     let mut say = |message: String| out.push(Untrusted { message, trigger: None });
+    // A role trusted by name that doesn't exist: a role allowed to create roles could make it.
+    for name in trusted_roles {
+        let exists = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) $1::pg_catalog.text)",
+                &[name],
+            )
+            .map_err(pg_err)?
+            .get::<_, bool>(0);
+        if !exists {
+            say(format!(
+                "role {name} is trusted by name (trusted_roles, --trust-role) but doesn't exist: a role allowed to \
+                 create roles could create it and be trusted. Fix: drop it from the list, or create it"
+            ));
+        }
+    }
     for row in client.query(&creators(version, extra), &[]).map_err(pg_err)? {
         let (schema, role, owner, kept): (String, String, bool, bool) =
             (row.get(0), row.get(1), row.get(2), row.get(3));
-        let user = if path.contains("$user") && schema == me {
+        let user = if (configured_path.contains("$user") || path.contains("$user")) && schema == me {
             " (it is on the path through \"$user\", which names it after ruin's role)"
         } else {
             ""
@@ -403,6 +475,16 @@ pub(crate) fn untrusted(
              it runs as ruin's role when ruin writes (or reads) {name}. Fix: give it to ruin's role (ALTER ... \
              OWNER TO \"{me}\"), or, if {owner} is yours, trust it (trusted_roles in ruin.toml, or --trust-role \
              {owner})"
+        ));
+    }
+    for row in client.query(&pivots(version, extra), &[]).map_err(pg_err)? {
+        let (function, owner, who): (String, String, String) = (row.get(0), row.get(1), row.get(2));
+        say(format!(
+            "function {function} is SECURITY DEFINER, owned by {owner} (which ruin's role trusts), with no search \
+             path of its own, and {who} may execute it: a caller picks the search path, so a name in it can \
+             resolve to the caller's own function or operator, which then runs as {owner}, who can change code \
+             ruin runs. Fix: ALTER FUNCTION {function} SET search_path = pg_catalog, <the schemas it uses>; or \
+             REVOKE EXECUTE ON FUNCTION {function} FROM {who}"
         ));
     }
     for row in client.query(EXECUTABLE, &[]).map_err(pg_err)? {

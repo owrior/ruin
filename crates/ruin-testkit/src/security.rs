@@ -634,10 +634,53 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     db.execute_script(&format!("GRANT \"{group}\" TO \"{app}\"")).unwrap();
     assert_reported(&untrusted(db, &["orders"]), &format!("table orders is owned by role {group}"));
     assert_reported(&untrusted(db, &["orders"]), "options=-c%20role%3D");
+    db.execute_script(&format!("REVOKE \"{group}\" FROM \"{app}\"")).unwrap();
+    // Before Postgres 16, CREATEROLE can grant itself any role but a superuser one (round 4 of
+    // the review): a login role holding it can act as the group, so the group isn't trusted.
+    let creator = format!("ruin_creator_{}", tag());
+    drop_roles(db, &[&creator]);
+    db.execute_script(&format!("CREATE ROLE \"{creator}\" LOGIN CREATEROLE")).unwrap();
+    if db.dialect().version() < ruin_core::Version::new(16, 0, 0) {
+        assert_reported(&untrusted(db, &["orders"]), &format!("table orders is owned by role {group}"));
+    } else {
+        assert_eq!(
+            untrusted(db, &["orders"]),
+            Vec::<String>::new(),
+            "16+: CREATEROLE needs ADMIN on the group"
+        );
+    }
+    drop_roles(db, &[&creator]);
+    db.execute_script("ALTER TABLE orders OWNER TO CURRENT_USER").unwrap();
+
+    // A SECURITY DEFINER function of a trusted role with no search path of its own, which any
+    // role may call (round 4 of the review): the caller picks the path, so a name in it can
+    // resolve to the caller's function, run as the owner. Reported wherever it lives; fixed by
+    // pinning its path, or by revoking EXECUTE.
     db.execute_script(&format!(
-        "REVOKE \"{group}\" FROM \"{app}\"; ALTER TABLE orders OWNER TO CURRENT_USER"
+        "CREATE SCHEMA elsewhere; CREATE FUNCTION elsewhere.normalise(text) RETURNS text LANGUAGE sql SECURITY \
+         DEFINER AS $f$ SELECT lower($1) $f$; GRANT USAGE ON SCHEMA elsewhere TO \"{app}\""
     ))
     .unwrap();
+    assert_reported(&untrusted(db, &["orders"]), "function elsewhere.normalise(text) is SECURITY DEFINER");
+    db.execute_script("ALTER FUNCTION elsewhere.normalise(text) SET search_path = pg_catalog, elsewhere")
+        .unwrap();
+    assert_eq!(untrusted(db, &["orders"]), Vec::<String>::new(), "its path pinned");
+    db.execute_script(
+        "ALTER FUNCTION elsewhere.normalise(text) RESET search_path; REVOKE EXECUTE ON FUNCTION \
+         elsewhere.normalise(text) FROM PUBLIC",
+    )
+    .unwrap();
+    assert_eq!(untrusted(db, &["orders"]), Vec::<String>::new(), "nobody untrusted may call it");
+    db.execute_script("DROP SCHEMA elsewhere CASCADE").unwrap();
+
+    // A role trusted by name that doesn't exist could be created by a role allowed to.
+    db.set_trust(ruin_core::Trust {
+        allowed: false,
+        roles: vec!["ruin_nobody_yet".into()],
+        ignore: Default::default(),
+    });
+    assert_reported(&untrusted(db, &["orders"]), "role ruin_nobody_yet is trusted by name");
+    db.set_trust(ruin_core::Trust::default());
 
     // Roles trusted by name (`trusted_roles`, `--trust-role`) aren't findings.
     db.execute_script(&format!("ALTER TABLE orders OWNER TO \"{app}\"")).unwrap();
@@ -1178,4 +1221,98 @@ pub fn link_triggers_compare_by_their_types(db: &mut dyn Database) {
         "the float update reached the new column"
     );
     db.execute_script("DROP TABLE users").unwrap();
+}
+
+/// Walks over tables keyed by a type the catalog compares only through a cast (`varchar`), or
+/// exactly (`uuid`), for the trap test (round 4 of the #95 review: the fixtures' keys are all
+/// integers, so ruin's own key comparisons on app types went untested): a foreign key added over
+/// existing rows (its orphan pre-check joins child to parent), a split through every stage with
+/// writes (the move's backfill joins on the key and walks it in batches), and a rebuild (the copy
+/// walks and matches the key).
+pub fn keyed_walks(db: &mut dyn Database) {
+    if db.dialect().name() != "postgres" {
+        return;
+    }
+    for (ty, keys) in [
+        ("varchar(40)", ["a", "b", "c"]),
+        (
+            "native(\"uuid\")",
+            [
+                "00000000-0000-0000-0000-000000000001",
+                "00000000-0000-0000-0000-000000000002",
+                "00000000-0000-0000-0000-000000000003",
+            ],
+        ),
+    ] {
+        let tag = if ty.starts_with("varchar") { "v" } else { "u" };
+        // A foreign key over existing rows.
+        let parents = format!(
+            "table \"parents_{tag}\" {{\n  column \"code\" {{ type = {ty} }}\n  primary_key {{ columns = [column.code] }}\n}}\n\
+             table \"kids_{tag}\" {{\n  column \"id\" {{ type = int }}\n  column \"code\" {{\n    type = {ty}\n    null = true\n  }}\n  \
+             primary_key {{ columns = [column.id] }}\n}}\n"
+        );
+        crate::apply_converged(db, &ruin_hcl::parse_str(&parents).unwrap(), &Default::default());
+        db.execute_script(&format!(
+            "INSERT INTO parents_{tag} VALUES ('{0}'), ('{1}'); INSERT INTO kids_{tag} VALUES (1, '{0}'), (2, NULL)",
+            keys[0], keys[1]
+        ))
+        .unwrap();
+        let with_fk = parents.replace(
+            "  primary_key { columns = [column.id] }\n}\n",
+            &format!(
+                "  primary_key {{ columns = [column.id] }}\n  foreign_key \"kids_{tag}_fk\" {{\n    columns    = [column.code]\n    \
+                 references = [table.parents_{tag}.column.code]\n  }}\n}}\n"
+            ),
+        );
+        assert!(with_fk.contains("foreign_key"), "{with_fk}");
+        crate::apply_converged(db, &ruin_hcl::parse_str(&with_fk).unwrap(), &Default::default());
+
+        // A split keyed by it, through every stage, with writes.
+        let feature = format!("split_{tag}");
+        let split = crate::TABLE_SPLIT
+            .replace("profile_split", &feature)
+            .replace("\"SYNC\"", "\"bidirectional\"")
+            .replace("table \"users\"", &format!("table \"users_{tag}\""))
+            .replace("table \"user_profiles\"", &format!("table \"profiles_{tag}\""))
+            .replace("table.users.", &format!("table.users_{tag}."))
+            .replace("column \"id\" { type = int }", &format!("column \"id\" {{ type = {ty} }}"))
+            .replace("column \"user_id\" { type = int }", &format!("column \"user_id\" {{ type = {ty} }}"));
+        apply_stage(db, &split, &feature, Stage::Off).unwrap();
+        for k in &keys[..2] {
+            db.execute_script(&format!("INSERT INTO users_{tag} (id, email, bio) VALUES ('{k}', 'e', 'b')"))
+                .unwrap();
+        }
+        for stage in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+            apply_stage(db, &split, &feature, stage).unwrap_or_else(|e| panic!("{feature} {stage:?}: {e}"));
+            if stage == Stage::Expand {
+                db.execute_script(&format!(
+                    "INSERT INTO users_{tag} (id, email, bio) VALUES ('{0}', 'e', 'x'); UPDATE profiles_{tag} SET \
+                     bio = 'y' WHERE user_id = '{1}'",
+                    keys[2], keys[0]
+                ))
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            value(db, &format!("SELECT count(*) FROM profiles_{tag} WHERE bio IS NOT NULL")).as_deref(),
+            Some("3")
+        );
+
+        // A rebuild of a table keyed by it.
+        let feature = format!("widen_{tag}");
+        let rebuild = format!(
+            "feature \"{feature}\" {{ lifecycle = true }}\n\ntable \"paths_{tag}\" {{\n  rebuild {{\n    feature = {feature}\n    \
+             before {{\n      column \"n\" {{ type = int }}\n    }}\n  }}\n  column \"p\" {{ type = {ty} }}\n  column \"n\" {{ type = \
+             bigint }}\n  primary_key {{ columns = [column.p] }}\n}}\n"
+        );
+        apply_stage(db, &rebuild, &feature, Stage::Off).unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            db.execute_script(&format!("INSERT INTO paths_{tag} (p, n) VALUES ('{k}', {i})")).unwrap();
+        }
+        for stage in [Stage::Expand, Stage::Migrate, Stage::Contract] {
+            apply_stage(db, &rebuild, &feature, stage).unwrap_or_else(|e| panic!("{feature} {stage:?}: {e}"));
+            db.execute_script(&format!("UPDATE paths_{tag} SET n = n + 1 WHERE p = '{}'", keys[1])).unwrap();
+        }
+        assert_eq!(value(db, &format!("SELECT count(*) FROM paths_{tag}")).as_deref(), Some("3"));
+    }
 }

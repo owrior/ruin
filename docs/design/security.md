@@ -1,8 +1,8 @@
 # Security: code other roles can make ruin run (Postgres)
 
-Issues #89 and #88, after PR #86 hardened the table rebuild. Built in three rounds; the second
+Issues #89 and #88, after PR #86 hardened the table rebuild. Built in four rounds; the second
 answers an adversarial review of the first, the third a review of regressions, upgrades and
-usability (their findings are numbered as the reviews numbered them, in
+usability, the fourth a final security pass (their findings are numbered as the reviews numbered them, in
 [Review findings](#review-findings)). This note records the threat, the guarantees,
 the decisions and what is left open.
 
@@ -47,6 +47,9 @@ catalog statements resolving only to `pg_catalog`, whenever a role ruin's role c
 - owns code one of them runs, directly or through an operator or a column's (domain) type,
   `SECURITY DEFINER` or not (vector 5);
 - may execute one of ruin's trigger functions;
+- may execute a `SECURITY DEFINER` function a trusted role owns that has no search path of its own
+  (round 4, below);
+- is named in `trusted_roles` but doesn't exist (a role allowed to create roles could make it);
 
 or a trigger ruin didn't make is on one of them, unless an `ignore` rule allows it (vector 4).
 The same checks run again inside every transaction of the plan, and before every batch of a
@@ -84,8 +87,14 @@ roles). A role X is trusted with code ruin runs when it is ruin's role, is named
 `trusted_roles`, or **every role that can log in and act as X can also act as ruin's role**. The
 roles that can act as X are its members, however indirectly (`pg_has_role(r, X, 'MEMBER')`,
 INHERIT and SET options aside: being able to use X's privileges at all is enough to attach code
-to X's tables), with X itself where it can log in. One of them can act as ruin's role when it is
-a superuser, or can `SET ROLE` to ruin's role or to a superuser (`pg_has_role(..., 'SET')` from
+to X's tables), with X itself where it can log in, and the roles that can make themselves members:
+those holding `ADMIN OPTION` on X (directly or through a role they're in), and, before Postgres
+16, every role with `CREATEROLE`, which could grant itself any role but a superuser one (round 4,
+finding A: a `CREATEROLE` login role granted itself the owner group, redefined the group's
+function a declared check calls, and dropped the membership again; redefining a function takes no
+table lock, so only counting it among the group's actors stops it). One of them can act as ruin's
+role when it is a superuser, or can `SET ROLE` to ruin's role or to a superuser (or make itself
+able to, the same ways) (`pg_has_role(..., 'SET')` from
 Postgres 16, where a member granted with `SET FALSE` can't, and `'MEMBER'` before, where
 membership always allows it). `pg_database_owner` stands for the database's owner; `PUBLIC`
 never. So:
@@ -114,6 +123,18 @@ there of its own (owner, or a grant to it or a role whose privileges it has), th
 grant it (`GRANT CREATE ON SCHEMA public TO <ruin's role>`, or `ALTER SCHEMA public OWNER TO`)
 first, then revoke `PUBLIC`'s (`default_public_schema_setups_get_a_working_fix` follows it on
 14, and finds 15's default clean).
+
+**`SECURITY DEFINER` functions of trusted roles** (round 4, finding B). One with no
+`search_path` of its own runs with its caller's: a role that may call it (`PUBLIC`, by default)
+sets a path starting with a schema of its own, where a function or operator named as the
+definer's body names one takes its place, and runs as the definer, a trusted role, which can then
+redefine code ruin runs (or, owned by ruin's role, act as ruin outright). The check reports every
+such function in the database (not only those the managed tables use: any one is a way in, and
+the schema it lives in needn't be on ruin's path), owned by ruin's role or a role it trusts,
+written in a language that resolves names (not C), that an untrusted role or `PUBLIC` may
+execute. Extensions' own functions are left out: the user can't change them, and they are the
+extension's (and superuser's) to get right. Fix: `ALTER FUNCTION ... SET search_path =
+pg_catalog, <schemas>`, or revoke `EXECUTE`.
 
 **Policies** (finding 5) run only where ruin's role doesn't bypass row-level security: a
 superuser or `BYPASSRLS` role does, and so does the table's owner (or a role with its
@@ -178,7 +199,12 @@ policy and checks nothing.
     `regnamespace` cast to `oid`, `name` cast to `text` before `||`, `LIKE` and `!~` (an unknown
     literal takes the other side's type, and `pg_catalog` has `~~(name, text)`, not `(name,
     name)`), `0::oid`, `= ANY (ARRAY[...])` rather than `IN`; or `OPERATOR(pg_catalog.=)`
-    where the types are the app's (`_ruin_meta.key`, reference data keys, the triggers);
+    where the types are the app's (`_ruin_meta.key`, reference data keys, the triggers); and the
+    keys ruin generates comparisons on (round 4, finding C: a foreign key's orphan pre-check, a
+    move's backfill joining on the link key, the batches walking a key with `>` and `<=`, the
+    rebuild's copy) through `pg_catalog`'s operators (`SqlWriter::key_op`), unless the key's type
+    is one only the engine knows (`native(...)`, an extension's, `KeyColumn::foreign`), whose
+    operator is found by name;
   - compare the app's values in triggers as text (below).
 - **The proof is the trap test** (`fixtures_resist_planted_operators`,
   `lifecycles_resist_planted_operators`, `ruin_testkit::trap_set_sql`): before ruin first
@@ -198,7 +224,10 @@ policy and checks nothing.
   through every stage, the app's writes included. No trap may fire in ruin's statements. Hits in
   the schema files' own SQL are listed by fixture (`SCHEMA_SQL_HITS`: a data step's `lower(email)`
   and `slug = '...'` on varchar, a declared `IN` check on varchar) and in the walks' own test SQL
-  (`WALK_SQL`). Reverting one fix (`coalesce(k.coll, 0) = 0` in index introspection) makes the
+  (`WALK_SQL`). `keyed_walks` (round 4) adds tables keyed by `varchar` and `uuid` (the fixtures'
+  keys are all integers): a foreign key over existing rows, a split through every stage with
+  writes, a rebuild; reverting the pre-check's or the backfill's operators makes it report hits.
+  Reverting one fix (`coalesce(k.coll, 0) = 0` in index introspection) makes the
   fixture test report 240 problems.
 
 ### 4. Ruin's triggers
@@ -299,6 +328,19 @@ with databases built by the previous `main`, see the PR).
    and checked privileges.
 8. Definer functions callable through default privileges and attachable elsewhere: every
    `EXECUTE` grant revoked, `TG_RELID` checked.
+
+Fourth round (final security pass):
+
+A. `CREATEROLE` before 16 could grant itself an owner group and redefine its function: counted
+   among the group's actors (and `ADMIN OPTION` holders on every version).
+B. Pivot through a trusted role's `SECURITY DEFINER` function without a pinned search path:
+   reported, wherever it lives.
+C. Generated key joins and walks used bare operators on app types (under the override): the
+   catalog's, unless the type is native; `keyed_walks` in the trap test.
+D. Names in `trusted_roles` that don't exist are findings; the `$user` hint reads the configured
+   path; `pg_input_is_valid` qualified; the resolved key operator uses the operator's own name.
+   The column check pre-check's `col IN (...)` stays unqualified: it wraps the check's own
+   expression, schema-file SQL that names the same column with the same operators.
 
 Third round (regressions, upgrades, usability):
 
