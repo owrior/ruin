@@ -365,6 +365,17 @@ fn code(version: ruin_core::Version, extra: &str) -> String {
            UNION SELECT d.relname, d.what, 'type '::pg_catalog.text || t.oid::pg_catalog.regtype::pg_catalog.text, t.typowner
              FROM dep d JOIN pg_catalog.pg_type t ON d.classid OPERATOR(pg_catalog.=) 'pg_type'::pg_catalog.regclass::pg_catalog.oid
               AND t.oid OPERATOR(pg_catalog.=) d.objid
+           -- A column type's output function and its casts to text and json: ruin's triggers
+           -- compare values through them, as ruin's role.
+           UNION SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner
+             FROM dep d JOIN pg_catalog.pg_type t ON d.classid OPERATOR(pg_catalog.=) 'pg_type'::pg_catalog.regclass::pg_catalog.oid
+              AND t.oid OPERATOR(pg_catalog.=) d.objid JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) t.typoutput::pg_catalog.oid
+           UNION SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner
+             FROM dep d JOIN pg_catalog.pg_cast k ON d.classid OPERATOR(pg_catalog.=) 'pg_type'::pg_catalog.regclass::pg_catalog.oid
+              AND k.castsource OPERATOR(pg_catalog.=) d.objid
+              AND k.casttarget OPERATOR(pg_catalog.=) ANY (ARRAY['pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid,
+                'pg_catalog.json'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid])
+              JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) k.castfunc
          )
          SELECT DISTINCT o.relname::pg_catalog.text, o.what, o.object, {name} FROM owned o WHERE NOT {ok} ORDER BY 1, 2, 3",
         name = role_name("o.owner"),

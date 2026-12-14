@@ -1248,6 +1248,52 @@ pub fn link_triggers_compare_by_their_types(db: &mut dyn Database) {
     db.execute_script("UPDATE users SET bio = 'Z' WHERE id = 'Ab'").unwrap();
     assert_eq!(value(db, "SELECT bio FROM user_profiles WHERE user_id = 'ab'").as_deref(), Some("Z"));
 
+    // A type whose cast to json drops part of the value (as PostGIS's GeoJSON drops the SRID):
+    // a change only its text shows still reaches the other copy (the regression review of
+    // 6a71362: compared as JSON alone, it didn't).
+    reset(db);
+    db.execute_script(
+        "DROP TYPE IF EXISTS geo CASCADE; CREATE TYPE geo; CREATE FUNCTION geo_in(cstring) RETURNS geo LANGUAGE internal \
+         IMMUTABLE STRICT AS 'textin'; CREATE FUNCTION geo_out(geo) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS \
+         'textout'; CREATE TYPE geo (INPUT = geo_in, OUTPUT = geo_out, LIKE = text); CREATE CAST (geo AS text) WITHOUT \
+         FUNCTION; CREATE FUNCTION geo_json(geo) RETURNS json LANGUAGE sql IMMUTABLE AS $f$ SELECT \
+         pg_catalog.to_json(pg_catalog.regexp_replace($1::text, '^SRID=[0-9]+;', '')) $f$; CREATE CAST (geo AS json) \
+         WITH FUNCTION geo_json(geo)",
+    )
+    .unwrap();
+    let geo = crate::TABLE_SPLIT
+        .replace("profile_split", "split_geo")
+        .replace("\"SYNC\"", "\"bidirectional\"")
+        .replace("column \"avatar\" {\n    type = text", "column \"avatar\" {\n    type = native(\"geo\")");
+    assert!(geo.contains("native(\"geo\")"), "{geo}");
+    apply_stage(db, &geo, "split_geo", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO users (id, email, avatar) VALUES (1, 'e', 'SRID=4326;POINT(1 2)')")
+        .unwrap();
+    apply_stage(db, &geo, "split_geo", Stage::Expand).unwrap();
+    db.execute_script("UPDATE users SET avatar = 'SRID=3857;POINT(1 2)' WHERE id = 1").unwrap();
+    assert_eq!(
+        value(db, "SELECT avatar::text FROM user_profiles WHERE user_id = 1").as_deref(),
+        Some("SRID=3857;POINT(1 2)"),
+        "the change only the text shows reached user_profiles"
+    );
+    // The cast (and the output function) run as ruin's role inside its triggers: their owners
+    // fall under the trust check like the type's.
+    let caster = format!("ruin_caster_{}", tag());
+    drop_roles(db, &[&caster]);
+    db.execute_script(&format!(
+        "CREATE ROLE \"{caster}\" LOGIN; ALTER FUNCTION geo_json(geo) OWNER TO \"{caster}\""
+    ))
+    .unwrap();
+    let found = untrusted(db, &["users"]);
+    db.execute_script("ALTER FUNCTION geo_json(geo) OWNER TO CURRENT_USER").unwrap();
+    drop_roles(db, &[&caster]);
+    assert_reported(
+        &found,
+        &format!("column avatar on users uses function geo_json(geo), owned by role {caster}"),
+    );
+    reset(db);
+    db.execute_script("DROP TYPE geo CASCADE").unwrap();
+
     // An equality operator a role ruin doesn't trust owns would run as the trigger's role:
     // refused, and no trigger is left behind.
     reset(db);

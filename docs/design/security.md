@@ -311,11 +311,15 @@ policy and checks nothing.
   text comparisons and `TG_OP` uses `pg_catalog`'s `=`, so a ruin backfill firing them resolves
   none of ruin's operators through the path (the first round left these as a gap). The enum
   rename trigger compares as text already.
-- **Values compared as JSON** (round 5): column against column, ruin's triggers compare
-  `pg_catalog.to_json(x)::text`, which prints dates and times in ISO form whatever `DateStyle`
-  says (under `SQL` or `Postgres` style a `timestamptz` prints its zone's abbreviation, which two
+- **Values compared as JSON too** (round 5): column against column, ruin's triggers count two
+  values different when their text differs or their `pg_catalog.to_json(x)::text` does. JSON
+  prints dates and times in ISO form whatever `DateStyle` says (under `SQL` or `Postgres` style a `timestamptz` prints its zone's abbreviation, which two
   instants an hour apart across Moscow's 2014 offset change share, so the update was lost) and
-  is otherwise the type's text (arrays and composites element by element). A transform's value may
+  is otherwise the type's text (arrays and composites element by element); the text catches what
+  a type's own cast to `json` drops (PostGIS's GeoJSON loses the SRID and digits past the ninth:
+  compared as JSON alone, an SRID change never reached the other copy, as the regression review of
+  6a71362 found). The output function and the casts to `text` and `json` run as ruin's role in its
+  triggers, so a column type's own, and their owners, fall under the trust check with the type. A transform's value may
   be an untyped literal, which `to_json` can't take: compared with it, plain text.
 - **Values compared as text** (finding 2): text tells apart what the app could see as different
   (`citext`'s `Foo` and `foo`, `1.0` and `1.00`, which are then just written again), works for

@@ -2549,14 +2549,18 @@ impl PostgresDialect {
 /// `float8` (and what is built on them), so the functions pin it to 3 (on Postgres 12 and later,
 /// the same as any setting above 0, the default).
 ///
-/// As JSON (`pg_catalog.to_json`), not plain text, where both sides are typed (columns): JSON
+/// As JSON (`pg_catalog.to_json`) as well as text, where both sides are typed (columns): JSON
 /// prints dates and times in ISO form whatever `DateStyle` says, where `SQL` or `Postgres` style
 /// print a zone's abbreviation, which two instants an hour apart can share (round 5 of the #95
 /// review: `Europe/Moscow` across its 2014 change). A transform's value may be an untyped literal,
 /// which `to_json` can't take: compared with it, [`differs_text`].
+///
+/// Both forms, either differing: a type's cast to `json` (an extension's, PostGIS's GeoJSON) may
+/// drop part of the value (the SRID, digits past the ninth), where its text keeps it.
 fn differs(a: &str, b: &str) -> String {
     format!(
-        "pg_catalog.to_json({a})::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json({b})::pg_catalog.text"
+        "(({a})::pg_catalog.text IS DISTINCT FROM ({b})::pg_catalog.text OR pg_catalog.to_json({a})::pg_catalog.text \
+         IS DISTINCT FROM pg_catalog.to_json({b})::pg_catalog.text)"
     )
 }
 
@@ -2567,9 +2571,7 @@ fn differs_text(a: &str, b: &str) -> String {
 
 /// The opposite of [`differs`].
 fn same(a: &str, b: &str) -> String {
-    format!(
-        "pg_catalog.to_json({a})::pg_catalog.text IS NOT DISTINCT FROM pg_catalog.to_json({b})::pg_catalog.text"
-    )
+    format!("NOT {}", differs(a, b))
 }
 
 /// A key comparison in a trigger function, by an operator looked up when the function is created
