@@ -494,7 +494,7 @@ mod tests {
     use super::*;
 
     fn step(node: usize, transactional: bool, locks: Vec<Lock>) -> Step {
-        Step { node, sql: String::new(), transactional, kind: StepKind::Exec, locks }
+        Step { node, sql: String::new(), transactional, kind: StepKind::Exec, locks, writes: Vec::new() }
     }
 
     /// Each statement that succeeds resets the budget: deadlocks far apart in one long

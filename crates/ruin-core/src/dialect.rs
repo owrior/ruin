@@ -263,14 +263,18 @@ pub fn lower_plan<D: Dialect + ?Sized>(d: &D, plan: &LogicalPlan) -> Result<Phys
             LogicalOp::CreateView { view } => created.push(&view.name),
             _ => {}
         }
+        let writes = node.op.writes();
         for mut stmt in d.lower_op(&node.op)? {
             stmt.locks.retain(|l| !created.contains(&l.table.as_str()));
+            let batched =
+                matches!(stmt.kind, crate::StepKind::Batched { .. } | crate::StepKind::Keyset { .. });
             steps.push(Step {
                 node: id,
                 sql: stmt.sql,
                 transactional: stmt.transactional,
                 kind: stmt.kind,
                 locks: stmt.locks,
+                writes: if batched { writes.clone() } else { Vec::new() },
             });
         }
     }

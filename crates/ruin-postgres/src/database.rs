@@ -407,7 +407,10 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
             }
             self.client.batch_execute("BEGIN").map_err(pg_err)?;
             let node = self.node;
-            let run = match guard(self.client, version, trust, Some(&tables), node, &mut self.seen) {
+            // A batched step whose tables aren't known (a plan saved before they were recorded)
+            // checks the whole schema: never nothing (#97 J).
+            let scope = (!tables.is_empty()).then_some(&tables[..]);
+            let run = match guard(self.client, version, trust, scope, node, &mut self.seen) {
                 Ok(()) => self.client.execute(sql, &[]).map_err(|e| {
                     self.transient = transient(&e);
                     batch_fail(node, sql)(e)
@@ -422,14 +425,18 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
             self.client.batch_execute(end).map_err(pg_err)?;
             if run.is_ok() && self.seen.fingerprint.is_some() {
                 // The next batches check the fingerprint in the same round trip as their change.
-                let names = format!(
-                    "ARRAY[{}]::pg_catalog.text[]",
-                    tables
-                        .iter()
-                        .map(|n| format!("'{}'", n.replace('\'', "''")))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+                let names = if tables.is_empty() {
+                    "NULL::pg_catalog.text[]".to_string()
+                } else {
+                    format!(
+                        "ARRAY[{}]::pg_catalog.text[]",
+                        tables
+                            .iter()
+                            .map(|n| format!("'{}'", n.replace('\'', "''")))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 let row = self
                     .client
                     .query_one(
@@ -457,12 +464,15 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
     }
 }
 
-/// The tables `steps` lock (see [`guard`]).
+/// The tables `steps` lock (see [`guard`]), and those their batches write (#97 G and J: a split's
+/// batch locks the table it walks and inserts into the other; a rebuild's copy locks nothing and
+/// inserts into the shadow), as the plan recorded them (`Step::writes`).
 fn step_tables(steps: &[Step]) -> Vec<String> {
     let mut tables: Vec<String> = Vec::new();
-    for lock in steps.iter().flat_map(|s| &s.locks).filter(|l| !l.database) {
-        if !tables.contains(&lock.table) {
-            tables.push(lock.table.clone());
+    let locked = steps.iter().flat_map(|s| &s.locks).filter(|l| !l.database).map(|l| l.table.clone());
+    for table in locked.chain(steps.iter().flat_map(|s| s.writes.iter().cloned())) {
+        if !tables.contains(&table) {
+            tables.push(table);
         }
     }
     tables
@@ -536,6 +546,14 @@ fn harden_session(client: &mut Client) -> Result<(Option<String>, String, String
     path.push("pg_temp".into());
     let path = path.join(", ");
     pin_path(client, &path)?;
+    // No JIT compilation for ruin's session (Postgres 11 and later): the trust check's catalog
+    // queries are cheap to run but costed high (their subplans), and compiling them took a few
+    // hundred milliseconds each time, every transaction of an apply (#97).
+    client
+        .batch_execute(
+            "SELECT pg_catalog.set_config('jit', 'off', false) WHERE pg_catalog.current_setting('jit', true) IS NOT NULL",
+        )
+        .map_err(pg_err)?;
     // Listing pg_catalog first in the configuration made it the current schema: the managed one
     // is the first schema after it.
     let current = match current.as_deref() {
@@ -799,7 +817,11 @@ impl Database for PostgresDatabase {
             } else {
                 start + 1
             };
-            match self.run_unit(&steps[start..end], &mut report, &mut retries) {
+            let ran = self.run_unit(&steps[start..end], &mut report, &mut retries);
+            // Code the unit ran (a trigger, a default, a trusted function) may have set the search
+            // path for the session (`set_config(.., false)`): pinned again (#98 review).
+            pin_path(&mut self.client, &self.path)?;
+            match ran {
                 Ok(()) => {
                     if end >= retrying_until {
                         retries.attempt = 0;
@@ -969,6 +991,7 @@ mod tests {
                 transactional: s.transactional,
                 kind: s.kind,
                 locks: s.locks,
+                writes: Vec::new(),
             })
             .collect()
     }

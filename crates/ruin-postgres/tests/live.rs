@@ -1554,6 +1554,7 @@ fn batched_step_deadlock_is_retried_in_place() {
             transactional: false,
             kind: StepKind::Batched { label: "backfill dl.n".into(), pending: None },
             locks: Vec::new(),
+            writes: Vec::new(),
         }],
     };
     let report = db.execute(&plan).unwrap();
@@ -1611,7 +1612,14 @@ fn concurrent_index_build_deadlock_is_retried_from_its_leftover_drop() {
         .lower_op(&LogicalOp::CreateIndex { table: "t".into(), index, concurrently: true })
         .unwrap()
         .into_iter()
-        .map(|s| Step { node: 0, sql: s.sql, transactional: s.transactional, kind: s.kind, locks: s.locks })
+        .map(|s| Step {
+            node: 0,
+            sql: s.sql,
+            transactional: s.transactional,
+            kind: s.kind,
+            locks: s.locks,
+            writes: Vec::new(),
+        })
         .collect();
     assert!(steps.len() == 2 && steps[1].sql.starts_with("CREATE INDEX CONCURRENTLY"), "{steps:?}");
     let plan = PhysicalPlan { dialect: "postgres".into(), steps };
@@ -1882,8 +1890,14 @@ fn views_are_locked_up_front_without_what_they_read() {
          CREATE VIEW w AS SELECT id FROM t",
     )
     .unwrap();
-    let step =
-        |node, sql: &str, kind, locks| Step { node, sql: sql.into(), transactional: true, kind, locks };
+    let step = |node, sql: &str, kind, locks| Step {
+        node,
+        sql: sql.into(),
+        transactional: true,
+        kind,
+        locks,
+        writes: Vec::new(),
+    };
     let exclusive = |table: &str, held| Lock::table(table, "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, held);
     // What this transaction holds on t beyond ACCESS SHARE (taken through w for the GRANT, which
     // makes nothing wait but ACCESS EXCLUSIVE), and on v in ACCESS EXCLUSIVE, before it drops v.
@@ -2332,7 +2346,7 @@ fn default_public_schema_setups_get_a_working_fix() {
 /// The trust check inside a backfill's batches costs a fingerprint query per batch, not the full
 /// check (round 5 of the #95 review: checking each batch in full made a 2,000-row backfill in
 /// batches of 2 ten times slower). The same backfill with the policy set stays within 1.5 times
-/// (plus half a second) of one without.
+/// (plus half a second) of one without, comparing the medians of three interleaved runs of each.
 #[test]
 #[ignore = "needs a Postgres server: set RUIN_PG_URL"]
 fn batch_rechecks_stay_cheap() {
@@ -2355,11 +2369,18 @@ fn batch_rechecks_stay_cheap() {
         assert!(report.batches >= 1000, "{report:?}");
         start.elapsed()
     };
-    let plain = run(false);
-    let checked = run(true);
+    // Interleaved, three of each, medians compared: a loaded machine slows both alike.
+    let (mut plain, mut checked) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        plain.push(run(false));
+        checked.push(run(true));
+    }
+    plain.sort();
+    checked.sort();
+    let (plain, checked) = (plain[1], checked[1]);
     assert!(
         checked.as_secs_f64() <= plain.as_secs_f64() * 1.5 + 0.5,
-        "with the policy {checked:?}, without {plain:?}"
+        "with the policy {checked:?}, without {plain:?} (medians of three)"
     );
 }
 

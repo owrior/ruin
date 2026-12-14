@@ -205,6 +205,7 @@ fn batched_step_deadlock_is_retried_in_place() {
             transactional: false,
             kind: StepKind::Batched { label: "backfill dl.n".into(), pending: None },
             locks: Vec::new(),
+            writes: Vec::new(),
         }],
     };
     let report = db.execute(&plan).unwrap();
@@ -263,6 +264,7 @@ fn deadlock_in_a_later_statement_is_not_retried() {
             transactional: false,
             kind: StepKind::Exec,
             locks: Vec::new(),
+            writes: Vec::new(),
         }],
     };
     let err = db.execute(&plan).unwrap_err().to_string();

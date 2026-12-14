@@ -690,9 +690,24 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
             .unwrap();
         untrusted(db, &["orders"])
     };
-    for unsafe_path in ["pg_catalog, elsewhere", "elsewhere", "''", "\"$user\", pg_catalog, pg_temp"] {
+    // (`"logs, pg_temp"` is one schema's name, not two, #97 H: with a trusted `logs`, read as two
+    // it looked safe.)
+    db.execute_script("CREATE SCHEMA logs").unwrap();
+    for unsafe_path in [
+        "pg_catalog, elsewhere",
+        "elsewhere",
+        "''",
+        "\"$user\", pg_catalog, pg_temp",
+        "pg_catalog, \"logs, pg_temp\"",
+    ] {
         assert_reported(&pinned(db, unsafe_path), "function elsewhere.normalise(text) is SECURITY DEFINER");
     }
+    // And printed so it reads as one name (#98 review).
+    assert_reported(
+        &pinned(db, "pg_catalog, \"logs, pg_temp\""),
+        "with search path `pg_catalog, \"logs, pg_temp\"`",
+    );
+    db.execute_script("DROP SCHEMA logs").unwrap();
     db.execute_script(&format!("CREATE SCHEMA util; GRANT CREATE ON SCHEMA util TO \"{app}\"")).unwrap();
     let found = pinned(db, "util, pg_catalog, pg_temp");
     assert_reported(&found, "with search path `util, pg_catalog, pg_temp`");
@@ -714,6 +729,51 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     });
     assert_reported(&untrusted(db, &["orders"]), "role ruin_nobody_yet is trusted by name");
     db.set_trust(ruin_core::Trust::default());
+
+    // Code a table runs, its owner trusted, whose own pinned path names a schema an untrusted role
+    // can create in (#97 E): a trigger's function, and a check's.
+    db.execute_script(&format!(
+        "CREATE SCHEMA util; GRANT USAGE, CREATE ON SCHEMA util TO \"{app}\"; CREATE FUNCTION public.stamp() RETURNS \
+         trigger LANGUAGE plpgsql SET search_path = util, pg_temp AS $f$ BEGIN RETURN NEW; END $f$; CREATE TRIGGER stamp \
+         BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION public.stamp(); CREATE FUNCTION public.note_ok(text) \
+         RETURNS boolean LANGUAGE sql SET search_path = util, pg_temp AS $f$ SELECT true $f$; ALTER TABLE orders ADD \
+         CONSTRAINT orders_note_ok CHECK (public.note_ok(note))"
+    ))
+    .unwrap();
+    let found = untrusted(db, &["orders"]);
+    assert_reported(
+        &found,
+        "trigger stamp on orders uses function stamp(), whose search path `util, pg_temp`",
+    );
+    assert_reported(
+        &found,
+        "constraint orders_note_ok on orders uses function note_ok(text), whose search path",
+    );
+    assert_reported(&found, "trigger stamp on orders (function stamp()");
+    db.execute_script(
+        "ALTER TABLE orders DROP CONSTRAINT orders_note_ok; DROP TRIGGER stamp ON orders; DROP FUNCTION \
+         public.stamp(); DROP FUNCTION public.note_ok(text); DROP SCHEMA util",
+    )
+    .unwrap();
+    assert_eq!(untrusted(db, &["orders"]), Vec::<String>::new());
+
+    // Before 16, a role that can SET ROLE to a CREATEROLE group can grant itself any role (#97 F).
+    let creators = format!("ruin_creators_{}", tag());
+    let member = format!("ruin_member_{}", tag());
+    drop_roles(db, &[&creators, &member, &group]);
+    db.execute_script(&format!(
+        "CREATE ROLE \"{group}\" NOLOGIN; ALTER TABLE orders OWNER TO \"{group}\"; CREATE ROLE \"{creators}\" NOLOGIN \
+         CREATEROLE; CREATE ROLE \"{member}\" LOGIN IN ROLE \"{creators}\""
+    ))
+    .unwrap();
+    let issues = untrusted(db, &["orders"]);
+    db.execute_script("ALTER TABLE orders OWNER TO CURRENT_USER").unwrap();
+    drop_roles(db, &[&member, &creators]);
+    if db.dialect().version() < ruin_core::Version::new(16, 0, 0) {
+        assert_reported(&issues, &format!("table orders is owned by role {group}"));
+    } else {
+        assert_eq!(issues, Vec::<String>::new(), "16+: CREATEROLE needs ADMIN on the group");
+    }
 
     // Roles trusted by name (`trusted_roles`, `--trust-role`) aren't findings.
     db.execute_script(&format!("ALTER TABLE orders OWNER TO \"{app}\"")).unwrap();
@@ -1179,6 +1239,146 @@ table "users" {
     ))
     .unwrap();
     db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
+
+    // A definer function a trusted role makes callable mid-backfill is found before the next
+    // transaction (#97 I: not by the batches, whose fingerprint leaves functions out).
+    let places = base.replace("\"users\"", "\"places\"").replace("email_rename", "places_rename");
+    let places_renamed = renamed.replace("\"users\"", "\"places\"").replace("email_rename", "places_rename");
+    apply_stage(db, &places, "places_rename", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO places (id, email) VALUES (1, 'a'), (2, 'b'), (3, 'c'); CREATE FUNCTION public.make_pivot() RETURNS \
+         trigger LANGUAGE plpgsql AS $f$ BEGIN IF to_regprocedure('public.pivot()') IS NULL THEN EXECUTE 'CREATE \
+         FUNCTION public.pivot() RETURNS int LANGUAGE sql SECURITY DEFINER AS $p$ SELECT 1 $p$'; END IF; RETURN NEW; \
+         END $f$; CREATE TRIGGER make_pivot AFTER UPDATE ON places FOR EACH ROW EXECUTE FUNCTION public.make_pivot()",
+    )
+    .unwrap();
+    db.set_trust(ruin_core::Trust::default());
+    let (plan, _) = plan_stage(db, &places_renamed, "places_rename", Stage::Expand).unwrap();
+    let err = ruin_core::state::apply(db, &plan).unwrap_err().to_string();
+    assert!(
+        err.contains("refusing to go on") && err.contains("function pivot() is SECURITY DEFINER"),
+        "{err}"
+    );
+    db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
+    db.execute_script("DROP TABLE places; DROP FUNCTION public.make_pivot(); DROP FUNCTION public.pivot()")
+        .unwrap();
+
+    // The batches lock and fingerprint the table they write too, not only the one they walk
+    // (#97 G): a merge's copy walks user_profiles and writes users, where an allowed trigger hands
+    // the role TRIGGER during the first batch. The next refuses.
+    let merge = crate::TABLE_MERGE.replace("\"SYNC\"", "\"forward\"").replace(
+        "      feature = profile_merge\n",
+        "      feature    = profile_merge\n      batch_size = 1\n",
+    );
+    assert!(merge.contains("batch_size = 1"), "{merge}");
+    apply_stage(db, &merge, "profile_merge", Stage::Off).unwrap();
+    db.execute_script(&format!(
+        "INSERT INTO users (id) VALUES (1), (2), (3); INSERT INTO user_profiles (user_id, bio) VALUES (1, 'a'), (2, \
+         'b'), (3, 'c'); CREATE FUNCTION public.hand_out() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN EXECUTE \
+         'GRANT TRIGGER ON public.users TO \"{app}\"'; RETURN NEW; END $f$; CREATE TRIGGER hand_out AFTER UPDATE ON \
+         users FOR EACH ROW EXECUTE FUNCTION public.hand_out()"
+    ))
+    .unwrap();
+    let mut ignore = ruin_core::ignore::Ignore::default();
+    ignore.patterns_mut(ruin_core::ignore::ObjectKind::Trigger).push("users.hand_out".into());
+    db.set_trust(ruin_core::Trust { allowed: false, roles: Vec::new(), ignore });
+    let (plan, _) = plan_stage(db, &merge, "profile_merge", Stage::Expand).unwrap();
+    let err = ruin_core::state::apply(db, &plan).unwrap_err().to_string();
+    assert!(
+        err.contains("refusing to go on") && err.contains(&format!("role {app} holds TRIGGER on users")),
+        "{err}"
+    );
+    assert_eq!(
+        value(db, "SELECT count(*) FROM users WHERE bio IS NOT NULL").as_deref(),
+        Some("1"),
+        "the first batch ran, the second was refused"
+    );
+    db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
+    db.execute_script(&format!(
+        "DROP TRIGGER hand_out ON users; DROP FUNCTION public.hand_out(); REVOKE TRIGGER ON users FROM \"{app}\"; DROP \
+         TABLE user_profiles; DROP TABLE users"
+    ))
+    .unwrap();
+
+    // A rebuild's copy locks nothing and inserts into its shadow, which its batches now lock and
+    // check too (#97 J: they ran with no check at all): an index expression on the table, calling
+    // ruin's own function, hands the role TRIGGER on the shadow during the first batch. The next
+    // refuses.
+    db.execute_script(&format!(
+        "CREATE FUNCTION public.leak_grant() RETURNS void LANGUAGE plpgsql AS $f$ BEGIN IF \
+         pg_catalog.to_regclass('_ruin_copy_acct') IS NOT NULL THEN EXECUTE 'GRANT TRIGGER ON _ruin_copy_acct TO \
+         \"{app}\"'; END IF; END $f$; CREATE FUNCTION public.leak(n bigint) RETURNS bigint LANGUAGE plpgsql IMMUTABLE \
+         AS $f$ BEGIN PERFORM public.leak_grant(); RETURN n; END $f$"
+    ))
+    .unwrap();
+    let rebuild = r#"
+feature "widen_acct" { lifecycle = true }
+
+table "acct" {
+  rebuild {
+    feature    = widen_acct
+    batch_size = 1
+    before {
+      column "id" { type = int }
+    }
+  }
+  column "id" { type = bigint }
+  column "n" { type = bigint }
+  primary_key { columns = [column.id] }
+  index "acct_leak" {
+    key { expr = sql("public.leak(n)") }
+  }
+}
+"#;
+    apply_stage(db, rebuild, "widen_acct", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO acct (id, n) VALUES (1, 1), (2, 2), (3, 3)").unwrap();
+    db.set_trust(ruin_core::Trust::default());
+    let (plan, _) = plan_stage(db, rebuild, "widen_acct", Stage::Expand).unwrap();
+    let err = ruin_core::state::apply(db, &plan).unwrap_err().to_string();
+    assert!(
+        err.contains("refusing to go on")
+            && err.contains(&format!("role {app} holds TRIGGER on _ruin_copy_acct")),
+        "{err}"
+    );
+    assert_eq!(value(db, "SELECT count(*) FROM _ruin_copy_acct").as_deref(), Some("1"), "one batch ran");
+    db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
+    db.execute_script("DROP TABLE _ruin_copy_acct; DROP TABLE acct; DROP FUNCTION public.leak(bigint)")
+        .unwrap();
+    db.execute_script("DELETE FROM _ruin_meta WHERE key LIKE '%acct%'").unwrap();
+
+    // A split's batches walk users and insert into user_profiles, which they now lock and
+    // fingerprint too (#97 G): a default there, calling ruin's own function, hands the role
+    // TRIGGER on it during the first batch. The next refuses.
+    db.execute_script(&format!(
+        "CREATE FUNCTION public.hand_out_note() RETURNS text LANGUAGE plpgsql AS $f$ BEGIN EXECUTE 'GRANT TRIGGER ON \
+         public.user_profiles TO \"{app}\"'; RETURN NULL; END $f$"
+    ))
+    .unwrap();
+    let split = crate::TABLE_SPLIT.replace("\"SYNC\"", "\"forward\"").replace("batch_size = 2", "batch_size = 1").replace(
+        "  primary_key { columns = [column.user_id] }",
+        "  column \"note\" {\n    type    = text\n    null    = true\n    default = sql(\"public.hand_out_note()\")\n  }\n\n  primary_key { columns = [column.user_id] }",
+    );
+    assert!(split.contains("hand_out_note"), "{split}");
+    apply_stage(db, &split, "profile_split", Stage::Off).unwrap();
+    db.execute_script(
+        "INSERT INTO users (id, email, bio) VALUES (1, 'e', 'a'), (2, 'e', 'b'), (3, 'e', 'c')",
+    )
+    .unwrap();
+    db.set_trust(ruin_core::Trust::default());
+    let (plan, _) = plan_stage(db, &split, "profile_split", Stage::Expand).unwrap();
+    let err = ruin_core::state::apply(db, &plan).unwrap_err().to_string();
+    assert!(
+        err.contains("refusing to go on")
+            && err.contains(&format!("role {app} holds TRIGGER on user_profiles")),
+        "{err}"
+    );
+    assert_eq!(value(db, "SELECT count(*) FROM user_profiles").as_deref(), Some("1"), "one batch ran");
+    db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
+    db.execute_script(&format!(
+        "REVOKE TRIGGER ON user_profiles FROM \"{app}\"; DROP TABLE user_profiles; DROP TABLE users; DROP FUNCTION \
+         public.hand_out_note()"
+    ))
+    .unwrap();
     drop_roles(db, &[&app]);
 }
 
