@@ -26,6 +26,12 @@ pub struct Step {
     /// (see `locks`). Derived data: saved plans have them worked out again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locks: Vec<Lock>,
+    /// The tables a batched statement writes (filled in from its operation, see
+    /// `logical::LogicalOp::writes`), whether or not they exist before the plan: what a driver
+    /// that checks before each batch must lock and check (#97 J: a rebuild's copy into its shadow
+    /// was left out).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<String>,
 }
 
 /// How a driver runs a step.
@@ -198,7 +204,14 @@ impl From<String> for Statement {
 
 impl Step {
     pub fn new(node: NodeId, sql: impl Into<String>) -> Self {
-        Step { node, sql: sql.into(), transactional: true, kind: StepKind::Exec, locks: Vec::new() }
+        Step {
+            node,
+            sql: sql.into(),
+            transactional: true,
+            kind: StepKind::Exec,
+            locks: Vec::new(),
+            writes: Vec::new(),
+        }
     }
 }
 

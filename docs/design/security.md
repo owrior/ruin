@@ -214,6 +214,11 @@ no lock: one an untrusted role owns is reported whatever it is. A step outside a
 that isn't batched (`CREATE INDEX CONCURRENTLY`, a check) is checked just before it (an index
 build runs as the table's owner anyway).
 
+**No JIT** for ruin's sessions (Postgres 11 and later): ruin sets `jit = off`, whatever the role
+or database says. The trust check's catalog queries are cheap to run but costed high (their
+subplans), and Postgres 14 compiled them every time (about 200 ms each, against 3 ms), every
+transaction of an apply; the statements a plan runs lose next to nothing (#97).
+
 **Between batches, a fingerprint** (round 5: the full check in every batch made a 2,000-row
 backfill in batches of 2 ten times slower). The first batch checks in full and records a digest
 of everything the check reads (`catalog::fingerprint`): the tables' owners, privileges and
@@ -221,7 +226,10 @@ row-level security; the triggers, constraints, indexes, defaults, policies, rule
 on them, each by `xmin`, so a redefinition shows; the roles and memberships; the path's schemas;
 the default privileges. The tables are those the batch walks and those
 it writes (#97 G: a split's batch locked and fingerprinted only the table it walks, not the one it
-inserts into). Each later batch is one round trip: `BEGIN`, the plain `LOCK TABLE`, a
+inserts into), as the plan records them for each batched statement from its operation
+(`Step::writes`); a batched statement with none recorded (a plan saved by an older ruin) checks
+the whole schema, never nothing (#98 review: a rebuild's copy, which locks nothing and inserts into
+the shadow, ran with no check at all). Each later batch is one round trip: `BEGIN`, the plain `LOCK TABLE`, a
 session-local guard function (`pg_temp._ruin_guard`, its path pinned, the session's schemas
 given as literals) that raises if the digest changed, the change, `COMMIT`. A change rolls the
 batch back and checks in full again: refusing, or carrying on from the new digest.
@@ -461,7 +469,13 @@ schemas).
   role wrongly trusted by name) and an untrusted role able to create on the path, a declared check, default, view, transform or step
   comparing `varchar` with `=` can be hijacked. The default refusal is the defence.
 - **A function a trusted function calls** is not followed: only direct dependencies. Its owner is
-  trusted; what it calls dynamically is its business.
+  trusted; what it calls dynamically is its business. The same goes for a trusted function that
+  sets its own search path in its body (`set_config('search_path', ..., true)`, `SET LOCAL`)
+  instead of in its definition: the catalog doesn't show it, and a path naming a writable schema
+  there is as unsafe as a pinned one (the #98 review reached superuser this way). One that sets it
+  for the session (`set_config(..., false)`) changes ruin's own path too: ruin pins its path again
+  after every unit of a plan (and every data step), so the change lasts until the end of the unit
+  that ran it, the rest of its batches included.
 - **`REFERENCES`** isn't reported: a foreign key's actions run as the referencing table's owner,
   not ruin.
 - **Same-table triggers** are `SECURITY INVOKER`: an app role writing runs their transforms as

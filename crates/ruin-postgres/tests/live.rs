@@ -1554,6 +1554,7 @@ fn batched_step_deadlock_is_retried_in_place() {
             transactional: false,
             kind: StepKind::Batched { label: "backfill dl.n".into(), pending: None },
             locks: Vec::new(),
+            writes: Vec::new(),
         }],
     };
     let report = db.execute(&plan).unwrap();
@@ -1611,7 +1612,14 @@ fn concurrent_index_build_deadlock_is_retried_from_its_leftover_drop() {
         .lower_op(&LogicalOp::CreateIndex { table: "t".into(), index, concurrently: true })
         .unwrap()
         .into_iter()
-        .map(|s| Step { node: 0, sql: s.sql, transactional: s.transactional, kind: s.kind, locks: s.locks })
+        .map(|s| Step {
+            node: 0,
+            sql: s.sql,
+            transactional: s.transactional,
+            kind: s.kind,
+            locks: s.locks,
+            writes: Vec::new(),
+        })
         .collect();
     assert!(steps.len() == 2 && steps[1].sql.starts_with("CREATE INDEX CONCURRENTLY"), "{steps:?}");
     let plan = PhysicalPlan { dialect: "postgres".into(), steps };
@@ -1882,8 +1890,14 @@ fn views_are_locked_up_front_without_what_they_read() {
          CREATE VIEW w AS SELECT id FROM t",
     )
     .unwrap();
-    let step =
-        |node, sql: &str, kind, locks| Step { node, sql: sql.into(), transactional: true, kind, locks };
+    let step = |node, sql: &str, kind, locks| Step {
+        node,
+        sql: sql.into(),
+        transactional: true,
+        kind,
+        locks,
+        writes: Vec::new(),
+    };
     let exclusive = |table: &str, held| Lock::table(table, "ACCESS EXCLUSIVE", Blocks::ReadsAndWrites, held);
     // What this transaction holds on t beyond ACCESS SHARE (taken through w for the GRANT, which
     // makes nothing wait but ACCESS EXCLUSIVE), and on v in ACCESS EXCLUSIVE, before it drops v.

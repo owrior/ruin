@@ -702,6 +702,11 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     ] {
         assert_reported(&pinned(db, unsafe_path), "function elsewhere.normalise(text) is SECURITY DEFINER");
     }
+    // And printed so it reads as one name (#98 review).
+    assert_reported(
+        &pinned(db, "pg_catalog, \"logs, pg_temp\""),
+        "with search path `pg_catalog, \"logs, pg_temp\"`",
+    );
     db.execute_script("DROP SCHEMA logs").unwrap();
     db.execute_script(&format!("CREATE SCHEMA util; GRANT CREATE ON SCHEMA util TO \"{app}\"")).unwrap();
     let found = pinned(db, "util, pg_catalog, pg_temp");
@@ -1294,6 +1299,52 @@ table "users" {
          TABLE user_profiles; DROP TABLE users"
     ))
     .unwrap();
+
+    // A rebuild's copy locks nothing and inserts into its shadow, which its batches now lock and
+    // check too (#97 J: they ran with no check at all): an index expression on the table, calling
+    // ruin's own function, hands the role TRIGGER on the shadow during the first batch. The next
+    // refuses.
+    db.execute_script(&format!(
+        "CREATE FUNCTION public.leak_grant() RETURNS void LANGUAGE plpgsql AS $f$ BEGIN IF \
+         pg_catalog.to_regclass('_ruin_copy_acct') IS NOT NULL THEN EXECUTE 'GRANT TRIGGER ON _ruin_copy_acct TO \
+         \"{app}\"'; END IF; END $f$; CREATE FUNCTION public.leak(n bigint) RETURNS bigint LANGUAGE plpgsql IMMUTABLE \
+         AS $f$ BEGIN PERFORM public.leak_grant(); RETURN n; END $f$"
+    ))
+    .unwrap();
+    let rebuild = r#"
+feature "widen_acct" { lifecycle = true }
+
+table "acct" {
+  rebuild {
+    feature    = widen_acct
+    batch_size = 1
+    before {
+      column "id" { type = int }
+    }
+  }
+  column "id" { type = bigint }
+  column "n" { type = bigint }
+  primary_key { columns = [column.id] }
+  index "acct_leak" {
+    key { expr = sql("public.leak(n)") }
+  }
+}
+"#;
+    apply_stage(db, rebuild, "widen_acct", Stage::Off).unwrap();
+    db.execute_script("INSERT INTO acct (id, n) VALUES (1, 1), (2, 2), (3, 3)").unwrap();
+    db.set_trust(ruin_core::Trust::default());
+    let (plan, _) = plan_stage(db, rebuild, "widen_acct", Stage::Expand).unwrap();
+    let err = ruin_core::state::apply(db, &plan).unwrap_err().to_string();
+    assert!(
+        err.contains("refusing to go on")
+            && err.contains(&format!("role {app} holds TRIGGER on _ruin_copy_acct")),
+        "{err}"
+    );
+    assert_eq!(value(db, "SELECT count(*) FROM _ruin_copy_acct").as_deref(), Some("1"), "one batch ran");
+    db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
+    db.execute_script("DROP TABLE _ruin_copy_acct; DROP TABLE acct; DROP FUNCTION public.leak(bigint)")
+        .unwrap();
+    db.execute_script("DELETE FROM _ruin_meta WHERE key LIKE '%acct%'").unwrap();
 
     // A split's batches walk users and insert into user_profiles, which they now lock and
     // fingerprint too (#97 G): a default there, calling ruin's own function, hands the role

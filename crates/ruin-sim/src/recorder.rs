@@ -151,6 +151,7 @@ mod tests {
             transactional,
             kind: StepKind::Exec,
             locks: Vec::new(),
+            writes: Vec::new(),
         }
     }
 

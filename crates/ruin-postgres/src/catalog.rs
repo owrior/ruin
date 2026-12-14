@@ -391,7 +391,7 @@ fn code(version: ruin_core::Version, extra: &str) -> String {
          SELECT DISTINCT o.relname::pg_catalog.text, o.what, o.object, {name}, NULL::pg_catalog.text FROM owned o
            WHERE NOT {ok}
          UNION SELECT DISTINCT o.relname::pg_catalog.text, o.what, o.object, {name},
-             pg_catalog.array_to_string(pp.path, ', '::pg_catalog.text)
+             (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(u.x), ', '::pg_catalog.text ORDER BY u.n) FROM pg_catalog.unnest(pp.path) WITH ORDINALITY u(x, n))
            FROM owned o CROSS JOIN LATERAL (SELECT {path} AS path FROM pg_catalog.pg_proc f
              WHERE f.oid OPERATOR(pg_catalog.=) o.fn) pp
            WHERE o.fn IS NOT NULL AND pp.path IS NOT NULL AND {ok} AND NOT {safe}
@@ -465,7 +465,7 @@ fn pivots(version: ruin_core::Version, extra: &str) -> String {
     // leave (a handful of functions, where the whole catalog took a second).
     format!(
         "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text, {owner}, pg_catalog.string_agg(DISTINCT {who}, \
-           ', '::pg_catalog.text), pg_catalog.array_to_string(p.path, ', '::pg_catalog.text)
+           ', '::pg_catalog.text), (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(u.x), ', '::pg_catalog.text ORDER BY u.n) FROM pg_catalog.unnest(p.path) WITH ORDINALITY u(x, n))
          FROM (SELECT f.oid, f.proowner, f.proacl, {path} AS path FROM pg_catalog.pg_proc f
                JOIN pg_catalog.pg_language l ON l.oid {eq} f.prolang
                WHERE f.prosecdef AND NOT (l.lanname OPERATOR(pg_catalog.=) ANY ('{{c,internal}}'::pg_catalog.name[]))

@@ -593,6 +593,7 @@ mod tests {
                 catalog_operators: false,
             },
             locks: Vec::new(),
+            writes: Vec::new(),
         }
     }
 

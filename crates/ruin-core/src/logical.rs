@@ -716,6 +716,22 @@ impl LogicalOp {
         }
     }
 
+    /// The tables the operation's batched statements write (see `physical::Step::writes`).
+    pub fn writes(&self) -> Vec<String> {
+        match self {
+            LogicalOp::Backfill { table, .. } | LogicalOp::RewriteValues { table, .. } => vec![table.clone()],
+            LogicalOp::CopyAcross { link, .. } => vec![link.to.clone()],
+            LogicalOp::CopyRows { copy, .. } | LogicalOp::CopyGaps { copy } => {
+                vec![copy.shadow.clone(), "_ruin_meta".to_string()]
+            }
+            LogicalOp::RunStep { step, .. } => match &step.action {
+                crate::steps::Action::Set { table, .. } => vec![table.clone()],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
     /// What each data-loss hazard of [`LogicalOp::hazards`] deletes, in the same order: a table
     /// (`column` is `None`) or a column. Used to tie each deletion to the lifecycle feature it
     /// belongs to, so approval can be given per feature.

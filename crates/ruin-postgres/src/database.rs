@@ -407,7 +407,10 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
             }
             self.client.batch_execute("BEGIN").map_err(pg_err)?;
             let node = self.node;
-            let run = match guard(self.client, version, trust, Some(&tables), node, &mut self.seen) {
+            // A batched step whose tables aren't known (a plan saved before they were recorded)
+            // checks the whole schema: never nothing (#97 J).
+            let scope = (!tables.is_empty()).then_some(&tables[..]);
+            let run = match guard(self.client, version, trust, scope, node, &mut self.seen) {
                 Ok(()) => self.client.execute(sql, &[]).map_err(|e| {
                     self.transient = transient(&e);
                     batch_fail(node, sql)(e)
@@ -422,14 +425,18 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
             self.client.batch_execute(end).map_err(pg_err)?;
             if run.is_ok() && self.seen.fingerprint.is_some() {
                 // The next batches check the fingerprint in the same round trip as their change.
-                let names = format!(
-                    "ARRAY[{}]::pg_catalog.text[]",
-                    tables
-                        .iter()
-                        .map(|n| format!("'{}'", n.replace('\'', "''")))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+                let names = if tables.is_empty() {
+                    "NULL::pg_catalog.text[]".to_string()
+                } else {
+                    format!(
+                        "ARRAY[{}]::pg_catalog.text[]",
+                        tables
+                            .iter()
+                            .map(|n| format!("'{}'", n.replace('\'', "''")))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 let row = self
                     .client
                     .query_one(
@@ -457,45 +464,18 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
     }
 }
 
-/// The tables `steps` lock (see [`guard`]), and the table each writes (#97 G: a split's batch
-/// locks the table it walks, and inserts into the other).
+/// The tables `steps` lock (see [`guard`]), and those their batches write (#97 G and J: a split's
+/// batch locks the table it walks and inserts into the other; a rebuild's copy locks nothing and
+/// inserts into the shadow), as the plan recorded them (`Step::writes`).
 fn step_tables(steps: &[Step]) -> Vec<String> {
     let mut tables: Vec<String> = Vec::new();
-    let written = steps.iter().filter_map(|s| written_table(&s.sql));
-    for table in
-        steps.iter().flat_map(|s| &s.locks).filter(|l| !l.database).map(|l| l.table.clone()).chain(written)
-    {
+    let locked = steps.iter().flat_map(|s| &s.locks).filter(|l| !l.database).map(|l| l.table.clone());
+    for table in locked.chain(steps.iter().flat_map(|s| s.writes.iter().cloned())) {
         if !tables.contains(&table) {
             tables.push(table);
         }
     }
     tables
-}
-
-/// The table statement `sql` (ruin's own, its names quoted) inserts into, updates or deletes from.
-fn written_table(sql: &str) -> Option<String> {
-    let sql = sql.trim_start();
-    let upper = sql.get(..12).unwrap_or(sql).to_ascii_uppercase();
-    let rest = ["INSERT INTO ", "UPDATE ", "DELETE FROM "]
-        .iter()
-        .find(|verb| upper.starts_with(*verb))
-        .map(|verb| sql[verb.len()..].trim_start())?;
-    let name = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = name.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            if chars.peek() == Some(&'"') {
-                chars.next();
-                out.push('"');
-            } else {
-                return Some(out);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    None
 }
 
 /// Runs `step`. `retries` is for the batches of a step outside a transaction (see [`Batches`]);
@@ -837,7 +817,11 @@ impl Database for PostgresDatabase {
             } else {
                 start + 1
             };
-            match self.run_unit(&steps[start..end], &mut report, &mut retries) {
+            let ran = self.run_unit(&steps[start..end], &mut report, &mut retries);
+            // Code the unit ran (a trigger, a default, a trusted function) may have set the search
+            // path for the session (`set_config(.., false)`): pinned again (#98 review).
+            pin_path(&mut self.client, &self.path)?;
+            match ran {
                 Ok(()) => {
                     if end >= retrying_until {
                         retries.attempt = 0;
@@ -991,20 +975,6 @@ impl Database for PostgresDatabase {
 }
 
 #[cfg(test)]
-mod written_tests {
-    #[test]
-    fn written_tables_are_read_from_ruins_statements() {
-        assert_eq!(
-            super::written_table(r#"INSERT INTO "user_profiles" ("a") SELECT 1"#).as_deref(),
-            Some("user_profiles")
-        );
-        assert_eq!(super::written_table(r#"  update "a""b" SET x = 1"#).as_deref(), Some("a\"b"));
-        assert_eq!(super::written_table(r#"DELETE FROM "t" WHERE true"#).as_deref(), Some("t"));
-        assert_eq!(super::written_table("SELECT 1"), None);
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use ruin_core::logical::LogicalOp;
@@ -1021,6 +991,7 @@ mod tests {
                 transactional: s.transactional,
                 kind: s.kind,
                 locks: s.locks,
+                writes: Vec::new(),
             })
             .collect()
     }

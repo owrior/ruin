@@ -35,7 +35,9 @@ table "users" {
   rebuild {
     feature    = widen_user_id
     batch_size = 5000             # default 1000, as for backfills
-    before { column "id" { type = integer } }
+    before {
+      column "id" { type = integer }
+    }
   }
   column "id"    { type = bigint }
   column "email" { type = text }
