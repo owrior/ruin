@@ -219,15 +219,16 @@ backfill in batches of 2 ten times slower). The first batch checks in full and r
 of everything the check reads (`catalog::fingerprint`): the tables' owners, privileges and
 row-level security; the triggers, constraints, indexes, defaults, policies, rules and column types
 on them, each by `xmin`, so a redefinition shows; the roles and memberships; the path's schemas;
-the default privileges; every `SECURITY DEFINER` function (#97 I: a pivot made callable or unpinned
-mid-backfill showed only at the next transaction). The tables are those the batch walks and those
+the default privileges. The tables are those the batch walks and those
 it writes (#97 G: a split's batch locked and fingerprinted only the table it walks, not the one it
 inserts into). Each later batch is one round trip: `BEGIN`, the plain `LOCK TABLE`, a
 session-local guard function (`pg_temp._ruin_guard`, its path pinned, the session's schemas
 given as literals) that raises if the digest changed, the change, `COMMIT`. A change rolls the
 batch back and checks in full again: refusing, or carrying on from the new digest.
-Other functions, operators and types aren't in the digest: one an untrusted role owns is reported
-whatever it does, so redefining it changes nothing the check would say, and giving one to another
+Functions, operators and types aren't in the digest (scanning them each batch cost too much): a
+`SECURITY DEFINER` function a trusted role makes callable or unpins mid-backfill is found by the
+full check before the next transaction, not the next batch (#97 I; the earlier text here said
+"before every batch" of everything). One an untrusted role owns is reported whatever it does, so redefining it changes nothing the check would say, and giving one to another
 owner takes membership in that role, which is in it. `batch_rechecks_stay_cheap` holds the
 policy's cost within 1.5 times of none; `trust_is_checked_again_inside_each_transaction` grants
 `CREATE` on the schema from a trigger during the first batch and expects the second to refuse. The core-level API (tests, the simulator) sets no

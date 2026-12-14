@@ -1232,8 +1232,8 @@ table "users" {
     .unwrap();
     db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
 
-    // A definer function made callable mid-backfill is seen by the next batch (#97 I: functions
-    // weren't in the fingerprint).
+    // A definer function a trusted role makes callable mid-backfill is found before the next
+    // transaction (#97 I: not by the batches, whose fingerprint leaves functions out).
     let places = base.replace("\"users\"", "\"places\"").replace("email_rename", "places_rename");
     let places_renamed = renamed.replace("\"users\"", "\"places\"").replace("email_rename", "places_rename");
     apply_stage(db, &places, "places_rename", Stage::Off).unwrap();
@@ -1250,10 +1250,6 @@ table "users" {
     assert!(
         err.contains("refusing to go on") && err.contains("function pivot() is SECURITY DEFINER"),
         "{err}"
-    );
-    assert_eq!(
-        value(db, "SELECT count(*) FROM places WHERE email_address IS NOT NULL").as_deref(),
-        Some("1")
     );
     db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
     db.execute_script("DROP TABLE places; DROP FUNCTION public.make_pivot(); DROP FUNCTION public.pivot()")

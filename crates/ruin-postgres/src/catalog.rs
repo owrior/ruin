@@ -500,8 +500,9 @@ const EXECUTABLE: &str = "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text
 /// default privileges. While it is unchanged so is the check's answer (see `database::guard`).
 /// Other functions, operators and types need no part in it: one an untrusted role owns is
 /// reported whatever it does, so redefining it changes nothing, and giving it to another owner
-/// takes membership in that role, which the memberships show. `SECURITY DEFINER` functions are in
-/// it (#97 I): one a trusted role makes callable, or unpins, is a new finding.
+/// takes membership in that role, which the memberships show. A `SECURITY DEFINER` function a
+/// trusted role makes callable or unpins mid-backfill (#97 I) is found by the full check before the
+/// next transaction, not the next batch: scanning every function each batch cost too much.
 pub(crate) fn fingerprint(names: &str, frozen: Option<(u32, &[String])>) -> String {
     // Inside a function whose search path is pinned, the session's schemas are given (`frozen`):
     // the managed schema's oid and the path's schemas.
@@ -554,12 +555,6 @@ pub(crate) fn fingerprint(names: &str, frozen: Option<(u32, &[String])>) -> Stri
             &format!("pg_catalog.pg_namespace s WHERE s.nspname OPERATOR(pg_catalog.=) ANY ({schemas})"),
         ),
         agg("da.oid, da.xmin", "pg_catalog.pg_default_acl da"),
-        // Definer functions (#97 I): a pivot made or loosened mid-backfill shows at the next batch.
-        agg(
-            "pf.oid, pf.xmin, pf.proowner, pf.proacl, pf.proconfig",
-            "pg_catalog.pg_proc pf WHERE pf.prosecdef AND pf.pronamespace OPERATOR(pg_catalog.<>) \
-             'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid",
-        ),
     ];
     format!(
         "WITH rel AS (SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relnamespace {eq} {schema} AND ({names} IS NULL OR \
