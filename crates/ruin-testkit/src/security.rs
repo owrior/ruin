@@ -690,7 +690,9 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
             .unwrap();
         untrusted(db, &["orders"])
     };
-    // (`"logs, pg_temp"` is one schema's name, not two, #97 H.)
+    // (`"logs, pg_temp"` is one schema's name, not two, #97 H: with a trusted `logs`, read as two
+    // it looked safe.)
+    db.execute_script("CREATE SCHEMA logs").unwrap();
     for unsafe_path in [
         "pg_catalog, elsewhere",
         "elsewhere",
@@ -700,6 +702,7 @@ pub fn untrusted_roles_are_reported(db: &mut dyn Database) {
     ] {
         assert_reported(&pinned(db, unsafe_path), "function elsewhere.normalise(text) is SECURITY DEFINER");
     }
+    db.execute_script("DROP SCHEMA logs").unwrap();
     db.execute_script(&format!("CREATE SCHEMA util; GRANT CREATE ON SCHEMA util TO \"{app}\"")).unwrap();
     let found = pinned(db, "util, pg_catalog, pg_temp");
     assert_reported(&found, "with search path `util, pg_catalog, pg_temp`");

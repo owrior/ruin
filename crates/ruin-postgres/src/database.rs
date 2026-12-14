@@ -566,6 +566,14 @@ fn harden_session(client: &mut Client) -> Result<(Option<String>, String, String
     path.push("pg_temp".into());
     let path = path.join(", ");
     pin_path(client, &path)?;
+    // No JIT compilation for ruin's session (Postgres 11 and later): the trust check's catalog
+    // queries are cheap to run but costed high (their subplans), and compiling them took a few
+    // hundred milliseconds each time, every transaction of an apply (#97).
+    client
+        .batch_execute(
+            "SELECT pg_catalog.set_config('jit', 'off', false) WHERE pg_catalog.current_setting('jit', true) IS NOT NULL",
+        )
+        .map_err(pg_err)?;
     // Listing pg_catalog first in the configuration made it the current schema: the managed one
     // is the first schema after it.
     let current = match current.as_deref() {

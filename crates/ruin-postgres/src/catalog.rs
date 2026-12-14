@@ -376,10 +376,12 @@ fn code(version: ruin_core::Version, extra: &str) -> String {
               AND t.oid OPERATOR(pg_catalog.=) d.objid
            -- A column type's output function and its casts to text and json: ruin's triggers
            -- compare values through them, as ruin's role.
-           UNION SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner
+           UNION SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner,
+                  p.oid
              FROM dep d JOIN pg_catalog.pg_type t ON d.classid OPERATOR(pg_catalog.=) 'pg_type'::pg_catalog.regclass::pg_catalog.oid
               AND t.oid OPERATOR(pg_catalog.=) d.objid JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) t.typoutput::pg_catalog.oid
-           UNION SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner
+           UNION SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner,
+                  p.oid
              FROM dep d JOIN pg_catalog.pg_cast k ON d.classid OPERATOR(pg_catalog.=) 'pg_type'::pg_catalog.regclass::pg_catalog.oid
               AND k.castsource OPERATOR(pg_catalog.=) d.objid
               AND k.casttarget OPERATOR(pg_catalog.=) ANY (ARRAY['pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid,
@@ -764,14 +766,6 @@ pub(crate) fn untrusted(
 #[cfg(test)]
 mod tests {
     use super::qualify;
-
-    #[test]
-    fn print_fingerprint() {
-        if std::env::var("RUIN_PRINT_FP").is_ok() {
-            println!("{}", super::fingerprint("ARRAY['users']::pg_catalog.text[]", None));
-            println!("{}", super::pivots(ruin_core::Version::new(17, 0, 0), "'{}'::pg_catalog.text[]"));
-        }
-    }
 
     #[test]
     fn qualifies_calls_outside_quotes() {

@@ -2332,7 +2332,7 @@ fn default_public_schema_setups_get_a_working_fix() {
 /// The trust check inside a backfill's batches costs a fingerprint query per batch, not the full
 /// check (round 5 of the #95 review: checking each batch in full made a 2,000-row backfill in
 /// batches of 2 ten times slower). The same backfill with the policy set stays within 1.5 times
-/// (plus half a second) of one without.
+/// (plus half a second) of one without, comparing the medians of three interleaved runs of each.
 #[test]
 #[ignore = "needs a Postgres server: set RUIN_PG_URL"]
 fn batch_rechecks_stay_cheap() {
@@ -2355,11 +2355,18 @@ fn batch_rechecks_stay_cheap() {
         assert!(report.batches >= 1000, "{report:?}");
         start.elapsed()
     };
-    let plain = run(false);
-    let checked = run(true);
+    // Interleaved, three of each, medians compared: a loaded machine slows both alike.
+    let (mut plain, mut checked) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        plain.push(run(false));
+        checked.push(run(true));
+    }
+    plain.sort();
+    checked.sort();
+    let (plain, checked) = (plain[1], checked[1]);
     assert!(
         checked.as_secs_f64() <= plain.as_secs_f64() * 1.5 + 0.5,
-        "with the policy {checked:?}, without {plain:?}"
+        "with the policy {checked:?}, without {plain:?} (medians of three)"
     );
 }
 
