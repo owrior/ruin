@@ -25,13 +25,13 @@ BEGIN
     UPDATE "__ruin_schema__"."users" SET "bio" = NULL WHERE "id" OPERATOR(__ruin_key_0__) OLD."user_id" AND ("__ruin_schema__"."users"."bio" IS NOT NULL);
     RETURN NULL;
   END IF;
-  IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' AND (NEW."bio")::pg_catalog.text IS NOT DISTINCT FROM (OLD."bio")::pg_catalog.text THEN
+  IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' AND pg_catalog.to_json(NEW."bio")::pg_catalog.text IS NOT DISTINCT FROM pg_catalog.to_json(OLD."bio")::pg_catalog.text THEN
     RETURN NULL;
   END IF;
   IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
-    UPDATE "__ruin_schema__"."users" SET "bio" = coalesce("__ruin_schema__"."users"."bio", NEW."bio") WHERE "id" OPERATOR(__ruin_key_0__) NEW."user_id" AND (("__ruin_schema__"."users"."bio")::pg_catalog.text IS DISTINCT FROM (coalesce("__ruin_schema__"."users"."bio", NEW."bio"))::pg_catalog.text);
+    UPDATE "__ruin_schema__"."users" SET "bio" = coalesce("__ruin_schema__"."users"."bio", NEW."bio") WHERE "id" OPERATOR(__ruin_key_0__) NEW."user_id" AND (pg_catalog.to_json("__ruin_schema__"."users"."bio")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(coalesce("__ruin_schema__"."users"."bio", NEW."bio"))::pg_catalog.text);
   ELSE
-    UPDATE "__ruin_schema__"."users" SET "bio" = NEW."bio" WHERE "id" OPERATOR(__ruin_key_0__) NEW."user_id" AND (("__ruin_schema__"."users"."bio")::pg_catalog.text IS DISTINCT FROM (NEW."bio")::pg_catalog.text);
+    UPDATE "__ruin_schema__"."users" SET "bio" = NEW."bio" WHERE "id" OPERATOR(__ruin_key_0__) NEW."user_id" AND (pg_catalog.to_json("__ruin_schema__"."users"."bio")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(NEW."bio")::pg_catalog.text);
   END IF;
   RETURN NULL;
 END

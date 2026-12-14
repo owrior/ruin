@@ -26,16 +26,16 @@ BEGIN
   IF TG_RELID OPERATOR(pg_catalog.<>) __ruin_relid__::pg_catalog.oid THEN
     RAISE EXCEPTION 'ruin: % fires only on the table ruin made it for', TG_NAME;
   END IF;
-  IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' AND (NEW."bio")::pg_catalog.text IS NOT DISTINCT FROM (OLD."bio")::pg_catalog.text THEN
+  IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' AND pg_catalog.to_json(NEW."bio")::pg_catalog.text IS NOT DISTINCT FROM pg_catalog.to_json(OLD."bio")::pg_catalog.text THEN
     RETURN NULL;
   END IF;
   IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
-    UPDATE "__ruin_schema__"."user_profiles" SET "bio" = coalesce("__ruin_schema__"."user_profiles"."bio", NEW."bio") WHERE "user_id" OPERATOR(__ruin_key_0__) NEW."id" AND (("__ruin_schema__"."user_profiles"."bio")::pg_catalog.text IS DISTINCT FROM (coalesce("__ruin_schema__"."user_profiles"."bio", NEW."bio"))::pg_catalog.text);
+    UPDATE "__ruin_schema__"."user_profiles" SET "bio" = coalesce("__ruin_schema__"."user_profiles"."bio", NEW."bio") WHERE "user_id" OPERATOR(__ruin_key_0__) NEW."id" AND (pg_catalog.to_json("__ruin_schema__"."user_profiles"."bio")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(coalesce("__ruin_schema__"."user_profiles"."bio", NEW."bio"))::pg_catalog.text);
     IF NOT FOUND AND (NEW."bio" IS NOT NULL) THEN
       INSERT INTO "__ruin_schema__"."user_profiles" ("user_id", "bio") VALUES (NEW."id", NEW."bio") ON CONFLICT DO NOTHING;
     END IF;
   ELSE
-    UPDATE "__ruin_schema__"."user_profiles" SET "bio" = NEW."bio" WHERE "user_id" OPERATOR(__ruin_key_0__) NEW."id" AND (("__ruin_schema__"."user_profiles"."bio")::pg_catalog.text IS DISTINCT FROM (NEW."bio")::pg_catalog.text);
+    UPDATE "__ruin_schema__"."user_profiles" SET "bio" = NEW."bio" WHERE "user_id" OPERATOR(__ruin_key_0__) NEW."id" AND (pg_catalog.to_json("__ruin_schema__"."user_profiles"."bio")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(NEW."bio")::pg_catalog.text);
     IF NOT FOUND AND (NEW."bio" IS NOT NULL) THEN
       INSERT INTO "__ruin_schema__"."user_profiles" ("user_id", "bio") VALUES (NEW."id", NEW."bio") ON CONFLICT DO NOTHING;
     END IF;
