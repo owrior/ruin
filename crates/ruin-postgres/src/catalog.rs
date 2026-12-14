@@ -145,13 +145,15 @@ fn trusted(role: &str, version: ruin_core::Version, extra: &str) -> String {
 /// Login role `a` (a `pg_roles` alias) can come to act as `target` (an `oid` expression): it is a
 /// member as `pg_has_role(.., how)` says, or it can make itself one: it holds `ADMIN OPTION` on
 /// `target` (itself or through a role it is a member of), or, before Postgres 16, it has
-/// `CREATEROLE`, which could grant any role but a superuser one (round 4 of the #95 review).
+/// `CREATEROLE`, which could grant any role but a superuser one (round 4 of the #95 review), or
+/// can `SET ROLE` to a role that has (#97 F: a `NOLOGIN` group with `CREATEROLE`).
 fn acts_as(a: &str, target: &str, how: &str, version: ruin_core::Version) -> String {
     let eq = "OPERATOR(pg_catalog.=)";
     let createrole = if version < ruin_core::Version::new(16, 0, 0) {
         format!(
-            " OR ({a}.rolcreaterole AND NOT coalesce((SELECT _tr.rolsuper FROM pg_catalog.pg_roles _tr WHERE _tr.oid \
-             {eq} {target}), false))"
+            " OR (({a}.rolcreaterole OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles _tc WHERE _tc.rolcreaterole AND \
+             pg_catalog.pg_has_role({a}.oid, _tc.oid, 'MEMBER'::pg_catalog.text))) AND NOT coalesce((SELECT _tr.rolsuper \
+             FROM pg_catalog.pg_roles _tr WHERE _tr.oid {eq} {target}), false))"
         )
     } else {
         String::new()
@@ -290,13 +292,16 @@ fn triggers(version: ruin_core::Version, extra: &str) -> String {
            AND p.proname OPERATOR(pg_catalog.=) t.tgname AND p.pronamespace OPERATOR(pg_catalog.=) c.relnamespace
            AND t.tgqual IS NULL AND t.tgnargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND {ok})
          AND NOT (t.tgqual IS NULL AND t.tgnargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND {ok} AND {table_ok}
+           AND (SELECT fp.path IS NULL OR {fn_safe} FROM (SELECT {fn_path} AS path) fp)
            AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) g
                WHERE g.privilege_type OPERATOR(pg_catalog.=) 'TRIGGER'::pg_catalog.text AND NOT {holder_ok}))
          ORDER BY 1, 2",
         name = role_name("p.proowner"),
         ok = trusted("p.proowner", version, extra),
         table_ok = trusted("c.relowner", version, extra),
-        holder_ok = trusted("g.grantee", version, extra)
+        holder_ok = trusted("g.grantee", version, extra),
+        fn_path = pinned_path("p"),
+        fn_safe = path_safe("fp.path", false, version, extra)
     )
 }
 
@@ -352,17 +357,21 @@ fn code(version: ruin_core::Version, extra: &str) -> String {
              JOIN pg_catalog.pg_depend x ON x.classid OPERATOR(pg_catalog.=) 'pg_constraint'::pg_catalog.regclass::pg_catalog.oid
               AND x.objid OPERATOR(pg_catalog.=) k.oid
          ),
-         owned(relname, what, object, owner) AS (
-           SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner
+         owned(relname, what, object, owner, fn) AS (
+           SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner,
+                  p.oid
              FROM dep d JOIN pg_catalog.pg_proc p ON d.classid OPERATOR(pg_catalog.=) 'pg_proc'::pg_catalog.regclass::pg_catalog.oid
               AND p.oid OPERATOR(pg_catalog.=) d.objid
-           UNION SELECT d.relname, d.what, 'operator '::pg_catalog.text || o.oid::pg_catalog.regoperator::pg_catalog.text, o.oprowner
+           UNION SELECT d.relname, d.what, 'operator '::pg_catalog.text || o.oid::pg_catalog.regoperator::pg_catalog.text, o.oprowner,
+                  NULL::pg_catalog.oid
              FROM dep d JOIN pg_catalog.pg_operator o ON d.classid OPERATOR(pg_catalog.=) 'pg_operator'::pg_catalog.regclass::pg_catalog.oid
               AND o.oid OPERATOR(pg_catalog.=) d.objid
-           UNION SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner
+           UNION SELECT d.relname, d.what, 'function '::pg_catalog.text || p.oid::pg_catalog.regprocedure::pg_catalog.text, p.proowner,
+                  p.oid
              FROM dep d JOIN pg_catalog.pg_operator o ON d.classid OPERATOR(pg_catalog.=) 'pg_operator'::pg_catalog.regclass::pg_catalog.oid
               AND o.oid OPERATOR(pg_catalog.=) d.objid JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode::pg_catalog.oid
-           UNION SELECT d.relname, d.what, 'type '::pg_catalog.text || t.oid::pg_catalog.regtype::pg_catalog.text, t.typowner
+           UNION SELECT d.relname, d.what, 'type '::pg_catalog.text || t.oid::pg_catalog.regtype::pg_catalog.text, t.typowner,
+                  NULL::pg_catalog.oid
              FROM dep d JOIN pg_catalog.pg_type t ON d.classid OPERATOR(pg_catalog.=) 'pg_type'::pg_catalog.regclass::pg_catalog.oid
               AND t.oid OPERATOR(pg_catalog.=) d.objid
            -- A column type's output function and its casts to text and json: ruin's triggers
@@ -377,9 +386,65 @@ fn code(version: ruin_core::Version, extra: &str) -> String {
                 'pg_catalog.json'::pg_catalog.regtype::pg_catalog.oid, 'pg_catalog.jsonb'::pg_catalog.regtype::pg_catalog.oid])
               JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) k.castfunc
          )
-         SELECT DISTINCT o.relname::pg_catalog.text, o.what, o.object, {name} FROM owned o WHERE NOT {ok} ORDER BY 1, 2, 3",
+         SELECT DISTINCT o.relname::pg_catalog.text, o.what, o.object, {name}, NULL::pg_catalog.text FROM owned o
+           WHERE NOT {ok}
+         UNION SELECT DISTINCT o.relname::pg_catalog.text, o.what, o.object, {name},
+             pg_catalog.array_to_string(pp.path, ', '::pg_catalog.text)
+           FROM owned o CROSS JOIN LATERAL (SELECT {path} AS path FROM pg_catalog.pg_proc f
+             WHERE f.oid OPERATOR(pg_catalog.=) o.fn) pp
+           WHERE o.fn IS NOT NULL AND pp.path IS NOT NULL AND {ok} AND NOT {safe}
+         ORDER BY 1, 2, 3",
         name = role_name("o.owner"),
-        ok = trusted("o.owner", version, extra)
+        ok = trusted("o.owner", version, extra),
+        path = pinned_path("f"),
+        safe = path_safe("pp.path", false, version, extra)
+    )
+}
+
+/// The search path function `f` (a `pg_proc` alias) pins, as Postgres reads it (round 4's
+/// verification: split at commas first, a quoted `"logs, pg_temp"` read as two schemas): a
+/// quoted name as written, its `""` one quote; an unquoted one folded to lower case. NULL where
+/// it pins none; `''` pins one empty name.
+fn pinned_path(f: &str) -> String {
+    format!(
+        "(SELECT pg_catalog.array_agg(CASE WHEN pg_catalog.left(pg_catalog.btrim(m.part[1]), 1) OPERATOR(pg_catalog.=) \
+           '\"'::pg_catalog.text THEN pg_catalog.replace(pg_catalog.substr(pg_catalog.btrim(m.part[1]), 2, \
+           pg_catalog.length(pg_catalog.btrim(m.part[1])) OPERATOR(pg_catalog.-) 2), '\"\"'::pg_catalog.text, \
+           '\"'::pg_catalog.text) ELSE pg_catalog.lower(pg_catalog.btrim(m.part[1])) END ORDER BY c.n, m.n)
+         FROM pg_catalog.unnest({f}.proconfig) WITH ORDINALITY c(setting, n)
+         CROSS JOIN LATERAL pg_catalog.regexp_matches(pg_catalog.substr(c.setting, 13),
+           '\\s*(\"(?:[^\"]|\"\")*\"|[^,]*)\\s*(,|$)'::pg_catalog.text, 'g'::pg_catalog.text) WITH ORDINALITY m(part, n)
+         WHERE c.setting OPERATOR(pg_catalog.~~) 'search\\_path=%'::pg_catalog.text
+           AND pg_catalog.btrim(m.part[1]) OPERATOR(pg_catalog.<>) ''::pg_catalog.text)"
+    )
+}
+
+/// Whether search path `path` (a `text[]`, see [`pinned_path`]) is safe for a function trusted
+/// code runs: every schema on it is `pg_catalog`, `pg_temp`, or one that exists, a trusted role
+/// owns and no untrusted role may create in (`$user` never). With `temp_last` (a function callers
+/// ruin doesn't trust may run, whose temporary tables would be found first), `pg_temp` must be
+/// listed, last.
+fn path_safe(path: &str, temp_last: bool, version: ruin_core::Version, extra: &str) -> String {
+    let eq = "OPERATOR(pg_catalog.=)";
+    let last = format!("pg_catalog.array_length({path}, 1)");
+    let temp = if temp_last {
+        format!("{path}[{last}] {eq} 'pg_temp'::pg_catalog.text AND ")
+    } else {
+        String::new()
+    };
+    let temp_ok = if temp_last {
+        format!("(q.name {eq} 'pg_temp'::pg_catalog.text AND q.n {eq} {last})")
+    } else {
+        format!("q.name {eq} 'pg_temp'::pg_catalog.text")
+    };
+    format!(
+        "({path} IS NOT NULL AND {temp}NOT EXISTS (SELECT 1 FROM pg_catalog.unnest({path}) WITH ORDINALITY q(name, n)
+            WHERE NOT (q.name {eq} 'pg_catalog'::pg_catalog.text OR {temp_ok}
+              OR EXISTS (SELECT 1 FROM pg_catalog.pg_namespace s WHERE s.nspname::pg_catalog.text {eq} q.name
+                AND {owner_trusted} AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(s.nspacl) g
+                  WHERE g.privilege_type {eq} 'CREATE'::pg_catalog.text AND NOT {grantee_trusted})))))",
+        owner_trusted = trusted("s.nspowner", version, extra),
+        grantee_trusted = trusted("g.grantee", version, extra)
     )
 }
 
@@ -392,25 +457,8 @@ fn code(version: ruin_core::Version, extra: &str) -> String {
 /// as SQL's do, or the user can't change them). The function, its owner, and who may call it.
 fn pivots(version: ruin_core::Version, extra: &str) -> String {
     let eq = "OPERATOR(pg_catalog.=)";
-    // The path the function pins, as names (quotes stripped): NULL where it pins none.
-    let path = "(SELECT pg_catalog.array_agg(pg_catalog.btrim(pg_catalog.btrim(e.x), '\"'::pg_catalog.text) ORDER BY e.n)
-           FROM pg_catalog.unnest(f.proconfig) c(setting)
-           CROSS JOIN LATERAL pg_catalog.unnest(pg_catalog.string_to_array(pg_catalog.substr(c.setting, 13),
-             ','::pg_catalog.text)) WITH ORDINALITY e(x, n)
-           WHERE c.setting OPERATOR(pg_catalog.~~) 'search\\_path=%'::pg_catalog.text)";
-    // A schema on it is safe when it exists, a trusted role owns it, and no untrusted role may
-    // create in it (as for ruin's own path); `pg_catalog` always, and `pg_temp` only last.
-    let safe = format!(
-        "(p.path IS NOT NULL AND p.path[pg_catalog.array_length(p.path, 1)] {eq} 'pg_temp'::pg_catalog.text
-          AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(p.path) WITH ORDINALITY q(name, n)
-            WHERE NOT (q.name {eq} 'pg_catalog'::pg_catalog.text
-              OR (q.name {eq} 'pg_temp'::pg_catalog.text AND q.n {eq} pg_catalog.array_length(p.path, 1))
-              OR EXISTS (SELECT 1 FROM pg_catalog.pg_namespace s WHERE s.nspname::pg_catalog.text {eq} q.name
-                AND {owner_trusted} AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(s.nspacl) g
-                  WHERE g.privilege_type {eq} 'CREATE'::pg_catalog.text AND NOT {grantee_trusted})))))",
-        owner_trusted = trusted("s.nspowner", version, extra),
-        grantee_trusted = trusted("g.grantee", version, extra)
-    );
+    let path = pinned_path("f");
+    let safe = path_safe("p.path", true, version, extra);
     // The cheap conditions first, fenced (`OFFSET 0`) so the trust checks run only on what they
     // leave (a handful of functions, where the whole catalog took a second).
     format!(
@@ -450,9 +498,10 @@ const EXECUTABLE: &str = "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text
 /// triggers, constraints, indexes, defaults, policies, rules and column types on them (each
 /// redefinition too, by `xmin`), the roles and memberships, the search path's schemas and the
 /// default privileges. While it is unchanged so is the check's answer (see `database::guard`).
-/// Functions, operators and types need no part in it: one an untrusted role owns is reported
-/// whatever it does, so redefining it changes nothing, and giving it to another owner takes
-/// membership in that role, which the memberships show.
+/// Other functions, operators and types need no part in it: one an untrusted role owns is
+/// reported whatever it does, so redefining it changes nothing, and giving it to another owner
+/// takes membership in that role, which the memberships show. `SECURITY DEFINER` functions are in
+/// it (#97 I): one a trusted role makes callable, or unpins, is a new finding.
 pub(crate) fn fingerprint(names: &str, frozen: Option<(u32, &[String])>) -> String {
     // Inside a function whose search path is pinned, the session's schemas are given (`frozen`):
     // the managed schema's oid and the path's schemas.
@@ -505,6 +554,12 @@ pub(crate) fn fingerprint(names: &str, frozen: Option<(u32, &[String])>) -> Stri
             &format!("pg_catalog.pg_namespace s WHERE s.nspname OPERATOR(pg_catalog.=) ANY ({schemas})"),
         ),
         agg("da.oid, da.xmin", "pg_catalog.pg_default_acl da"),
+        // Definer functions (#97 I): a pivot made or loosened mid-backfill shows at the next batch.
+        agg(
+            "pf.oid, pf.xmin, pf.proowner, pf.proacl, pf.proconfig",
+            "pg_catalog.pg_proc pf WHERE pf.prosecdef AND pf.pronamespace OPERATOR(pg_catalog.<>) \
+             'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid",
+        ),
     ];
     format!(
         "WITH rel AS (SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relnamespace {eq} {schema} AND ({names} IS NULL OR \
@@ -648,8 +703,21 @@ pub(crate) fn untrusted(
         ));
     }
     for row in client.query(&code(version, extra), &[&rels]).map_err(pg_err)? {
-        let (name, what, object, owner): (String, String, String, String) =
-            (row.get(0), row.get(1), row.get(2), row.get(3));
+        let (name, what, object, owner, path): (String, String, String, String, Option<String>) =
+            (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
+        if let Some(path) = path {
+            // Its owner is trusted, but its pinned path names a schema an untrusted role owns or
+            // can create in (#97 E): what it calls by name can be planted there.
+            say(format!(
+                "{what} on {name} uses {object}, whose search path `{path}` names a schema a role ruin's role \
+                 ({me}) doesn't trust owns or can create in: a function, operator or table planted there takes the \
+                 place of what it names, and runs as ruin's role when ruin writes (or reads) {name}. Fix: ALTER \
+                 FUNCTION {} SET search_path = pg_catalog, <trusted schemas it uses>, pg_temp; or fix the schema's \
+                 owner and grants",
+                object.trim_start_matches("function ")
+            ));
+            continue;
+        }
         say(format!(
             "{what} on {name} uses {object}, owned by role {owner}, which ruin's role ({me}) can't trust (it, or a \
              role that can log in and act as it, can't act as ruin's role): {owner} can change what it does, and \

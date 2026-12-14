@@ -45,7 +45,8 @@ catalog statements resolving only to `pg_catalog`, whenever a role ruin's role c
   tables; with `dump`/`init`, any in the schema) (vectors 2, 3);
 - holds `TRIGGER` on one (vector 4);
 - owns code one of them runs, directly or through an operator or a column's (domain) type,
-  `SECURITY DEFINER` or not (vector 5);
+  `SECURITY DEFINER` or not (vector 5), or owns or can create in a schema such code's own pinned
+  search path names (#97 E);
 - may execute one of ruin's trigger functions;
 - may execute a `SECURITY DEFINER` function a trusted role owns whose search path isn't safe
   (none of its own, or one not ending in `pg_temp` or naming a schema an untrusted role owns or
@@ -93,7 +94,8 @@ INHERIT and SET options aside: being able to use X's privileges at all is enough
 to X's tables), with X itself where it can log in, and the roles that can make themselves members:
 those holding `ADMIN OPTION` on X (directly or through a role they're in), and, before Postgres
 16, every role with `CREATEROLE`, which could grant itself any role but a superuser one (round 4,
-finding A: a `CREATEROLE` login role granted itself the owner group, redefined the group's
+finding A, and #97 F: a member of a `NOLOGIN` group with it, by `SET ROLE`, too; a
+`CREATEROLE` login role granted itself the owner group, redefined the group's
 function a declared check calls, and dropped the membership again; redefining a function takes no
 table lock, so only counting it among the group's actors stops it). One of them can act as ruin's
 role when it is a superuser, or can `SET ROLE` to ruin's role or to a superuser (or make itself
@@ -139,7 +141,12 @@ execute. Extensions' own functions are left out: the user can't change them, and
 extension's (and superuser's) to get right. A pinned path counts only when it ends in `pg_temp`
 (listed earlier, or left out, a caller's temporary table is found before the function's own,
 `search_path = ''` included) and every other schema on it is `pg_catalog` or one that exists, a
-trusted role owns, and no untrusted role can create in (`$user` never counts): round 4's
+trusted role owns, and no untrusted role can create in (`$user` never counts). The path is read as
+Postgres reads it (#97 H: split at commas first, a quoted `"logs, pg_temp"` counted as listing
+`pg_temp`): quoted names as written, `""` one quote, unquoted ones folded to lower case. The same
+test, without the `pg_temp` rule (only ruin's own session runs them, whose temporary tables are
+its own), applies to every function the managed tables run (#97 E: a trusted owner's trigger
+function pinned to `util, pg_temp`, `util` writable, made the attacker superuser): round 4's
 verification reached superuser through `SET search_path = util, pg_catalog` with `util`
 writable, and through `SET search_path = logs` with a temporary `audit_log`. Fix: `ALTER
 FUNCTION ... SET search_path = pg_catalog, <trusted schemas>, pg_temp`, or revoke `EXECUTE`.
@@ -172,8 +179,9 @@ policies, rules and columns' types (following domains to their constraints), as 
 operators (and their functions) and types; `SECURITY DEFINER` functions are no longer exempt.
 
 **Triggers only trusted roles could have made** (round 5) aren't findings: where the table's
-owner, the trigger function's owner and every role holding `TRIGGER` on the table are trusted, and
-the trigger has no `WHEN` clause and no arguments (where a payload could sit for a trusted
+owner, the trigger function's owner and every role holding `TRIGGER` on the table are trusted, the
+function pins no search path or a safe one (#97 E), and the trigger has no `WHEN` clause and no
+arguments (where a payload could sit for a trusted
 function to run), nobody untrusted can have made or changed it (an `updated_at` trigger ruin's
 own role added was refused, and `--trust-role` couldn't help). The rest still need an `ignore`
 rule, which `init` now writes for each trigger it warns about (the adopted files then plan
@@ -211,11 +219,14 @@ backfill in batches of 2 ten times slower). The first batch checks in full and r
 of everything the check reads (`catalog::fingerprint`): the tables' owners, privileges and
 row-level security; the triggers, constraints, indexes, defaults, policies, rules and column types
 on them, each by `xmin`, so a redefinition shows; the roles and memberships; the path's schemas;
-the default privileges. Each later batch is one round trip: `BEGIN`, the plain `LOCK TABLE`, a
+the default privileges; every `SECURITY DEFINER` function (#97 I: a pivot made callable or unpinned
+mid-backfill showed only at the next transaction). The tables are those the batch walks and those
+it writes (#97 G: a split's batch locked and fingerprinted only the table it walks, not the one it
+inserts into). Each later batch is one round trip: `BEGIN`, the plain `LOCK TABLE`, a
 session-local guard function (`pg_temp._ruin_guard`, its path pinned, the session's schemas
 given as literals) that raises if the digest changed, the change, `COMMIT`. A change rolls the
 batch back and checks in full again: refusing, or carrying on from the new digest.
-Functions, operators and types aren't in the digest: one an untrusted role owns is reported
+Other functions, operators and types aren't in the digest: one an untrusted role owns is reported
 whatever it does, so redefining it changes nothing the check would say, and giving one to another
 owner takes membership in that role, which is in it. `batch_rechecks_stay_cheap` holds the
 policy's cost within 1.5 times of none; `trust_is_checked_again_inside_each_transaction` grants

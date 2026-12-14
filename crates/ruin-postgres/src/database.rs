@@ -457,15 +457,45 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
     }
 }
 
-/// The tables `steps` lock (see [`guard`]).
+/// The tables `steps` lock (see [`guard`]), and the table each writes (#97 G: a split's batch
+/// locks the table it walks, and inserts into the other).
 fn step_tables(steps: &[Step]) -> Vec<String> {
     let mut tables: Vec<String> = Vec::new();
-    for lock in steps.iter().flat_map(|s| &s.locks).filter(|l| !l.database) {
-        if !tables.contains(&lock.table) {
-            tables.push(lock.table.clone());
+    let written = steps.iter().filter_map(|s| written_table(&s.sql));
+    for table in
+        steps.iter().flat_map(|s| &s.locks).filter(|l| !l.database).map(|l| l.table.clone()).chain(written)
+    {
+        if !tables.contains(&table) {
+            tables.push(table);
         }
     }
     tables
+}
+
+/// The table statement `sql` (ruin's own, its names quoted) inserts into, updates or deletes from.
+fn written_table(sql: &str) -> Option<String> {
+    let sql = sql.trim_start();
+    let upper = sql.get(..12).unwrap_or(sql).to_ascii_uppercase();
+    let rest = ["INSERT INTO ", "UPDATE ", "DELETE FROM "]
+        .iter()
+        .find(|verb| upper.starts_with(*verb))
+        .map(|verb| sql[verb.len()..].trim_start())?;
+    let name = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                out.push('"');
+            } else {
+                return Some(out);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    None
 }
 
 /// Runs `step`. `retries` is for the batches of a step outside a transaction (see [`Batches`]);
@@ -949,6 +979,20 @@ impl Database for PostgresDatabase {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod written_tests {
+    #[test]
+    fn written_tables_are_read_from_ruins_statements() {
+        assert_eq!(
+            super::written_table(r#"INSERT INTO "user_profiles" ("a") SELECT 1"#).as_deref(),
+            Some("user_profiles")
+        );
+        assert_eq!(super::written_table(r#"  update "a""b" SET x = 1"#).as_deref(), Some("a\"b"));
+        assert_eq!(super::written_table(r#"DELETE FROM "t" WHERE true"#).as_deref(), Some("t"));
+        assert_eq!(super::written_table("SELECT 1"), None);
     }
 }
 
