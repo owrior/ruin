@@ -54,8 +54,8 @@ BEGIN
       NEW."email_address" := NEW."email";
     END IF;
   ELSE
-    IF (pg_catalog.to_json(NEW."email")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."email")::pg_catalog.text) AND pg_catalog.to_json(NEW."email_address")::pg_catalog.text IS NOT DISTINCT FROM pg_catalog.to_json(OLD."email_address")::pg_catalog.text THEN NEW."email_address" := NEW."email";
-    ELSIF pg_catalog.to_json(NEW."email_address")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."email_address")::pg_catalog.text AND pg_catalog.to_json(NEW."email")::pg_catalog.text IS NOT DISTINCT FROM pg_catalog.to_json(OLD."email")::pg_catalog.text AND (NEW."email_address")::pg_catalog.text IS DISTINCT FROM (NEW."email")::pg_catalog.text THEN NEW."email" := NEW."email_address";
+    IF (((NEW."email")::pg_catalog.text IS DISTINCT FROM (OLD."email")::pg_catalog.text OR pg_catalog.to_json(NEW."email")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."email")::pg_catalog.text)) AND NOT ((NEW."email_address")::pg_catalog.text IS DISTINCT FROM (OLD."email_address")::pg_catalog.text OR pg_catalog.to_json(NEW."email_address")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."email_address")::pg_catalog.text) THEN NEW."email_address" := NEW."email";
+    ELSIF ((NEW."email_address")::pg_catalog.text IS DISTINCT FROM (OLD."email_address")::pg_catalog.text OR pg_catalog.to_json(NEW."email_address")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."email_address")::pg_catalog.text) AND NOT ((NEW."email")::pg_catalog.text IS DISTINCT FROM (OLD."email")::pg_catalog.text OR pg_catalog.to_json(NEW."email")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."email")::pg_catalog.text) AND (NEW."email_address")::pg_catalog.text IS DISTINCT FROM (NEW."email")::pg_catalog.text THEN NEW."email" := NEW."email_address";
     END IF;
   END IF;
   RETURN NEW;
