@@ -42,7 +42,7 @@ ALTER TABLE "posts" ADD CONSTRAINT "posts_user_id__ruin_not_null" CHECK ("user_i
 DO $ruin$ BEGIN ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_user_id__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "posts" DROP CONSTRAINT "posts_user_id__ruin_not_null"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass AND conname = 'posts_user_id__ruin_not_null';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass::oid AND conname = 'posts_user_id__ruin_not_null';
 -- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly; no scan: the validated check proves it
 ALTER TABLE "posts" ALTER COLUMN "user_id" SET NOT NULL;
 -- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
@@ -60,7 +60,7 @@ ALTER TABLE "posts" ADD CONSTRAINT "posts_title__ruin_not_null" CHECK ("title" I
 DO $ruin$ BEGIN ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_title__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "posts" DROP CONSTRAINT "posts_title__ruin_not_null"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass AND conname = 'posts_title__ruin_not_null';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass::oid AND conname = 'posts_title__ruin_not_null';
 -- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly; no scan: the validated check proves it
 ALTER TABLE "posts" ALTER COLUMN "title" SET NOT NULL;
 -- lock: ACCESS EXCLUSIVE on posts: reads and writes wait, briefly
@@ -82,4 +82,4 @@ ALTER TABLE "posts" ADD CONSTRAINT "posts_user_fk" FOREIGN KEY ("user_id") REFER
 DO $ruin$ BEGIN ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_user_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "posts" DROP CONSTRAINT "posts_user_fk"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass AND conname = 'posts_user_fk';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"posts"'::regclass::oid AND conname = 'posts_user_fk';

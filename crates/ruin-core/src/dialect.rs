@@ -384,4 +384,56 @@ pub trait Database {
     fn read_roles(&mut self, _managed: &[String]) -> Result<crate::roles::RoleState> {
         Ok(crate::roles::RoleState::default())
     }
+
+    /// What would let a role that can't already act as ruin's role run code as ruin's role (see
+    /// `docs/design/security.md`), each with its fix; `relations` are the tables and views ruin
+    /// works with (the schema files' and their former names; `None`: every one in the schema).
+    /// On Postgres: a schema on the search path such a role owns or can create in, one of those
+    /// relations it owns or holds `TRIGGER` on, a trigger on them ruin didn't make, code it owns
+    /// that they run (a trigger, a check, an index, a default, a policy, a view, a column's
+    /// type), or a grant to execute ruin's trigger functions. Engines whose own statements and
+    /// triggers can't be made to run another role's code have none.
+    fn untrusted_roles(&mut self, _relations: Option<&[String]>) -> Result<Vec<Untrusted>> {
+        Ok(Vec::new())
+    }
+
+    /// How [`Self::untrusted_roles`] judges roles (its `roles`), and what the plan's statements
+    /// check again inside each of their transactions, once they hold locks that keep new triggers
+    /// off their tables (see [`Trust`]); none by default. Set before asking.
+    fn set_trust(&mut self, _trust: Trust) {}
+}
+
+/// One finding of [`Database::untrusted_roles`]: what it is and how to fix it, and for a
+/// trigger ruin didn't make, the table and trigger (which an `ignore` rule may allow).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Untrusted {
+    pub message: String,
+    pub trigger: Option<(String, String)>,
+}
+
+/// How findings of [`Database::untrusted_roles`] are treated.
+#[derive(Debug, Clone, Default)]
+pub struct Trust {
+    /// `--allow-untrusted-roles`: warn instead of refusing.
+    pub allowed: bool,
+    /// Roles trusted by name (`trusted_roles` in ruin.toml, `--trust-role`): what they own, hold
+    /// or can create is no finding.
+    pub roles: Vec<String>,
+    /// The schema files' `ignore` rules: a trigger ruin didn't make that one covers (`table.name`)
+    /// is the user's, and allowed.
+    pub ignore: crate::ignore::Ignore,
+}
+
+impl Trust {
+    /// The findings this policy doesn't let through (warned about instead when `allowed`).
+    pub fn unresolved<'a>(&self, findings: &'a [Untrusted]) -> Vec<&'a Untrusted> {
+        findings
+            .iter()
+            .filter(|f| {
+                !f.trigger.as_ref().is_some_and(|(table, name)| {
+                    self.ignore.matches(crate::ignore::ObjectKind::Trigger, &format!("{table}.{name}"))
+                })
+            })
+            .collect()
+    }
 }

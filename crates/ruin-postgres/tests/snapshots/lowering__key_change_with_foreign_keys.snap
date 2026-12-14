@@ -45,7 +45,7 @@ ALTER TABLE "r" DROP CONSTRAINT "r_t_fk";
 
 -- #1
 -- lock: ACCESS EXCLUSIVE on t: reads and writes wait, briefly
-DO $ruin$ BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', 't', conname) FROM pg_constraint WHERE conrelid = '"t"'::regclass AND contype = 'p'); END $ruin$;
+DO $ruin$ BEGIN EXECUTE (SELECT pg_catalog.format('ALTER TABLE %I DROP CONSTRAINT %I', 't'::text, conname) FROM pg_constraint WHERE conrelid = '"t"'::regclass::oid AND contype = 'p'); END $ruin$;
 -- lock: ACCESS EXCLUSIVE on t: reads and writes wait while it builds an index on t (time grows with the table)
 ALTER TABLE "t" ADD PRIMARY KEY ("a", "b");
 
@@ -75,4 +75,4 @@ ALTER TABLE "r" ADD CONSTRAINT "r_t_fk" FOREIGN KEY ("a") REFERENCES "t" ("a") N
 DO $ruin$ BEGIN ALTER TABLE "r" VALIDATE CONSTRAINT "r_t_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "r" DROP CONSTRAINT "r_t_fk"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"r"'::regclass AND conname = 'r_t_fk';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"r"'::regclass::oid AND conname = 'r_t_fk';

@@ -128,8 +128,9 @@ pub trait SqlWriter {
         if !key.is_empty() {
             return Some(key.to_vec());
         }
-        self.stable_row_id()
-            .map(|l| vec![KeyColumn { name: l.into(), numeric: true, hex: false, locator: true }])
+        self.stable_row_id().map(|l| {
+            vec![KeyColumn { name: l.into(), numeric: true, hex: false, locator: true, foreign: false }]
+        })
     }
 
     /// How values of a key column of type `ty`, read back from the database, are written into the
@@ -187,6 +188,7 @@ pub trait SqlWriter {
             Some(q) => columns.iter().map(|c| format!("{q}.{c}")).collect(),
             None => columns.clone(),
         };
+        let catalog_operators = self.catalog_operators().is_some() && !key.iter().any(|k| k.foreign);
         Statement {
             sql,
             transactional: false,
@@ -203,7 +205,9 @@ pub trait SqlWriter {
                 pending: None,
                 catch_up: None,
                 cursor: None,
-                catalog_operators: false,
+                // The key compared with the catalog's operators, unless it is of a type only
+                // the engine knows (#89, round 4 of the #95 review).
+                catalog_operators,
             },
             locks: Vec::new(),
         }
@@ -328,10 +332,13 @@ pub trait SqlWriter {
     ) -> Vec<Statement> {
         let q = |c: &str| self.quote_ident(c);
         let (from, to) = (q(&link.from), q(&link.to));
+        // The catalog's `=`, unless a key column is of a type only the engine knows.
+        let foreign = from_key.iter().chain(to_key).any(|k| k.foreign);
+        let eq = self.key_op("=", foreign);
         let matching = |src: &str, dst: &str| {
             link.key
                 .iter()
-                .map(|(f, t)| format!("{src}.{} = {dst}.{}", q(f), q(t)))
+                .map(|(f, t)| format!("{src}.{} {eq} {dst}.{}", q(f), q(t)))
                 .collect::<Vec<_>>()
                 .join(" AND ")
         };
@@ -434,6 +441,13 @@ pub trait SqlWriter {
         None
     }
 
+    /// Operator `op` for comparing ruin's keys: the catalog's ([`Self::catalog_op`]), unless a
+    /// column is of a type only the engine knows (`foreign`, see `steps::KeyColumn::foreign`),
+    /// whose operator is found by name.
+    fn key_op(&self, op: &str, foreign: bool) -> String {
+        if foreign { op.to_string() } else { self.catalog_op(op) }
+    }
+
     /// Operator `op` as [`SqlWriter::catalog_operators`] spells it.
     fn catalog_op(&self, op: &str) -> String {
         match self.catalog_operators() {
@@ -458,7 +472,16 @@ pub trait SqlWriter {
     /// Deletes `keys` (plain strings) from `_ruin_meta`.
     fn meta_delete(&self, keys: &[String]) -> String {
         let keys: Vec<String> = keys.iter().map(|k| self.quote_literal(k)).collect();
-        format!("DELETE FROM _ruin_meta WHERE {} IN ({})", self.quote_ident("key"), keys.join(", "))
+        let key = self.quote_ident("key");
+        match self.catalog_operators() {
+            // `key` is `varchar`, which has no `=` of its own on Postgres (#89).
+            Some(_) => format!(
+                "DELETE FROM _ruin_meta WHERE {key} {} ANY (ARRAY[{}]::text[])",
+                self.catalog_op("="),
+                keys.join(", ")
+            ),
+            None => format!("DELETE FROM _ruin_meta WHERE {key} IN ({})", keys.join(", ")),
+        }
     }
 
     /// Whether a rebuild's copy records its cursor in the same statement as each batch (one
@@ -475,7 +498,9 @@ pub trait SqlWriter {
         let q = |c: &str| self.quote_ident(c);
         let cols = self.quote_list(&copy.columns);
         let src: Vec<String> = copy.columns.iter().map(|c| format!("_s.{}", q(c))).collect();
-        let matched: Vec<String> = copy.key.iter().map(|k| format!("_c.{0} = _s.{0}", q(&k.name))).collect();
+        let eq = self.key_op("=", copy.key.iter().any(|k| k.foreign));
+        let matched: Vec<String> =
+            copy.key.iter().map(|k| format!("_c.{0} {eq} _s.{0}", q(&k.name))).collect();
         format!(
             "INSERT INTO {} ({cols}) SELECT {} FROM {} AS _s WHERE NOT EXISTS (SELECT 1 FROM {} AS _c WHERE {}){} \
              FOR SHARE",
@@ -845,10 +870,10 @@ pub trait SqlWriter {
         }
     }
 
-    /// `"a" = 1 AND "b" = 'x'`: the row with this key.
+    /// `"a" = 1 AND "b" = 'x'`: the row with this key (`=` as [`SqlWriter::catalog_op`] spells it).
     fn row_condition(&self, key: &Cells) -> String {
         key.iter()
-            .map(|(c, v)| format!("{} = {}", self.quote_ident(c), self.data_value(v)))
+            .map(|(c, v)| format!("{} {} {}", self.quote_ident(c), self.catalog_op("="), self.data_value(v)))
             .collect::<Vec<_>>()
             .join(" AND ")
     }

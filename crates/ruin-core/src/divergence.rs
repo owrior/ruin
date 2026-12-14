@@ -303,6 +303,10 @@ pub fn divergence(plan: &Plan) -> Divergence {
             LogicalOp::DropUnique { table, unique } => {
                 tally.drop(Kind::Constraint, in_table(table, &unique.name))
             }
+            // Ruin's own not-null check, left by an apply stopped midway: the database is behind.
+            LogicalOp::DropCheck { table, check } if check.name.ends_with(crate::checks::NOT_NULL_SUFFIX) => {
+                tally.change(Kind::Constraint, in_table(table, &check.name))
+            }
             LogicalOp::AddCheck { table, check, .. } | LogicalOp::DropCheck { table, check } => {
                 if !generated_check(&check.name) {
                     let name = in_table(table, &check.name);
@@ -419,6 +423,32 @@ mod tests {
 
     fn col(name: &str) -> Column {
         Column::new(name, LogicalType::Int { bits: 32 })
+    }
+
+    /// Ruin's own not-null check, left by an apply stopped midway, is the database being behind,
+    /// not an object made outside the files; a hand-added NOT VALID check is extra, and the plan
+    /// says why it goes and how to keep it.
+    #[test]
+    fn leftover_not_null_checks_are_behind() {
+        let check = |name: &str, expr: &str| crate::schema::Check { name: name.into(), expr: expr.into() };
+        let ours = check("users_email__ruin_not_null", "email IS NOT NULL NOT VALID");
+        let plan = plan_of(vec![(LogicalOp::DropCheck { table: "users".into(), check: ours.clone() }, None)]);
+        assert!(divergence(&plan).is_behind());
+        let op = LogicalOp::DropCheck { table: "users".into(), check: ours };
+        assert!(op.describe().1.iter().any(|l| l.contains("ruin's own")), "{:?}", op.describe());
+        let theirs = check("users_email_len", "length(email) > 3 NOT VALID");
+        let plan =
+            plan_of(vec![(LogicalOp::DropCheck { table: "users".into(), check: theirs.clone() }, None)]);
+        assert!(!divergence(&plan).is_behind());
+        let op = LogicalOp::DropCheck { table: "users".into(), check: theirs };
+        assert!(
+            op.describe()
+                .1
+                .iter()
+                .any(|l| l.contains("ignore { constraints = [\"users.users_email_len\"] }")),
+            "{:?}",
+            op.describe()
+        );
     }
 
     #[test]

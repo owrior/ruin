@@ -49,7 +49,7 @@ pub mod validate;
 pub mod version;
 pub mod views;
 
-pub use dialect::{Capabilities, Database, Dialect};
+pub use dialect::{Capabilities, Database, Dialect, Trust, Untrusted};
 pub use driver::Driver;
 pub use error::{Error, Result};
 pub use ignore::{Ignore, ObjectKind, Unmanaged};

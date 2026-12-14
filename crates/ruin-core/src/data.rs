@@ -916,10 +916,11 @@ pub fn read_query(d: &dyn Dialect, read: &DataRead) -> String {
         if let Some(r) = &c.reference {
             for k in &r.key {
                 exprs.push(format!(
-                    "(SELECT {} FROM {} {p} WHERE {p}.{} = {col})",
+                    "(SELECT {} FROM {} {p} WHERE {p}.{} {} {col})",
                     d.read_value(&format!("{p}.{}", d.quote_ident(&k.source)), &k.ty),
                     d.quote_ident(&r.source),
-                    d.quote_ident(&r.source_column)
+                    d.quote_ident(&r.source_column),
+                    d.catalog_op("=")
                 ));
             }
         }

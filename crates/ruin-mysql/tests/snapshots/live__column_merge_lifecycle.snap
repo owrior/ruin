@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-mysql/tests/live.rs
-assertion_line: 112
 expression: "$crate :: column_merge_lifecycle(& mut * db)"
 ---
 === off
@@ -44,7 +43,7 @@ CREATE VIEW `v_old` AS SELECT id, given, family FROM users;
 #1 + add column users.full_name  (after #0)  [name_merge]
       full_name varchar(100)
       lock: ALGORITHM=INSTANT on users: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
-#2 + create sync trigger _ruin_sync_users_full_name_19df8411 on users  (after #1, #0)  [name_merge]
+#2 + create sync trigger _ruin_sync_users_full_name_dcddda89 on users  (after #1, #0)  [name_merge]
       writes to {given, family} fill {full_name}
         full_name = nullif(concat_ws(' ', given, family), '')
       writes to {full_name} fill {given, family}
@@ -73,8 +72,8 @@ SELECT count((nullif(concat_ws(' ', given, family), ''))) * 0 FROM `users`;
 ALTER TABLE `users` ADD COLUMN `full_name` VARCHAR(100);
 
 -- #2
-CREATE TRIGGER `_ruin_sync_users_full_name_19df8411_upd` BEFORE UPDATE ON `users` FOR EACH ROW BEGIN IF (NOT (NEW.`given` <=> OLD.`given`) OR NOT (NEW.`family` <=> OLD.`family`)) AND NEW.`full_name` <=> OLD.`full_name` THEN SET NEW.`full_name` = (nullif(concat_ws(' ', NEW.given, NEW.family), '')); ELSEIF (NOT (NEW.`full_name` <=> OLD.`full_name`)) AND NEW.`given` <=> OLD.`given` AND NEW.`family` <=> OLD.`family` AND (NOT (NEW.`full_name` <=> (nullif(concat_ws(' ', NEW.given, NEW.family), '')))) THEN SET NEW.`given` = (substring_index(NEW.full_name, ' ', 1)); SET NEW.`family` = (nullif(SUBSTR(NEW.full_name, char_length(substring_index(NEW.full_name, ' ', 1)) + 2), '')); END IF; END;
-CREATE TRIGGER `_ruin_sync_users_full_name_19df8411_ins` BEFORE INSERT ON `users` FOR EACH ROW BEGIN IF NEW.`full_name` IS NOT NULL THEN SET NEW.`given` = (substring_index(NEW.full_name, ' ', 1)); SET NEW.`family` = (nullif(SUBSTR(NEW.full_name, char_length(substring_index(NEW.full_name, ' ', 1)) + 2), '')); ELSEIF NEW.`given` IS NOT NULL OR NEW.`family` IS NOT NULL THEN SET NEW.`full_name` = (nullif(concat_ws(' ', NEW.given, NEW.family), '')); END IF; END;
+CREATE TRIGGER `_ruin_sync_users_full_name_dcddda89_upd` BEFORE UPDATE ON `users` FOR EACH ROW BEGIN IF (NOT (NEW.`given` <=> OLD.`given`) OR NOT (NEW.`family` <=> OLD.`family`)) AND NEW.`full_name` <=> OLD.`full_name` THEN SET NEW.`full_name` = (nullif(concat_ws(' ', NEW.given, NEW.family), '')); ELSEIF (NOT (NEW.`full_name` <=> OLD.`full_name`)) AND NEW.`given` <=> OLD.`given` AND NEW.`family` <=> OLD.`family` AND (NOT (NEW.`full_name` <=> (nullif(concat_ws(' ', NEW.given, NEW.family), '')))) THEN SET NEW.`given` = (substring_index(NEW.full_name, ' ', 1)); SET NEW.`family` = (nullif(SUBSTR(NEW.full_name, char_length(substring_index(NEW.full_name, ' ', 1)) + 2), '')); END IF; END;
+CREATE TRIGGER `_ruin_sync_users_full_name_dcddda89_ins` BEFORE INSERT ON `users` FOR EACH ROW BEGIN IF NEW.`full_name` IS NOT NULL THEN SET NEW.`given` = (substring_index(NEW.full_name, ' ', 1)); SET NEW.`family` = (nullif(SUBSTR(NEW.full_name, char_length(substring_index(NEW.full_name, ' ', 1)) + 2), '')); ELSEIF NEW.`given` IS NOT NULL OR NEW.`family` IS NOT NULL THEN SET NEW.`full_name` = (nullif(concat_ws(' ', NEW.given, NEW.family), '')); END IF; END;
 
 -- #3
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
@@ -98,7 +97,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
       lock: consistent read on users: reads and writes continue while it scans users (time grows with the table)
 #1 - drop index users_family_idx on users  (after #0)  [name_merge]
       lock: ALGORITHM=INPLACE on users: reads and writes wait, briefly
-#2 - drop sync trigger _ruin_sync_users_full_name_19df8411 on users  (after #0)  [name_merge]
+#2 - drop sync trigger _ruin_sync_users_full_name_dcddda89 on users  (after #0)  [name_merge]
       lock: metadata lock on users: reads and writes wait, briefly
 #3 ~ alter column users.full_name  (after #1, #2, #0)  [name_merge]
       set not null
@@ -128,8 +127,8 @@ SELECT count(*) FROM `users` WHERE `full_name` IS NULL;
 DROP INDEX `users_family_idx` ON `users`;
 
 -- #2
-DROP TRIGGER IF EXISTS `_ruin_sync_users_full_name_19df8411_ins`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_full_name_19df8411_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_full_name_dcddda89_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_full_name_dcddda89_upd`;
 
 -- #3
 ALTER TABLE `users` MODIFY COLUMN `full_name` VARCHAR(100) NOT NULL;

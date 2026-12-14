@@ -33,6 +33,7 @@ use ruin_core::schema::{
 use ruin_core::sql::strip_wrapping_parens;
 use ruin_core::{Dialect, Error, LogicalType, ObjectKind, Result, Unmanaged, Version};
 
+use crate::catalog::qualify;
 use crate::database::pg_err;
 use crate::dialect::PostgresDialect;
 
@@ -50,9 +51,9 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = current_schema()
   AND c.relkind IN ('r', 'p')
   AND NOT c.relispartition
-  AND (c.relname NOT LIKE '\_ruin\_%' OR c.relname LIKE '\_ruin\_copy\_%' OR c.relname LIKE '\_ruin\_old\_%')
+  AND (c.relname::text NOT LIKE '\_ruin\_%' OR c.relname::text LIKE '\_ruin\_copy\_%' OR c.relname::text LIKE '\_ruin\_old\_%')
   AND NOT EXISTS (SELECT 1 FROM pg_depend d
-                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+                  WHERE d.classid = 'pg_class'::regclass::oid AND d.objid = c.oid AND d.deptype = 'e')
 ORDER BY c.relname";
 
 /// `{generated}` is `a.attgenerated` on 12+ (where generated columns exist: `s` stored, `v`
@@ -113,25 +114,25 @@ SELECT i.relname::text,
        ),
        array(
          SELECT coalesce(k.opt, 0)::int2
-         FROM unnest(ix.indkey::int2[], ix.indoption::int2[]) WITH ORDINALITY AS k(attnum, opt, ord)
+         FROM ROWS FROM (unnest(ix.indkey::int2[]), unnest(ix.indoption::int2[])) WITH ORDINALITY AS k(attnum, opt, ord)
          WHERE k.ord <= {key_atts}
          ORDER BY k.ord
        ),
        array(
          SELECT CASE WHEN o.opcdefault THEN NULL ELSE o.opcname::text END
-         FROM unnest(ix.indkey::int2[], ix.indclass::oid[]) WITH ORDINALITY AS k(attnum, opc, ord)
+         FROM ROWS FROM (unnest(ix.indkey::int2[]), unnest(ix.indclass::oid[])) WITH ORDINALITY AS k(attnum, opc, ord)
          LEFT JOIN pg_opclass o ON o.oid = k.opc
          WHERE k.ord <= {key_atts}
          ORDER BY k.ord
        ),
        array(
          SELECT CASE
-                  WHEN coalesce(k.coll, 0) = 0 THEN NULL
+                  WHEN coalesce(k.coll, 0::oid) = 0::oid THEN NULL
                   WHEN k.attnum <> 0 AND k.coll = a.attcollation THEN NULL
                   WHEN k.attnum = 0 AND c.collname = 'default' THEN NULL
                   ELSE c.collname::text
                 END
-         FROM unnest(ix.indkey::int2[], ix.indcollation::oid[]) WITH ORDINALITY AS k(attnum, coll, ord)
+         FROM ROWS FROM (unnest(ix.indkey::int2[]), unnest(ix.indcollation::oid[])) WITH ORDINALITY AS k(attnum, coll, ord)
          LEFT JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
          LEFT JOIN pg_collation c ON c.oid = k.coll
          WHERE k.ord <= {key_atts}
@@ -211,7 +212,7 @@ SELECT t.tgname::text, c.relname::text
 FROM pg_trigger t
 JOIN pg_class c ON c.oid = t.tgrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE NOT t.tgisinternal AND n.nspname = current_schema() AND t.tgname LIKE '\_ruin\_sync\_%'
+WHERE NOT t.tgisinternal AND n.nspname = current_schema() AND t.tgname::text LIKE '\_ruin\_sync\_%'
 ORDER BY 1";
 
 const ENUMS: &str = r"
@@ -221,7 +222,7 @@ JOIN pg_enum e ON e.enumtypid = t.oid
 JOIN pg_namespace n ON n.oid = t.typnamespace
 WHERE n.nspname = current_schema()
   AND NOT EXISTS (SELECT 1 FROM pg_depend d
-                  WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+                  WHERE d.classid = 'pg_type'::regclass::oid AND d.objid = t.oid AND d.deptype = 'e')
 GROUP BY t.typname
 ORDER BY 1";
 
@@ -236,11 +237,11 @@ SELECT CASE WHEN c.oid IS NULL THEN 'type'
        e.extname::text
 FROM pg_depend d
 JOIN pg_extension e ON e.oid = d.refobjid
-LEFT JOIN pg_class c ON d.classid = 'pg_class'::regclass AND c.oid = d.objid
-     AND c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm')
-LEFT JOIN pg_type t ON d.classid = 'pg_type'::regclass AND t.oid = d.objid
-     AND t.typnamespace = current_schema()::regnamespace AND t.typtype = 'e'
-WHERE d.deptype = 'e' AND d.refclassid = 'pg_extension'::regclass
+LEFT JOIN pg_class c ON d.classid = 'pg_class'::regclass::oid AND c.oid = d.objid
+     AND c.relnamespace = current_schema()::regnamespace::oid AND c.relkind IN ('r', 'p', 'v', 'm')
+LEFT JOIN pg_type t ON d.classid = 'pg_type'::regclass::oid AND t.oid = d.objid
+     AND t.typnamespace = current_schema()::regnamespace::oid AND t.typtype = 'e'
+WHERE d.deptype = 'e' AND d.refclassid = 'pg_extension'::regclass::oid
   AND (c.oid IS NOT NULL OR t.oid IS NOT NULL)
 ORDER BY 1, 2";
 
@@ -252,7 +253,7 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = current_schema() AND c.relkind IN ('v', 'm')
   AND NOT EXISTS (SELECT 1 FROM pg_depend d
-                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+                  WHERE d.classid = 'pg_class'::regclass::oid AND d.objid = c.oid AND d.deptype = 'e')
 ORDER BY c.relname";
 
 const UNIQUES: &str = r"
@@ -267,11 +268,15 @@ FROM pg_constraint c
 WHERE c.conrelid = $1 AND c.contype = 'u'
 ORDER BY c.conname";
 
-/// `NOT VALID` checks are treated as absent, as `NOT VALID` foreign keys are.
+/// A `NOT VALID` check reads with [`ruin_core::checks::NOT_VALID`] after its expression, so it
+/// differs from any check the schema files declare (#89): one they don't declare is dropped, one
+/// they do is added again, and validated (ruin leaves none behind: a failed validation drops it).
+/// Before, ruin treated them as absent, as it does `NOT VALID` foreign keys, so one another role
+/// added went unseen, and ran as ruin's role on every row ruin wrote.
 const CHECKS: &str = r"
-SELECT c.conname::text, pg_get_constraintdef(c.oid)
+SELECT c.conname::text, pg_get_constraintdef(c.oid), c.convalidated
 FROM pg_constraint c
-WHERE c.conrelid = $1 AND c.contype = 'c' AND c.convalidated
+WHERE c.conrelid = $1 AND c.contype = 'c'
 ORDER BY c.conname";
 
 /// `CHECK ((x > 0)) NO INHERIT` → `(x > 0)`.
@@ -292,16 +297,18 @@ fn catalog_sql(sql: &str, version: Version) -> String {
     let since = |major, new: &'static str, old: &'static str| {
         if version >= Version::new(major, 0, 0) { new } else { old }
     };
-    sql.replace("{generated}", since(12, "a.attgenerated::text", "''::text"))
+    let sql = sql
+        .replace("{generated}", since(12, "a.attgenerated::text", "''::text"))
         .replace("{key_atts}", since(11, "ix.indnkeyatts", "ix.indnatts"))
         .replace("{nulls_not_distinct}", since(15, "coalesce(ix.indnullsnotdistinct, false)", "false"))
-        .replace("{set_cols}", since(15, "c.confdelsetcols IS NOT NULL", "false"))
+        .replace("{set_cols}", since(15, "c.confdelsetcols IS NOT NULL", "false"));
+    qualify(&sql)
 }
 
 pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Schema> {
     let mut schema = Schema::default();
     let mut refused = Vec::new();
-    for row in client.query(TABLES, &[]).map_err(pg_err)? {
+    for row in client.query(&qualify(TABLES), &[]).map_err(pg_err)? {
         let (oid, name): (u32, String) = (row.get(0), row.get(1));
         let refusal = if row.get::<_, bool>(2) {
             Some("is partitioned (PARTITION BY)".to_string())
@@ -323,7 +330,7 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
         }
         schema.tables.insert(name, table);
     }
-    for row in client.query(ENUMS, &[]).map_err(pg_err)? {
+    for row in client.query(&qualify(ENUMS), &[]).map_err(pg_err)? {
         let name: String = row.get(0);
         schema.enums.insert(name.clone(), Enum::new(name, row.get(1)));
     }
@@ -336,12 +343,12 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
             }
         }
     }
-    for row in client.query(SYNC_TRIGGERS, &[]).map_err(pg_err)? {
+    for row in client.query(&qualify(SYNC_TRIGGERS), &[]).map_err(pg_err)? {
         let name: String = row.get(0);
         schema.syncs.insert(name.clone(), ruin_core::SyncTrigger::named(name, row.get::<_, String>(1)));
     }
     let mut materialized = Vec::new();
-    for row in client.query(VIEWS, &[]).map_err(pg_err)? {
+    for row in client.query(&qualify(VIEWS), &[]).map_err(pg_err)? {
         let name: String = row.get(0);
         let sql: String = row.get(1);
         if row.get::<_, bool>(2) {
@@ -365,14 +372,14 @@ pub fn introspect(client: &mut Client, dialect: &PostgresDialect) -> Result<Sche
             .push(unmodelled(ObjectKind::View, None, &name, "is a materialized view").with_depends_on(reads));
     }
     schema.unmanaged = refused;
-    for row in client.query(EXTENSION_OBJECTS, &[]).map_err(pg_err)? {
+    for row in client.query(&qualify(EXTENSION_OBJECTS), &[]).map_err(pg_err)? {
         schema.extension_objects.push(ruin_core::schema::ExtensionObject {
             kind: row.get(0),
             name: row.get(1),
             extension: row.get(2),
         });
     }
-    schema.namespace = client.query_one("SELECT current_schema()", &[]).map_err(pg_err)?.get(0);
+    schema.namespace = client.query_one("SELECT pg_catalog.current_schema()", &[]).map_err(pg_err)?.get(0);
     Ok(schema)
 }
 
@@ -437,8 +444,12 @@ fn introspect_table(
         }
     }
 
-    let pk: Vec<(String, String)> =
-        client.query(PRIMARY_KEY, &[&oid]).map_err(pg_err)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let pk: Vec<(String, String)> = client
+        .query(&qualify(PRIMARY_KEY), &[&oid])
+        .map_err(pg_err)?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
     let primary_key = (!pk.is_empty() && !pk.iter().any(|(_, c)| quirky.contains(c)))
         .then(|| PrimaryKey { columns: pk.into_iter().map(|(col, _)| col).collect() });
 
@@ -541,14 +552,18 @@ fn introspect_table(
     }
 
     let mut checks = BTreeMap::new();
-    for row in client.query(CHECKS, &[&oid]).map_err(pg_err)? {
+    for row in client.query(&qualify(CHECKS), &[&oid]).map_err(pg_err)? {
         let check_name: String = row.get(0);
         let def: String = row.get(1);
-        checks.insert(check_name.clone(), Check { name: check_name, expr: check_expr(&def) });
+        let mut expr = check_expr(&def);
+        if !row.get::<_, bool>(2) {
+            expr.push_str(ruin_core::checks::NOT_VALID);
+        }
+        checks.insert(check_name.clone(), Check { name: check_name, expr });
     }
 
     let mut uniques = BTreeMap::new();
-    for row in client.query(UNIQUES, &[&oid]).map_err(pg_err)? {
+    for row in client.query(&qualify(UNIQUES), &[&oid]).map_err(pg_err)? {
         let unique_name: String = row.get(0);
         if quirky.contains(&unique_name) {
             continue;
@@ -561,13 +576,13 @@ fn introspect_table(
 
 /// Every role but the built-in `pg_*` ones: login, and why ruin must never alter or drop it.
 const ROLES: &str = "SELECT rolname, rolcanlogin, rolsuper, rolname = current_user FROM pg_roles \
-     WHERE rolname !~ '^pg_' ORDER BY rolname";
+     WHERE rolname::text !~ '^pg_' ORDER BY rolname";
 
 /// Privileges on the current schema's tables and views, of every role but the owner (`PUBLIC`,
 /// grantee 0, has no role row).
 const GRANTS: &str = "SELECT r.rolname, c.relname, lower(a.privilege_type) \
      FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee \
-     WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'v', 'p', 'm') \
+     WHERE c.relnamespace = current_schema()::regnamespace::oid AND c.relkind IN ('r', 'v', 'p', 'm') \
        AND a.grantee <> c.relowner \
      ORDER BY 1, 2, 3";
 
@@ -578,26 +593,26 @@ const ROLE_DEPENDENCIES: &str = "WITH here AS (SELECT oid FROM pg_database WHERE
      SELECT DISTINCT r.rolname, \
        CASE s.deptype WHEN 'o' THEN 'owns' WHEN 'a' THEN 'has privileges on' ELSE 'is used by' END || ' ' || \
        CASE \
-         WHEN s.classid = 'pg_database'::regclass \
-           THEN 'database ' || coalesce((SELECT datname FROM pg_database WHERE oid = s.objid), '?') \
-         WHEN s.classid = 'pg_tablespace'::regclass THEN 'a tablespace' \
+         WHEN s.classid = 'pg_database'::regclass::oid \
+           THEN 'database ' || coalesce((SELECT datname::text FROM pg_database WHERE oid = s.objid), '?') \
+         WHEN s.classid = 'pg_tablespace'::regclass::oid THEN 'a tablespace' \
          WHEN s.dbid = (SELECT oid FROM here) THEN \
            CASE \
-             WHEN s.classid = 'pg_namespace'::regclass \
-               THEN 'schema ' || coalesce((SELECT nspname FROM pg_namespace WHERE oid = s.objid), '?') \
-             WHEN s.classid = 'pg_class'::regclass \
-               THEN coalesce((SELECT relname FROM pg_class WHERE oid = s.objid), '?') \
+             WHEN s.classid = 'pg_namespace'::regclass::oid \
+               THEN 'schema ' || coalesce((SELECT nspname::text FROM pg_namespace WHERE oid = s.objid), '?') \
+             WHEN s.classid = 'pg_class'::regclass::oid \
+               THEN coalesce((SELECT relname::text FROM pg_class WHERE oid = s.objid), '?') \
              ELSE 'other objects' \
            END || ' in this database' \
-         ELSE 'objects in database ' || coalesce(d.datname, '?') \
+         ELSE 'objects in database ' || coalesce(d.datname::text, '?') \
        END \
      FROM pg_shdepend s \
      JOIN pg_roles r ON r.oid = s.refobjid \
      LEFT JOIN pg_database d ON d.oid = s.dbid \
-     WHERE s.refclassid = 'pg_authid'::regclass AND r.rolname = ANY($1) \
-       AND NOT (s.deptype = 'a' AND s.dbid = (SELECT oid FROM here) AND s.classid = 'pg_class'::regclass \
+     WHERE s.refclassid = 'pg_authid'::regclass::oid AND r.rolname = ANY($1) \
+       AND NOT (s.deptype = 'a' AND s.dbid = (SELECT oid FROM here) AND s.classid = 'pg_class'::regclass::oid \
          AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = s.objid \
-           AND c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'v', 'p', 'm'))) \
+           AND c.relnamespace = current_schema()::regnamespace::oid AND c.relkind IN ('r', 'v', 'p', 'm'))) \
      ORDER BY 1, 2";
 
 /// The server's roles and the privileges on this schema's tables and views (see
@@ -606,11 +621,11 @@ pub fn read_roles(client: &mut Client, managed: &[String]) -> Result<ruin_core::
     let mut state = ruin_core::roles::RoleState::default();
     let mut held: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     if !managed.is_empty() {
-        for row in client.query(ROLE_DEPENDENCIES, &[&managed]).map_err(pg_err)? {
+        for row in client.query(&qualify(ROLE_DEPENDENCIES), &[&managed]).map_err(pg_err)? {
             held.entry(row.get(0)).or_default().push(row.get(1));
         }
     }
-    for row in client.query(ROLES, &[]).map_err(pg_err)? {
+    for row in client.query(&qualify(ROLES), &[]).map_err(pg_err)? {
         let name: String = row.get(0);
         let mut role = ruin_core::Role::new(name.clone(), row.get(1));
         role.protected = if row.get::<_, bool>(2) {
@@ -623,7 +638,7 @@ pub fn read_roles(client: &mut Client, managed: &[String]) -> Result<ruin_core::
         role.held_by = held.remove(&name).unwrap_or_default();
         state.roles.push(role);
     }
-    for row in client.query(GRANTS, &[]).map_err(pg_err)? {
+    for row in client.query(&qualify(GRANTS), &[]).map_err(pg_err)? {
         state.grants.push(ruin_core::Grant { role: row.get(0), object: row.get(1), privilege: row.get(2) });
     }
     Ok(state)

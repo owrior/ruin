@@ -13,11 +13,132 @@ pub struct PostgresDatabase {
     client: Client,
     dialect: PostgresDialect,
     lock_timeout: LockTimeout,
+    /// The schema ruin manages (`current_schema()` when connecting), quoted, for qualifying
+    /// ruin's own tables; `None` when the search path names no existing schema.
+    schema: Option<String>,
+    /// The search path pinned when connecting (see [`harden_session`]), set again after a data
+    /// step, whose SQL may change it.
+    path: String,
+    /// Checked again inside each transaction of a plan (see [`guard`]); `None` when nobody asked
+    /// (`Database::set_trust`) or untrusted roles are allowed.
+    trust: Option<ruin_core::Trust>,
+    /// Roles trusted by name (see `ruin_core::Trust::roles`).
+    trusted_roles: Vec<String>,
+    /// The search path as the connection was configured, before ruin pinned it (`$user` and all).
+    configured_path: String,
+}
+
+/// Re-checks `tables` (`None`: every table in the managed schema) for what lets an untrusted role
+/// run code as ruin's role (`catalog::untrusted`), once this transaction holds `ROW EXCLUSIVE` on
+/// each of them. That lock lets the app's reads and writes through, but not `CREATE TRIGGER`, a new
+/// owner, a constraint or an index (`SHARE ROW EXCLUSIVE` and up), so nothing found clean here
+/// can change before the transaction's statements run (#89: checked once at the start of an
+/// apply, a trigger could be added while it waited for a lock). Functions don't need a lock: one
+/// an untrusted role owns is reported whatever it is.
+///
+/// `seen` is the catalog's fingerprint for `tables` when they were last found clean
+/// ([`crate::catalog::fingerprint`]): where it still matches, nothing the check reads has changed,
+/// and the full check is skipped. The batches of a backfill pass theirs from one to the next, so
+/// only the first (and any after a change) pays for the full check (round 5 of the #95 review:
+/// checking every batch in full made backfills ten times slower).
+fn guard(
+    client: &mut impl GenericClient,
+    version: Version,
+    trust: &ruin_core::Trust,
+    tables: Option<&[String]>,
+    node: ruin_core::NodeId,
+    seen: &mut Seen,
+) -> std::result::Result<(), StepError> {
+    let names = match tables {
+        Some([]) => return Ok(()),
+        Some(t) => format!(
+            "ARRAY[{}]::pg_catalog.text[]",
+            t.iter().map(|n| format!("'{}'", n.replace('\'', "''"))).collect::<Vec<_>>().join(", ")
+        ),
+        None => "NULL::pg_catalog.text[]".into(),
+    };
+    let lock = format!(
+        "DO $ruin$ DECLARE r record; BEGIN FOR r IN SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relnamespace \
+             OPERATOR(pg_catalog.=) pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid AND c.relkind \
+             OPERATOR(pg_catalog.=) ANY ('{{r,p}}'::\"char\"[]) AND ({names} IS NULL OR c.relname::pg_catalog.text \
+             OPERATOR(pg_catalog.=) ANY ({names})) ORDER BY c.oid LOOP EXECUTE pg_catalog.format('LOCK TABLE %s IN ROW \
+             EXCLUSIVE MODE', r.oid::pg_catalog.regclass); END LOOP; END $ruin$"
+    );
+    // The first time, a DO block finds the tables and locks them in oid order; after that, the
+    // same tables in one plain statement, and the fingerprint's query prepared once (planning it
+    // cost more than running it).
+    let lock = seen.lock.clone().unwrap_or(lock);
+    client
+        .batch_execute(&lock)
+        .map_err(|e| step_error(e, node, "LOCK TABLE ... IN ROW EXCLUSIVE MODE (to check it)"))?;
+    if seen.lock.is_none() {
+        let listed: Option<String> = client
+            .query_one(
+                format!(
+                    "SELECT pg_catalog.string_agg(c.oid::pg_catalog.regclass::pg_catalog.text, ', ' ORDER BY c.oid) FROM \
+                     pg_catalog.pg_class c WHERE c.relnamespace OPERATOR(pg_catalog.=) \
+                     pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid AND c.relkind \
+                     OPERATOR(pg_catalog.=) ANY ('{{r,p}}'::\"char\"[]) AND ({names} IS NULL OR c.relname::pg_catalog.text \
+                     OPERATOR(pg_catalog.=) ANY ({names}))"
+                )
+                .as_str(),
+                &[],
+            )
+            .map_err(|e| step_error(e, node, "listing the tables to lock"))?
+            .get(0);
+        seen.lock = Some(match listed {
+            Some(list) => format!("LOCK TABLE ONLY {list} IN ROW EXCLUSIVE MODE"),
+            None => "SELECT 1".into(),
+        });
+    }
+    if seen.query.is_none() {
+        seen.query = Some(
+            client
+                .prepare(crate::catalog::fingerprint(&names, None).as_str())
+                .map_err(|e| step_error(e, node, "the trust check's fingerprint"))?,
+        );
+    }
+    let query = seen.query.as_ref().expect("prepared above");
+    let now: String = client
+        .query_one(query, &[])
+        .map_err(|e| step_error(e, node, "the trust check's fingerprint"))?
+        .get(0);
+    if seen.fingerprint.as_deref() == Some(now.as_str()) {
+        return Ok(());
+    }
+    let findings = crate::catalog::untrusted(client, version, tables, &trust.roles, "")?;
+    let open = trust.unresolved(&findings);
+    if open.is_empty() {
+        seen.fingerprint = Some(now);
+        return Ok(());
+    }
+    let list: Vec<String> = open.iter().map(|f| format!("  - {}", f.message)).collect();
+    Err(StepError::Other(Error::Database(format!(
+        "refusing to go on: a role ruin's role doesn't trust has a way to run code as it here, found when ruin \
+         checked again before this transaction (nothing in it ran). Either it changed since ruin checked at the \
+         start, or ruin's own earlier statements caused it: a table ruin created takes the schema's default \
+         privileges (ALTER DEFAULT PRIVILEGES ... GRANT ... ON TABLES), which may grant TRIGGER:\n{}",
+        list.join("\n")
+    ))))
+}
+
+/// The SQLSTATE `pg_temp._ruin_guard` raises when the catalog changed (see `Batches::exec`).
+const GUARD_CHANGED: &str = "RU001";
+
+/// What [`guard`] remembers from one batch to the next.
+#[derive(Default)]
+struct Seen {
+    /// The catalog's fingerprint when last found clean.
+    fingerprint: Option<String>,
+    /// The fingerprint's query, prepared.
+    query: Option<postgres::Statement>,
+    /// The statement locking the tables, once found.
+    lock: Option<String>,
 }
 
 /// The apply lock's keys (see `Database::lock_apply`): ruin's own class (`ruin` in ASCII) and the
 /// schema the connection works in.
-const APPLY_LOCK: &str = "1920298350, hashtext(current_schema())";
+const APPLY_LOCK: &str = "1920298350, pg_catalog.hashtext(pg_catalog.current_schema())";
 
 /// Whether `e` rolled back what it stopped in a way worth trying again: a lock timeout
 /// (`55P03`) or a deadlock (`40P01`).
@@ -149,14 +270,14 @@ fn up_front_locks(d: &PostgresDialect, steps: &[Step]) -> Option<String> {
                 format!("LOCK TABLE {t} IN {mode} MODE;")
             };
             format!(
-                " SELECT oid, relkind, relowner INTO r FROM pg_class WHERE oid = to_regclass({}); \
+                " SELECT oid, relkind, relowner INTO r FROM pg_class WHERE oid = to_regclass({})::oid; \
                  IF r.relkind IN ('r', 'p') THEN LOCK TABLE {t} IN {mode} MODE; \
                  ELSIF r.relkind = 'v' THEN {view} END IF;",
                 d.quote_literal(&t)
             )
         })
         .collect();
-    Some(format!("DO $ruin$ DECLARE r record; BEGIN{body} END $ruin$"))
+    Some(crate::catalog::qualify(&format!("DO $ruin$ DECLARE r record; BEGIN{body} END $ruin$")))
 }
 
 /// Where trying non-transactional step `i` again starts after a lock timeout or a deadlock, or
@@ -198,6 +319,11 @@ struct Batches<'a, C> {
     retries: Option<&'a mut Retries>,
     /// Why the last statement failed, if worth trying again (see [`StepError`]).
     transient: Option<Transient>,
+    /// For a step outside a transaction: each batch runs in its own, after [`guard`] (then a
+    /// failed batch is rolled back whole, and the unit runs again).
+    guard: Option<(Version, &'a ruin_core::Trust, Vec<String>)>,
+    /// What the last batch's check found (see [`guard`]).
+    seen: Seen,
 }
 
 fn batch_fail(node: ruin_core::NodeId, sql: &str) -> impl Fn(postgres::Error) -> Error + use<> {
@@ -247,25 +373,119 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
     }
 
     fn exec(&mut self, sql: &str) -> Result<u64> {
+        if let Some((version, trust, tables)) = self.guard.clone() {
+            self.transient = None;
+            if let (Some(fp), Some(lock)) = (self.seen.fingerprint.clone(), self.seen.lock.clone()) {
+                // Found clean before: one round trip, the session's guard function raising (and
+                // rolling the batch back) if anything the check reads changed since.
+                let script = format!(
+                    "BEGIN; {lock}; SELECT pg_temp._ruin_guard('{fp}'); {sql}; COMMIT",
+                    fp = fp.replace('\'', "''")
+                );
+                match self.client.simple_query(&script) {
+                    Ok(messages) => {
+                        let counts: Vec<u64> = messages
+                            .iter()
+                            .filter_map(|m| match m {
+                                SimpleQueryMessage::CommandComplete(n) => Some(*n),
+                                _ => None,
+                            })
+                            .collect();
+                        return Ok(counts.get(3).copied().unwrap_or(0));
+                    }
+                    Err(e) => {
+                        let _ = self.client.batch_execute("ROLLBACK");
+                        if e.code().map(|c| c.code()) == Some(GUARD_CHANGED) {
+                            // Check in full again (and refuse, or carry on with the new state).
+                            self.seen.fingerprint = None;
+                            return self.exec(sql);
+                        }
+                        self.transient = transient(&e);
+                        return Err(batch_fail(self.node, sql)(e));
+                    }
+                }
+            }
+            self.client.batch_execute("BEGIN").map_err(pg_err)?;
+            let node = self.node;
+            let run = match guard(self.client, version, trust, Some(&tables), node, &mut self.seen) {
+                Ok(()) => self.client.execute(sql, &[]).map_err(|e| {
+                    self.transient = transient(&e);
+                    batch_fail(node, sql)(e)
+                }),
+                Err(StepError::Transient(cause, e)) => {
+                    self.transient = Some(cause);
+                    Err(e)
+                }
+                Err(StepError::Other(e)) => Err(e),
+            };
+            let end = if run.is_ok() { "COMMIT" } else { "ROLLBACK" };
+            self.client.batch_execute(end).map_err(pg_err)?;
+            if run.is_ok() && self.seen.fingerprint.is_some() {
+                // The next batches check the fingerprint in the same round trip as their change.
+                let names = format!(
+                    "ARRAY[{}]::pg_catalog.text[]",
+                    tables
+                        .iter()
+                        .map(|n| format!("'{}'", n.replace('\'', "''")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let row = self
+                    .client
+                    .query_one(
+                        "SELECT pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid, \
+                         pg_catalog.current_schemas(false)::pg_catalog.text[]",
+                        &[],
+                    )
+                    .map_err(pg_err)?;
+                let (oid, path): (u32, Vec<String>) = (row.get(0), row.get(1));
+                let body = crate::catalog::fingerprint(&names, Some((oid, &path)));
+                let tag = "$ruin_guard$";
+                self.client
+                    .batch_execute(&format!(
+                        "CREATE OR REPLACE FUNCTION pg_temp._ruin_guard(e pg_catalog.text) RETURNS void LANGUAGE plpgsql \
+                         SET search_path = pg_catalog, pg_temp AS {tag} BEGIN IF ({body}) IS DISTINCT FROM e THEN RAISE \
+                         EXCEPTION 'ruin: the catalog changed since the last batch' USING ERRCODE = '{GUARD_CHANGED}'; END \
+                         IF; END {tag}"
+                    ))
+                    .map_err(pg_err)?;
+            }
+            return run;
+        }
         // Outside a transaction each execution commits on its own.
         self.statement(sql, |c| c.execute(sql, &[]))
     }
 }
 
-/// Runs `step`. `retries` is for the batches of a step outside a transaction (see [`Batches`]).
+/// The tables `steps` lock (see [`guard`]).
+fn step_tables(steps: &[Step]) -> Vec<String> {
+    let mut tables: Vec<String> = Vec::new();
+    for lock in steps.iter().flat_map(|s| &s.locks).filter(|l| !l.database) {
+        if !tables.contains(&lock.table) {
+            tables.push(lock.table.clone());
+        }
+    }
+    tables
+}
+
+/// Runs `step`. `retries` is for the batches of a step outside a transaction (see [`Batches`]);
+/// `guarded`, the checks each of them makes first.
 fn run_step(
     client: &mut impl GenericClient,
     dialect: &dyn Dialect,
     step: &Step,
     report: &mut ExecReport,
     retries: Option<&mut Retries>,
+    guarded: Option<(Version, &ruin_core::Trust)>,
 ) -> std::result::Result<(), StepError> {
     let fail = |e: postgres::Error| step_error(e, step.node, &step.sql);
     match &step.kind {
         StepKind::Exec => client.batch_execute(&step.sql).map_err(fail),
         StepKind::Batched { .. } | StepKind::Keyset { .. } => {
             let pause = !step.transactional;
-            let mut conn = Batches { client, node: step.node, retries, transient: None };
+            let guard = guarded.map(|(v, t)| (v, t, step_tables(std::slice::from_ref(step))));
+            let mut conn =
+                Batches { client, node: step.node, retries, transient: None, guard, seen: Seen::default() };
             ruin_core::batching::run(dialect, &mut conn, step, report, pause).map_err(|e| {
                 match conn.transient {
                     Some(cause) => StepError::Transient(cause, e),
@@ -293,6 +513,61 @@ fn run_step(
     }
 }
 
+/// Pins the session's search path (see `docs/design/security.md`, #89): the schemas the
+/// connection was configured with (its URL's `options`, the role's or database's
+/// `search_path`), in order, without `pg_catalog` (so it is searched first, implicitly, even if
+/// the configuration listed it later, where a schema before it could hide its operators) and
+/// with `pg_temp` last (so no temporary table, nor anything else in it, comes before them). The
+/// first is the schema ruin manages: returned quoted, `None` when no schema on the path exists.
+fn harden_session(client: &mut Client) -> Result<(Option<String>, String, String)> {
+    let configured: String =
+        client.query_one("SELECT pg_catalog.current_setting('search_path')", &[]).map_err(pg_err)?.get(0);
+    let row = client
+        .query_one("SELECT pg_catalog.current_schema()::text, pg_catalog.current_schemas(false)::text[]", &[])
+        .map_err(pg_err)?;
+    let current: Option<String> = row.get(0);
+    let schemas: Vec<String> = row.get(1);
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut path: Vec<String> = schemas
+        .iter()
+        .filter(|s| *s != "pg_catalog" && !s.starts_with("pg_temp"))
+        .map(|s| quote(s))
+        .collect();
+    path.push("pg_temp".into());
+    let path = path.join(", ");
+    pin_path(client, &path)?;
+    // Listing pg_catalog first in the configuration made it the current schema: the managed one
+    // is the first schema after it.
+    let current = match current.as_deref() {
+        Some("pg_catalog") | None => {
+            schemas.iter().find(|s| *s != "pg_catalog" && !s.starts_with("pg_temp")).cloned()
+        }
+        Some(_) => current,
+    };
+    Ok((current.map(|s| quote(&s)), path, configured))
+}
+
+/// Sets the session's search path to `path` (see [`harden_session`]).
+fn pin_path(client: &mut Client, path: &str) -> Result<()> {
+    client.execute("SELECT pg_catalog.set_config('search_path', $1, false)", &[&path]).map_err(pg_err)?;
+    Ok(())
+}
+
+/// `name` qualified with `schema` (already quoted), or as it is without one.
+fn qualified(schema: Option<&str>, name: &str) -> String {
+    let name = format!("\"{}\"", name.replace('"', "\"\""));
+    match schema {
+        Some(schema) => format!("{schema}.{name}"),
+        None => name,
+    }
+}
+
+/// `to_regclass` of `name` qualified with `schema` is not NULL: a literal, not a parameter
+/// (`to_regclass` took `cstring` on older servers), so the name is taken as written.
+fn exists_sql(schema: Option<&str>, name: &str) -> String {
+    format!("SELECT pg_catalog.to_regclass('{}') IS NOT NULL", qualified(schema, name).replace('\'', "''"))
+}
+
 /// First value of the first row of a simple-protocol query, as text.
 fn first_value(client: &mut impl GenericClient, sql: &str) -> std::result::Result<String, postgres::Error> {
     Ok(client
@@ -313,11 +588,23 @@ impl PostgresDatabase {
         let reported: String = client.query_one("SHOW server_version", &[]).map_err(pg_err)?.get(0);
         let version = Version::parse(&reported)
             .ok_or_else(|| Error::Database(format!("unrecognised postgres version `{reported}`")))?;
+        let dialect = PostgresDialect::new(version)?;
+        let (schema, path, configured_path) = harden_session(&mut client)?;
         Ok(PostgresDatabase {
             client,
-            dialect: PostgresDialect::new(version)?,
+            dialect,
             lock_timeout: LockTimeout::default(),
+            schema,
+            path,
+            trust: None,
+            trusted_roles: Vec::new(),
+            configured_path,
         })
+    }
+
+    /// `_ruin_meta`, qualified with the managed schema.
+    fn meta_table(&self) -> String {
+        qualified(self.schema.as_deref(), state::META_TABLE)
     }
 
     /// Runs `steps` once: in one transaction if they are transactional (then there may be any
@@ -345,6 +632,16 @@ impl PostgresDatabase {
         if steps[0].transactional {
             let mut tx = self.client.transaction().map_err(pg_err)?;
             tx.batch_execute(&format!("SET LOCAL lock_timeout = '{ms}ms'")).map_err(pg_err)?;
+            if let Some(trust) = &self.trust {
+                guard(
+                    &mut tx,
+                    self.dialect.version(),
+                    trust,
+                    Some(&step_tables(steps)),
+                    steps[0].node,
+                    &mut Seen::default(),
+                )?;
+            }
             let ahead = steps.iter().position(LockTimeout::holds_up);
             let mut unit = ExecReport::default();
             for (i, step) in steps.iter().enumerate() {
@@ -353,7 +650,7 @@ impl PostgresDatabase {
                 {
                     tx.batch_execute(&sql).map_err(|e| step_error(e, step.node, &sql))?;
                 }
-                run_step(&mut tx, &self.dialect, step, &mut unit, None)?;
+                run_step(&mut tx, &self.dialect, step, &mut unit, None, None)?;
             }
             // Deferred constraint checks run at commit, and can deadlock there too: the commit
             // then rolls everything back, like any statement of the transaction.
@@ -364,14 +661,39 @@ impl PostgresDatabase {
         }
         let ms = if LockTimeout::bounds(&steps[0]) { ms } else { 0 };
         self.client.batch_execute(&format!("SET lock_timeout = '{ms}ms'")).map_err(pg_err)?;
-        let result = run_step(&mut self.client, &self.dialect, &steps[0], report, Some(retries));
+        let version = self.dialect.version();
+        // A step outside a transaction that isn't batched (CREATE INDEX CONCURRENTLY, a check)
+        // can only be checked just before: an index build runs as the table's owner anyway.
+        let batched = matches!(steps[0].kind, StepKind::Batched { .. } | StepKind::Keyset { .. });
+        if let Some(trust) = &self.trust
+            && !batched
+        {
+            guard(
+                &mut self.client,
+                version,
+                trust,
+                Some(&step_tables(steps)),
+                steps[0].node,
+                &mut Seen::default(),
+            )?;
+        }
+        let guarded = self.trust.as_ref().map(|t| (version, t));
+        let result = run_step(&mut self.client, &self.dialect, &steps[0], report, Some(retries), guarded);
         self.client.batch_execute("RESET lock_timeout").map_err(pg_err)?;
         result
     }
 
     /// One attempt at [`Database::run_step_unit`].
     fn try_step_unit(&mut self, unit: &StepUnit<'_>) -> std::result::Result<u64, StepError> {
+        let record = format!(
+            "INSERT INTO {} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            self.meta_table()
+        );
         let mut tx = self.client.transaction().map_err(pg_err)?;
+        // Every table: the step's SQL is the schema files', which may write any.
+        if let Some(trust) = &self.trust {
+            guard(&mut tx, self.dialect.version(), trust, None, 0, &mut Seen::default())?;
+        }
         let fail = |sql: &str| {
             let sql = sql.to_string();
             move |e: postgres::Error| {
@@ -403,12 +725,8 @@ impl PostgresDatabase {
                 return Err(Error::Database(format!("{message} (verify returned {got})")).into());
             }
         }
-        tx.execute(
-            "INSERT INTO _ruin_meta (key, value) VALUES ($1, $2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            &[&unit.key, &(unit.record)(rows)],
-        )
-        .map_err(fail("INSERT INTO _ruin_meta"))?;
+        tx.execute(record.as_str(), &[&unit.key, &(unit.record)(rows)])
+            .map_err(fail("INSERT INTO _ruin_meta"))?;
         tx.commit().map_err(fail("COMMIT"))?;
         Ok(rows)
     }
@@ -431,8 +749,9 @@ impl Database for PostgresDatabase {
         let rows = self
             .client
             .query(
-                "SELECT c.relname::text, pg_total_relation_size(c.oid) FROM pg_class c WHERE c.relname = ANY($1) \
-                 AND c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'p')",
+                "SELECT c.relname::text, pg_catalog.pg_total_relation_size(c.oid) FROM pg_catalog.pg_class c WHERE \
+                 c.relname = ANY($1::text[]) AND c.relnamespace = pg_catalog.current_schema()::regnamespace::oid AND \
+                 c.relkind IN ('r', 'p')",
                 &[&tables],
             )
             .map_err(pg_err)?;
@@ -441,6 +760,21 @@ impl Database for PostgresDatabase {
 
     fn read_roles(&mut self, managed: &[String]) -> Result<ruin_core::roles::RoleState> {
         crate::introspect::read_roles(&mut self.client, managed)
+    }
+
+    fn untrusted_roles(&mut self, relations: Option<&[String]>) -> Result<Vec<ruin_core::Untrusted>> {
+        crate::catalog::untrusted(
+            &mut self.client,
+            self.dialect.version(),
+            relations,
+            &self.trusted_roles,
+            &self.configured_path,
+        )
+    }
+
+    fn set_trust(&mut self, trust: ruin_core::Trust) {
+        self.trusted_roles = trust.roles.clone();
+        self.trust = (!trust.allowed).then_some(trust);
     }
 
     /// Runs consecutive transactional steps in one transaction each run; a non-transactional
@@ -498,7 +832,7 @@ impl Database for PostgresDatabase {
     fn lock_apply(&mut self) -> Result<()> {
         let got: bool = self
             .client
-            .query_one(&format!("SELECT pg_try_advisory_lock({APPLY_LOCK})"), &[])
+            .query_one(&format!("SELECT pg_catalog.pg_try_advisory_lock({APPLY_LOCK})"), &[])
             .map_err(pg_err)?
             .get(0);
         if !got {
@@ -508,7 +842,7 @@ impl Database for PostgresDatabase {
             // As long as it takes, whatever the role's or database's own lock_timeout.
             self.client
                 .batch_execute(&format!(
-                    "SET lock_timeout = 0; SELECT pg_advisory_lock({APPLY_LOCK}); RESET lock_timeout"
+                    "SET lock_timeout = 0; SELECT pg_catalog.pg_advisory_lock({APPLY_LOCK}); RESET lock_timeout"
                 ))
                 .map_err(pg_err)?;
         }
@@ -516,7 +850,9 @@ impl Database for PostgresDatabase {
     }
 
     fn unlock_apply(&mut self) -> Result<()> {
-        self.client.batch_execute(&format!("SELECT pg_advisory_unlock({APPLY_LOCK})")).map_err(pg_err)
+        self.client
+            .batch_execute(&format!("SELECT pg_catalog.pg_advisory_unlock({APPLY_LOCK})"))
+            .map_err(pg_err)
     }
 
     fn execute_script(&mut self, sql: &str) -> Result<()> {
@@ -524,56 +860,42 @@ impl Database for PostgresDatabase {
     }
 
     fn has_table(&mut self, name: &str) -> Result<bool> {
-        // A literal, not a parameter: to_regclass takes `cstring` on older servers. Quoted as an
-        // identifier inside, so the name is taken as written.
-        let ident = format!("\"{}\"", name.replace('"', "\"\""));
-        let sql = format!("SELECT to_regclass('{}') IS NOT NULL", ident.replace('\'', "''"));
+        let sql = exists_sql(self.schema.as_deref(), name);
         Ok(self.client.query_one(sql.as_str(), &[]).map_err(pg_err)?.get(0))
     }
 
+    /// Qualified, and compared with `pg_catalog`'s operator: `key` is `varchar`, which has no
+    /// `=` of its own, so one planted on the search path would be preferred (#89).
     fn read_meta(&mut self, key: &str) -> Result<Option<String>> {
-        let exists: bool = self
-            .client
-            // A literal, not a parameter: to_regclass takes `cstring` on older servers.
-            .query_one("SELECT to_regclass('_ruin_meta') IS NOT NULL", &[])
-            .map_err(pg_err)?
-            .get(0);
-        if !exists {
+        if !self.has_table(state::META_TABLE)? {
             return Ok(None);
         }
-        let row =
-            self.client.query_opt("SELECT value FROM _ruin_meta WHERE key = $1", &[&key]).map_err(pg_err)?;
+        let sql =
+            format!("SELECT value FROM {} WHERE key OPERATOR(pg_catalog.=) $1::text", self.meta_table());
+        let row = self.client.query_opt(sql.as_str(), &[&key]).map_err(pg_err)?;
         Ok(row.map(|r| r.get(0)))
     }
 
     fn write_meta(&mut self, key: &str, value: &str) -> Result<()> {
         self.client.batch_execute(state::META_DDL).map_err(pg_err)?;
-        self.client
-            .execute(
-                "INSERT INTO _ruin_meta (key, value) VALUES ($1, $2)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                &[&key, &value],
-            )
-            .map_err(pg_err)?;
+        let sql = format!(
+            "INSERT INTO {} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            self.meta_table()
+        );
+        self.client.execute(sql.as_str(), &[&key, &value]).map_err(pg_err)?;
         Ok(())
     }
 
     fn read_meta_prefix(&mut self, prefix: &str) -> Result<Vec<(String, String)>> {
-        let exists: bool = self
-            .client
-            .query_one("SELECT to_regclass('_ruin_meta') IS NOT NULL", &[])
-            .map_err(pg_err)?
-            .get(0);
-        if !exists {
+        if !self.has_table(state::META_TABLE)? {
             return Ok(Vec::new());
         }
-        let rows = self
-            .client
-            .query(
-                "SELECT key, value FROM _ruin_meta WHERE substr(key, 1, length($1)) = $1 ORDER BY key",
-                &[&prefix],
-            )
-            .map_err(pg_err)?;
+        let sql = format!(
+            "SELECT key::text, value FROM {} WHERE pg_catalog.substr(key, 1, pg_catalog.length($1::text)) \
+             OPERATOR(pg_catalog.=) $1::text ORDER BY key",
+            self.meta_table()
+        );
+        let rows = self.client.query(sql.as_str(), &[&prefix]).map_err(pg_err)?;
         Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
@@ -598,6 +920,8 @@ impl Database for PostgresDatabase {
             }
         };
         unit.retried.set(retries.retried());
+        // The step's SQL is the schema files', and may have set the search path.
+        pin_path(&mut self.client, &self.path)?;
         result
     }
 

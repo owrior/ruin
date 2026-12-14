@@ -49,7 +49,7 @@ CREATE VIEW `user_emails` AS SELECT users.id, users.email FROM users;
       name varchar(100) not null default 'anon'
       status enum.user_status not null default 'active'
 #2 + create index users_email_idx on _ruin_copy_users (email)  (after #1)  [widen_user_id]
-#3 + create sync trigger _ruin_sync_users_copy_0980335a on users  [widen_user_id]
+#3 + create sync trigger _ruin_sync_users_copy_eb95a252 on users  [widen_user_id]
       writes to users are written to _ruin_copy_users (matched by id), in the writer's transaction
       lock: metadata lock on users: reads and writes wait, briefly
 #4 ~ copy users -> _ruin_copy_users (batches of 2)  [widen_user_id]
@@ -81,9 +81,9 @@ CREATE TABLE `_ruin_copy_users` (
 CREATE INDEX `users_email_idx` ON `_ruin_copy_users` (`email`);
 
 -- #3
-CREATE TRIGGER `_ruin_sync_users_copy_0980335a_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
-CREATE TRIGGER `_ruin_sync_users_copy_0980335a_del` AFTER DELETE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
-CREATE TRIGGER `_ruin_sync_users_copy_0980335a_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END;
+CREATE TRIGGER `_ruin_sync_users_copy_eb95a252_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_copy_eb95a252_del` AFTER DELETE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_copy_eb95a252_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END;
 
 -- #4
 -- (runs outside transaction)
@@ -96,7 +96,7 @@ INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) SELECT _s.`id`,
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy:users', :cursor) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 
 === off
-#0 - drop sync trigger _ruin_sync_users_copy_0980335a on users
+#0 - drop sync trigger _ruin_sync_users_copy_eb95a252 on users
       lock: metadata lock on users: reads and writes wait, briefly
 #1 - drop table _ruin_copy_users  (after #0)  [widen_user_id]
       ! the rebuild's shadow copy: derived from the table, so nothing is lost
@@ -110,9 +110,9 @@ Linked steps:
 Plan: 0 to add, 1 to change, 2 to destroy.
 
 -- #0
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_ins`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_upd`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_del`;
 
 -- #1
 DROP TABLE `_ruin_copy_users`;
@@ -128,7 +128,7 @@ DELETE FROM _ruin_meta WHERE `key` IN ('table_copy:users', 'table_copy_swap:user
       name varchar(100) not null default 'anon'
       status enum.user_status not null default 'active'
 #2 + create index users_email_idx on _ruin_copy_users (email)  (after #1)  [widen_user_id]
-#3 + create sync trigger _ruin_sync_users_copy_0980335a on users  [widen_user_id]
+#3 + create sync trigger _ruin_sync_users_copy_eb95a252 on users  [widen_user_id]
       writes to users are written to _ruin_copy_users (matched by id), in the writer's transaction
       lock: metadata lock on users: reads and writes wait, briefly
 #4 ~ copy users -> _ruin_copy_users (batches of 2)  [widen_user_id]
@@ -160,9 +160,9 @@ CREATE TABLE `_ruin_copy_users` (
 CREATE INDEX `users_email_idx` ON `_ruin_copy_users` (`email`);
 
 -- #3
-CREATE TRIGGER `_ruin_sync_users_copy_0980335a_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
-CREATE TRIGGER `_ruin_sync_users_copy_0980335a_del` AFTER DELETE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
-CREATE TRIGGER `_ruin_sync_users_copy_0980335a_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END;
+CREATE TRIGGER `_ruin_sync_users_copy_eb95a252_upd` AFTER UPDATE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_copy_eb95a252_del` AFTER DELETE ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_copy_eb95a252_ins` AFTER INSERT ON `users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END;
 
 -- #4
 -- (runs outside transaction)
@@ -188,7 +188,7 @@ Plan: 0 to add, 3 to change, 0 to destroy.
 -- #0
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT IN ('_ruin_sync_users_copy_0980335a_upd', '_ruin_sync_users_copy_0980335a_del', '_ruin_sync_users_copy_0980335a_ins', '_ruin_sync_users_back_2f3b30d7_upd', '_ruin_sync_users_back_2f3b30d7_del', '_ruin_sync_users_back_2f3b30d7_ins');
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT IN ('_ruin_sync_users_copy_eb95a252_upd', '_ruin_sync_users_copy_eb95a252_del', '_ruin_sync_users_copy_eb95a252_ins', '_ruin_sync_users_back_9d10f584_upd', '_ruin_sync_users_back_9d10f584_del', '_ruin_sync_users_back_9d10f584_ins');
 
 -- #1
 -- (in batches of 2 rows in key order: each batch's keys, then the change up to the last)
@@ -235,28 +235,28 @@ SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 
 -- #2
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT IN ('_ruin_sync_users_copy_0980335a_upd', '_ruin_sync_users_copy_0980335a_del', '_ruin_sync_users_copy_0980335a_ins', '_ruin_sync_users_back_2f3b30d7_upd', '_ruin_sync_users_back_2f3b30d7_del', '_ruin_sync_users_back_2f3b30d7_ins');
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT IN ('_ruin_sync_users_copy_eb95a252_upd', '_ruin_sync_users_copy_eb95a252_del', '_ruin_sync_users_copy_eb95a252_ins', '_ruin_sync_users_back_9d10f584_upd', '_ruin_sync_users_back_9d10f584_del', '_ruin_sync_users_back_9d10f584_ins');
 
 -- #3
 CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
 SET SESSION lock_wait_timeout = 10;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_upd`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_del`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_ins`;
-CREATE TRIGGER `_ruin_sync_users_back_2f3b30d7_upd` AFTER UPDATE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_old_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_old_users'; END IF; UPDATE `_ruin_old_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
-CREATE TRIGGER `_ruin_sync_users_back_2f3b30d7_del` AFTER DELETE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; END;
-CREATE TRIGGER `_ruin_sync_users_back_2f3b30d7_ins` AFTER INSERT ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_ins`;
+CREATE TRIGGER `_ruin_sync_users_back_9d10f584_upd` AFTER UPDATE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_old_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_old_users'; END IF; UPDATE `_ruin_old_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_back_9d10f584_del` AFTER DELETE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_back_9d10f584_ins` AFTER INSERT ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END;
 SET SESSION foreign_key_checks = 0;
 ALTER TABLE `orders` DROP FOREIGN KEY `orders_user_fk`, ALGORITHM = INPLACE, LOCK = NONE;
 ALTER TABLE `orders` MODIFY `user_id` BIGINT, ALGORITHM = COPY;
 ALTER TABLE `orders` ADD CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES `_ruin_copy_users` (`id`) ON DELETE CASCADE, ALGORITHM = INPLACE, LOCK = NONE;
 SET SESSION foreign_key_checks = 1;
 RENAME TABLE `users` TO `_ruin_old_users`, `_ruin_copy_users` TO `users`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_upd`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_del`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_ins`;
 SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_feature:users', 'widen_user_id') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
@@ -300,28 +300,28 @@ SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 
 -- #3
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_old_users' AND TRIGGER_NAME NOT IN ('_ruin_sync_users_copy_0980335a_upd', '_ruin_sync_users_copy_0980335a_del', '_ruin_sync_users_copy_0980335a_ins', '_ruin_sync_users_back_2f3b30d7_upd', '_ruin_sync_users_back_2f3b30d7_del', '_ruin_sync_users_back_2f3b30d7_ins');
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_old_users' AND TRIGGER_NAME NOT IN ('_ruin_sync_users_copy_eb95a252_upd', '_ruin_sync_users_copy_eb95a252_del', '_ruin_sync_users_copy_eb95a252_ins', '_ruin_sync_users_back_9d10f584_upd', '_ruin_sync_users_back_9d10f584_del', '_ruin_sync_users_back_9d10f584_ins');
 
 -- #4
 CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id","back":true}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
 SET SESSION lock_wait_timeout = 10;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_upd`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_del`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_ins`;
-CREATE TRIGGER `_ruin_sync_users_copy_0980335a_upd` AFTER UPDATE ON `_ruin_old_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
-CREATE TRIGGER `_ruin_sync_users_copy_0980335a_del` AFTER DELETE ON `_ruin_old_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
-CREATE TRIGGER `_ruin_sync_users_copy_0980335a_ins` AFTER INSERT ON `_ruin_old_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_ins`;
+CREATE TRIGGER `_ruin_sync_users_copy_eb95a252_upd` AFTER UPDATE ON `_ruin_old_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_copy_eb95a252_del` AFTER DELETE ON `_ruin_old_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DELETE FROM `_ruin_copy_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_copy_eb95a252_ins` AFTER INSERT ON `_ruin_old_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_copy_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_copy_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_copy_users'; END IF; UPDATE `_ruin_copy_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END;
 SET SESSION foreign_key_checks = 0;
 ALTER TABLE `orders` DROP FOREIGN KEY `orders_user_fk`, ALGORITHM = INPLACE, LOCK = NONE;
 ALTER TABLE `orders` MODIFY `user_id` INT, ALGORITHM = COPY;
 ALTER TABLE `orders` ADD CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES `_ruin_old_users` (`id`) ON DELETE CASCADE, ALGORITHM = INPLACE, LOCK = NONE;
 SET SESSION foreign_key_checks = 1;
 RENAME TABLE `users` TO `_ruin_copy_users`, `_ruin_old_users` TO `users`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_upd`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_del`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_ins`;
 SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
 DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
 
@@ -359,34 +359,34 @@ SELECT CASE WHEN EXISTS (SELECT 1 FROM `users` AS _a WHERE NOT EXISTS (SELECT 1 
 -- #2
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT IN ('_ruin_sync_users_copy_0980335a_upd', '_ruin_sync_users_copy_0980335a_del', '_ruin_sync_users_copy_0980335a_ins', '_ruin_sync_users_back_2f3b30d7_upd', '_ruin_sync_users_back_2f3b30d7_del', '_ruin_sync_users_back_2f3b30d7_ins');
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '_ruin_copy_users' AND TRIGGER_NAME NOT IN ('_ruin_sync_users_copy_eb95a252_upd', '_ruin_sync_users_copy_eb95a252_del', '_ruin_sync_users_copy_eb95a252_ins', '_ruin_sync_users_back_9d10f584_upd', '_ruin_sync_users_back_9d10f584_del', '_ruin_sync_users_back_9d10f584_ins');
 
 -- #3
 CREATE TABLE IF NOT EXISTS `_ruin_meta` (`key` VARCHAR(255) NOT NULL PRIMARY KEY, `value` LONGTEXT NOT NULL);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_swap:users', '{"feature":"widen_user_id"}') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 SET @ruin_lock_wait_timeout = @@SESSION.lock_wait_timeout;
 SET SESSION lock_wait_timeout = 10;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_upd`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_del`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_ins`;
-CREATE TRIGGER `_ruin_sync_users_back_2f3b30d7_upd` AFTER UPDATE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_old_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_old_users'; END IF; UPDATE `_ruin_old_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
-CREATE TRIGGER `_ruin_sync_users_back_2f3b30d7_del` AFTER DELETE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; END;
-CREATE TRIGGER `_ruin_sync_users_back_2f3b30d7_ins` AFTER INSERT ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_ins`;
+CREATE TRIGGER `_ruin_sync_users_back_9d10f584_upd` AFTER UPDATE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; IF NOT (OLD.`id` <=> NEW.`id`) THEN DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); ELSE BEGIN DECLARE ruin_dup INT DEFAULT 0; DECLARE ruin_n INT DEFAULT 0; BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET ruin_dup = 1; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END; IF ruin_dup = 1 THEN SELECT COUNT(*) INTO ruin_n FROM `_ruin_old_users` WHERE `id` = NEW.`id` FOR UPDATE; IF ruin_n = 0 THEN SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'Duplicate entry for a key of _ruin_old_users'; END IF; UPDATE `_ruin_old_users` SET `id` = NEW.`id`, `email` = NEW.`email`, `name` = NEW.`name`, `status` = NEW.`status` WHERE `id` = NEW.`id`; END IF; END; END IF; END;
+CREATE TRIGGER `_ruin_sync_users_back_9d10f584_del` AFTER DELETE ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; DELETE FROM `_ruin_old_users` WHERE `id` = OLD.`id`; END;
+CREATE TRIGGER `_ruin_sync_users_back_9d10f584_ins` AFTER INSERT ON `_ruin_copy_users` FOR EACH ROW BEGIN DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; DECLARE EXIT HANDLER FOR 1205, 1213 RESIGNAL; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_diverged:users', NOW(6)) ON DUPLICATE KEY UPDATE `value` = `value`; INSERT INTO `_ruin_old_users` (`id`, `email`, `name`, `status`) VALUES (NEW.`id`, NEW.`email`, NEW.`name`, NEW.`status`); END;
 SET SESSION foreign_key_checks = 0;
 ALTER TABLE `orders` DROP FOREIGN KEY `orders_user_fk`, ALGORITHM = INPLACE, LOCK = NONE;
 ALTER TABLE `orders` MODIFY `user_id` BIGINT, ALGORITHM = COPY;
 ALTER TABLE `orders` ADD CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES `_ruin_copy_users` (`id`) ON DELETE CASCADE, ALGORITHM = INPLACE, LOCK = NONE;
 SET SESSION foreign_key_checks = 1;
 RENAME TABLE `users` TO `_ruin_old_users`, `_ruin_copy_users` TO `users`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_upd`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_del`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_0980335a_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_copy_eb95a252_ins`;
 SET SESSION lock_wait_timeout = COALESCE(@ruin_lock_wait_timeout, @@GLOBAL.lock_wait_timeout);
 INSERT INTO `_ruin_meta` (`key`, `value`) VALUES ('table_copy_feature:users', 'widen_user_id') ON DUPLICATE KEY UPDATE `value` = VALUES(`value`);
 DELETE FROM _ruin_meta WHERE `key` IN ('table_copy_swap:users');
 
 === finished
-#0 - drop sync trigger _ruin_sync_users_back_2f3b30d7 on users
+#0 - drop sync trigger _ruin_sync_users_back_9d10f584 on users
       lock: metadata lock on users: reads and writes wait, briefly
 #1 - drop table _ruin_old_users  (after #0)  [widen_user_id]
       ! DATA LOSS: drops table _ruin_old_users and all its rows
@@ -400,9 +400,9 @@ Linked steps:
 Plan: 0 to add, 1 to change, 2 to destroy.
 
 -- #0
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_ins`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_upd`;
-DROP TRIGGER IF EXISTS `_ruin_sync_users_back_2f3b30d7_del`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_ins`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_upd`;
+DROP TRIGGER IF EXISTS `_ruin_sync_users_back_9d10f584_del`;
 
 -- #1
 DROP TABLE `_ruin_old_users`;

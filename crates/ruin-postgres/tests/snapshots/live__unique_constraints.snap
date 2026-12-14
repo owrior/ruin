@@ -21,7 +21,7 @@ Plan: 2 to add, 0 to change, 0 to destroy.
 -- #0
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_key' AND c.relnamespace = current_schema()::regnamespace AND i.indrelid <> '"users"'::regclass;
+SELECT pg_catalog.count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_key' AND c.relnamespace = pg_catalog.current_schema()::regnamespace::oid AND i.indrelid <> '"users"'::regclass::oid;
 -- (runs outside transaction)
 DROP INDEX CONCURRENTLY IF EXISTS "users_email_key";
 -- (runs outside transaction)

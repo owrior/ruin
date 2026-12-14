@@ -1,3 +1,4 @@
+use crate::catalog::qualify;
 use ruin_core::lifecycle::BackfillSource;
 use ruin_core::locks::{Blocks, Duration, Lock};
 use ruin_core::logical::{Hazard, LogicalOp};
@@ -151,13 +152,17 @@ impl PostgresDialect {
             ));
         }
         insert.push("END IF;".into());
-        let changed: Vec<String> =
-            sync.source_columns().iter().map(|c| format!("NEW.{0} IS DISTINCT FROM OLD.{0}", q(c))).collect();
+        let changed: Vec<String> = sync
+            .source_columns()
+            .iter()
+            .map(|c| differs(&format!("NEW.{}", q(c)), &format!("OLD.{}", q(c))))
+            .collect();
         let mut update = Vec::new();
         if !changed.is_empty() {
             update.push(format!(
-                "IF ({}) AND {new} IS NOT DISTINCT FROM {old_new} THEN {new} := {value};",
-                changed.join(" OR ")
+                "IF ({}) AND {} THEN {new} := {value};",
+                changed.join(" OR "),
+                same(&new, &old_new)
             ));
         }
         if let Some(rev) = &sync.reverse {
@@ -167,8 +172,10 @@ impl PostgresDialect {
             // Only an independent change: the backfill's own writes match the source.
             let keyword = if update.is_empty() { "IF" } else { "ELSIF" };
             update.push(format!(
-                "{keyword} {new} IS DISTINCT FROM {old_new} AND {target} IS NOT DISTINCT FROM {old_target} \
-                 AND {new} IS DISTINCT FROM {value} THEN {target} := {rev_value};"
+                "{keyword} {} AND {} AND {} THEN {target} := {rev_value};",
+                differs(&new, &old_new),
+                same(&target, &old_target),
+                differs_text(&new, &value)
             ));
         }
         if !update.is_empty() {
@@ -176,7 +183,8 @@ impl PostgresDialect {
         }
 
         let body = format!(
-            "BEGIN\n  IF TG_OP = 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;\n  RETURN NEW;\nEND",
+            "BEGIN\n  IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;\n  RETURN \
+             NEW;\nEND",
             insert.join("\n    "),
             if update.is_empty() { "NULL;".to_string() } else { update.join("\n    ") }
         );
@@ -210,13 +218,13 @@ impl PostgresDialect {
         };
         let changed = |cols: &[String]| {
             cols.iter()
-                .map(|c| format!("NEW.{0} IS DISTINCT FROM OLD.{0}", q(c)))
+                .map(|c| differs(&format!("NEW.{}", q(c)), &format!("OLD.{}", q(c))))
                 .collect::<Vec<_>>()
                 .join(" OR ")
         };
         let unchanged = |cols: &[String]| {
             cols.iter()
-                .map(|c| format!("NEW.{0} IS NOT DISTINCT FROM OLD.{0}", q(c)))
+                .map(|c| same(&format!("NEW.{}", q(c)), &format!("OLD.{}", q(c))))
                 .collect::<Vec<_>>()
                 .join(" AND ")
         };
@@ -257,7 +265,7 @@ impl PostgresDialect {
             let computed: Vec<String> = group
                 .forward
                 .iter()
-                .map(|(c, v)| Ok(format!("NEW.{} IS DISTINCT FROM {}", q(c), on_new(v)?)))
+                .map(|(c, v)| Ok(differs_text(&format!("NEW.{}", q(c)), &on_new(v)?)))
                 .collect::<Result<Vec<_>>>()?;
             update.push(format!(
                 "ELSIF ({}) AND {} AND ({}) THEN {reverse}",
@@ -268,7 +276,8 @@ impl PostgresDialect {
         }
         update.push("END IF;".into());
         let body = format!(
-            "BEGIN\n  IF TG_OP = 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;\n  RETURN NEW;\nEND",
+            "BEGIN\n  IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;\n  RETURN \
+             NEW;\nEND",
             insert.join("\n    "),
             update.join("\n    ")
         );
@@ -302,13 +311,46 @@ impl PostgresDialect {
     /// table's trigger writing back changes nothing, and stops there). Into a child table a
     /// missing row is inserted when there is a value; deleting a child row clears the parent's
     /// copies.
+    ///
+    /// It writes a table the app's role writing this one may have no privileges on (#88), so it
+    /// runs as a fixed role (`SECURITY DEFINER`, see [`Self::definer_function`]), and like the
+    /// copy triggers nothing in it may resolve through a schema another role can create in
+    /// (#89): every relation is qualified, and values are compared as text (see [`differs`]).
+    /// Keys are compared with their type's own equality (so an index on them serves the lookup,
+    /// and a `citext` key matches as it does in the app), named with its schema: the operator
+    /// of the type's default btree class, looked up when the function is created
+    /// ([`Self::definer_function`]), and only one a superuser or ruin's role owns. A moved
+    /// column's declared default is SQL from the schema files, which may call the schema's own
+    /// functions: then the schema is on the function's search path too, after `pg_catalog`.
     fn create_link_sync(&self, sync: &SyncTrigger, link: &TableLink) -> Vec<String> {
         let q = |c: &str| self.quote_ident(c);
-        let to = q(&link.to);
+        let eq = "OPERATOR(pg_catalog.=)";
+        let to = format!("{SCHEMA}.{}", q(&link.to));
+        let own = format!("{SCHEMA}.{}", q(&sync.table));
+        let apart = differs;
+        let op = |name: &str| format!("TG_OP {eq} '{name}'");
+        // Key `i` of the other table against this one's (`__ruin_key_i__`), and this one's
+        // against itself (`__ruin_own_i__`).
+        let mut keys = Vec::new();
+        for (i, (f, t)) in link.key.iter().enumerate() {
+            keys.push(KeyOperator {
+                placeholder: format!("__ruin_key_{i}__"),
+                left: (link.to.clone(), t.clone()),
+                right: (sync.table.clone(), f.clone()),
+            });
+            keys.push(KeyOperator {
+                placeholder: format!("__ruin_own_{i}__"),
+                left: (sync.table.clone(), f.clone()),
+                right: (sync.table.clone(), f.clone()),
+            });
+        }
+        let key_op = |i: usize| format!("OPERATOR(__ruin_key_{i}__)");
+        let own_op = |i: usize| format!("OPERATOR(__ruin_own_{i}__)");
         let row = |rec: &str| {
             link.key
                 .iter()
-                .map(|(f, t)| format!("{} = {rec}.{}", q(t), q(f)))
+                .enumerate()
+                .map(|(i, (f, t))| format!("{} {} {rec}.{}", q(t), key_op(i), q(f)))
                 .collect::<Vec<_>>()
                 .join(" AND ")
         };
@@ -317,24 +359,29 @@ impl PostgresDialect {
         let differ: Vec<String> = link
             .columns
             .iter()
-            .map(|(f, t)| format!("{to}.{} IS DISTINCT FROM NEW.{}", q(t), q(f)))
+            .map(|(f, t)| apart(&format!("{to}.{}", q(t)), &format!("NEW.{}", q(f))))
             .collect();
-        let unchanged: Vec<String> =
-            link.columns.iter().map(|(f, _)| format!("NEW.{0} IS NOT DISTINCT FROM OLD.{0}", q(f))).collect();
+        let unchanged: Vec<String> = link
+            .columns
+            .iter()
+            .map(|(f, _)| same(&format!("NEW.{}", q(f)), &format!("OLD.{}", q(f))))
+            .collect();
         let mut body = Vec::new();
         if !link.to_child {
             let clear: Vec<String> = link.columns.iter().map(|(_, t)| format!("{} = NULL", q(t))).collect();
             let set: Vec<String> =
                 link.columns.iter().map(|(_, t)| format!("{to}.{} IS NOT NULL", q(t))).collect();
             body.push(format!(
-                "IF TG_OP = 'DELETE' THEN\n    UPDATE {to} SET {} WHERE {} AND ({});\n    RETURN NULL;\n  END IF;",
+                "IF {} THEN\n    UPDATE {to} SET {} WHERE {} AND ({});\n    RETURN NULL;\n  END IF;",
+                op("DELETE"),
                 clear.join(", "),
                 row("OLD"),
                 set.join(" OR ")
             ));
         }
         body.push(format!(
-            "IF TG_OP = 'UPDATE' AND {} THEN\n    RETURN NULL;\n  END IF;",
+            "IF {} AND {} THEN\n    RETURN NULL;\n  END IF;",
+            op("UPDATE"),
             unchanged.join(" AND ")
         ));
         // An insert follows the per-pair rules (#27): the new copy's value wins, else the old
@@ -352,7 +399,7 @@ impl PostgresDialect {
             })
             .collect();
         let inserted_differ: Vec<String> =
-            inserted.iter().map(|(t, v)| format!("{to}.{t} IS DISTINCT FROM {v}")).collect();
+            inserted.iter().map(|(t, v)| apart(&format!("{to}.{t}"), v)).collect();
         let inserted: Vec<String> = inserted.iter().map(|(t, v)| format!("{t} = {v}")).collect();
         let mut on_insert = vec![format!(
             "UPDATE {to} SET {} WHERE {} AND ({});",
@@ -380,45 +427,217 @@ impl PostgresDialect {
             on_update.push(insert);
         }
         if link.both_ways {
-            let own = q(&sync.table);
-            let matched: Vec<String> =
-                link.key.iter().map(|(f, t)| format!("_o.{} = {own}.{}", q(t), q(f))).collect();
+            let matched: Vec<String> = link
+                .key
+                .iter()
+                .enumerate()
+                .map(|(i, (f, t))| format!("_o.{} {} {own}.{}", q(t), key_op(i), q(f)))
+                .collect();
             let pulled: Vec<String> =
                 link.columns.iter().map(|(f, t)| format!("{} = _o.{}", q(f), q(t))).collect();
-            let apart: Vec<String> = link
+            let differs: Vec<String> = link
                 .columns
                 .iter()
-                .map(|(f, t)| format!("{own}.{} IS DISTINCT FROM _o.{}", q(f), q(t)))
+                .map(|(f, t)| apart(&format!("{own}.{}", q(f)), &format!("_o.{}", q(t))))
                 .collect();
-            let this_row: Vec<String> =
-                link.key.iter().map(|(f, _)| format!("{own}.{0} = NEW.{0}", q(f))).collect();
+            let this_row: Vec<String> = link
+                .key
+                .iter()
+                .enumerate()
+                .map(|(i, (f, _))| format!("{own}.{1} {0} NEW.{1}", own_op(i), q(f)))
+                .collect();
             on_insert.push(format!(
                 "UPDATE {own} SET {} FROM {to} AS _o WHERE {} AND {} AND ({});",
                 pulled.join(", "),
                 this_row.join(" AND "),
                 matched.join(" AND "),
-                apart.join(" OR ")
+                differs.join(" OR ")
             ));
         }
         body.push(format!(
-            "IF TG_OP = 'INSERT' THEN\n    {}\n  ELSE\n    {}\n  END IF;",
+            "IF {} THEN\n    {}\n  ELSE\n    {}\n  END IF;",
+            op("INSERT"),
             on_insert.join("\n    "),
             on_update.join("\n    ")
         ));
         body.push("RETURN NULL;".into());
         let body = format!("BEGIN\n  {}\nEND", body.join("\n  "));
         let events = if link.to_child { "INSERT OR UPDATE" } else { "INSERT OR UPDATE OR DELETE" };
+        let defaults = link.defaults.iter().any(Option::is_some);
+        let mut out = self.definer_function(
+            &sync.name,
+            &body,
+            defaults,
+            &sync.table,
+            Some(&[&link.to, &sync.table]),
+            &keys,
+        );
         let f = q(&sync.name);
         let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
+        out.push(format!(
+            "CREATE TRIGGER {f} AFTER {events} ON {} FOR EACH ROW EXECUTE {execute} {f}()",
+            q(&sync.table)
+        ));
+        out
+    }
+
+    /// The SQL giving `key`'s operator (`schema.=`), or NULL (see [`Self::definer_function`]).
+    /// `reg` gives a table's oid.
+    fn key_operator(&self, key: &KeyOperator, reg: &dyn Fn(&str) -> String) -> String {
+        let eq = "OPERATOR(pg_catalog.=)";
+        let base = |(table, column): &(String, String)| {
+            format!(
+                "(SELECT CASE WHEN ty.typtype {eq} 'd' THEN ty.typbasetype ELSE ty.oid END FROM \
+                 pg_catalog.pg_attribute a JOIN pg_catalog.pg_type ty ON ty.oid {eq} a.atttypid WHERE a.attrelid {eq} \
+                 {} AND a.attname {eq} {}::pg_catalog.name)",
+                reg(table),
+                self.quote_literal(column)
+            )
+        };
+        let catalog = |t: &str| {
+            format!(
+                "({t}.typnamespace {eq} 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid OR {t}.typtype {eq} 'e')"
+            )
+        };
+        let trusted = |owner: &str| {
+            format!(
+                "(SELECT r.rolsuper OR r.rolname {eq} CURRENT_USER FROM pg_catalog.pg_roles r WHERE r.oid {eq} {owner})"
+            )
+        };
+        format!(
+            "(SELECT CASE WHEN {} AND {} THEN 'pg_catalog.=' ELSE (SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text) \
+             OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) o.oprname::pg_catalog.text FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_am am ON am.oid {eq} oc.opcmethod \
+             JOIN pg_catalog.pg_amop ao ON ao.amopfamily {eq} oc.opcfamily AND ao.amopstrategy {eq} 3 AND ao.amoplefttype \
+             {eq} lb.oid AND ao.amoprighttype {eq} rb.oid JOIN pg_catalog.pg_operator o ON o.oid {eq} ao.amopopr JOIN \
+             pg_catalog.pg_namespace n ON n.oid {eq} o.oprnamespace JOIN pg_catalog.pg_proc p ON p.oid {eq} o.oprcode \
+             WHERE am.amname {eq} 'btree' AND oc.opcdefault AND oc.opcintype {eq} lb.oid AND {} AND {} LIMIT 1) END FROM \
+             pg_catalog.pg_type lb, pg_catalog.pg_type rb WHERE lb.oid {eq} {} AND rb.oid {eq} {})",
+            catalog("lb"),
+            catalog("rb"),
+            trusted("o.oprowner"),
+            trusted("p.proowner"),
+            base(&key.left),
+            base(&key.right)
+        )
+    }
+
+    /// Creates trigger function `name` running `body` (PL/pgSQL, its relations qualified with
+    /// [`SCHEMA`]) as a fixed role (`SECURITY DEFINER`), with the search path pinned to
+    /// `pg_catalog, pg_temp` (functions and operators are never looked up in `pg_temp`), or, with
+    /// `user_sql` (SQL from the schema files in the body), `pg_catalog` then the session's path (the
+    /// schemas the connection was configured with). [`SCHEMA`] is replaced with the managed schema
+    /// (`current_schema()`) when the function is created.
+    ///
+    /// It refuses to run for any table but `on` (by oid, substituted at creation, so it follows
+    /// renames): `TG_RELID` is the table it fires on, and a role that may create triggers could
+    /// otherwise attach it to a table of its own (a temporary one, say) and write through it as
+    /// the function's owner. Nobody but its owner may call it: `EXECUTE` is revoked from
+    /// `PUBLIC` and from every role granted it (default privileges, `ON ALL FUNCTIONS`).
+    ///
+    /// With `hand_over`, it runs as the owner of those tables where one role owns them all, else
+    /// as ruin's role (#89): then code that owner can attach to them (a trigger, a check calling
+    /// its function) runs as the owner, who could run it anyway, not as ruin. Where ruin's role
+    /// can't hand the function to that owner (not a superuser, and the owner can't create in the
+    /// schema), it stays ruin's.
+    ///
+    /// Each of `keys` names a placeholder in `body` (as `OPERATOR(placeholder)`) replaced with
+    /// the equality operator of the default btree class of its left column's type (by base type,
+    /// for a domain) against its right one's, schema and all: `pg_catalog.=` for the catalog's
+    /// own types and enums, else the class's (an extension's, `citext`'s), refused when a role but
+    /// a superuser or ruin's own owns that operator or its function, or there is none.
+    ///
+    /// Values compared as text read the same under every setting a session can change but
+    /// `extra_float_digits`, which below 1 rounds floats: it is pinned to 3 (see [`differs`]).
+    fn definer_function(
+        &self,
+        name: &str,
+        body: &str,
+        user_sql: bool,
+        on: &str,
+        hand_over: Option<&[&str]>,
+        keys: &[KeyOperator],
+    ) -> Vec<String> {
+        let f = self.quote_ident(name);
+        let relid = "__ruin_relid__";
+        let body = body.replacen(
+            "BEGIN\n",
+            &format!(
+                "BEGIN\n  IF TG_RELID OPERATOR(pg_catalog.<>) {relid}::pg_catalog.oid THEN\n    RAISE EXCEPTION 'ruin: \
+                 % fires only on the table ruin made it for', TG_NAME;\n  END IF;\n"
+            ),
+            1,
+        );
         let tag = dollar_tag(&body);
+        let path = if user_sql { "pg_catalog, __ruin_path__" } else { "pg_catalog, pg_temp" };
+        let create = format!(
+            "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = \
+             {path} SET extra_float_digits = 3 AS {tag}\n{body}\n{tag}"
+        );
+        let text = dollar_tag_after(&create, 1000);
+        let outer = dollar_tag_after(&format!("{create}{text}"), 2000);
+        let reg = |t: &str| {
+            format!("{}::pg_catalog.regclass::pg_catalog.oid", self.quote_literal(&self.quote_ident(t)))
+        };
+        let mut lock_down = format!(
+            "DECLARE f pg_catalog.oid := {}::pg_catalog.regprocedure::pg_catalog.oid; r record; o pg_catalog.oid; \
+             BEGIN FOR r IN SELECT DISTINCT a.grantee FROM pg_catalog.pg_proc p CROSS JOIN LATERAL \
+             pg_catalog.aclexplode(p.proacl) a WHERE p.oid OPERATOR(pg_catalog.=) f AND a.grantee \
+             OPERATOR(pg_catalog.<>) p.proowner LOOP EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM %s', \
+             f::pg_catalog.regprocedure, CASE WHEN r.grantee OPERATOR(pg_catalog.=) 0::pg_catalog.oid THEN \
+             'PUBLIC'::pg_catalog.text ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(r.grantee)) END); END \
+             LOOP;",
+            self.quote_literal(&format!("{f}()"))
+        );
+        if let Some(tables) = hand_over {
+            let owners: Vec<String> = tables
+                .iter()
+                .map(|t| {
+                    format!(
+                        "(SELECT relowner FROM pg_catalog.pg_class WHERE oid OPERATOR(pg_catalog.=) {})",
+                        reg(t)
+                    )
+                })
+                .collect();
+            let same: Vec<String> =
+                owners.iter().skip(1).map(|o| format!("o OPERATOR(pg_catalog.=) {o}")).collect();
+            let same = if same.is_empty() { "true".to_string() } else { same.join(" AND ") };
+            lock_down.push_str(&format!(
+                " o := {}; IF {same} AND o OPERATOR(pg_catalog.<>) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname \
+                 OPERATOR(pg_catalog.=) CURRENT_USER) THEN BEGIN EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO \
+                 %I', f::pg_catalog.regprocedure, pg_catalog.pg_get_userbyid(o)); EXCEPTION WHEN insufficient_privilege \
+                 THEN NULL; END; END IF;",
+                owners[0]
+            ));
+        }
+        lock_down.push_str(" END");
+        let mut resolve = String::new();
+        for k in keys {
+            let refusal = format!(
+                "ruin: no equality operator to match {}.{} with {}.{} by: the default btree operator class of the \
+                 key's type has none, or a role but a superuser or ruin's own owns it (it would run as the trigger's \
+                 role, #89). Nothing in the trigger was created",
+                k.left.0, k.left.1, k.right.0, k.right.1
+            );
+            resolve.push_str(&format!(
+                " op := {}; IF op IS NULL THEN RAISE EXCEPTION '%', {}; END IF; s := pg_catalog.replace(s, {}, op);",
+                self.key_operator(k, &reg),
+                self.quote_literal(&refusal),
+                self.quote_literal(&k.placeholder)
+            ));
+        }
         vec![
             format!(
-                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS {tag}\n{body}\n{tag}"
+                "DO {outer} DECLARE s pg_catalog.text := pg_catalog.replace(pg_catalog.replace(pg_catalog.replace(\
+                 {text}{create}{text}, {}, pg_catalog.quote_ident(pg_catalog.current_schema())), {}, \
+                 ({})::pg_catalog.text), {}, pg_catalog.current_setting('search_path')); op pg_catalog.text; BEGIN{resolve} \
+                 EXECUTE s; END {outer}",
+                self.quote_literal(SCHEMA),
+                self.quote_literal(relid),
+                reg(on),
+                self.quote_literal("__ruin_path__"),
             ),
-            format!(
-                "CREATE TRIGGER {f} AFTER {events} ON {} FOR EACH ROW EXECUTE {execute} {f}()",
-                q(&sync.table)
-            ),
+            format!("REVOKE ALL ON FUNCTION {f}() FROM PUBLIC"),
+            format!("DO {outer} {lock_down} {outer}"),
         ]
     }
 
@@ -434,7 +653,6 @@ impl PostgresDialect {
         // (functions and operators are never looked up in `pg_temp`), every relation is qualified
         // with the schema (substituted when the function is created), every operator and cast is
         // `pg_catalog`'s, and there are no other function calls.
-        const SCHEMA: &str = "\"__ruin_schema__\"";
         let q = |c: &str| self.quote_ident(c);
         let eq = "OPERATOR(pg_catalog.=)";
         let to = format!("{SCHEMA}.{}", q(&link.to));
@@ -495,26 +713,15 @@ impl PostgresDialect {
         let body = format!("BEGIN\n  {body}\n  RETURN NULL;\nEND");
         let f = q(&sync.name);
         let execute = if self.supports(Feature::ExecuteFunction) { "FUNCTION" } else { "PROCEDURE" };
-        let tag = dollar_tag(&body);
-        let create = format!(
-            "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = \
-             pg_catalog, pg_temp AS {tag}\n{body}\n{tag}"
-        );
-        let text = dollar_tag_after(&create, 1000);
-        let outer = dollar_tag_after(&format!("{create}{text}"), 2000);
-        vec![
-            format!(
-                "DO {outer} BEGIN EXECUTE pg_catalog.replace({text}{create}{text}, {}, \
-                 pg_catalog.quote_ident(pg_catalog.current_schema())); END {outer}",
-                self.quote_literal(SCHEMA)
-            ),
-            format!("REVOKE ALL ON FUNCTION {f}() FROM PUBLIC"),
+        let mut out = self.definer_function(&sync.name, &body, false, &sync.table, None, &[]);
+        out.extend([
             self.only_ruin(&link.to),
             format!(
                 "CREATE TRIGGER {f} AFTER INSERT OR UPDATE OR DELETE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
                 q(&sync.table)
             ),
-        ]
+        ]);
+        out
     }
 
     /// A rebuild's swap (see `ruin_core::table_copy::Swap`), in one transaction whose first
@@ -554,7 +761,7 @@ impl PostgresDialect {
             .map(|(name, view)| {
                 if *view {
                     format!(
-                        " SELECT oid, relowner INTO r FROM pg_class WHERE oid = to_regclass({}); IF r.oid IS NOT \
+                        " SELECT oid, relowner INTO r FROM pg_class WHERE oid = to_regclass({})::oid; IF r.oid IS NOT \
                          NULL THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', r.oid::regclass, \
                          pg_get_userbyid(r.relowner)); EXCEPTION WHEN insufficient_privilege OR raise_exception THEN \
                          NULL; END; END IF;",
@@ -566,7 +773,7 @@ impl PostgresDialect {
             })
             .collect();
         out.push(
-            Statement::from(format!("DO $ruin$ DECLARE r record; BEGIN{take} END $ruin$"))
+            Statement::from(qualify(&format!("DO $ruin$ DECLARE r record; BEGIN{take} END $ruin$")))
                 .locks(locked.iter().map(|(t, _)| brief(t))),
         );
         for sync in &swap.drop_syncs {
@@ -583,20 +790,20 @@ impl PostgresDialect {
         let pkey = |t: &str| {
             format!(
                 "(SELECT i.relname FROM pg_constraint c JOIN pg_class i ON i.oid = c.conindid WHERE c.conrelid = \
-                 {}::regclass AND c.contype = 'p')",
+                 {}::regclass::oid AND c.contype = 'p')",
                 lit(&q(t))
             )
         };
         out.push(
-            Statement::from(format!(
-                "DO $ruin$ DECLARE o name := {}; n name := {}; BEGIN IF o IS NOT NULL THEN EXECUTE format('ALTER \
-                 INDEX %I RENAME TO %I', o, CASE WHEN octet_length({p} || o) <= 63 THEN {p} || o ELSE \
-                 left({p} || o, 54) || '_' || left(encode(sha256(convert_to(o, 'UTF8')), 'hex'), 8) END); IF n IS NOT NULL THEN EXECUTE format('ALTER INDEX %I \
-                 RENAME TO %I', n, o); END IF; END IF; END $ruin$",
+            Statement::from(qualify(&format!(
+                "DO $ruin$ DECLARE o text := {}; n text := {}; p text := {p}; BEGIN IF o IS NOT NULL THEN EXECUTE \
+                 format('ALTER INDEX %I RENAME TO %I', o, CASE WHEN octet_length(p || o) <= 63 THEN p || o ELSE \
+                 left(p || o, 54) || '_' || left(encode(sha256(convert_to(o, 'UTF8')), 'hex'), 8) END); IF n IS NOT \
+                 NULL THEN EXECUTE format('ALTER INDEX %I RENAME TO %I', n, o); END IF; END IF; END $ruin$",
                 pkey(&out_to),
                 pkey(&table),
                 p = lit(prefix)
-            )),
+            ))),
         );
         // Renaming an index locks the index only (SHARE UPDATE EXCLUSIVE), not its table.
         for change in swap.out_names.iter().chain(&swap.in_names) {
@@ -606,17 +813,17 @@ impl PostgresDialect {
         for column in &swap.identities {
             let body = format!(
                 "DECLARE s text := pg_get_serial_sequence({t}, {c}); o text := pg_get_serial_sequence({o}, {c}); m \
-                 bigint; l bigint; BEGIN IF s IS NULL THEN RETURN; END IF; EXECUTE format('SELECT max(%I) FROM %I', \
-                 {c}, {tn}) INTO m; IF o IS NOT NULL THEN EXECUTE format('SELECT CASE WHEN is_called THEN last_value \
-                 ELSE last_value - 1 END FROM %s', o) INTO l; END IF; IF coalesce(greatest(m, l), 0) > 0 THEN PERFORM \
-                 setval(s, greatest(m, l)); END IF; END",
+                 bigint; l bigint; BEGIN IF s IS NULL THEN RETURN; END IF; EXECUTE format('SELECT pg_catalog.max(%I) \
+                 FROM %I', {c}, {tn}) INTO m; IF o IS NOT NULL THEN EXECUTE format('SELECT CASE WHEN is_called THEN \
+                 last_value ELSE last_value OPERATOR(pg_catalog.-) 1 END FROM %s', o) INTO l; END IF; IF \
+                 coalesce(greatest(m, l), 0) > 0 THEN PERFORM setval(s::regclass, greatest(m, l)); END IF; END",
                 t = lit(&q(&table)),
                 o = lit(&q(&out_to)),
                 c = lit(column),
                 tn = lit(&table),
             );
             let tag = dollar_tag(&body);
-            out.push(Statement::from(format!("DO {tag} {body} {tag}")));
+            out.push(Statement::from(qualify(&format!("DO {tag} {body} {tag}"))));
         }
         for key in &swap.drop_self_keys {
             let fk = key.display_name(&table);
@@ -704,17 +911,19 @@ impl PostgresDialect {
             return out;
         }
         let oids: Vec<String> = recreated.iter().map(|v| format!("{}::regclass", lit(&q(&v.name)))).collect();
-        let oids = oids.join(", ");
-        let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
+        let oids = format!("ARRAY[{}]::oid[]", oids.join(", "));
+        // Kept in temporary tables (`pg_temp.`, which is last on the search path: a table of that
+        // name in another schema must not be read instead), by role and column name; the grants
+        // put back are built from those with `%I`, the privilege checked against the known ones.
         let mut body = format!(
-            "DECLARE r record; BEGIN CREATE TEMP TABLE _ruin_view_acl ON COMMIT DROP AS SELECT c.relname::text AS v, \
-             a.privilege_type AS p, a.is_grantable AS g, {who} AS who, NULL::text AS col FROM pg_class c, \
-             aclexplode(c.relacl) a WHERE c.oid IN ({oids}) AND a.grantee <> c.relowner UNION ALL SELECT \
-             c.relname::text, a.privilege_type, a.is_grantable, {who}, quote_ident(t.attname::text) FROM pg_class c \
-             JOIN pg_attribute t ON t.attrelid = c.oid, aclexplode(t.attacl) a WHERE c.oid IN ({oids}) AND t.attnum \
-             > 0; CREATE TEMP TABLE _ruin_view_owner ON COMMIT DROP AS SELECT c.relname::text AS v, \
+            "DECLARE r record; BEGIN CREATE TEMP TABLE pg_temp._ruin_view_acl ON COMMIT DROP AS SELECT c.relname::text \
+             AS v, a.privilege_type AS p, a.is_grantable AS g, a.grantee AS who, NULL::text AS col FROM pg_class c, \
+             aclexplode(c.relacl) a WHERE c.oid = ANY ({oids}) AND a.grantee <> c.relowner UNION ALL SELECT \
+             c.relname::text, a.privilege_type, a.is_grantable, a.grantee, t.attname::text FROM pg_class c JOIN \
+             pg_attribute t ON t.attrelid = c.oid, aclexplode(t.attacl) a WHERE c.oid = ANY ({oids}) AND t.attnum > \
+             0; CREATE TEMP TABLE pg_temp._ruin_view_owner ON COMMIT DROP AS SELECT c.relname::text AS v, \
              pg_get_userbyid(c.relowner)::text AS o, obj_description(c.oid, 'pg_class') AS d FROM pg_class c WHERE \
-             c.oid IN ({oids});"
+             c.oid = ANY ({oids});"
         );
         for v in recreated.iter().rev() {
             body.push_str(&format!(" EXECUTE {};", lit(&format!("DROP VIEW {}", q(&v.name)))));
@@ -726,8 +935,13 @@ impl PostgresDialect {
             ));
         }
         body.push_str(
-            " FOR r IN SELECT * FROM _ruin_view_owner LOOP IF r.o <> current_user THEN BEGIN EXECUTE format('ALTER VIEW %I OWNER TO %I', r.v, r.o); EXCEPTION WHEN insufficient_privilege THEN NULL; END; END IF; IF r.d IS NOT NULL THEN EXECUTE format('COMMENT ON VIEW %I IS %L', r.v, r.d); END IF; END LOOP; FOR r IN SELECT * FROM _ruin_view_acl LOOP EXECUTE format('GRANT %s%s ON %I TO %s%s', r.p, coalesce(' (' || r.col || ')', ''), r.v, r.who, CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; DROP TABLE _ruin_view_acl; DROP TABLE _ruin_view_owner; END",
+            " FOR r IN SELECT * FROM pg_temp._ruin_view_owner LOOP IF r.o <> CURRENT_USER THEN BEGIN EXECUTE \
+             format('ALTER VIEW %I OWNER TO %I', r.v, r.o); EXCEPTION WHEN insufficient_privilege THEN NULL; END; END \
+             IF; IF r.d IS NOT NULL THEN EXECUTE format('COMMENT ON VIEW %I IS %L', r.v, r.d); END IF; END LOOP; FOR \
+             r IN SELECT * FROM pg_temp._ruin_view_acl LOOP {GRANT_BACK} END LOOP; DROP TABLE pg_temp._ruin_view_acl; \
+             DROP TABLE pg_temp._ruin_view_owner; END",
         );
+        let body = qualify(&body.replace("{GRANT_BACK}", &grant_back("%I", "r.v")));
         let tag = dollar_tag(&body);
         out.push(
             Statement::from(format!("DO {tag} {body} {tag}")).locks(recreated.iter().map(|v| brief(&v.name))),
@@ -747,74 +961,80 @@ impl PostgresDialect {
     /// put on that table (with the TRIGGER privilege, or as its owner) would run as ruin's role
     /// too. Where ruin's role can't take it over, this fails (and the plan with it).
     fn only_ruin(&self, table: &str) -> String {
-        let reg = format!("{}::regclass", self.quote_literal(&self.quote_ident(table)));
-        let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
+        let rc = format!("{}::regclass", self.quote_literal(&self.quote_ident(table)));
+        let reg = format!("{rc}::oid");
+        let who =
+            "CASE WHEN a.grantee = 0::oid THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
         let body = format!(
             "DECLARE r record; BEGIN \
-             SELECT string_agg(n, ', ') AS n INTO r FROM (SELECT 'trigger ' || tgname AS n FROM pg_trigger WHERE \
-             tgrelid = {reg} AND NOT tgisinternal UNION ALL SELECT 'rule ' || rulename FROM pg_rewrite WHERE ev_class \
-             = {reg}) x; IF r.n IS NOT NULL THEN RAISE EXCEPTION 'ruin: % has % ruin didn''t make: the copy trigger \
-             writing it runs as ruin''s role, so it would run them as ruin''s role. Nothing was changed; drop them \
-             (on the table, before it moves there) and set them up again after `feature finish`', {reg}, r.n; END IF; \
+             SELECT string_agg(n, ', ') AS n INTO r FROM (SELECT 'trigger ' || tgname::text AS n FROM pg_trigger \
+             WHERE tgrelid = {reg} AND NOT tgisinternal UNION ALL SELECT 'rule ' || rulename::text FROM pg_rewrite \
+             WHERE ev_class = {reg}) x; IF r.n IS NOT NULL THEN RAISE EXCEPTION 'ruin: % has % ruin didn''t make: \
+             the copy trigger writing it runs as ruin''s role, so it would run them as ruin''s role. Nothing was \
+             changed; drop them (on the table, before it moves there) and set them up again after `feature \
+             finish`', {rc}, r.n; END IF; \
              FOR r IN SELECT DISTINCT {who} AS who FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {reg} AND \
              a.grantee <> c.relowner UNION SELECT DISTINCT {who} FROM pg_attribute t, aclexplode(t.attacl) a WHERE \
-             t.attrelid = {reg} AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {reg}, r.who); \
+             t.attrelid = {reg} AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {rc}, r.who); \
              END LOOP; \
              IF (SELECT relowner FROM pg_class WHERE oid = {reg}) <> (SELECT oid FROM pg_roles WHERE rolname = \
-             current_user) THEN BEGIN EXECUTE format('ALTER TABLE %s OWNER TO CURRENT_USER', {reg}); EXCEPTION WHEN \
+             CURRENT_USER) THEN BEGIN EXECUTE format('ALTER TABLE %s OWNER TO CURRENT_USER', {rc}); EXCEPTION WHEN \
              insufficient_privilege THEN RAISE EXCEPTION 'ruin: % is owned by role %, which ruin''s role can''t \
              take it from: its copy trigger runs as ruin''s role, so the owner could act as it through a trigger \
-             on it. Make ruin''s role a member of that role, or rebuild as it', {reg}, (SELECT \
+             on it. Make ruin''s role a member of that role, or rebuild as it', {rc}, (SELECT \
              pg_get_userbyid(relowner) FROM pg_class WHERE oid = {reg}); END; END IF; END"
         );
         let tag = dollar_tag(&body);
-        format!("DO {tag} {body} {tag}")
+        qualify(&format!("DO {tag} {body} {tag}"))
     }
 
     fn carry_over(&self, from: &str, to: &str) -> String {
-        let reg = |name: &str| format!("{}::regclass", self.quote_literal(&self.quote_ident(name)));
-        let (src, dst) = (reg(from), reg(to));
-        let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
+        let rc = |name: &str| format!("{}::regclass", self.quote_literal(&self.quote_ident(name)));
+        // `src`/`dst` compare with `oid` columns; `dst_rc` names the table in the statements built.
+        let (src, dst, dst_rc) = (format!("{}::oid", rc(from)), format!("{}::oid", rc(to)), rc(to));
+        let who =
+            "CASE WHEN a.grantee = 0::oid THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
         let body = format!(
             "DECLARE r record; o name; BEGIN \
              FOR r IN SELECT DISTINCT {who} AS who FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {dst} AND \
              a.grantee <> c.relowner UNION SELECT DISTINCT {who} FROM pg_attribute t, aclexplode(t.attacl) a WHERE \
-             t.attrelid = {dst} AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {dst}, r.who); \
+             t.attrelid = {dst} AND t.attnum > 0 LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {dst_rc}, r.who); \
              END LOOP; \
-             FOR r IN SELECT a.privilege_type AS p, a.is_grantable AS g, {who} AS who, NULL::text AS col FROM \
+             FOR r IN SELECT a.privilege_type AS p, a.is_grantable AS g, a.grantee AS who, NULL::text AS col FROM \
              pg_class c, aclexplode(c.relacl) a WHERE c.oid = {src} AND a.grantee <> c.relowner UNION ALL SELECT \
-             a.privilege_type, a.is_grantable, {who}, quote_ident(t.attname::text) FROM pg_attribute t, \
+             a.privilege_type, a.is_grantable, a.grantee, t.attname::text FROM pg_attribute t, \
              aclexplode(t.attacl) a WHERE t.attrelid = {src} AND t.attnum > 0 AND NOT t.attisdropped AND EXISTS \
              (SELECT 1 FROM pg_attribute n WHERE n.attrelid = {dst} AND n.attname = t.attname AND NOT \
-             n.attisdropped) LOOP EXECUTE format('GRANT %s%s ON %s TO %s%s', r.p, coalesce(' (' || r.col || ')', \
-             ''), {dst}, r.who, CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; \
+             n.attisdropped) LOOP {grant} END LOOP; \
              SELECT pg_get_userbyid(relowner) INTO o FROM pg_class WHERE oid = {src}; IF o <> (SELECT \
              pg_get_userbyid(relowner) FROM pg_class WHERE oid = {dst}) THEN BEGIN EXECUTE format('ALTER TABLE %s \
-             OWNER TO %I', {dst}, o); EXCEPTION WHEN insufficient_privilege THEN EXECUTE format('GRANT ALL ON %s TO \
-             %I', {dst}, o); END; END IF; \
-             EXECUTE format('COMMENT ON TABLE %s IS %L', {dst}, obj_description({src}, 'pg_class')); \
-             FOR r IN SELECT t.attname, col_description({src}, t.attnum) AS d FROM pg_attribute t WHERE t.attrelid = \
-             {src} AND t.attnum > 0 AND NOT t.attisdropped AND EXISTS (SELECT 1 FROM pg_attribute n WHERE \
-             n.attrelid = {dst} AND n.attname = t.attname AND NOT n.attisdropped) LOOP EXECUTE format('COMMENT ON \
-             COLUMN %s.%I IS %L', {dst}, r.attname, r.d); END LOOP; \
+             OWNER TO %I', {dst_rc}, o); EXCEPTION WHEN insufficient_privilege THEN EXECUTE format('GRANT ALL ON %s TO \
+             %I', {dst_rc}, o); END; END IF; \
+             EXECUTE format('COMMENT ON TABLE %s IS %L', {dst_rc}, obj_description({src}, 'pg_class')); \
+             FOR r IN SELECT t.attname, col_description({src}, t.attnum::integer) AS d FROM pg_attribute t WHERE \
+             t.attrelid = {src} AND t.attnum > 0 AND NOT t.attisdropped AND EXISTS (SELECT 1 FROM pg_attribute n \
+             WHERE n.attrelid = {dst} AND n.attname = t.attname AND NOT n.attisdropped) LOOP EXECUTE format('COMMENT \
+             ON COLUMN %s.%I IS %L', {dst_rc}, r.attname, r.d); END LOOP; \
              FOR r IN SELECT unnest(reloptions) AS opt FROM pg_class WHERE oid = {src} LOOP EXECUTE format('ALTER \
-             TABLE %s SET (%s)', {dst}, r.opt); END LOOP; \
+             TABLE %s SET (%s)', {dst_rc}, r.opt); END LOOP; \
              SELECT relreplident::text AS i INTO r FROM pg_class WHERE oid = {src}; \
-             IF r.i = 'n' THEN EXECUTE format('ALTER TABLE %s REPLICA IDENTITY NOTHING', {dst}); \
-             ELSIF r.i = 'f' THEN EXECUTE format('ALTER TABLE %s REPLICA IDENTITY FULL', {dst}); \
+             IF r.i = 'n' THEN EXECUTE format('ALTER TABLE %s REPLICA IDENTITY NOTHING', {dst_rc}); \
+             ELSIF r.i = 'f' THEN EXECUTE format('ALTER TABLE %s REPLICA IDENTITY FULL', {dst_rc}); \
              ELSIF r.i = 'i' THEN FOR r IN SELECT regexp_replace(c.relname::text, '^_ruin_(old|copy)_', '') AS n \
              FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid WHERE x.indrelid = {src} AND x.indisreplident \
              LOOP IF EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid WHERE x.indrelid = \
-             {dst} AND c.relname = r.n) THEN EXECUTE format('ALTER TABLE %s REPLICA IDENTITY USING INDEX %I', {dst}, \
-             r.n); END IF; END LOOP; END IF; \
-             FOR r IN SELECT t.attname, t.attstattarget AS s FROM pg_attribute t WHERE t.attrelid = {src} AND \
-             t.attnum > 0 AND NOT t.attisdropped AND coalesce(t.attstattarget, -1) >= 0 AND EXISTS (SELECT 1 FROM \
-             pg_attribute n WHERE n.attrelid = {dst} AND n.attname = t.attname AND NOT n.attisdropped) LOOP \
-             EXECUTE format('ALTER TABLE %s ALTER COLUMN %I SET STATISTICS %s', {dst}, r.attname, r.s); END LOOP; \
-             END"
+             {dst} AND c.relname::text = r.n) THEN EXECUTE format('ALTER TABLE %s REPLICA IDENTITY USING INDEX %I', \
+             {dst_rc}, r.n); END IF; END LOOP; END IF; \
+             FOR r IN SELECT t.attname, t.attstattarget::integer AS s FROM pg_attribute t WHERE t.attrelid = {src} \
+             AND t.attnum > 0 AND NOT t.attisdropped AND coalesce(t.attstattarget::integer, -1) >= 0 AND EXISTS \
+             (SELECT 1 FROM pg_attribute n WHERE n.attrelid = {dst} AND n.attname = t.attname AND NOT \
+             n.attisdropped) LOOP EXECUTE format('ALTER TABLE %s ALTER COLUMN %I SET STATISTICS %s', {dst_rc}, \
+             r.attname, r.s); END LOOP; \
+             END",
+            grant = grant_back("%s", &dst_rc)
         );
         let tag = dollar_tag(&body);
-        format!("DO {tag} {body} {tag}")
+        qualify(&format!("DO {tag} {body} {tag}"))
     }
 
     /// What a rebuild's swap would not carry over, refused before it starts (and again before
@@ -828,9 +1048,9 @@ impl PostgresDialect {
         children: &[(String, String)],
         triggers: &[String],
     ) -> Vec<Statement> {
-        let reg = format!("to_regclass({})", self.quote_literal(&self.quote_ident(table)));
+        let reg = format!("to_regclass({})::oid", self.quote_literal(&self.quote_ident(table)));
         let check = |sql: String, what: &str| Statement {
-            sql,
+            sql: qualify(&sql),
             transactional: false,
             kind: StepKind::Check {
                 expect: "0".into(),
@@ -852,11 +1072,11 @@ impl PostgresDialect {
             // Any trigger but ruin's own (by exact name): the swap would carry it to a table the
             // copy triggers write as ruin's role.
             Statement {
-                sql: format!(
+                sql: qualify(&format!(
                     "SELECT coalesce(string_agg(tgname::text, ', ' ORDER BY tgname), 'none') FROM pg_trigger WHERE \
-                     tgrelid = {reg} AND NOT tgisinternal AND tgname::text NOT IN ({})",
-                    self.name_list(triggers)
-                ),
+                     tgrelid = {reg} AND NOT tgisinternal AND NOT (tgname::text = ANY ({}))",
+                    self.text_array(triggers)
+                )),
                 transactional: false,
                 kind: StepKind::Check {
                     expect: "none".into(),
@@ -875,12 +1095,13 @@ impl PostgresDialect {
             // The reverse trigger records a divergence in `_ruin_meta` as ruin's role: no other
             // role may put a trigger on it.
             Statement {
-                sql: "SELECT coalesce((SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = \
-                      to_regclass('_ruin_meta') AND a.grantee <> c.relowner AND a.privilege_type = 'TRIGGER') + \
-                      (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('_ruin_meta') AND NOT tgisinternal) \
-                      + (SELECT count(*) FROM pg_class WHERE oid = to_regclass('_ruin_meta') AND relowner <> (SELECT oid \
-                      FROM pg_roles WHERE rolname = current_user)), 0)"
-                    .to_string(),
+                sql: qualify(
+                    "SELECT coalesce((SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = \
+                     to_regclass('_ruin_meta')::oid AND a.grantee <> c.relowner AND a.privilege_type = 'TRIGGER') + \
+                     (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('_ruin_meta')::oid AND NOT \
+                     tgisinternal) + (SELECT count(*) FROM pg_class WHERE oid = to_regclass('_ruin_meta')::oid AND \
+                     relowner <> (SELECT oid FROM pg_roles WHERE rolname = CURRENT_USER)), 0)",
+                ),
                 transactional: false,
                 kind: StepKind::Check {
                     expect: "0".into(),
@@ -897,26 +1118,26 @@ impl PostgresDialect {
             check(
                 format!(
                     "SELECT count(*) FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid \
-                     = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = {reg} AND v.oid <> \
-                     d.refobjid AND (v.relnamespace <> current_schema()::regnamespace OR v.relkind = 'm')"
+                     = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass::oid AND d.refobjid = {reg} AND v.oid <> \
+                     d.refobjid AND (v.relnamespace <> current_schema()::regnamespace::oid OR v.relkind = 'm')"
                 ),
                 "views in other schemas, or materialized views, reading it",
             ),
             // Views (from `pg_depend`, whatever their SQL) and foreign keys on the table that the
             // swap wouldn't move: ones ruin ignores, or views whose SQL it can't read.
             Statement {
-                sql: format!(
+                sql: qualify(&format!(
                     "SELECT coalesce(string_agg(DISTINCT n, ', ' ORDER BY n), 'none') FROM (SELECT 'view ' || \
                      v.oid::regclass::text AS n FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v \
-                     ON v.oid = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = {reg} AND v.oid \
-                     <> {reg} AND NOT (v.relnamespace = current_schema()::regnamespace AND v.relname = ANY({})) UNION \
-                     SELECT 'foreign key ' || c.conname || ' on ' || c.conrelid::regclass::text FROM pg_constraint c \
-                     JOIN pg_class r ON r.oid = c.conrelid WHERE c.contype = 'f' AND c.confrelid = {reg} AND \
-                     c.conrelid <> {reg} AND NOT (r.relnamespace = current_schema()::regnamespace AND r.relname || '.' || \
-                     c.conname = ANY({}))) x",
+                     ON v.oid = w.ev_class WHERE d.classid = 'pg_rewrite'::regclass::oid AND d.refobjid = {reg} AND \
+                     v.oid <> {reg} AND NOT (v.relnamespace = current_schema()::regnamespace::oid AND v.relname::text = \
+                     ANY({})) UNION SELECT 'foreign key ' || c.conname::text || ' on ' || c.conrelid::regclass::text \
+                     FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid WHERE c.contype = 'f' AND c.confrelid = \
+                     {reg} AND c.conrelid <> {reg} AND NOT (r.relnamespace = current_schema()::regnamespace::oid AND \
+                     r.relname::text || '.' || c.conname::text = ANY({}))) x",
                     self.text_array(views),
                     self.text_array(&children.iter().map(|(t, k)| format!("{t}.{k}")).collect::<Vec<_>>())
-                ),
+                )),
                 transactional: false,
                 kind: StepKind::Check {
                     expect: "none".into(),
@@ -946,7 +1167,8 @@ impl PostgresDialect {
         let tag = dollar_tag(body);
         vec![
             format!(
-                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS {tag}\n{body}\n{tag}"
+                "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql SET extra_float_digits = 3 AS \
+                 {tag}\n{body}\n{tag}"
             ),
             format!(
                 "CREATE TRIGGER {f} BEFORE INSERT OR UPDATE ON {} FOR EACH ROW EXECUTE {execute} {f}()",
@@ -1018,11 +1240,11 @@ impl PostgresDialect {
             Statement::from(format!("ALTER TABLE {t} ADD {clause} NOT VALID")).locks(add),
             Statement::non_transactional(format!("DO {tag} {body} {tag}")).locks(validate),
             Statement {
-                sql: format!(
-                    "SELECT count(*) FROM pg_constraint WHERE conrelid = {}::regclass AND conname = {}",
+                sql: qualify(&format!(
+                    "SELECT count(*) FROM pg_constraint WHERE conrelid = {}::regclass::oid AND conname = {}",
                     self.quote_literal(&t),
                     self.quote_literal(name)
-                ),
+                )),
                 transactional: false,
                 kind: StepKind::Check { expect: "1".into(), message: failure },
                 locks: Vec::new(),
@@ -1039,13 +1261,13 @@ impl PostgresDialect {
         let create = LogicalOp::CreateIndex { table: table.into(), index, concurrently: true };
         // Index names are the schema's: the leftover dropped by name must be this table's.
         let elsewhere = Statement {
-            sql: format!(
+            sql: qualify(&format!(
                 "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
-                 WHERE c.relname = {} AND c.relnamespace = current_schema()::regnamespace \
-                 AND i.indrelid <> {}::regclass",
+                 WHERE c.relname = {} AND c.relnamespace = current_schema()::regnamespace::oid \
+                 AND i.indrelid <> {}::regclass::oid",
                 self.quote_literal(name),
                 self.quote_literal(&self.quote_ident(table))
-            ),
+            )),
             transactional: false,
             kind: StepKind::Check {
                 expect: "0".into(),
@@ -1160,7 +1382,8 @@ impl PostgresDialect {
             // `setval(seq, max + 1, false)`: the next value handed out is one past the largest.
             out.push(
                 Statement::from(format!(
-                    "SELECT setval(pg_get_serial_sequence({}, {}), coalesce(max({q}), 0) + 1, false) FROM {}",
+                    "SELECT pg_catalog.setval(pg_catalog.pg_get_serial_sequence({}, {})::pg_catalog.regclass, \
+                     coalesce(pg_catalog.max({q}), 0) OPERATOR(pg_catalog.+) 1, false) FROM {}",
                     self.quote_literal(&self.quote_ident(table)),
                     self.quote_literal(col),
                     self.quote_ident(table)
@@ -1263,36 +1486,36 @@ impl SqlWriter for PostgresDialect {
         // A domain by its base type; an enum by `anyenum`'s; any other type by its own default
         // btree class in `pg_catalog`, or one it coerces to as it is (`varchar` to `text`'s) where
         // it has no default btree class of its own elsewhere (`citext` has).
-        Some(format!(
-            "SELECT coalesce(string_agg(a.attname || ' (' || format_type(a.atttypid, a.atttypmod) || ')', ', '), \
-             'none') FROM pg_attribute a JOIN pg_type ty ON ty.oid = a.atttypid JOIN pg_type bt ON bt.oid = CASE \
-             WHEN ty.typtype = 'd' THEN ty.typbasetype ELSE ty.oid END WHERE a.attrelid = to_regclass({}) AND \
-             a.attname::text = ANY({}) AND NOT (bt.typtype = 'e' OR (NOT EXISTS (SELECT 1 FROM pg_opclass oc JOIN \
-             pg_am am ON am.oid = oc.opcmethod WHERE am.amname = 'btree' AND oc.opcdefault AND oc.opcintype = bt.oid \
-             AND oc.opcnamespace <> 'pg_catalog'::regnamespace) AND EXISTS (SELECT 1 FROM pg_opclass oc JOIN pg_am \
-             am ON am.oid = oc.opcmethod WHERE am.amname = 'btree' AND oc.opcdefault AND oc.opcnamespace = \
-             'pg_catalog'::regnamespace AND (oc.opcintype = bt.oid OR EXISTS (SELECT 1 FROM pg_cast c WHERE \
+        Some(qualify(&format!(
+            "SELECT coalesce(string_agg(a.attname::text || ' (' || format_type(a.atttypid, a.atttypmod) || ')', \
+             ', '), 'none') FROM pg_attribute a JOIN pg_type ty ON ty.oid = a.atttypid JOIN pg_type bt ON bt.oid = \
+             CASE WHEN ty.typtype = 'd' THEN ty.typbasetype ELSE ty.oid END WHERE a.attrelid = to_regclass({})::oid \
+             AND a.attname::text = ANY({}) AND NOT (bt.typtype = 'e' OR (NOT EXISTS (SELECT 1 FROM pg_opclass oc \
+             JOIN pg_am am ON am.oid = oc.opcmethod WHERE am.amname = 'btree' AND oc.opcdefault AND oc.opcintype = \
+             bt.oid AND oc.opcnamespace <> 'pg_catalog'::regnamespace::oid) AND EXISTS (SELECT 1 FROM pg_opclass oc \
+             JOIN pg_am am ON am.oid = oc.opcmethod WHERE am.amname = 'btree' AND oc.opcdefault AND oc.opcnamespace \
+             = 'pg_catalog'::regnamespace::oid AND (oc.opcintype = bt.oid OR EXISTS (SELECT 1 FROM pg_cast c WHERE \
              c.castsource = bt.oid AND c.casttarget = oc.opcintype AND c.castmethod = 'b')))))",
             self.quote_literal(&self.quote_ident(table)),
             self.text_array(columns)
-        ))
+        )))
     }
 
     fn foreign_owner(&self, table: &str) -> Option<String> {
-        Some(format!(
-            "SELECT count(*) FROM pg_class WHERE oid = to_regclass({}) AND relowner <> (SELECT oid FROM pg_roles \
-             WHERE rolname = current_user)",
+        Some(qualify(&format!(
+            "SELECT count(*) FROM pg_class WHERE oid = to_regclass({})::oid AND relowner <> (SELECT oid FROM pg_roles \
+             WHERE rolname = CURRENT_USER)",
             self.quote_literal(&self.quote_ident(table))
-        ))
+        )))
     }
 
     fn foreign_triggers(&self, table: &str, allowed: &[String]) -> String {
-        let reg = format!("to_regclass({})", self.quote_literal(&self.quote_ident(table)));
-        format!(
-            "SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = {reg} AND NOT tgisinternal AND tgname::text NOT IN \
-             ({})) + (SELECT count(*) FROM pg_rewrite WHERE ev_class = {reg})",
-            self.name_list(allowed)
-        )
+        let reg = format!("to_regclass({})::oid", self.quote_literal(&self.quote_ident(table)));
+        qualify(&format!(
+            "SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = {reg} AND NOT tgisinternal AND NOT (tgname::text \
+             = ANY ({}))) + (SELECT count(*) FROM pg_rewrite WHERE ev_class = {reg})",
+            self.text_array(allowed)
+        ))
     }
 
     fn catalog_operators(&self) -> Option<&'static str> {
@@ -1333,10 +1556,10 @@ impl SqlWriter for PostgresDialect {
 
     fn estimate_rows(&self, table: &str) -> Option<String> {
         // A literal, not a parameter: to_regclass takes `cstring` on older servers.
-        Some(format!(
-            "SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass({})",
+        Some(qualify(&format!(
+            "SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass({})::oid",
             self.quote_literal(&self.quote_ident(table))
-        ))
+        )))
     }
 
     /// Postgres needs an explicit cast when there is no implicit one (e.g. `text` → `integer`).
@@ -1593,14 +1816,14 @@ impl Dialect for PostgresDialect {
                 };
                 if from.is_some() {
                     let body = format!(
-                        "BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', {}, conname) \
-                         FROM pg_constraint WHERE conrelid = {}::regclass AND contype = 'p'); END",
+                        "BEGIN EXECUTE (SELECT format('ALTER TABLE %I DROP CONSTRAINT %I', {}::text, conname) \
+                         FROM pg_constraint WHERE conrelid = {}::regclass::oid AND contype = 'p'); END",
                         self.quote_literal(table),
                         self.quote_literal(&self.quote_ident(table))
                     );
                     let tag = dollar_tag(&body);
                     out.push(
-                        Statement::from(format!("DO {tag} {body} {tag}"))
+                        Statement::from(qualify(&format!("DO {tag} {body} {tag}")))
                             .lock(exclusive(table, Duration::Brief)),
                     );
                 }
@@ -1819,7 +2042,7 @@ impl Dialect for PostgresDialect {
             return None;
         }
         Some(format!(
-            "NOT pg_input_is_valid(CAST({column} AS text), {})",
+            "NOT pg_catalog.pg_input_is_valid(CAST({column} AS pg_catalog.text), {})",
             self.quote_literal(&self.render_type(to))
         ))
     }
@@ -2063,7 +2286,7 @@ impl Dialect for PostgresDialect {
 const SHARE_ROW_EXCLUSIVE: &str = "SHARE ROW EXCLUSIVE";
 /// Ends the name of the check that makes a column NOT NULL without a scan (see
 /// `PostgresDialect::set_not_null_via_check`).
-const NOT_NULL_CHECK_SUFFIX: &str = "__ruin_not_null";
+const NOT_NULL_CHECK_SUFFIX: &str = ruin_core::checks::NOT_NULL_SUFFIX;
 /// Ends the name of the index a new primary key is built as before it becomes the key.
 const PKEY_INDEX_SUFFIX: &str = "__ruin_pkey";
 const SHARE_UPDATE_EXCLUSIVE: &str = "SHARE UPDATE EXCLUSIVE";
@@ -2234,7 +2457,8 @@ impl PostgresDialect {
     fn rls_check(&self, table: &str) -> Statement {
         Statement {
             sql: format!(
-                "SELECT CASE WHEN relrowsecurity THEN 'rls' ELSE 'ok' END FROM pg_class WHERE oid = {}::regclass",
+                "SELECT CASE WHEN relrowsecurity THEN 'rls' ELSE 'ok' END FROM pg_catalog.pg_class WHERE oid \
+                 OPERATOR(pg_catalog.=) {}::pg_catalog.regclass::pg_catalog.oid",
                 self.quote_literal(&self.quote_ident(table))
             ),
             transactional: true,
@@ -2279,25 +2503,24 @@ impl PostgresDialect {
     /// (columns too, where the view has the column), and its comment.
     fn compat_extras(&self, view: &ruin_core::View) -> Vec<String> {
         let Some(compat) = &view.compat else { return Vec::new() };
-        let reg = |name: &str| format!("{}::regclass", self.quote_literal(&self.quote_ident(name)));
+        let reg = |name: &str| format!("{}::regclass::oid", self.quote_literal(&self.quote_ident(name)));
         let (table, target) = (reg(&compat.table), reg(&view.name));
-        let who = "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END";
+        let v = format!("{}::text", self.quote_literal(&self.quote_ident(&view.name)));
         let body = format!(
             "DECLARE r record; BEGIN FOR r IN \
-             SELECT a.privilege_type AS p, a.is_grantable AS g, {who} AS who, NULL::text AS col \
+             SELECT a.privilege_type AS p, a.is_grantable AS g, a.grantee AS who, NULL::text AS col \
              FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {table} AND a.grantee <> c.relowner \
-             UNION ALL SELECT a.privilege_type, a.is_grantable, {who}, quote_ident(t.attname::text) \
+             UNION ALL SELECT a.privilege_type, a.is_grantable, a.grantee, t.attname::text \
              FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = {table} AND t.attnum > 0 \
              AND NOT t.attisdropped AND EXISTS (SELECT 1 FROM pg_attribute v WHERE v.attrelid = {target} \
              AND v.attname = t.attname AND NOT v.attisdropped) \
-             LOOP EXECUTE format('GRANT %s%s ON %s TO %s%s', r.p, coalesce(' (' || r.col || ')', ''), {v}, r.who, \
-             CASE WHEN r.g THEN ' WITH GRANT OPTION' ELSE '' END); END LOOP; \
+             LOOP {grant} END LOOP; \
              SELECT pg_get_userbyid(relowner) INTO o FROM pg_class WHERE oid = {table}; \
-             IF o <> current_user THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', {v}, o); \
+             IF o <> CURRENT_USER THEN BEGIN EXECUTE format('ALTER VIEW %s OWNER TO %I', {v}, o); \
              EXCEPTION WHEN insufficient_privilege THEN EXECUTE format('GRANT ALL ON %s TO %I', {v}, o); END; END IF; END",
-            v = self.quote_literal(&self.quote_ident(&view.name))
+            grant = grant_back("%s", &v)
         );
-        let body = body.replacen("DECLARE r record;", "DECLARE r record; o name;", 1);
+        let body = qualify(&body.replacen("DECLARE r record;", "DECLARE r record; o name;", 1));
         let tag = dollar_tag(&body);
         vec![
             format!(
@@ -2314,6 +2537,69 @@ impl PostgresDialect {
 }
 
 /// A dollar-quote tag from `$ruin<from>$` on that `body` doesn't contain.
+/// `a` and `b` (SQL) differ, NULLs equal to each other, for ruin's triggers on Postgres: compared
+/// as text (every type has a text form) with `pg_catalog`'s `=`, not `IS DISTINCT FROM` on their
+/// own types, which looks `=` up by name, so a role that can create in a schema on the path could
+/// plant one that a backfill (run as ruin's role) firing the trigger would run (#89); and an
+/// extension's type may have no `=` in `pg_catalog` (`json` has none at all). Text tells apart
+/// whatever the app could see as different (`citext`'s `Foo` and `foo`, `1.0` and `1.00`, which are
+/// then written again): every type's text form keeps the whole value under any setting a session
+/// can change (`DateStyle`, `IntervalStyle`, `TimeZone`, where `timestamptz` carries its offset or
+/// zone, `bytea_output`, `lc_monetary`) but `extra_float_digits`, which below 1 rounds `float4` and
+/// `float8` (and what is built on them), so the functions pin it to 3 (on Postgres 12 and later,
+/// the same as any setting above 0, the default).
+///
+/// As JSON (`pg_catalog.to_json`) as well as text, where both sides are typed (columns): JSON
+/// prints dates and times in ISO form whatever `DateStyle` says, where `SQL` or `Postgres` style
+/// print a zone's abbreviation, which two instants an hour apart can share (round 5 of the #95
+/// review: `Europe/Moscow` across its 2014 change). A transform's value may be an untyped literal,
+/// which `to_json` can't take: compared with it, [`differs_text`].
+///
+/// Both forms, either differing: a type's cast to `json` (an extension's, PostGIS's GeoJSON) may
+/// drop part of the value (the SRID, digits past the ninth), where its text keeps it.
+fn differs(a: &str, b: &str) -> String {
+    format!(
+        "(({a})::pg_catalog.text IS DISTINCT FROM ({b})::pg_catalog.text OR pg_catalog.to_json({a})::pg_catalog.text \
+         IS DISTINCT FROM pg_catalog.to_json({b})::pg_catalog.text)"
+    )
+}
+
+/// [`differs`] with one side a transform's value: as text.
+fn differs_text(a: &str, b: &str) -> String {
+    format!("({a})::pg_catalog.text IS DISTINCT FROM ({b})::pg_catalog.text")
+}
+
+/// The opposite of [`differs`].
+fn same(a: &str, b: &str) -> String {
+    format!("NOT {}", differs(a, b))
+}
+
+/// A key comparison in a trigger function, by an operator looked up when the function is created
+/// (see [`PostgresDialect::definer_function`]): `left` and `right` are `(table, column)`.
+struct KeyOperator {
+    placeholder: String,
+    left: (String, String),
+    right: (String, String),
+}
+
+/// The PL/pgSQL statement putting back a privilege held in record `r` (`p`: the privilege, `g`:
+/// grantable, `who`: the grantee's oid, 0 for PUBLIC, `col`: the column, or NULL) on the object
+/// `object` names (`format` placeholder `spec`). Every part is checked or quoted: the privilege
+/// must be one Postgres has, names go through `%I`.
+fn grant_back(spec: &str, object: &str) -> String {
+    format!(
+        "IF NOT (r.p = ANY (ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', \
+         'MAINTAIN']::text[])) THEN RAISE EXCEPTION 'ruin: unexpected privilege %', r.p; END IF; EXECUTE \
+         format('GRANT %s%s ON {spec} TO %s%s', r.p, CASE WHEN r.col IS NULL THEN '' ELSE format(' (%I)', r.col) END, \
+         {object}, CASE WHEN r.who = 0::oid THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r.who)) END, CASE WHEN \
+         r.g THEN ' WITH GRANT OPTION' ELSE '' END);"
+    )
+}
+
+/// Stands for the managed schema in a trigger function's body, replaced with it when the
+/// function is created (see `PostgresDialect::definer_function`).
+const SCHEMA: &str = "\"__ruin_schema__\"";
+
 fn dollar_tag_after(body: &str, from: usize) -> String {
     (from..).map(|i| format!("$ruin{i}$")).find(|tag| !body.contains(tag.as_str())).expect("some tag is free")
 }
@@ -2625,7 +2911,9 @@ mod tests {
         };
         let sql = PostgresDialect::default().create_sync(&sync).unwrap().join("\n");
         assert!(
-            sql.contains("IS DISTINCT FROM (CASE WHEN NEW.level > 5 THEN true ELSE false END) THEN"),
+            sql.contains(
+                "IS DISTINCT FROM ((CASE WHEN NEW.level > 5 THEN true ELSE false END))::pg_catalog.text THEN"
+            ),
             "{sql}"
         );
         assert!(sql.contains(r#"NEW."level" := (CASE WHEN NEW.big THEN 10 ELSE 1 END);"#), "{sql}");

@@ -961,10 +961,24 @@ impl Ctx<'_> {
                     cols.iter().map(|c| format!("ruin_child.{} IS NOT NULL", self.q(c))).collect();
                 // A parent table this plan creates is empty: every such row is an orphan.
                 if self.current.tables.contains_key(parent) {
+                    // The catalog's `=` (#89), unless a key column is of a type only the engine
+                    // knows (an extension's), whose `=` is found by name.
+                    let foreign = |t: &str, cs: &[&str]| {
+                        self.current.tables.get(t).is_some_and(|t| {
+                            cs.iter()
+                                .any(|c| t.columns.get(*c).is_some_and(|c| crate::steps::foreign_type(&c.ty)))
+                        })
+                    };
+                    let child_cols: Vec<&str> = cols.iter().map(|c| c.as_ref()).collect();
+                    let parent_cols: Vec<&str> = ref_cols.iter().map(|c| c.as_ref()).collect();
+                    let eq = self.dialect.key_op(
+                        "=",
+                        foreign(self.names.table(table), &child_cols) || foreign(parent, &parent_cols),
+                    );
                     let matches: Vec<String> = cols
                         .iter()
                         .zip(&ref_cols)
-                        .map(|(c, r)| format!("ruin_parent.{} = ruin_child.{}", self.q(r), self.q(c)))
+                        .map(|(c, r)| format!("ruin_parent.{} {eq} ruin_child.{}", self.q(r), self.q(c)))
                         .collect();
                     cond.push(format!(
                         "NOT EXISTS (SELECT 1 FROM {} AS ruin_parent WHERE {})",
@@ -1211,6 +1225,7 @@ mod tests {
                     numeric: true,
                     hex: false,
                     locator: false,
+                    foreign: false,
                 }],
                 batch_size: 100,
                 group: Vec::new(),
@@ -1262,6 +1277,7 @@ mod tests {
                 numeric: true,
                 hex: false,
                 locator: false,
+                foreign: false,
             }],
             batch_size: 10,
             feature: None,

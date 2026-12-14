@@ -1074,7 +1074,7 @@ impl LogicalOp {
     }
 
     /// One-line description, plus indented detail lines.
-    fn describe(&self) -> (String, Vec<String>) {
+    pub(crate) fn describe(&self) -> (String, Vec<String>) {
         match self {
             LogicalOp::CopyRows { copy, resume } => (
                 format!("copy {} -> {} (batches of {})", copy.table, copy.shadow, copy.batch_size),
@@ -1481,6 +1481,13 @@ impl LogicalOp {
             }
             LogicalOp::ReplaceCheck { table, from, to, widening, validate_separately } => {
                 let mut lines = vec![format!("{} -> {}", from.expr, to.expr)];
+                if from.expr.strip_suffix(crate::checks::NOT_VALID) == Some(to.expr.as_str()) {
+                    lines.push(
+                        "NOT VALID in the database (an apply stopped before validating it): replaced, so rows \
+                         written before it was added are checked too"
+                            .into(),
+                    );
+                }
                 if *validate_separately {
                     lines.push(VALIDATED_SEPARATELY.into());
                 }
@@ -1495,7 +1502,22 @@ impl LogicalOp {
                 (format!("drop unique {} on {table}", unique.name), Vec::new())
             }
             LogicalOp::DropCheck { table, check } => {
-                (format!("drop check {} on {table}", check.name), Vec::new())
+                let mut lines = Vec::new();
+                if check.name.ends_with(crate::checks::NOT_NULL_SUFFIX) {
+                    lines.push(
+                        "ruin's own, left by an apply stopped before it finished making the column NOT NULL"
+                            .into(),
+                    );
+                } else if check.expr.ends_with(crate::checks::NOT_VALID) {
+                    lines.push(format!(
+                        "NOT VALID: added outside ruin (rows written before it aren't checked), and the schema files \
+                         don't declare it (earlier ruin versions didn't see NOT VALID checks, so they left it \
+                         alone). Declare it to keep it (the first apply validates it), or keep it as it is with \
+                         `ignore {{ constraints = [\"{table}.{}\"] }}`",
+                        check.name
+                    ));
+                }
+                (format!("drop check {} on {table}", check.name), lines)
             }
             LogicalOp::RenameColumn { table, from, to } => {
                 (format!("rename column {table}.{from} -> {to}"), Vec::new())

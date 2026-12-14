@@ -3,6 +3,7 @@
 //! Introspection covers the connection's `current_schema()`. TLS follows libpq's `sslmode`
 //! (see the `tls` module).
 
+mod catalog;
 mod database;
 mod dialect;
 mod driver;

@@ -11,14 +11,14 @@ expression: "format!(\"{explained}\\n\\n{}\", plan.physical.to_sql_with_locks())
 #2 + add column readings.total
       total int
       lock: ALGORITHM=INSTANT on readings: reads and writes wait, briefly; may rebuild the table instead (INPLACE, writes continue) after 64 instant changes
-#3 + create sync trigger _ruin_sync_readings_lo_5233dc50 on readings  (after #0, #1, #2)
+#3 + create sync trigger _ruin_sync_readings_lo_9c19641a on readings  (after #0, #1, #2)
       writes to {raw} fill {lo, hi}
         lo = raw % 10
         hi = raw - raw % 10
       writes to {lo, hi} fill {raw}
         raw = coalesce(hi, 0) + coalesce(lo, 0)
       lock: metadata lock on readings: reads and writes wait, briefly
-#4 + create sync trigger _ruin_sync_readings_total_cc8b261a on readings  (after #0, #1, #2)
+#4 + create sync trigger _ruin_sync_readings_total_7b94300e on readings  (after #0, #1, #2)
       writes to {tens, units} fill {total}
         total = coalesce(tens, 0) + coalesce(units, 0)
       writes to {total} fill {tens, units}
@@ -42,12 +42,12 @@ ALTER TABLE `readings` ADD COLUMN `total` INT;
 
 -- #3
 -- lock: metadata lock on readings: reads and writes wait, briefly
-CREATE TRIGGER `_ruin_sync_readings_lo_5233dc50_upd` BEFORE UPDATE ON `readings` FOR EACH ROW BEGIN IF (NOT (NEW.`raw` <=> OLD.`raw`)) AND NEW.`lo` <=> OLD.`lo` AND NEW.`hi` <=> OLD.`hi` THEN SET NEW.`lo` = (NEW.raw % 10); SET NEW.`hi` = (NEW.raw - NEW.raw % 10); ELSEIF (NOT (NEW.`lo` <=> OLD.`lo`) OR NOT (NEW.`hi` <=> OLD.`hi`)) AND NEW.`raw` <=> OLD.`raw` AND (NOT (NEW.`lo` <=> (NEW.raw % 10)) OR NOT (NEW.`hi` <=> (NEW.raw - NEW.raw % 10))) THEN SET NEW.`raw` = (coalesce(NEW.hi, 0) + coalesce(NEW.lo, 0)); END IF; END;
+CREATE TRIGGER `_ruin_sync_readings_lo_9c19641a_upd` BEFORE UPDATE ON `readings` FOR EACH ROW BEGIN IF (NOT (NEW.`raw` <=> OLD.`raw`)) AND NEW.`lo` <=> OLD.`lo` AND NEW.`hi` <=> OLD.`hi` THEN SET NEW.`lo` = (NEW.raw % 10); SET NEW.`hi` = (NEW.raw - NEW.raw % 10); ELSEIF (NOT (NEW.`lo` <=> OLD.`lo`) OR NOT (NEW.`hi` <=> OLD.`hi`)) AND NEW.`raw` <=> OLD.`raw` AND (NOT (NEW.`lo` <=> (NEW.raw % 10)) OR NOT (NEW.`hi` <=> (NEW.raw - NEW.raw % 10))) THEN SET NEW.`raw` = (coalesce(NEW.hi, 0) + coalesce(NEW.lo, 0)); END IF; END;
 -- lock: metadata lock on readings: reads and writes wait, briefly
-CREATE TRIGGER `_ruin_sync_readings_lo_5233dc50_ins` BEFORE INSERT ON `readings` FOR EACH ROW BEGIN IF NEW.`lo` IS NOT NULL OR NEW.`hi` IS NOT NULL THEN SET NEW.`raw` = (coalesce(NEW.hi, 0) + coalesce(NEW.lo, 0)); ELSEIF NEW.`raw` IS NOT NULL THEN SET NEW.`lo` = (NEW.raw % 10); SET NEW.`hi` = (NEW.raw - NEW.raw % 10); END IF; END;
+CREATE TRIGGER `_ruin_sync_readings_lo_9c19641a_ins` BEFORE INSERT ON `readings` FOR EACH ROW BEGIN IF NEW.`lo` IS NOT NULL OR NEW.`hi` IS NOT NULL THEN SET NEW.`raw` = (coalesce(NEW.hi, 0) + coalesce(NEW.lo, 0)); ELSEIF NEW.`raw` IS NOT NULL THEN SET NEW.`lo` = (NEW.raw % 10); SET NEW.`hi` = (NEW.raw - NEW.raw % 10); END IF; END;
 
 -- #4
 -- lock: metadata lock on readings: reads and writes wait, briefly
-CREATE TRIGGER `_ruin_sync_readings_total_cc8b261a_upd` BEFORE UPDATE ON `readings` FOR EACH ROW BEGIN IF (NOT (NEW.`tens` <=> OLD.`tens`) OR NOT (NEW.`units` <=> OLD.`units`)) AND NEW.`total` <=> OLD.`total` THEN SET NEW.`total` = (coalesce(NEW.tens, 0) + coalesce(NEW.units, 0)); ELSEIF (NOT (NEW.`total` <=> OLD.`total`)) AND NEW.`tens` <=> OLD.`tens` AND NEW.`units` <=> OLD.`units` AND (NOT (NEW.`total` <=> (coalesce(NEW.tens, 0) + coalesce(NEW.units, 0)))) THEN SET NEW.`tens` = (NEW.total - NEW.total % 10); SET NEW.`units` = (NEW.total % 10); END IF; END;
+CREATE TRIGGER `_ruin_sync_readings_total_7b94300e_upd` BEFORE UPDATE ON `readings` FOR EACH ROW BEGIN IF (NOT (NEW.`tens` <=> OLD.`tens`) OR NOT (NEW.`units` <=> OLD.`units`)) AND NEW.`total` <=> OLD.`total` THEN SET NEW.`total` = (coalesce(NEW.tens, 0) + coalesce(NEW.units, 0)); ELSEIF (NOT (NEW.`total` <=> OLD.`total`)) AND NEW.`tens` <=> OLD.`tens` AND NEW.`units` <=> OLD.`units` AND (NOT (NEW.`total` <=> (coalesce(NEW.tens, 0) + coalesce(NEW.units, 0)))) THEN SET NEW.`tens` = (NEW.total - NEW.total % 10); SET NEW.`units` = (NEW.total % 10); END IF; END;
 -- lock: metadata lock on readings: reads and writes wait, briefly
-CREATE TRIGGER `_ruin_sync_readings_total_cc8b261a_ins` BEFORE INSERT ON `readings` FOR EACH ROW BEGIN IF NEW.`total` IS NOT NULL THEN SET NEW.`tens` = (NEW.total - NEW.total % 10); SET NEW.`units` = (NEW.total % 10); ELSEIF NEW.`tens` IS NOT NULL OR NEW.`units` IS NOT NULL THEN SET NEW.`total` = (coalesce(NEW.tens, 0) + coalesce(NEW.units, 0)); END IF; END;
+CREATE TRIGGER `_ruin_sync_readings_total_7b94300e_ins` BEFORE INSERT ON `readings` FOR EACH ROW BEGIN IF NEW.`total` IS NOT NULL THEN SET NEW.`tens` = (NEW.total - NEW.total % 10); SET NEW.`units` = (NEW.total % 10); ELSEIF NEW.`tens` IS NOT NULL OR NEW.`units` IS NOT NULL THEN SET NEW.`total` = (coalesce(NEW.tens, 0) + coalesce(NEW.units, 0)); END IF; END;

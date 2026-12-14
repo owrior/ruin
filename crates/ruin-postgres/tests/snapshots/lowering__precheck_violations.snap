@@ -54,7 +54,7 @@ ALTER TABLE "users" ADD CONSTRAINT "users_email__ruin_not_null" CHECK ("email" I
 DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_email__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_email__ruin_not_null"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_email__ruin_not_null';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass::oid AND conname = 'users_email__ruin_not_null';
 -- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly; no scan: the validated check proves it
 ALTER TABLE "users" ALTER COLUMN "email" SET NOT NULL;
 -- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
@@ -63,7 +63,7 @@ ALTER TABLE "users" DROP CONSTRAINT "users_email__ruin_not_null";
 -- #1
 -- (check: must return 0)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_key' AND c.relnamespace = current_schema()::regnamespace AND i.indrelid <> '"users"'::regclass;
+SELECT pg_catalog.count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'users_email_key' AND c.relnamespace = pg_catalog.current_schema()::regnamespace::oid AND i.indrelid <> '"users"'::regclass::oid;
 -- (runs outside transaction)
 -- lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue; waits for transactions already using the table
 DROP INDEX CONCURRENTLY IF EXISTS "users_email_key";
@@ -85,7 +85,7 @@ ALTER TABLE "orders" ADD CONSTRAINT "orders_user_fk" FOREIGN KEY ("user_id") REF
 DO $ruin$ BEGIN ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_user_fk"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "orders" DROP CONSTRAINT "orders_user_fk"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"orders"'::regclass AND conname = 'orders_user_fk';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"orders"'::regclass::oid AND conname = 'orders_user_fk';
 
 -- #3
 -- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
@@ -97,7 +97,7 @@ ALTER TABLE "users" ADD CONSTRAINT "users_age_non_negative" CHECK (age >= 0) NOT
 DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_age_non_negative"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_age_non_negative"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_age_non_negative';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass::oid AND conname = 'users_age_non_negative';
 
 -- #4
 -- lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
@@ -109,4 +109,4 @@ ALTER TABLE "users" ADD CONSTRAINT "users_id_positive" CHECK (id > 0) NOT VALID;
 DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_id_positive"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_id_positive"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_id_positive';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass::oid AND conname = 'users_id_positive';

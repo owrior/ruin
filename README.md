@@ -176,7 +176,10 @@ engines: SQLite, Postgres 14–18 and MySQL 8.0/8.4. MariaDB is refused rather t
 half-supported.
 
 Postgres planning refuses objects ruin doesn't model yet (partitioned tables, exclusion
-constraints, deferrable keys and others) unless an `ignore` rule covers them. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's done, what's deferred and the
+constraints, deferrable keys and others) unless an `ignore` rule covers them. It also refuses
+to plan or apply where a role ruin's role doesn't trust could make it run its code (`CREATE` on
+`public` before Postgres 15, an app role owning the tables), unless the role is trusted by name
+(`--trust-role`, `trusted_roles`) or, as a last resort, given `--allow-untrusted-roles`: see [`docs/design/security.md`](docs/design/security.md). See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's done, what's deferred and the
 known limitations, and [`docs/design/`](docs/design) for the design of each feature.
 
 ## Development

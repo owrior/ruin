@@ -1,6 +1,5 @@
 ---
 source: crates/ruin-postgres/tests/live.rs
-assertion_line: 116
 expression: "$crate :: column_merge_lifecycle(& mut * db)"
 ---
 === off
@@ -44,7 +43,7 @@ CREATE VIEW "v_old" AS SELECT id, given, family FROM users;
 #1 + add column users.full_name  (after #0)  [name_merge]
       full_name varchar(100)
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
-#2 + create sync trigger _ruin_sync_users_full_name_1635171e on users  (after #1, #0)  [name_merge]
+#2 + create sync trigger _ruin_sync_users_full_name_f8bbf6a3 on users  (after #1, #0)  [name_merge]
       writes to {given, family} fill {full_name}
         full_name = nullif(concat_ws(' ', given, family), '')
       writes to {full_name} fill {given, family}
@@ -73,27 +72,27 @@ SELECT count((nullif(concat_ws(' ', given, family), ''))) * 0 FROM "users";
 ALTER TABLE "users" ADD COLUMN "full_name" varchar(100);
 
 -- #2
-CREATE OR REPLACE FUNCTION "_ruin_sync_users_full_name_1635171e"() RETURNS trigger LANGUAGE plpgsql AS $ruin$
+CREATE OR REPLACE FUNCTION "_ruin_sync_users_full_name_f8bbf6a3"() RETURNS trigger LANGUAGE plpgsql SET extra_float_digits = 3 AS $ruin$
 BEGIN
-  IF TG_OP = 'INSERT' THEN
+  IF TG_OP OPERATOR(pg_catalog.=) 'INSERT' THEN
     IF NEW."full_name" IS NOT NULL THEN NEW."given" := (split_part(NEW.full_name, ' ', 1)); NEW."family" := (nullif(SUBSTR(NEW.full_name, length(split_part(NEW.full_name, ' ', 1)) + 2), ''));
     ELSIF NEW."given" IS NOT NULL OR NEW."family" IS NOT NULL THEN NEW."full_name" := (nullif(concat_ws(' ', NEW.given, NEW.family), ''));
     END IF;
   ELSE
-    IF (NEW."given" IS DISTINCT FROM OLD."given" OR NEW."family" IS DISTINCT FROM OLD."family") AND NEW."full_name" IS NOT DISTINCT FROM OLD."full_name" THEN NEW."full_name" := (nullif(concat_ws(' ', NEW.given, NEW.family), ''));
-    ELSIF (NEW."full_name" IS DISTINCT FROM OLD."full_name") AND NEW."given" IS NOT DISTINCT FROM OLD."given" AND NEW."family" IS NOT DISTINCT FROM OLD."family" AND (NEW."full_name" IS DISTINCT FROM (nullif(concat_ws(' ', NEW.given, NEW.family), ''))) THEN NEW."given" := (split_part(NEW.full_name, ' ', 1)); NEW."family" := (nullif(SUBSTR(NEW.full_name, length(split_part(NEW.full_name, ' ', 1)) + 2), ''));
+    IF (((NEW."given")::pg_catalog.text IS DISTINCT FROM (OLD."given")::pg_catalog.text OR pg_catalog.to_json(NEW."given")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."given")::pg_catalog.text) OR ((NEW."family")::pg_catalog.text IS DISTINCT FROM (OLD."family")::pg_catalog.text OR pg_catalog.to_json(NEW."family")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."family")::pg_catalog.text)) AND NOT ((NEW."full_name")::pg_catalog.text IS DISTINCT FROM (OLD."full_name")::pg_catalog.text OR pg_catalog.to_json(NEW."full_name")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."full_name")::pg_catalog.text) THEN NEW."full_name" := (nullif(concat_ws(' ', NEW.given, NEW.family), ''));
+    ELSIF (((NEW."full_name")::pg_catalog.text IS DISTINCT FROM (OLD."full_name")::pg_catalog.text OR pg_catalog.to_json(NEW."full_name")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."full_name")::pg_catalog.text)) AND NOT ((NEW."given")::pg_catalog.text IS DISTINCT FROM (OLD."given")::pg_catalog.text OR pg_catalog.to_json(NEW."given")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."given")::pg_catalog.text) AND NOT ((NEW."family")::pg_catalog.text IS DISTINCT FROM (OLD."family")::pg_catalog.text OR pg_catalog.to_json(NEW."family")::pg_catalog.text IS DISTINCT FROM pg_catalog.to_json(OLD."family")::pg_catalog.text) AND ((NEW."full_name")::pg_catalog.text IS DISTINCT FROM ((nullif(concat_ws(' ', NEW.given, NEW.family), '')))::pg_catalog.text) THEN NEW."given" := (split_part(NEW.full_name, ' ', 1)); NEW."family" := (nullif(SUBSTR(NEW.full_name, length(split_part(NEW.full_name, ' ', 1)) + 2), ''));
     END IF;
   END IF;
   RETURN NEW;
 END
 $ruin$;
-CREATE TRIGGER "_ruin_sync_users_full_name_1635171e" BEFORE INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_full_name_1635171e"();
+CREATE TRIGGER "_ruin_sync_users_full_name_f8bbf6a3" BEFORE INSERT OR UPDATE ON "users" FOR EACH ROW EXECUTE FUNCTION "_ruin_sync_users_full_name_f8bbf6a3"();
 
 -- #3
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
 -- (runs outside transaction)
-SELECT "id" FROM "users" WHERE "id" > :after ORDER BY "id" LIMIT 1000;
-UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) AND "id" > :after AND "id" <= :last;
+SELECT "id" FROM "users" WHERE "id" OPERATOR(pg_catalog.>) :after ORDER BY "id" LIMIT 1000;
+UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) AND "id" OPERATOR(pg_catalog.>) :after AND "id" OPERATOR(pg_catalog.<=) :last;
 -- (then, if rows are still pending: repeated until no rows change)
 UPDATE "users" SET "full_name" = (nullif(concat_ws(' ', given, family), '')) WHERE ctid IN (SELECT ctid FROM "users" WHERE "full_name" IS NULL AND ((nullif(concat_ws(' ', given, family), '')) IS NOT NULL) LIMIT 1000);
 
@@ -111,7 +110,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
       lock: ACCESS SHARE on users: reads and writes continue while it scans users (time grows with the table)
 #1 - drop index users_family_idx on users  (after #0)  [name_merge]
       lock: SHARE UPDATE EXCLUSIVE on users: reads and writes continue; waits for transactions already using the table
-#2 - drop sync trigger _ruin_sync_users_full_name_1635171e on users  (after #0)  [name_merge]
+#2 - drop sync trigger _ruin_sync_users_full_name_f8bbf6a3 on users  (after #0)  [name_merge]
       lock: ACCESS EXCLUSIVE on users: reads and writes wait, briefly
 #3 ~ alter column users.full_name  (after #1, #2, #0)  [name_merge]
       set not null
@@ -145,8 +144,8 @@ SELECT count(*) FROM "users" WHERE "full_name" IS NULL;
 DROP INDEX CONCURRENTLY "users_family_idx";
 
 -- #2
-DROP TRIGGER IF EXISTS "_ruin_sync_users_full_name_1635171e" ON "users";
-DROP FUNCTION IF EXISTS "_ruin_sync_users_full_name_1635171e"();
+DROP TRIGGER IF EXISTS "_ruin_sync_users_full_name_f8bbf6a3" ON "users";
+DROP FUNCTION IF EXISTS "_ruin_sync_users_full_name_f8bbf6a3"();
 
 -- #3
 ALTER TABLE "users" DROP CONSTRAINT IF EXISTS "users_full_name__ruin_not_null";
@@ -155,7 +154,7 @@ ALTER TABLE "users" ADD CONSTRAINT "users_full_name__ruin_not_null" CHECK ("full
 DO $ruin$ BEGIN ALTER TABLE "users" VALIDATE CONSTRAINT "users_full_name__ruin_not_null"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "users" DROP CONSTRAINT "users_full_name__ruin_not_null"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass AND conname = 'users_full_name__ruin_not_null';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"users"'::regclass::oid AND conname = 'users_full_name__ruin_not_null';
 ALTER TABLE "users" ALTER COLUMN "full_name" SET NOT NULL;
 ALTER TABLE "users" DROP CONSTRAINT "users_full_name__ruin_not_null";
 

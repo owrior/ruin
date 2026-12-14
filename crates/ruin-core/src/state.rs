@@ -308,6 +308,11 @@ pub fn current_state_for(db: &mut dyn Database, desired: &Schema) -> Result<Sche
 /// `ignore` rule for every object ruin cannot model (those objects and what depends on them are
 /// in `unmanaged`, not in the tables).
 pub fn dump_state(db: &mut dyn Database) -> Result<Schema> {
+    Ok(dump_state_with_notes(db)?.0)
+}
+
+/// [`dump_state`], with what the dump changes from the database to say to the user.
+pub fn dump_state_with_notes(db: &mut dyn Database) -> Result<(Schema, Vec<String>)> {
     let mut schema = current_state(db)?;
     // A rebuild's shadow and old table are ruin's (see `table_copy`), not the schema's.
     schema.tables.retain(|name, _| !crate::table_copy::is_reserved_table(name));
@@ -319,13 +324,29 @@ pub fn dump_state(db: &mut dyn Database) -> Result<Schema> {
     schema.grants.retain(|g| roles.contains_key(&g.role));
     schema.roles =
         roles.into_iter().map(|(name, r)| (name, crate::schema::Role::new(r.name, r.login))).collect();
+    // A check the engine hasn't validated (which ruin never leaves behind) is dumped as declared:
+    // the first apply then validates it, or fails on the rows that break it. Said in `notes`.
+    let mut notes = Vec::new();
+    for table in schema.tables.values_mut() {
+        for check in table.checks.values_mut() {
+            if let Some(expr) = check.expr.strip_suffix(crate::checks::NOT_VALID) {
+                notes.push(format!(
+                    "check {}.{} is NOT VALID in the database (rows written before it was added aren't checked); \
+                     it is declared, so the first apply validates it, and fails if rows break it. Drop it from the \
+                     schema files to have it dropped instead",
+                    table.name, check.name
+                ));
+                check.expr = expr.to_string();
+            }
+        }
+    }
     // What ruin can't model goes into the dump's `ignore` block, and out of the schema along with
     // what depends on it, so the dump plans clean against the database it came from.
     let rules = crate::ignore::Ignore::for_refused(&schema.unmanaged);
     let uncovered = crate::ignore::isolate(&mut schema, &rules);
     debug_assert!(uncovered.is_empty(), "rules cover every refusal");
     schema.ignore = rules;
-    Ok(schema)
+    Ok((schema, notes))
 }
 
 /// Turns each column enforced by a generated enum check (see `planner::enum_check_name`) back

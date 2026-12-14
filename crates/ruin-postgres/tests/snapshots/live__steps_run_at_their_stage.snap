@@ -23,6 +23,6 @@ ALTER TABLE "accounts" ADD COLUMN "owner_id" integer;
 
 -- #1
 -- (step fill_owners: the next batch's keys)
-SELECT "id" FROM "accounts" WHERE "id" > :after AND (owner_id IS NULL) ORDER BY "id" LIMIT 1000;
+SELECT "id" FROM "accounts" WHERE "id" OPERATOR(pg_catalog.>) :after AND (owner_id IS NULL) ORDER BY "id" LIMIT 1000;
 -- (step fill_owners: each batch in its own transaction, with its progress)
-UPDATE "accounts" SET "owner_id" = (id * 10) WHERE "id" > :after AND "id" <= :last AND (owner_id IS NULL);
+UPDATE "accounts" SET "owner_id" = (id * 10) WHERE "id" OPERATOR(pg_catalog.>) :after AND "id" OPERATOR(pg_catalog.<=) :last AND (owner_id IS NULL);

@@ -361,19 +361,26 @@ pub struct CopyLink {
     pub reverse: bool,
 }
 
-/// Version of what copy triggers do, hashed into their names.
-const COPY_RULES: u32 = 3;
+/// Version of what copy triggers do, hashed into their names. 4: on Postgres they fire only
+/// on the table they were made for, and only their owner may execute them (#89); MySQL and
+/// SQLite triggers didn't change, and one made under 3 is kept there
+/// (`lifecycle::adopt_sync_names`).
+const COPY_RULES: u32 = 4;
+
+/// The copy rules before 4, which changed Postgres' triggers only.
+pub(crate) const COPY_RULES_BEFORE_4: u32 = 3;
+
+/// The hash a copy trigger's name ends with, under copy rules `rules`.
+pub(crate) fn copy_hash(link: &CopyLink, rules: u32) -> String {
+    use sha2::{Digest, Sha256};
+    let definition = serde_json::json!({ "copy": link, "rules": rules });
+    Sha256::digest(definition.to_string().as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect()
+}
 
 /// The sync trigger named for `link`, on table `on`. The name does not depend on the table it
 /// is on: on MySQL the swap creates a trigger on one table and renames that table into place.
 pub fn copy_sync(on: &str, link: CopyLink) -> SyncTrigger {
-    use sha2::{Digest, Sha256};
-    let definition = serde_json::json!({ "copy": link, "rules": COPY_RULES });
-    let hash: String = Sha256::digest(definition.to_string().as_bytes())
-        .iter()
-        .take(4)
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hash = copy_hash(&link, COPY_RULES);
     let what = if link.reverse { "back" } else { "copy" };
     let name = format!("_ruin_sync_{}_{hash}", crate::lifecycle::sync_stem(&link.table, what));
     let mut sync = SyncTrigger::named(name, on);

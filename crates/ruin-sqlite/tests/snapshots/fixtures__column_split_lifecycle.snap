@@ -45,7 +45,7 @@ CREATE VIEW "v_old" AS SELECT id, name FROM people;
       first varchar(50)
 #3 + add column people.last  (after #0, #1)  [name_split]
       last varchar(50)
-#4 + create sync trigger _ruin_sync_people_first_5747bd97 on people  (after #2, #3, #0, #1)  [name_split]
+#4 + create sync trigger _ruin_sync_people_first_de4bbfdf on people  (after #2, #3, #0, #1)  [name_split]
       writes to {name} fill {first, last}
         first = CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END
         last = CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END
@@ -83,9 +83,9 @@ ALTER TABLE "people" ADD COLUMN "first" VARCHAR(50);
 ALTER TABLE "people" ADD COLUMN "last" VARCHAR(50);
 
 -- #4
-CREATE TRIGGER "_ruin_sync_people_first_5747bd97_ins" AFTER INSERT ON "people" BEGIN UPDATE "people" SET "name" = (nullif(concat_ws(' ', first, last), '')) WHERE "id" = NEW."id" AND (NEW."first" IS NOT NULL OR NEW."last" IS NOT NULL); UPDATE "people" SET "first" = (CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END), "last" = (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) WHERE "id" = NEW."id" AND NEW."first" IS NULL AND NEW."last" IS NULL AND (NEW."name" IS NOT NULL); END;
-CREATE TRIGGER "_ruin_sync_people_first_5747bd97_fwd" AFTER UPDATE OF "name" ON "people" WHEN (NEW."name" IS NOT OLD."name") AND NEW."first" IS OLD."first" AND NEW."last" IS OLD."last" AND NOT (NEW."name" IS (nullif(concat_ws(' ', NEW.first, NEW.last), ''))) BEGIN UPDATE "people" SET "first" = (CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END), "last" = (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) WHERE "id" = NEW."id"; END;
-CREATE TRIGGER "_ruin_sync_people_first_5747bd97_rev" AFTER UPDATE OF "first", "last" ON "people" WHEN (NEW."first" IS NOT OLD."first" OR NEW."last" IS NOT OLD."last") AND NEW."name" IS OLD."name" AND NOT (NEW."first" IS (CASE WHEN instr(NEW.name, ' ') > 0 THEN SUBSTR(NEW.name, 1, instr(NEW.name, ' ') - 1) ELSE NEW.name END) AND NEW."last" IS (CASE WHEN instr(NEW.name, ' ') > 0 THEN nullif(SUBSTR(NEW.name, instr(NEW.name, ' ') + 1), '') END)) BEGIN UPDATE "people" SET "name" = (nullif(concat_ws(' ', first, last), '')) WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_people_first_de4bbfdf_ins" AFTER INSERT ON "people" BEGIN UPDATE "people" SET "name" = (nullif(concat_ws(' ', first, last), '')) WHERE "id" = NEW."id" AND (NEW."first" IS NOT NULL OR NEW."last" IS NOT NULL); UPDATE "people" SET "first" = (CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END), "last" = (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) WHERE "id" = NEW."id" AND NEW."first" IS NULL AND NEW."last" IS NULL AND (NEW."name" IS NOT NULL); END;
+CREATE TRIGGER "_ruin_sync_people_first_de4bbfdf_fwd" AFTER UPDATE OF "name" ON "people" WHEN (NEW."name" IS NOT OLD."name") AND NEW."first" IS OLD."first" AND NEW."last" IS OLD."last" AND NOT (NEW."name" IS (nullif(concat_ws(' ', NEW.first, NEW.last), ''))) BEGIN UPDATE "people" SET "first" = (CASE WHEN instr(name, ' ') > 0 THEN substr(name, 1, instr(name, ' ') - 1) ELSE name END), "last" = (CASE WHEN instr(name, ' ') > 0 THEN nullif(substr(name, instr(name, ' ') + 1), '') END) WHERE "id" = NEW."id"; END;
+CREATE TRIGGER "_ruin_sync_people_first_de4bbfdf_rev" AFTER UPDATE OF "first", "last" ON "people" WHEN (NEW."first" IS NOT OLD."first" OR NEW."last" IS NOT OLD."last") AND NEW."name" IS OLD."name" AND NOT (NEW."first" IS (CASE WHEN instr(NEW.name, ' ') > 0 THEN SUBSTR(NEW.name, 1, instr(NEW.name, ' ') - 1) ELSE NEW.name END) AND NEW."last" IS (CASE WHEN instr(NEW.name, ' ') > 0 THEN nullif(SUBSTR(NEW.name, instr(NEW.name, ' ') + 1), '') END)) BEGIN UPDATE "people" SET "name" = (nullif(concat_ws(' ', first, last), '')) WHERE "id" = NEW."id"; END;
 
 -- #5
 -- (in batches of 1000 rows in key order: each batch's keys, then the change up to the last)
@@ -113,7 +113,7 @@ Plan: 0 to add, 0 to change, 0 to destroy.
 === contract
 #0 - drop view v_old  [name_split]
 #1 - drop view v_new
-#2 - drop sync trigger _ruin_sync_people_first_5747bd97 on people  (after #0, #1)  [name_split]
+#2 - drop sync trigger _ruin_sync_people_first_de4bbfdf on people  (after #0, #1)  [name_split]
 #3 ± rebuild table people  (after #2, #0, #1)  [name_split]
       - name
       ! table rewrite: people is recreated and its rows copied
@@ -139,9 +139,9 @@ DROP VIEW "v_old";
 DROP VIEW "v_new";
 
 -- #2
-DROP TRIGGER IF EXISTS "_ruin_sync_people_first_5747bd97_ins";
-DROP TRIGGER IF EXISTS "_ruin_sync_people_first_5747bd97_fwd";
-DROP TRIGGER IF EXISTS "_ruin_sync_people_first_5747bd97_rev";
+DROP TRIGGER IF EXISTS "_ruin_sync_people_first_de4bbfdf_ins";
+DROP TRIGGER IF EXISTS "_ruin_sync_people_first_de4bbfdf_fwd";
+DROP TRIGGER IF EXISTS "_ruin_sync_people_first_de4bbfdf_rev";
 
 -- #3
 CREATE TABLE "_ruin_new_people" (

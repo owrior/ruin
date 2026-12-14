@@ -44,7 +44,7 @@ ALTER TABLE "items" ADD CONSTRAINT "items_price_sane__ruin_new" CHECK (price >= 
 DO $ruin$ BEGIN ALTER TABLE "items" VALIDATE CONSTRAINT "items_price_sane__ruin_new"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "items" DROP CONSTRAINT "items_price_sane__ruin_new"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"items"'::regclass AND conname = 'items_price_sane__ruin_new';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"items"'::regclass::oid AND conname = 'items_price_sane__ruin_new';
 ALTER TABLE "items" DROP CONSTRAINT "items_price_sane";
 ALTER TABLE "items" RENAME CONSTRAINT "items_price_sane__ruin_new" TO "items_price_sane";
 
@@ -55,4 +55,4 @@ ALTER TABLE "items" ADD CONSTRAINT "items_qty_positive" CHECK (qty >= 1) NOT VAL
 DO $ruin$ BEGIN ALTER TABLE "items" VALIDATE CONSTRAINT "items_qty_positive"; EXCEPTION WHEN check_violation OR foreign_key_violation THEN ALTER TABLE "items" DROP CONSTRAINT "items_qty_positive"; END $ruin$;
 -- (check: must return 1)
 -- (runs outside transaction)
-SELECT count(*) FROM pg_constraint WHERE conrelid = '"items"'::regclass AND conname = 'items_qty_positive';
+SELECT pg_catalog.count(*) FROM pg_constraint WHERE conrelid = '"items"'::regclass::oid AND conname = 'items_qty_positive';

@@ -9,7 +9,7 @@ expression: "$crate :: recipe_rename(& mut * db)"
       + email_address text
       ! table rewrite: users is recreated and its rows copied
       lock: write lock on the database: writes wait while it rewrites users (time grows with the table)
-#2 + create sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #1, #0)  [email_rename]
+#2 + create sync trigger _ruin_sync_users_email_address_c9d09401 on users  (after #1, #0)  [email_rename]
       writes to email fill email_address
       writes to email_address fill email
 #3 + create view user_emails  (after #1, #2, #0)
@@ -30,7 +30,7 @@ Plan: 1 to add, 2 to change, 1 to replace, 0 to destroy.
 #1 ? verify users.email_address has no NULL rows  (after #0)  [email_rename]
       required before it is tightened
       lock: write lock on the database: writes wait while it scans users (time grows with the table)
-#2 - drop sync trigger _ruin_sync_users_email_address_9b89d2d6 on users  (after #1, #0)  [email_rename]
+#2 - drop sync trigger _ruin_sync_users_email_address_c9d09401 on users  (after #1, #0)  [email_rename]
 #3 ± rebuild table users  (after #2, #1, #0)  [email_rename]
       ~ email_address: set not null
       - email

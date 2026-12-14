@@ -302,6 +302,7 @@ impl SqlWriter for SqliteDialect {
             numeric: true,
             hex: false,
             locator: true,
+            foreign: false,
         }])
     }
 
