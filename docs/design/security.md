@@ -1,8 +1,8 @@
 # Security: code other roles can make ruin run (Postgres)
 
-Issues #89 and #88, after PR #86 hardened the table rebuild. Built in four rounds; the second
+Issues #89 and #88, after PR #86 hardened the table rebuild. Built in five rounds; the second
 answers an adversarial review of the first, the third a review of regressions, upgrades and
-usability, the fourth a final security pass (their findings are numbered as the reviews numbered them, in
+usability, the fourth a final security pass, the fifth a second regression review (their findings are numbered as the reviews numbered them, in
 [Review findings](#review-findings)). This note records the threat, the guarantees,
 the decisions and what is left open.
 
@@ -50,8 +50,10 @@ catalog statements resolving only to `pg_catalog`, whenever a role ruin's role c
 - may execute a `SECURITY DEFINER` function a trusted role owns that has no search path of its own
   (round 4, below);
 - is named in `trusted_roles` but doesn't exist (a role allowed to create roles could make it);
+- would get `TRIGGER` on the tables ruin creates through default privileges (round 5);
 
-or a trigger ruin didn't make is on one of them, unless an `ignore` rule allows it (vector 4).
+or a trigger ruin didn't make is on one of them, unless an `ignore` rule allows it or only
+trusted roles could have made it (vector 4; round 5, below).
 The same checks run again inside every transaction of the plan, and before every batch of a
 backfill outside one, once ruin holds `ROW EXCLUSIVE` on the tables (which lets the app's reads
 and writes through but no new trigger, owner, constraint or index), so nothing found clean at
@@ -163,6 +165,27 @@ reported too, since they could add one at any moment. Code a table runs is found
 policies, rules and columns' types (following domains to their constraints), as functions,
 operators (and their functions) and types; `SECURITY DEFINER` functions are no longer exempt.
 
+**Triggers only trusted roles could have made** (round 5) aren't findings: where the table's
+owner, the trigger function's owner and every role holding `TRIGGER` on the table are trusted, and
+the trigger has no `WHEN` clause and no arguments (where a payload could sit for a trusted
+function to run), nobody untrusted can have made or changed it (an `updated_at` trigger ruin's
+own role added was refused, and `--trust-role` couldn't help). The rest still need an `ignore`
+rule, which `init` now writes for each trigger it warns about (the adopted files then plan
+without hand edits; dropping a rule makes `plan` refuse that trigger).
+
+**Default privileges** (round 5): ruin's own `CREATE TABLE` takes the defaults set for its role
+(`ALTER DEFAULT PRIVILEGES [IN SCHEMA s] GRANT ALL ON TABLES TO app`, as platforms set up), which
+include `TRIGGER`; the next transaction's check then refused halfway through an apply, after
+ruin had created its tables. Defaults that would give an untrusted role `TRIGGER` on ruin's
+tables (everywhere, or in the managed schema) are found up front, with the `ALTER DEFAULT
+PRIVILEGES ... REVOKE TRIGGER ON TABLES FROM ...` that fixes them, and the recheck's refusal names
+them as a possible cause.
+
+**Schema findings** (round 5) are one per schema and role, `pg_database_owner` resolved to the
+database's owner (it owns `public` from Postgres 15, and holds its `CREATE`, which made three
+findings with one cause), and the fix names the role as `REVOKE` takes it (it named the display
+form, `"app (pg_database_owner)"`, which doesn't exist).
+
 ### 2. Checked again inside each transaction (finding 4)
 
 The check at the start of a command can be raced: an apply waits for a lock, and meanwhile a
@@ -175,7 +198,22 @@ outside a transaction in one doing the same; a data step's transaction checks ev
 building an index (`SHARE ROW EXCLUSIVE` and up), and with nothing the app does. Functions need
 no lock: one an untrusted role owns is reported whatever it is. A step outside a transaction
 that isn't batched (`CREATE INDEX CONCURRENTLY`, a check) is checked just before it (an index
-build runs as the table's owner anyway). The core-level API (tests, the simulator) sets no
+build runs as the table's owner anyway).
+
+**Between batches, a fingerprint** (round 5: the full check in every batch made a 2,000-row
+backfill in batches of 2 ten times slower). The first batch checks in full and records a digest
+of everything the check reads (`catalog::fingerprint`): the tables' owners, privileges and
+row-level security; the triggers, constraints, indexes, defaults, policies, rules and column types
+on them, each by `xmin`, so a redefinition shows; the roles and memberships; the path's schemas;
+the default privileges. Each later batch is one round trip: `BEGIN`, the plain `LOCK TABLE`, a
+session-local guard function (`pg_temp._ruin_guard`, its path pinned, the session's schemas
+given as literals) that raises if the digest changed, the change, `COMMIT`. A change rolls the
+batch back and checks in full again: refusing, or carrying on from the new digest.
+Functions, operators and types aren't in the digest: one an untrusted role owns is reported
+whatever it does, so redefining it changes nothing the check would say, and giving one to another
+owner takes membership in that role, which is in it. `batch_rechecks_stay_cheap` holds the
+policy's cost within 1.5 times of none; `trust_is_checked_again_inside_each_transaction` grants
+`CREATE` on the schema from a trigger during the first batch and expects the second to refuse. The core-level API (tests, the simulator) sets no
 policy and checks nothing.
 
 ### 3. ruin's own statements resolve only to `pg_catalog`
@@ -266,6 +304,12 @@ policy and checks nothing.
   text comparisons and `TG_OP` uses `pg_catalog`'s `=`, so a ruin backfill firing them resolves
   none of ruin's operators through the path (the first round left these as a gap). The enum
   rename trigger compares as text already.
+- **Values compared as JSON** (round 5): column against column, ruin's triggers compare
+  `pg_catalog.to_json(x)::text`, which prints dates and times in ISO form whatever `DateStyle`
+  says (under `SQL` or `Postgres` style a `timestamptz` prints its zone's abbreviation, which two
+  instants an hour apart across Moscow's 2014 offset change share, so the update was lost) and
+  is otherwise the type's text (arrays and composites element by element). A transform's value may
+  be an untyped literal, which `to_json` can't take: compared with it, plain text.
 - **Values compared as text** (finding 2): text tells apart what the app could see as different
   (`citext`'s `Foo` and `foo`, `1.0` and `1.00`, which are then just written again), works for
   types with no equality at all (`json`, `point`), and resolves nothing by name. Every type's
@@ -328,6 +372,17 @@ with databases built by the previous `main`, see the PR).
    and checked privileges.
 8. Definer functions callable through default privileges and attachable elsewhere: every
    `EXECUTE` grant revoked, `TG_RELID` checked.
+
+Fifth round (second regression review):
+
+1. The per-batch recheck made backfills ten times slower: a fingerprint per batch, in one round
+   trip with the change.
+2. Default privileges granting `TRIGGER` made applies fail midway: found up front.
+3. Every trigger ruin didn't make was refused: those only trusted roles could have made aren't;
+   `init` writes `ignore` rules for the rest.
+4. `pg_database_owner` fix unrunnable and triplicated: resolved and deduplicated.
+5. A `timestamptz` change missed under a non-ISO `DateStyle`: compared as JSON.
+6. Drop lines of replaced sync triggers had no feature: they take the replacement's.
 
 Fourth round (final security pass):
 
