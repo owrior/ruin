@@ -1109,6 +1109,41 @@ table "users" {
     let (plan, _) = plan_stage(db, &renamed, "email_rename", Stage::Expand).unwrap();
     ruin_core::state::apply(db, &plan).unwrap();
     db.execute_script("DROP TRIGGER planted ON users; DROP FUNCTION public.escalate()").unwrap();
+
+    // Between batches (round 5: each batch checks a fingerprint of what the check reads, not the
+    // whole check): a trigger the user allowed, on the first batch's update, grants the role CREATE
+    // on the schema. The next batch sees the change, checks in full, and refuses.
+    // (The allowed trigger above ran the role's escalation as ruin's role, as allowed.)
+    db.execute_script(&format!("ALTER ROLE \"{app}\" NOSUPERUSER")).unwrap();
+    let people = base.replace("\"users\"", "\"people\"").replace("email_rename", "people_rename");
+    let people_renamed = renamed.replace("\"users\"", "\"people\"").replace("email_rename", "people_rename");
+    db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
+    apply_stage(db, &people, "people_rename", Stage::Off).unwrap();
+    db.execute_script(&format!(
+        "INSERT INTO people (id, email) VALUES (1, 'a'), (2, 'b'), (3, 'c'); CREATE FUNCTION public.loosen() RETURNS \
+         trigger LANGUAGE plpgsql AS $f$ BEGIN EXECUTE 'GRANT CREATE ON SCHEMA public TO \"{app}\"'; RETURN NEW; END \
+         $f$; CREATE TRIGGER loosen AFTER UPDATE ON people FOR EACH ROW EXECUTE FUNCTION public.loosen()"
+    ))
+    .unwrap();
+    let mut ignore = ruin_core::ignore::Ignore::default();
+    ignore.patterns_mut(ruin_core::ignore::ObjectKind::Trigger).push("people.loosen".into());
+    db.set_trust(ruin_core::Trust { allowed: false, roles: Vec::new(), ignore });
+    let (plan, _) = plan_stage(db, &people_renamed, "people_rename", Stage::Expand).unwrap();
+    let err = ruin_core::state::apply(db, &plan).unwrap_err().to_string();
+    assert!(
+        err.contains("refusing to go on")
+            && err.contains(&format!("role {app} can create objects in schema public")),
+        "{err}"
+    );
+    assert_eq!(
+        value(db, "SELECT count(*) FROM people WHERE email_address IS NOT NULL").as_deref(),
+        Some("1"),
+        "the first batch ran, the second was refused"
+    );
+    db.execute_script(&format!(
+        "DROP TABLE people; DROP FUNCTION public.loosen(); REVOKE CREATE ON SCHEMA public FROM \"{app}\""
+    ))
+    .unwrap();
     db.set_trust(ruin_core::Trust { allowed: true, roles: Vec::new(), ignore: Default::default() });
     drop_roles(db, &[&app]);
 }

@@ -35,12 +35,19 @@ pub struct PostgresDatabase {
 /// can change before the transaction's statements run (#89: checked once at the start of an
 /// apply, a trigger could be added while it waited for a lock). Functions don't need a lock: one
 /// an untrusted role owns is reported whatever it is.
+///
+/// `seen` is the catalog's fingerprint for `tables` when they were last found clean
+/// ([`crate::catalog::fingerprint`]): where it still matches, nothing the check reads has changed,
+/// and the full check is skipped. The batches of a backfill pass theirs from one to the next, so
+/// only the first (and any after a change) pays for the full check (round 5 of the #95 review:
+/// checking every batch in full made backfills ten times slower).
 fn guard(
     client: &mut impl GenericClient,
     version: Version,
     trust: &ruin_core::Trust,
     tables: Option<&[String]>,
     node: ruin_core::NodeId,
+    seen: &mut Seen,
 ) -> std::result::Result<(), StepError> {
     let names = match tables {
         Some([]) => return Ok(()),
@@ -57,20 +64,76 @@ fn guard(
              OPERATOR(pg_catalog.=) ANY ({names})) ORDER BY c.oid LOOP EXECUTE pg_catalog.format('LOCK TABLE %s IN ROW \
              EXCLUSIVE MODE', r.oid::pg_catalog.regclass); END LOOP; END $ruin$"
     );
+    // The first time, a DO block finds the tables and locks them in oid order; after that, the
+    // same tables in one plain statement, and the fingerprint's query prepared once (planning it
+    // cost more than running it).
+    let lock = seen.lock.clone().unwrap_or(lock);
     client
         .batch_execute(&lock)
         .map_err(|e| step_error(e, node, "LOCK TABLE ... IN ROW EXCLUSIVE MODE (to check it)"))?;
+    if seen.lock.is_none() {
+        let listed: Option<String> = client
+            .query_one(
+                format!(
+                    "SELECT pg_catalog.string_agg(c.oid::pg_catalog.regclass::pg_catalog.text, ', ' ORDER BY c.oid) FROM \
+                     pg_catalog.pg_class c WHERE c.relnamespace OPERATOR(pg_catalog.=) \
+                     pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid AND c.relkind \
+                     OPERATOR(pg_catalog.=) ANY ('{{r,p}}'::\"char\"[]) AND ({names} IS NULL OR c.relname::pg_catalog.text \
+                     OPERATOR(pg_catalog.=) ANY ({names}))"
+                )
+                .as_str(),
+                &[],
+            )
+            .map_err(|e| step_error(e, node, "listing the tables to lock"))?
+            .get(0);
+        seen.lock = Some(match listed {
+            Some(list) => format!("LOCK TABLE ONLY {list} IN ROW EXCLUSIVE MODE"),
+            None => "SELECT 1".into(),
+        });
+    }
+    if seen.query.is_none() {
+        seen.query = Some(
+            client
+                .prepare(crate::catalog::fingerprint(&names, None).as_str())
+                .map_err(|e| step_error(e, node, "the trust check's fingerprint"))?,
+        );
+    }
+    let query = seen.query.as_ref().expect("prepared above");
+    let now: String = client
+        .query_one(query, &[])
+        .map_err(|e| step_error(e, node, "the trust check's fingerprint"))?
+        .get(0);
+    if seen.fingerprint.as_deref() == Some(now.as_str()) {
+        return Ok(());
+    }
     let findings = crate::catalog::untrusted(client, version, tables, &trust.roles, "")?;
     let open = trust.unresolved(&findings);
     if open.is_empty() {
+        seen.fingerprint = Some(now);
         return Ok(());
     }
     let list: Vec<String> = open.iter().map(|f| format!("  - {}", f.message)).collect();
     Err(StepError::Other(Error::Database(format!(
-        "refusing to go on: since ruin checked at the start, a role ruin's role doesn't trust got a way to run \
-         code as it here (nothing in this transaction ran):\n{}",
+        "refusing to go on: a role ruin's role doesn't trust has a way to run code as it here, found when ruin \
+         checked again before this transaction (nothing in it ran). Either it changed since ruin checked at the \
+         start, or ruin's own earlier statements caused it: a table ruin created takes the schema's default \
+         privileges (ALTER DEFAULT PRIVILEGES ... GRANT ... ON TABLES), which may grant TRIGGER:\n{}",
         list.join("\n")
     ))))
+}
+
+/// The SQLSTATE `pg_temp._ruin_guard` raises when the catalog changed (see `Batches::exec`).
+const GUARD_CHANGED: &str = "RU001";
+
+/// What [`guard`] remembers from one batch to the next.
+#[derive(Default)]
+struct Seen {
+    /// The catalog's fingerprint when last found clean.
+    fingerprint: Option<String>,
+    /// The fingerprint's query, prepared.
+    query: Option<postgres::Statement>,
+    /// The statement locking the tables, once found.
+    lock: Option<String>,
 }
 
 /// The apply lock's keys (see `Database::lock_apply`): ruin's own class (`ruin` in ASCII) and the
@@ -259,6 +322,8 @@ struct Batches<'a, C> {
     /// For a step outside a transaction: each batch runs in its own, after [`guard`] (then a
     /// failed batch is rolled back whole, and the unit runs again).
     guard: Option<(Version, &'a ruin_core::Trust, Vec<String>)>,
+    /// What the last batch's check found (see [`guard`]).
+    seen: Seen,
 }
 
 fn batch_fail(node: ruin_core::NodeId, sql: &str) -> impl Fn(postgres::Error) -> Error + use<> {
@@ -310,9 +375,39 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
     fn exec(&mut self, sql: &str) -> Result<u64> {
         if let Some((version, trust, tables)) = self.guard.clone() {
             self.transient = None;
+            if let (Some(fp), Some(lock)) = (self.seen.fingerprint.clone(), self.seen.lock.clone()) {
+                // Found clean before: one round trip, the session's guard function raising (and
+                // rolling the batch back) if anything the check reads changed since.
+                let script = format!(
+                    "BEGIN; {lock}; SELECT pg_temp._ruin_guard('{fp}'); {sql}; COMMIT",
+                    fp = fp.replace('\'', "''")
+                );
+                match self.client.simple_query(&script) {
+                    Ok(messages) => {
+                        let counts: Vec<u64> = messages
+                            .iter()
+                            .filter_map(|m| match m {
+                                SimpleQueryMessage::CommandComplete(n) => Some(*n),
+                                _ => None,
+                            })
+                            .collect();
+                        return Ok(counts.get(3).copied().unwrap_or(0));
+                    }
+                    Err(e) => {
+                        let _ = self.client.batch_execute("ROLLBACK");
+                        if e.code().map(|c| c.code()) == Some(GUARD_CHANGED) {
+                            // Check in full again (and refuse, or carry on with the new state).
+                            self.seen.fingerprint = None;
+                            return self.exec(sql);
+                        }
+                        self.transient = transient(&e);
+                        return Err(batch_fail(self.node, sql)(e));
+                    }
+                }
+            }
             self.client.batch_execute("BEGIN").map_err(pg_err)?;
             let node = self.node;
-            let run = match guard(self.client, version, trust, Some(&tables), node) {
+            let run = match guard(self.client, version, trust, Some(&tables), node, &mut self.seen) {
                 Ok(()) => self.client.execute(sql, &[]).map_err(|e| {
                     self.transient = transient(&e);
                     batch_fail(node, sql)(e)
@@ -325,6 +420,36 @@ impl<C: GenericClient> ruin_core::batching::BatchConn for Batches<'_, C> {
             };
             let end = if run.is_ok() { "COMMIT" } else { "ROLLBACK" };
             self.client.batch_execute(end).map_err(pg_err)?;
+            if run.is_ok() && self.seen.fingerprint.is_some() {
+                // The next batches check the fingerprint in the same round trip as their change.
+                let names = format!(
+                    "ARRAY[{}]::pg_catalog.text[]",
+                    tables
+                        .iter()
+                        .map(|n| format!("'{}'", n.replace('\'', "''")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let row = self
+                    .client
+                    .query_one(
+                        "SELECT pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid, \
+                         pg_catalog.current_schemas(false)::pg_catalog.text[]",
+                        &[],
+                    )
+                    .map_err(pg_err)?;
+                let (oid, path): (u32, Vec<String>) = (row.get(0), row.get(1));
+                let body = crate::catalog::fingerprint(&names, Some((oid, &path)));
+                let tag = "$ruin_guard$";
+                self.client
+                    .batch_execute(&format!(
+                        "CREATE OR REPLACE FUNCTION pg_temp._ruin_guard(e pg_catalog.text) RETURNS void LANGUAGE plpgsql \
+                         SET search_path = pg_catalog, pg_temp AS {tag} BEGIN IF ({body}) IS DISTINCT FROM e THEN RAISE \
+                         EXCEPTION 'ruin: the catalog changed since the last batch' USING ERRCODE = '{GUARD_CHANGED}'; END \
+                         IF; END {tag}"
+                    ))
+                    .map_err(pg_err)?;
+            }
             return run;
         }
         // Outside a transaction each execution commits on its own.
@@ -359,7 +484,8 @@ fn run_step(
         StepKind::Batched { .. } | StepKind::Keyset { .. } => {
             let pause = !step.transactional;
             let guard = guarded.map(|(v, t)| (v, t, step_tables(std::slice::from_ref(step))));
-            let mut conn = Batches { client, node: step.node, retries, transient: None, guard };
+            let mut conn =
+                Batches { client, node: step.node, retries, transient: None, guard, seen: Seen::default() };
             ruin_core::batching::run(dialect, &mut conn, step, report, pause).map_err(|e| {
                 match conn.transient {
                     Some(cause) => StepError::Transient(cause, e),
@@ -507,7 +633,14 @@ impl PostgresDatabase {
             let mut tx = self.client.transaction().map_err(pg_err)?;
             tx.batch_execute(&format!("SET LOCAL lock_timeout = '{ms}ms'")).map_err(pg_err)?;
             if let Some(trust) = &self.trust {
-                guard(&mut tx, self.dialect.version(), trust, Some(&step_tables(steps)), steps[0].node)?;
+                guard(
+                    &mut tx,
+                    self.dialect.version(),
+                    trust,
+                    Some(&step_tables(steps)),
+                    steps[0].node,
+                    &mut Seen::default(),
+                )?;
             }
             let ahead = steps.iter().position(LockTimeout::holds_up);
             let mut unit = ExecReport::default();
@@ -535,7 +668,14 @@ impl PostgresDatabase {
         if let Some(trust) = &self.trust
             && !batched
         {
-            guard(&mut self.client, version, trust, Some(&step_tables(steps)), steps[0].node)?;
+            guard(
+                &mut self.client,
+                version,
+                trust,
+                Some(&step_tables(steps)),
+                steps[0].node,
+                &mut Seen::default(),
+            )?;
         }
         let guarded = self.trust.as_ref().map(|t| (version, t));
         let result = run_step(&mut self.client, &self.dialect, &steps[0], report, Some(retries), guarded);
@@ -552,7 +692,7 @@ impl PostgresDatabase {
         let mut tx = self.client.transaction().map_err(pg_err)?;
         // Every table: the step's SQL is the schema files', which may write any.
         if let Some(trust) = &self.trust {
-            guard(&mut tx, self.dialect.version(), trust, None, 0)?;
+            guard(&mut tx, self.dialect.version(), trust, None, 0, &mut Seen::default())?;
         }
         let fail = |sql: &str| {
             let sql = sql.to_string();

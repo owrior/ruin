@@ -2328,3 +2328,37 @@ fn default_public_schema_setups_get_a_working_fix() {
     admin.execute_script(&format!("DROP DATABASE \"{name}\" WITH (FORCE)")).unwrap();
     admin.execute_script(&format!("DROP ROLE \"{deployer}\"")).unwrap();
 }
+
+/// The trust check inside a backfill's batches costs a fingerprint query per batch, not the full
+/// check (round 5 of the #95 review: checking each batch in full made a 2,000-row backfill in
+/// batches of 2 ten times slower). The same backfill with the policy set stays within 1.5 times
+/// (plus half a second) of one without.
+#[test]
+#[ignore = "needs a Postgres server: set RUIN_PG_URL"]
+fn batch_rechecks_stay_cheap() {
+    use ruin_core::lifecycle::Stage;
+    let schema = ruin_testkit::LIFECYCLE_RENAME
+        .replace("      backfill = column.email\n", "      backfill   = column.email\n      batch_size = 2\n")
+        .replace("  unique \"users_email_key\" { columns = [column.email] }\n  unique \"users_email_address_key\" { columns = [column.email_address] }\n", "");
+    assert!(schema.contains("batch_size = 2"), "{schema}");
+    let run = |trusted: bool| {
+        let mut db = fresh_db();
+        if trusted {
+            db.set_trust(ruin_core::Trust::default());
+        }
+        ruin_testkit::apply_stage(&mut *db, &schema, "email_rename", Stage::Off).unwrap();
+        db.execute_script("INSERT INTO users (id, email) SELECT i, 'e' || i FROM generate_series(1, 2000) i")
+            .unwrap();
+        let start = std::time::Instant::now();
+        let (_, report) =
+            ruin_testkit::apply_stage(&mut *db, &schema, "email_rename", Stage::Expand).unwrap();
+        assert!(report.batches >= 1000, "{report:?}");
+        start.elapsed()
+    };
+    let plain = run(false);
+    let checked = run(true);
+    assert!(
+        checked.as_secs_f64() <= plain.as_secs_f64() * 1.5 + 0.5,
+        "with the policy {checked:?}, without {plain:?}"
+    );
+}

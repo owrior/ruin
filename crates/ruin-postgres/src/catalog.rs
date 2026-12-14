@@ -335,19 +335,23 @@ fn code(version: ruin_core::Version, extra: &str) -> String {
 /// as SQL's do, or the user can't change them). The function, its owner, and who may call it.
 fn pivots(version: ruin_core::Version, extra: &str) -> String {
     let eq = "OPERATOR(pg_catalog.=)";
+    // The cheap conditions first, fenced (`OFFSET 0`) so the trust checks run only on what they
+    // leave (a handful of functions, where the whole catalog took a second).
     format!(
         "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text, {owner}, pg_catalog.string_agg(DISTINCT {who}, \
            ', '::pg_catalog.text)
-         FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid {eq} p.prolang
+         FROM (SELECT f.oid, f.proowner, f.proacl FROM pg_catalog.pg_proc f
+               JOIN pg_catalog.pg_language l ON l.oid {eq} f.prolang
+               WHERE f.prosecdef AND NOT (l.lanname OPERATOR(pg_catalog.=) ANY ('{{c,internal}}'::pg_catalog.name[]))
+                 AND f.pronamespace OPERATOR(pg_catalog.<>) ALL (ARRAY['pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid,
+                     'information_schema'::pg_catalog.regnamespace::pg_catalog.oid])
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(f.proconfig) c(setting)
+                     WHERE c.setting OPERATOR(pg_catalog.~~) 'search\\_path=%'::pg_catalog.text)
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid {eq} \
+                     'pg_proc'::pg_catalog.regclass::pg_catalog.oid AND d.objid {eq} f.oid AND d.deptype {eq} 'e'::\"char\")
+               OFFSET 0) p
          CROSS JOIN LATERAL pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f'::\"char\", p.proowner))) a
-         WHERE p.prosecdef AND NOT (l.lanname OPERATOR(pg_catalog.=) ANY ('{{c,internal}}'::pg_catalog.name[]))
-           AND p.pronamespace OPERATOR(pg_catalog.<>) ALL (ARRAY['pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid,
-               'information_schema'::pg_catalog.regnamespace::pg_catalog.oid])
-           AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(p.proconfig) c(setting)
-               WHERE c.setting OPERATOR(pg_catalog.~~) 'search\\_path=%'::pg_catalog.text)
-           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid {eq} \
-               'pg_proc'::pg_catalog.regclass::pg_catalog.oid AND d.objid {eq} p.oid AND d.deptype {eq} 'e'::\"char\")
-           AND a.privilege_type {eq} 'EXECUTE'::pg_catalog.text AND {owner_ok} AND NOT {who_ok}
+         WHERE a.privilege_type {eq} 'EXECUTE'::pg_catalog.text AND {owner_ok} AND NOT {who_ok}
          GROUP BY 1, 2 ORDER BY 1",
         owner = role_name("p.proowner"),
         who = role_name("a.grantee"),
@@ -366,6 +370,75 @@ const EXECUTABLE: &str = "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text
     AND a.privilege_type OPERATOR(pg_catalog.=) 'EXECUTE'::pg_catalog.text
     AND a.grantee OPERATOR(pg_catalog.<>) p.proowner
   ORDER BY 1, 2";
+
+/// A digest of everything [`untrusted`] reads about the relations `names` (an SQL `text[]`, or
+/// NULL for every one in the managed schema): their owners, privileges and row-level security, the
+/// triggers, constraints, indexes, defaults, policies, rules and column types on them (each
+/// redefinition too, by `xmin`), the roles and memberships, the search path's schemas and the
+/// default privileges. While it is unchanged so is the check's answer (see `database::guard`).
+/// Functions, operators and types need no part in it: one an untrusted role owns is reported
+/// whatever it does, so redefining it changes nothing, and giving it to another owner takes
+/// membership in that role, which the memberships show.
+pub(crate) fn fingerprint(names: &str, frozen: Option<(u32, &[String])>) -> String {
+    // Inside a function whose search path is pinned, the session's schemas are given (`frozen`):
+    // the managed schema's oid and the path's schemas.
+    let (schema, schemas) = match frozen {
+        Some((oid, path)) => (
+            format!("{oid}::pg_catalog.oid"),
+            format!(
+                "ARRAY[{}]::pg_catalog.name[]",
+                path.iter().map(|p| format!("'{}'", p.replace('\'', "''"))).collect::<Vec<_>>().join(", ")
+            ),
+        ),
+        None => (
+            "pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid".to_string(),
+            "pg_catalog.current_schemas(false)".to_string(),
+        ),
+    };
+    let eq = "OPERATOR(pg_catalog.=)";
+    let agg = |cols: &str, from: &str| {
+        format!(
+            "(SELECT pg_catalog.string_agg(q.v, ';'::pg_catalog.text ORDER BY q.v) FROM (SELECT \
+             pg_catalog.concat_ws(','::pg_catalog.text, {cols}) AS v FROM {from}) q)"
+        )
+    };
+    let on_rel = |table: &str, col: &str| format!("{table} JOIN rel ON rel.oid {eq} {col}");
+    let parts = [
+        agg(
+            "c.oid, c.relowner, c.relacl, c.relrowsecurity, c.relforcerowsecurity",
+            "pg_catalog.pg_class c JOIN rel ON rel.oid OPERATOR(pg_catalog.=) c.oid",
+        ),
+        agg("t.oid, t.xmin, t.tgenabled", &on_rel("pg_catalog.pg_trigger t", "t.tgrelid")),
+        agg("k.oid, k.xmin", &on_rel("pg_catalog.pg_constraint k", "k.conrelid")),
+        agg("x.indexrelid, x.xmin", &on_rel("pg_catalog.pg_index x", "x.indrelid")),
+        agg("d.oid, d.xmin", &on_rel("pg_catalog.pg_attrdef d", "d.adrelid")),
+        agg("p.oid, p.xmin", &on_rel("pg_catalog.pg_policy p", "p.polrelid")),
+        agg("w.oid, w.xmin", &on_rel("pg_catalog.pg_rewrite w", "w.ev_class")),
+        agg(
+            "a.attrelid, a.attnum, a.atttypid",
+            &format!(
+                "{} WHERE a.attnum OPERATOR(pg_catalog.>) 0::pg_catalog.int2",
+                on_rel("pg_catalog.pg_attribute a", "a.attrelid")
+            ),
+        ),
+        agg(
+            "r.oid, r.rolname, r.rolsuper, r.rolcreaterole, r.rolcanlogin, r.rolbypassrls",
+            "pg_catalog.pg_roles r",
+        ),
+        agg("m.roleid, m.member, m.admin_option, m.xmin", "pg_catalog.pg_auth_members m"),
+        agg(
+            "s.oid, s.nspowner, s.nspacl",
+            &format!("pg_catalog.pg_namespace s WHERE s.nspname OPERATOR(pg_catalog.=) ANY ({schemas})"),
+        ),
+        agg("da.oid, da.xmin", "pg_catalog.pg_default_acl da"),
+    ];
+    format!(
+        "WITH rel AS (SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relnamespace {eq} {schema} AND ({names} IS NULL OR \
+         c.relname::pg_catalog.text {eq} ANY ({names}) OR c.relname::pg_catalog.text OPERATOR(pg_catalog.~~) \
+         '\\_ruin\\_%'::pg_catalog.text)) SELECT pg_catalog.md5(pg_catalog.concat_ws('|'::pg_catalog.text, {}))",
+        parts.join(", ")
+    )
+}
 
 /// What lets a role that can't act as ruin's role run code as ruin's role here (see
 /// `ruin_core::Database::untrusted_roles` and `docs/design/security.md`). `relations` are the
@@ -513,6 +586,14 @@ pub(crate) fn untrusted(
 #[cfg(test)]
 mod tests {
     use super::qualify;
+
+    #[test]
+    fn print_fingerprint() {
+        if std::env::var("RUIN_PRINT_FP").is_ok() {
+            println!("{}", super::fingerprint("ARRAY['users']::pg_catalog.text[]", None));
+            println!("{}", super::pivots(ruin_core::Version::new(17, 0, 0), "'{}'::pg_catalog.text[]"));
+        }
+    }
 
     #[test]
     fn qualifies_calls_outside_quotes() {
